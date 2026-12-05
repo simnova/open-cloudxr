@@ -30,6 +30,7 @@
         <div class="sidebar-title">Getting Started</div>
         <a href="./index.html">Overview</a>
         <a class="active" href="./quickstart.html">Quickstart (3 min)</a>
+        <a href="#install">Download &amp; Install</a>
         <a href="#paths">Choose Your Path</a>
         <a href="#cli">CLI Reference</a>
         <a href="#troubleshooting">Troubleshooting</a>
@@ -50,52 +51,85 @@
     <main class="content">
       <h1 class="page-title">Quickstart</h1>
       <p class="page-subtitle">
-        Go from clone to live Apple Silicon hardware HEVC streaming in under 3 minutes — no NVIDIA account,
+        Go from download to live Apple Silicon hardware HEVC streaming in under 60 seconds — no NVIDIA account,
         no Docker daemon, no <code>npm install</code>, and no sideloaded Quest APK.
       </p>
 
-      <div class="callout green">
-        <strong>Prerequisites (building from source · v0.1 macOS first)</strong>
-        <p>
-          <strong>v0.1 host backend:</strong> macOS 14+ on Apple Silicon (<code>M1</code>–<code>M5+</code>),
-          Xcode Command Line Tools (<code>xcode-select --install</code>), and Go 1.24+ (<code>brew install go</code>).
-          Node.js 22+ is only needed for browser JS unit tests or <code>examples/scenes-server.mjs</code>.
-          <em>Windows and Linux host encoder backends are planned for future releases; the Go controller,
-          transport, and WebXR viewer already compile cross-platform.</em>
-        </p>
+      <h2 id="install">1. Download &amp; Install</h2>
+      <div class="tabs">
+        <div class="tab-bar" role="tablist">
+          <button class="tab-btn active" type="button">Prebuilt Release (v0.1.0-alpha.1 · Recommended)</button>
+          <button class="tab-btn" type="button">Build from Source (Contributors)</button>
+        </div>
+
+        <div class="tab-panel active">
+          <p>
+            <strong>Zero build tools required</strong> — works on any Apple Silicon Mac (<code>M1</code>–<code>M5+</code>)
+            running macOS 14+. Includes embedded Metal shaders and the WebXR viewer in one binary.
+          </p>
+          <div class="cta-row" style="margin-bottom: 14px;">
+            <a class="btn primary" href="https://github.com/simnova/open-cloudxr/releases/download/v0.1.0-alpha.1/opencloudxr_0.1.0-alpha.1_darwin_arm64.tar.gz">Download opencloudxr_0.1.0-alpha.1_darwin_arm64.tar.gz (3.35 MB) &darr;</a>
+            <a class="btn secondary" href="https://github.com/simnova/open-cloudxr/releases/tag/v0.1.0-alpha.1" target="_blank" rel="noopener">Release Notes &amp; SHA256SUMS</a>
+          </div>
+          <div class="code-wrap">
+            <div class="code-head"><span>shell · download, verify, and install</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code># 1. Download and extract
+curl -LO https://github.com/simnova/open-cloudxr/releases/download/v0.1.0-alpha.1/opencloudxr_0.1.0-alpha.1_darwin_arm64.tar.gz
+tar -xzf opencloudxr_0.1.0-alpha.1_darwin_arm64.tar.gz
+
+# 2. Clear macOS Gatekeeper quarantine (unsigned alpha binary)
+xattr -d com.apple.quarantine ./opencloudxr
+
+# 3. Verify version (or optionally move onto your PATH)
+./opencloudxr version
+# sudo mv ./opencloudxr /usr/local/bin/opencloudxr</code></pre>
+          </div>
+          <div class="callout amber">
+            <strong>Optional SHA-256 verification</strong>
+            <p>
+              To verify archive integrity, download <code>SHA256SUMS.txt</code> alongside the tarball and run
+              <code>shasum -a 256 -c SHA256SUMS.txt</code>.
+            </p>
+          </div>
+        </div>
+
+        <div class="tab-panel">
+          <p>
+            Requires macOS 14+ on Apple Silicon, Xcode Command Line Tools (<code>xcode-select --install</code>),
+            and Go 1.26+ (<code>brew install go</code>). <em>Windows and Linux host encoder backends are planned
+            for future releases; the Go controller, transport, and WebXR viewer already compile cross-platform.</em>
+          </p>
+          <div class="code-wrap">
+            <div class="code-head"><span>shell · build from source</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code>git clone https://github.com/simnova/open-cloudxr.git
+cd open-cloudxr
+make build
+./bin/opencloudxr version</code></pre>
+          </div>
+        </div>
       </div>
 
-      <h2 id="paths">Choose Your Path</h2>
+      <h2 id="paths">2. Choose Your Path</h2>
 
       <div class="tabs">
         <div class="tab-bar" role="tablist">
-          <button class="tab-btn active" type="button">1. Try on Your Mac (No Headset, 2 min)</button>
-          <button class="tab-btn" type="button">2. Stream to Meta Quest 3 (Zero ADB, 3 min)</button>
-          <button class="tab-btn" type="button">3. Stream Your Own 3D Scene (5 min)</button>
+          <button class="tab-btn active" type="button">Try on Your Mac (No Headset, 1 min)</button>
+          <button class="tab-btn" type="button">Stream to Meta Quest 3 (Zero ADB, 2 min)</button>
+          <button class="tab-btn" type="button">Stream Your Own 3D Scene (5 min)</button>
         </div>
 
         <!-- Tab 1: No headset -->
         <div class="tab-panel active">
           <p>
-            Don't have a headset plugged in right now? Every single piece of the Apple Silicon pipeline —
-            Metal shaders, dual-engine <code>hevc.rtvc</code> encoder, 90 Hz controller, and optical foveation
-            benchmark — runs locally on your Mac.
+            Don't have a headset plugged in right now? Probe your Apple Silicon Media Engines and run a live
+            90 Hz dual-eye <code>hevc.rtvc</code> hardware encode test directly from the downloaded binary.
           </p>
           <ol class="steps">
-            <li>
-              <strong>Clone and build the single executable</strong>
-              <div class="code-wrap">
-                <div class="code-head"><span>shell</span><button class="copy-btn" type="button">Copy</button></div>
-                <pre><code>git clone https://github.com/simnova/open-cloudxr.git
-cd open-cloudxr
-make build</code></pre>
-              </div>
-            </li>
             <li>
               <strong>Probe your Mac's Metal &amp; VideoToolbox capabilities</strong>
               <div class="code-wrap">
                 <div class="code-head"><span>shell</span><button class="copy-btn" type="button">Copy</button></div>
-                <pre><code>./bin/opencloudxr probe</code></pre>
+                <pre><code>./opencloudxr probe</code></pre>
               </div>
               <p style="color: var(--text-muted); font-size: 0.88rem; margin-top: -8px;">
                 Prints your exact CPU/GPU cores, <code>SupportsBaseFrameQP</code>, <code>EnableLTR</code>, and live
@@ -103,13 +137,22 @@ make build</code></pre>
               </p>
             </li>
             <li>
-              <strong>Verify live 90 Hz dual-eye <code>hevc.rtvc</code> encoding + full test suite</strong>
+              <strong>Verify live 90 Hz dual-eye <code>hevc.rtvc</code> encoding</strong>
               <div class="code-wrap">
                 <div class="code-head"><span>shell</span><button class="copy-btn" type="button">Copy</button></div>
-                <pre><code>./bin/opencloudxr encode-check --pairs 45
-make test
-make bench</code></pre>
+                <pre><code>./opencloudxr encode-check --pairs 45</code></pre>
               </div>
+            </li>
+            <li>
+              <strong>Optional: preview dual-eye WebCodecs decode in desktop Chrome</strong>
+              <div class="code-wrap">
+                <div class="code-head"><span>shell</span><button class="copy-btn" type="button">Copy</button></div>
+                <pre><code>./opencloudxr serve --test-pattern</code></pre>
+              </div>
+              <p style="color: var(--text-muted); font-size: 0.88rem; margin-top: -8px;">
+                Open <code>http://127.0.0.1:8080/</code> in Chrome, switch Mode to <code>noxr</code>, and click
+                <strong>Enter XR / Connect</strong>.
+              </p>
             </li>
           </ol>
         </div>
@@ -125,7 +168,7 @@ make bench</code></pre>
               <strong>Start the single-binary streaming server on your Mac</strong>
               <div class="code-wrap">
                 <div class="code-head"><span>shell</span><button class="copy-btn" type="button">Copy</button></div>
-                <pre><code>./bin/opencloudxr serve --test-pattern --bitrate 15 --foveation auto</code></pre>
+                <pre><code>./opencloudxr serve --test-pattern --bitrate 15 --foveation auto</code></pre>
               </div>
               <p style="color: var(--text-muted); font-size: 0.88rem; margin-top: -8px;">
                 The server mints a fresh 7-day ECDSA P-256 certificate, binds HTTP (<code>:8080</code>) and HTTP/3

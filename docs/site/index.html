@@ -63,9 +63,10 @@
           zero Docker containers, and zero <code>node_modules</code>.
         </p>
         <div class="cta-row">
-          <a class="btn primary" href="./quickstart.html">3-Minute Quickstart &rarr;</a>
+          <a class="btn primary" href="https://github.com/simnova/open-cloudxr/releases/tag/v0.1.0-alpha.1" target="_blank" rel="noopener">Download v0.1.0-alpha.1 (macOS arm64) &darr;</a>
+          <a class="btn secondary" href="./quickstart.html">Quickstart Guide &rarr;</a>
           <a class="btn secondary" href="./architecture.html">Interactive Architecture</a>
-          <a class="btn secondary" href="./cloudxr-js.html">CloudXR.js Parallels &amp; Differences</a>
+          <a class="btn secondary" href="./cloudxr-js.html">vs. CloudXR.js</a>
         </div>
       </section>
 
@@ -88,20 +89,21 @@
         </div>
       </div>
 
-      <h2>Try It in 3 Commands (No Headset Required)</h2>
+      <h2>Try It in 30 Seconds (Zero Prerequisites)</h2>
       <p>
-        Unlike cloud-GPU or Windows-only XR streaming stacks, you can build, hardware-probe, and verify live
-        dual-eye VideoToolbox encoding on your Mac in under two minutes — even before putting on a headset.
+        Download the single 3.35 MB release archive on any Apple Silicon Mac — no Go, Xcode, Docker, or Node
+        required — and verify live dual-eye VideoToolbox encoding even before putting on a headset.
       </p>
 
       <div class="code-wrap">
         <div class="code-head">
-          <span>macOS 14+ · Apple Silicon · Go 1.24+ · Xcode CLT</span>
+          <span>macOS 14+ · Apple Silicon · Prebuilt v0.1.0-alpha.1</span>
           <button class="copy-btn" type="button">Copy</button>
         </div>
-        <pre><code>git clone https://github.com/simnova/open-cloudxr.git &amp;&amp; cd open-cloudxr
-make build
-./bin/opencloudxr probe &amp;&amp; ./bin/opencloudxr serve --test-pattern</code></pre>
+        <pre><code>curl -LO https://github.com/simnova/open-cloudxr/releases/download/v0.1.0-alpha.1/opencloudxr_0.1.0-alpha.1_darwin_arm64.tar.gz
+tar -xzf opencloudxr_0.1.0-alpha.1_darwin_arm64.tar.gz
+xattr -d com.apple.quarantine ./opencloudxr
+./opencloudxr probe &amp;&amp; ./opencloudxr serve --test-pattern</code></pre>
       </div>
 
       <div class="callout green">

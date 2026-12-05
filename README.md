@@ -14,36 +14,54 @@ Stream stereo 3D experiences from your desktop GPU directly to standalone VR hea
 
 ---
 
-## Quickstart (3 Commands, No Headset Required)
+## Quickstart (30 Seconds, No Headset Required)
 
-### Prerequisites (build from source)
-- macOS 14+ on Apple Silicon (`M1` / `M2` / `M3` / `M4` / `M5`)
-- Xcode Command Line Tools (`xcode-select --install`)
-- Go 1.24+
-- *(Optional)* Node.js 22+ to run browser ES-module parity tests and `examples/scenes-server.mjs`
+### Option A: Download Prebuilt Binary (Fastest — Zero Prerequisites)
 
-### 1. Build the single Mac executable
+No Go, Xcode, Node, or Docker required — just macOS 14+ on Apple Silicon (`M1`–`M5+`). Grab the latest alpha from [GitHub Releases](https://github.com/simnova/open-cloudxr/releases/tag/v0.1.0-alpha.1):
+
 ```sh
-make build
+curl -LO https://github.com/simnova/open-cloudxr/releases/download/v0.1.0-alpha.1/opencloudxr_0.1.0-alpha.1_darwin_arm64.tar.gz
+tar -xzf opencloudxr_0.1.0-alpha.1_darwin_arm64.tar.gz
+
+# Unsigned alpha binary: clear macOS Gatekeeper quarantine once
+xattr -d com.apple.quarantine ./opencloudxr
+
+# Optional: install globally onto your PATH
+sudo mv ./opencloudxr /usr/local/bin/opencloudxr
 ```
+
+*(Optional checksum verification: download `SHA256SUMS.txt` from the release and run `shasum -a 256 -c SHA256SUMS.txt`.)*
+
+Now probe your Mac, verify live hardware encoding, and start streaming:
+
+```sh
+opencloudxr probe
+opencloudxr encode-check
+opencloudxr serve --test-pattern
+```
+
+Open the printed LAN pairing URL in **Meta Quest Browser** — the WebTransport endpoint and SHA-256 certificate pin auto-fill automatically (zero ADB, zero sideloaded APK).
+
+---
+
+### Option B: Build from Source (Contributors)
+
+Requires macOS 14+ on Apple Silicon, Xcode Command Line Tools (`xcode-select --install`), and Go 1.26+ *(Node.js 22+ optional for JS tests & `examples/`)*.
+
+```sh
+git clone https://github.com/simnova/open-cloudxr.git
+cd open-cloudxr
+make build
+./bin/opencloudxr probe && ./bin/opencloudxr encode-check
+./bin/opencloudxr serve --test-pattern
+```
+
 Produces a single self-contained `arm64` Mach-O binary at `./bin/opencloudxr` with:
 - CGO-linked dual-engine Apple Silicon VideoToolbox (`hevc.rtvc`) + Metal encoder
 - Embedded Metal compute shaders (`//go:embed`)
 - Embedded zero-dependency WebXR + WebCodecs viewer (`//go:embed`)
 - Built-in HTTP/3 WebTransport server + ephemeral 7-day ECDSA P-256 cert pinning + zero-ADB LAN pairing
-
-### 2. Probe your Mac & verify live hardware encoding
-```sh
-./bin/opencloudxr probe
-./bin/opencloudxr encode-check
-```
-`probe` inspects your CPU/GPU cores, VideoToolbox capabilities (`SupportsBaseFrameQP`, `EnableLTR`), and dual Media Engine parallelism. `encode-check` runs a real 90 Hz dual-eye `1792×1792` `hevc.rtvc` hardware encode test on your Mac.
-
-### 3. Start streaming (with zero-ADB Quest Browser pairing)
-```sh
-./bin/opencloudxr serve --test-pattern
-```
-Open the printed LAN pairing URL in Meta Quest Browser — the WebTransport endpoint and SHA-256 certificate pin auto-fill automatically.
 
 ---
 
