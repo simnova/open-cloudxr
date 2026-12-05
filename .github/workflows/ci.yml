@@ -20,7 +20,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "1.26"
 
       - uses: actions/setup-node@v4
         with:
@@ -52,7 +52,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "1.26"
 
       - name: Check go.mod cleanliness
         run: go mod tidy -diff
@@ -60,7 +60,7 @@ jobs:
       - name: Run golangci-lint (staticcheck, unused, errcheck, revive, gocritic)
         uses: golangci/golangci-lint-action@v7
         with:
-          version: v2.1
+          version: latest
 
       - name: Check Go deadcode reachability
         run: |
