@@ -1,0 +1,132 @@
+package transport
+
+import (
+	"encoding/binary"
+	"errors"
+	"math"
+)
+
+// Wire packet sizes matching internal/viewer/web/q72-wire.mjs.
+const (
+	PoseLen     = 280
+	RTTLen      = 16
+	FrameHdrLen = 176
+	HVCCCap     = 16384
+	AUCap       = 2097152
+)
+
+var (
+	magicPose  = [4]byte{'Q', '7', '2', 'P'}
+	magicRTT   = [4]byte{'Q', '7', '2', 'T'}
+	magicFrame = [4]byte{'Q', '7', '2', 'F'}
+	fourccHVC1 = [4]byte{'h', 'v', 'c', '1'}
+)
+
+// PoseFlagIDRRequest is set by the viewer when it needs an immediate keyframe.
+const PoseFlagIDRRequest uint32 = 1
+
+// PoseDatagram is a 280-byte headset-to-host 90 Hz stereo pose update.
+type PoseDatagram struct {
+	Seq      uint32
+	SampleMs float64
+	Flags    uint32
+	Mats     [64]float32 // L camToWorld, L proj, R camToWorld, R proj (4× 4×4 column-major)
+}
+
+// DecodePose parses a 280-byte Q72P datagram.
+func DecodePose(b []byte) (PoseDatagram, error) {
+	if len(b) != PoseLen {
+		return PoseDatagram{}, errors.New("wire: invalid pose length")
+	}
+	if [4]byte(b[0:4]) != magicPose {
+		return PoseDatagram{}, errors.New("wire: invalid pose magic")
+	}
+	if binary.LittleEndian.Uint32(b[20:24]) != 0 {
+		return PoseDatagram{}, errors.New("wire: pose reserved nonzero")
+	}
+	p := PoseDatagram{
+		Seq:      binary.LittleEndian.Uint32(b[4:8]),
+		SampleMs: math.Float64frombits(binary.LittleEndian.Uint64(b[8:16])),
+		Flags:    binary.LittleEndian.Uint32(b[16:20]),
+	}
+	for i := 0; i < 64; i++ {
+		off := 24 + i*4
+		p.Mats[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[off : off+4]))
+	}
+	return p, nil
+}
+
+// IsRTTPing reports whether b is a valid 16-byte Q72T RTT echo probe.
+func IsRTTPing(b []byte) bool {
+	return len(b) == RTTLen && [4]byte(b[0:4]) == magicRTT
+}
+
+// FrameHeader is the 176-byte Q72F header prepended to each unidirectional
+// HEVC eye stream before optional hvcC bytes and the AVCC access unit.
+type FrameHeader struct {
+	PoseSeq     uint32
+	PrevEncoded uint32
+	Eye         uint8
+	IsKey       bool
+	SampleMs    float64
+	Width       uint16
+	Height      uint16
+	HVCCLen     uint32
+	AULen       uint32
+	Epoch       uint32
+	CamToWorld  [16]float32
+	Proj        [16]float32
+}
+
+// IdentityMat4 returns a 4x4 column-major identity matrix.
+func IdentityMat4() [16]float32 {
+	return [16]float32{
+		1, 0, 0, 0,
+		0, 1, 0, 0,
+		0, 0, 1, 0,
+		0, 0, 0, 1,
+	}
+}
+
+// Encode serializes FrameHeader into a 176-byte little-endian Q72F header.
+func (h FrameHeader) Encode() ([FrameHdrLen]byte, error) {
+	var out [FrameHdrLen]byte
+	if h.PoseSeq == 0 {
+		return out, errors.New("wire: poseSeq must be >= 1")
+	}
+	if h.Eye > 1 {
+		return out, errors.New("wire: eye must be 0 or 1")
+	}
+	if h.Epoch == 0 {
+		return out, errors.New("wire: epoch must be >= 1")
+	}
+	if h.HVCCLen > HVCCCap || h.AULen == 0 || h.AULen > AUCap {
+		return out, errors.New("wire: payload lengths out of bounds")
+	}
+	if h.IsKey && h.HVCCLen == 0 {
+		return out, errors.New("wire: keyframe requires hvcC")
+	}
+	if !h.IsKey && h.HVCCLen != 0 {
+		return out, errors.New("wire: delta frame must omit hvcC")
+	}
+
+	copy(out[0:4], magicFrame[:])
+	binary.LittleEndian.PutUint32(out[4:8], h.PoseSeq)
+	binary.LittleEndian.PutUint32(out[8:12], h.PrevEncoded)
+	out[12] = h.Eye
+	if h.IsKey {
+		out[13] = 1
+	}
+	binary.LittleEndian.PutUint64(out[16:24], math.Float64bits(h.SampleMs))
+	binary.LittleEndian.PutUint16(out[24:26], h.Width)
+	binary.LittleEndian.PutUint16(out[26:28], h.Height)
+	binary.LittleEndian.PutUint32(out[28:32], h.HVCCLen)
+	binary.LittleEndian.PutUint32(out[32:36], h.AULen)
+	binary.LittleEndian.PutUint32(out[36:40], h.Epoch)
+	copy(out[40:44], fourccHVC1[:])
+	for i := 0; i < 16; i++ {
+		binary.LittleEndian.PutUint32(out[48+i*4:52+i*4], math.Float32bits(h.CamToWorld[i]))
+		binary.LittleEndian.PutUint32(out[112+i*4:116+i*4], math.Float32bits(h.Proj[i]))
+	}
+	return out, nil
+}

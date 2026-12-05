@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>opencloudxr — WebXR Stereo Viewer</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0d1017; color: #e6edf3; margin: 20px; max-width: 960px; }
+  h1 { font-size: 1.35rem; margin: 0 0 12px; }
+  label { display: block; margin: 8px 0; font-size: 0.9rem; color: #9fb0c7; }
+  input, select { display: block; margin-top: 4px; width: 480px; max-width: 94vw; padding: 8px 10px;
+    background: #161b26; color: #e6edf3; border: 1px solid #2d3648; border-radius: 6px; font-family: ui-monospace, monospace; }
+  button { margin: 12px 8px 12px 0; padding: 10px 18px; border-radius: 6px; border: 0; font-weight: 600; cursor: pointer; }
+  #start { background: #2f81f7; color: #fff; }
+  #start:disabled { opacity: 0.5; cursor: default; }
+  #stop { background: #30363d; color: #e6edf3; }
+  #log { white-space: pre-wrap; background: #07090e; border: 1px solid #21262d; border-radius: 6px; padding: 10px; height: 220px; overflow: auto; font-size: 12px; }
+  #metrics { font-family: ui-monospace, monospace; font-size: 12px; margin: 8px 0; color: #7ee787; word-break: break-all; }
+  canvas.eye { width: 320px; background: #000; border: 1px solid #21262d; border-radius: 4px; margin-right: 8px; }
+</style>
+</head>
+<body>
+<h1>opencloudxr — Apple Silicon &rarr; WebXR Viewer</h1>
+<label>WebTransport URL <input id="url" value="https://127.0.0.1:4433/q72b"></label>
+<label>Server cert SHA-256 (hex pin) <input id="hash" placeholder="Auto-filled from pairing URL"></label>
+<label>Overscan (0&ndash;0.12) <input id="os" value="0.07"></label>
+<label>Mode <select id="mode">
+  <option value="xr">xr (WebXR immersive stereo layers)</option>
+  <option value="noxr">noxr (desktop / paced dual-decode preview)</option>
+</select></label>
+<button id="start">Enter XR / Connect</button>
+<button id="stop" disabled>Stop + export ring</button>
+<a id="dl" style="display:none; color:#58a6ff;">download ring</a>
+<div>
+  <canvas id="eyeL" class="eye" width="560" height="586"></canvas>
+  <canvas id="eyeR" class="eye" width="560" height="586"></canvas>
+  <canvas id="q72gl" width="8" height="8" style="display:none"></canvas>
+</div>
+<div id="metrics"></div>
+<pre id="log"></pre>
+<script type="module">
+import { Q72Viewer, requestImmersiveSessionNow } from './q72-viewer.mjs';
+const $ = (id) => document.getElementById(id);
+
+// Auto-fill connection parameters from LAN pairing URL (?wt=...&hash=...&mode=...).
+const params = new URLSearchParams(location.search);
+if (params.get('wt')) $('url').value = params.get('wt');
+if (params.get('hash')) $('hash').value = params.get('hash');
+if (params.get('mode') === 'noxr' || params.get('mode') === 'xr') $('mode').value = params.get('mode');
+if (!params.get('hash')) {
+  fetch('/api/status').then((r) => r.ok ? r.json() : null).then((s) => {
+    if (!s) return;
+    if (!$('hash').value && s.certHash) $('hash').value = s.certHash;
+    if (!params.get('wt') && s.webtransportURL) $('url').value = s.webtransportURL;
+  }).catch(() => {});
+}
+
+let v = null;
+const log = (s) => { $('log').textContent += s + '\n'; $('log').scrollTop = $('log').scrollHeight; };
+
+// Request immersive XR synchronously inside user click so activation is preserved.
+$('start').onclick = () => {
+  const mode = $('mode').value;
+  let sessionPromise = null;
+  if (mode === 'xr') {
+    try { sessionPromise = requestImmersiveSessionNow(); }
+    catch (e) { log('XR session request FAILED: ' + e.message); return; }
+  }
+  $('start').disabled = true; $('stop').disabled = false;
+  (async () => {
+    v = new Q72Viewer({
+      url: $('url').value,
+      certHashHex: $('hash').value,
+      overscan: parseFloat($('os').value),
+      mode,
+      onLog: log,
+      xrSessionPromise: sessionPromise,
+    });
+    try { await v.start(); log('started ' + v.mode); }
+    catch (e) { log('start FAILED: ' + e.message); $('start').disabled = false; $('stop').disabled = true; }
+  })();
+  const iv = setInterval(() => {
+    if (!v || !v.running) { clearInterval(iv); return; }
+    $('metrics').textContent = JSON.stringify(v.metricsSummary());
+  }, 500);
+};
+
+$('stop').onclick = async () => {
+  await v.stop();
+  const blob = new Blob([v.exportRing()], { type: 'application/json' });
+  const a = $('dl');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'opencloudxr-ring.json';
+  a.style.display = '';
+  a.textContent = 'download telemetry ring';
+  log('stopped: ' + JSON.stringify(v.metricsSummary()));
+  $('start').disabled = false; $('stop').disabled = true;
+};
+
+window.addEventListener('pagehide', () => { try { v?.stop(); } catch { /* noop */ } });
+</script>
+</body>
+</html>

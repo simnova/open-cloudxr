@@ -1,0 +1,113 @@
+# opencloudxr
+
+**Open-source, single-executable, self-optimizing GPU → WebXR stereo streaming engine — starting on Apple Silicon macOS, designed for future Windows and Linux GPU backends.**
+
+Stream stereo 3D experiences from your desktop GPU directly to standalone VR headsets (Meta Quest 3 / 3S / Pro, Pico, Vision Pro, or any WebXR + WebCodecs browser) at **83–89 Hz (`1792 × 1792` per eye, `4× MSAA`)** — nearly **2× the frame rate and pixel throughput** of standalone Quest 3 (`~48 Hz`), with **zero sideloaded APKs** and **one self-contained native binary**.
+
+> **Platform Support & Roadmap:**
+> - **macOS (Apple Silicon `M1`–`M5+`):** Supported today (`v0.1`) via Metal + dual-engine VideoToolbox `hevc.rtvc` (`internal/encoder/encoder_darwin.go`).
+> - **Windows & Linux:** Planned (`v0.2+`). The 90 Hz controller (`internal/controller`), HTTP/3 WebTransport server (`internal/transport`), and embedded WebXR/WebCodecs viewer (`internal/viewer`) are already 100% OS-agnostic — future Windows (DXGI/D3D12 + NVENC/AMF/QSV) and Linux (DMA-BUF + Vulkan Video/VA-API/NVENC) backends plug directly into `internal/encoder/` via Go build tags.
+
+> **Documentation:** [developers.simnova.com/open-cloudxr](https://developers.simnova.com/open-cloudxr) (or run `make docs` locally to browse [`docs/site/`](docs/site/index.html), complete with interactive SVG pipeline diagrams, a live Möbius foveation visualizer, 3-path Quickstart, and a [CloudXR.js Inspiration & Clean-Room Differences](docs/site/cloudxr-js.html) guide).
+
+> **Inspiration & Clean-Room Independence:** `opencloudxr` was inspired by [NVIDIA CloudXR.js](https://developer.nvidia.com/cloudxr-sdk)'s vision of streaming GPU-rendered stereo XR directly into standard WebXR browsers. It is an independent, MIT-licensed clean-room implementation engineered specifically for Apple Silicon (`Metal` + dual-engine `VideoToolbox hevc.rtvc` + direct-IP `HTTP/3 WebTransport` + `WebCodecs`) with zero NVIDIA SDKs, binaries, or copied code.
+
+---
+
+## Quickstart (3 Commands, No Headset Required)
+
+### Prerequisites (build from source)
+- macOS 14+ on Apple Silicon (`M1` / `M2` / `M3` / `M4` / `M5`)
+- Xcode Command Line Tools (`xcode-select --install`)
+- Go 1.24+
+- *(Optional)* Node.js 22+ to run browser ES-module parity tests and `examples/scenes-server.mjs`
+
+### 1. Build the single Mac executable
+```sh
+make build
+```
+Produces a single self-contained `arm64` Mach-O binary at `./bin/opencloudxr` with:
+- CGO-linked dual-engine Apple Silicon VideoToolbox (`hevc.rtvc`) + Metal encoder
+- Embedded Metal compute shaders (`//go:embed`)
+- Embedded zero-dependency WebXR + WebCodecs viewer (`//go:embed`)
+- Built-in HTTP/3 WebTransport server + ephemeral 7-day ECDSA P-256 cert pinning + zero-ADB LAN pairing
+
+### 2. Probe your Mac & verify live hardware encoding
+```sh
+./bin/opencloudxr probe
+./bin/opencloudxr encode-check
+```
+`probe` inspects your CPU/GPU cores, VideoToolbox capabilities (`SupportsBaseFrameQP`, `EnableLTR`), and dual Media Engine parallelism. `encode-check` runs a real 90 Hz dual-eye `1792×1792` `hevc.rtvc` hardware encode test on your Mac.
+
+### 3. Start streaming (with zero-ADB Quest Browser pairing)
+```sh
+./bin/opencloudxr serve --test-pattern
+```
+Open the printed LAN pairing URL in Meta Quest Browser — the WebTransport endpoint and SHA-256 certificate pin auto-fill automatically.
+
+---
+
+## Why `opencloudxr`?
+
+NVIDIA CloudXR excels on Windows/Linux RTX servers, but Apple Silicon's hardware VideoToolbox stack behaves very differently from NVENC (no public cyclic intra-refresh, no per-CTU QP maps, no AV1 encode, and synchronous per-session blocking in low-latency mode). `opencloudxr` is engineered from empirical Apple Silicon measurements:
+
+- **Dual-Engine Low-Latency HEVC (`hevc.rtvc` + `BaseFrameQP`):** Solves persistent still-hold compression artifacts (`+10 to +15.5 dB` PSNR, `0.998–0.9998` SSIM across 4 scenes) via Apple's `EnableLowLatencyRateControl` encoder + alternating-eye 2-frame `BaseFrameQP` pulses, dispatched concurrently across independent per-eye queues (`|L-R| p50 = 0.08 ms`).
+- **Dynamic Projective Overscan + Yaw-Keystone Coupling:** Exact projective trig feedforward (`oX ∈ [1.12, 1.45]`, `oY >= 1 + 0.55*(oX - 1)`) eliminates wide-FOV vertical corner keystoning (`coverageBorderFrames -67.2%`, `outOfRange -65.1%`, zero WebCodecs reconfigures).
+- **Adaptive 3-Tier Foveated Encoding (`OPENCLOUDXR-FOV-v1`):** Single-pass fused Metal Möbius warp → `1792 × 1792` NV12 (`1.03–1.14 ms` on M1 Max) paired with zero-extra-pass WebGL2 unwarp inside the Quest reprojection shader:
+  - **Tier 0:** Uniform (`k = 0`)
+  - **Tier 1 (Quest 3 today):** Adaptive fixed supersampled (`2304 → 1792`, `k = 0.30–0.45`, `+1.43 dB` / `+0.093` SSIM / `+15.6%` foveal edge retention at identical `9.16 ms` encode time)
+  - **Tier 2 (Eye-tracked headsets):** Off-center pupil tracking over 12 reserved bytes in the 48-byte feedback datagram (`k = 0.80–1.00`, automatic saccade relaxation to `0.35`).
+- **Hardware-Portable M1 → M5+ Probe:** Live `sysctl` + Metal + VideoToolbox topology discovery — no hardcoded chip tables.
+
+---
+
+## Verified Benchmarks (Apple M1 Max → Meta Quest 3, `1792×1792/eye`, `15 Mbps/eye`)
+
+*Unattended physical Quest 3 runs on shared 5 GHz Wi-Fi (`proofKind: headset_unworn`, `transportQualification: PENDING_DEDICATED_LINK` — dedicated 6 GHz / wired AP recommended for zero-stall production links).*
+
+| Workload / Scene | Fresh Stereo Hz | XR Display Hz | Pose→Submit p50 / p95 | Gaps >50 ms | Decode Lag p95 | Bitrate / eye |
+|---|---:|---:|---|---:|---:|---:|
+| Standalone Quest 3 (`Native A`, `1680×1760`) | ~48.2 Hz | ~48.2 Hz | — (local) | 0–1 | — | — |
+| 4-actor clinical scene (`120 s`, `hevc.rtvc`) | **85.25 Hz** | 89.43 Hz | 59.8 / 72.1 ms | 1 | 12.0 ms | 14.96 Mbps |
+| `text_ui` — 1px grids + ECG (`32 s`) | **88.81 Hz** | 89.80 Hz | **46.6 / 59.0 ms** | **0** | **8.6 ms** | **2.77 Mbps** |
+| `particles` — 8,000 3D points (`32 s`) | **88.00 Hz** | 89.47 Hz | **48.4 / 61.6 ms** | **0** | **10.7 ms** | **14.60 Mbps** |
+| `dark_still` — dark gradients (`32 s`) | **85.33 Hz** | 89.84 Hz | 58.5 / 64.4 ms | **0** | **10.7 ms** | **0.20 Mbps** |
+| **8-minute endurance soak (`480 s`, `1.62 GB`)** | **83.12 Hz** | 88.97 Hz | 60.3 / 73.4 ms | 12 | 11.4 ms | 13.50 Mbps |
+
+*(8-minute soak held Minute-1 `86.83` → Minute-8 `84.03 pairs/s`, `-2.80` drift, `0` draw errors, `0` orphan outputs, Quest 3 battery `100%` / `44.0°C`.)*
+
+---
+
+## Project Layout
+
+```text
+opencloudxr/
+├── cmd/opencloudxr/      # Single executable CLI (serve, probe, encode-check, version)
+├── internal/
+│   ├── controller/       # 90 Hz AIMD, projective trig + keystone overscan, 48B feedback/gaze, 3-tier foveation
+│   ├── encoder/          # CGO bridge to Apple Silicon dual-engine VideoToolbox + embedded Metal shaders
+│   ├── transport/        # HTTP/3 WebTransport server, 7-day ECDSA cert pinning, Q72 wire codec, LAN pairing
+│   └── viewer/           # Embedded zero-dep WebXR/WebCodecs browser client + Node wire/bijection tests
+├── examples/             # Standalone WebGL2 stereo stress scenes + custom scene template
+├── bench/                # No-headset-required real Metal + hevc.rtvc optical foveation benchmark
+├── docs/
+│   ├── ARCHITECTURE.md   # Deep technical guide: wire formats, VideoToolbox quirks, overscan & foveation math
+│   └── site/             # Zero-dependency interactive docs site (Overview, Quickstart, Architecture, vs. CloudXR.js)
+└── CONTRIBUTING.md       # Contributor guide, invariants, and PR checklist
+```
+
+---
+
+## Testing & Benchmarks
+
+```sh
+make test          # Go vet + race tests (including 10,800-frame pose replay) + 19 Node wire/bijection tests
+make bench         # Real Apple Silicon Metal + hevc.rtvc 4-arm optical foveation benchmark (no headset needed)
+node examples/scenes-server.mjs --port=8090   # Serve standalone stereo WebGL2 stress scenes
+```
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

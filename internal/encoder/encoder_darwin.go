@@ -1,0 +1,265 @@
+//go:build darwin
+
+package encoder
+
+/*
+#cgo darwin CFLAGS: -x objective-c -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0
+#cgo darwin LDFLAGS: -framework Foundation -framework VideoToolbox -framework CoreVideo -framework CoreMedia -framework IOSurface -framework Metal -framework IOKit
+#include <stdlib.h>
+#include "dualvt.h"
+*/
+import "C"
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime/cgo"
+	"sync"
+	"unsafe"
+
+	"github.com/simnova/open-cloudxr/internal/encoder/shaders"
+)
+
+// ErrBusy is returned when the encoder is still busy with the previous in-flight
+// stereo pair (latest-frame-wins backpressure; never queues stale frames).
+var ErrBusy = errors.New("encoder: busy (pair dropped)")
+
+// Session owns a live dual-eye Apple Silicon VideoToolbox HEVC encoder.
+type Session struct {
+	mu           sync.Mutex
+	handle       C.q72e_t
+	cbHandle     cgo.Handle
+	shaderTmpDir string
+	startupRep   string
+	closed       bool
+}
+
+//export cloudxrGoFrameCallback
+func cloudxrGoFrameCallback(handle C.uintptr_t, eye C.int, pairID C.uint64_t,
+	ptsUs C.int64_t, isKey C.int, codecEpoch C.uint32_t,
+	hvcc unsafe.Pointer, hvccLen C.size_t,
+	au unsafe.Pointer, auLen C.size_t, status C.int) {
+	if handle == 0 {
+		return
+	}
+	h := cgo.Handle(handle)
+	fn, ok := h.Value().(FrameHandler)
+	if !ok || fn == nil {
+		return
+	}
+	f := EncodedFrame{
+		Eye:        int(eye),
+		PairID:     uint64(pairID),
+		PTSMicros:  int64(ptsUs),
+		IsKey:      isKey != 0,
+		CodecEpoch: uint32(codecEpoch),
+		Status:     int(status),
+	}
+	if hvcc != nil && hvccLen > 0 {
+		f.HVCC = C.GoBytes(hvcc, C.int(hvccLen))
+	}
+	if au != nil && auLen > 0 {
+		f.AU = C.GoBytes(au, C.int(auLen))
+	}
+	fn(f)
+}
+
+// Open initializes a dual-eye Apple Silicon hardware HEVC encoder session.
+func Open(cfg Config, onFrame FrameHandler) (*Session, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if onFrame == nil {
+		return nil, errors.New("encoder: frame handler is required")
+	}
+
+	// Materialize the embedded Metal shader so the binary needs no external files.
+	tmpDir, err := os.MkdirTemp("", "opencloudxr-shaders-*")
+	if err != nil {
+		return nil, fmt.Errorf("encoder: create shader dir: %w", err)
+	}
+	shaderPath := filepath.Join(tmpDir, "metal_bgra_nv12_72b.metal")
+	if err := os.WriteFile(shaderPath, shaders.BGRANV12, 0o600); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, fmt.Errorf("encoder: write shader: %w", err)
+	}
+
+	if cfg.LowLatencyRTVC {
+		_ = os.Setenv("Q72E_LOW_LATENCY_RTVC", "1")
+	} else {
+		_ = os.Setenv("Q72E_LOW_LATENCY_RTVC", "0")
+	}
+	if cfg.StillQPPulse {
+		_ = os.Setenv("Q72E_STILL_QP_PULSE", "1")
+	} else {
+		_ = os.Setenv("Q72E_STILL_QP_PULSE", "0")
+	}
+
+	cShader := C.CString(shaderPath)
+	defer C.free(unsafe.Pointer(cShader))
+
+	ccfg := C.q72e_cfg_t{
+		raster:               C.int(cfg.Raster),
+		bitrate_mbps_per_eye: C.int(cfg.BitrateMbpsPerEye),
+		fps:                  C.int(cfg.FPS),
+		metal_lib_path:       cShader,
+		realtime_mode:        C.int(cfg.RealtimeMode),
+	}
+
+	cbHandle := cgo.NewHandle(onFrame)
+	var raw C.q72e_t
+	errBuf := make([]byte, 256)
+	propBuf := make([]byte, 8192)
+
+	rc := C.cloudxr_encoder_create_cgo(
+		&ccfg,
+		C.uintptr_t(cbHandle),
+		&raw,
+		(*C.char)(unsafe.Pointer(&errBuf[0])), C.size_t(len(errBuf)),
+		(*C.char)(unsafe.Pointer(&propBuf[0])), C.size_t(len(propBuf)),
+	)
+	if rc != 0 || raw == nil {
+		cbHandle.Delete()
+		_ = os.RemoveAll(tmpDir)
+		errStr := cStringFromBuf(errBuf)
+		if errStr == "" {
+			errStr = C.GoString(C.q72e_last_error())
+		}
+		return nil, fmt.Errorf("encoder: create failed (rc=%d): %s", int(rc), errStr)
+	}
+
+	return &Session{
+		handle:       raw,
+		cbHandle:     cbHandle,
+		shaderTmpDir: tmpDir,
+		startupRep:   cStringFromBuf(propBuf),
+	}, nil
+}
+
+// StartupReport returns the per-property VideoToolbox set-vs-readback report.
+func (s *Session) StartupReport() string {
+	return s.startupRep
+}
+
+// SubmitSyntheticPair renders an animated stereo BT.709 NV12 test pattern and
+// submits it through both VideoToolbox sessions.
+func (s *Session) SubmitSyntheticPair(pairID uint64, ptsMicros int64) error {
+	s.mu.Lock()
+	h := s.handle
+	closed := s.closed
+	s.mu.Unlock()
+	if closed || h == nil {
+		return errors.New("encoder: session closed")
+	}
+	rc := C.cloudxr_submit_synthetic_nv12_pair(h, C.uint64_t(pairID), C.int64_t(ptsMicros))
+	if rc == 1 {
+		return ErrBusy
+	}
+	if rc != 0 {
+		return fmt.Errorf("encoder: submit failed (rc=%d)", int(rc))
+	}
+	return nil
+}
+
+// SetBitrateDRL dynamically updates per-eye AverageBitRate and DataRateLimits.
+func (s *Session) SetBitrateDRL(eye, bps, drlBytes int, drlSec float64) error {
+	s.mu.Lock()
+	h := s.handle
+	closed := s.closed
+	s.mu.Unlock()
+	if closed || h == nil {
+		return errors.New("encoder: session closed")
+	}
+	if rc := C.q72e_live_set_bitrate_drl(h, C.int(eye), C.int(bps), C.int(drlBytes), C.double(drlSec)); rc != 0 {
+		return fmt.Errorf("encoder: live bitrate update failed (rc=%d)", int(rc))
+	}
+	return nil
+}
+
+// SetMaxQP dynamically updates per-eye MaxAllowedFrameQP.
+func (s *Session) SetMaxQP(eye, maxQP int) error {
+	s.mu.Lock()
+	h := s.handle
+	closed := s.closed
+	s.mu.Unlock()
+	if closed || h == nil {
+		return errors.New("encoder: session closed")
+	}
+	if rc := C.q72e_live_set_max_qp(h, C.int(eye), C.int(maxQP)); rc != 0 {
+		return fmt.Errorf("encoder: live max QP update failed (rc=%d)", int(rc))
+	}
+	return nil
+}
+
+// RequestKeyframe bumps the codec epoch and forces an IDR pair on the next submit.
+func (s *Session) RequestKeyframe() {
+	s.mu.Lock()
+	h := s.handle
+	closed := s.closed
+	s.mu.Unlock()
+	if !closed && h != nil {
+		C.q72e_request_keyframe(h)
+	}
+}
+
+// Stats returns a thread-safe snapshot of encoder telemetry.
+func (s *Session) Stats() Stats {
+	s.mu.Lock()
+	h := s.handle
+	closed := s.closed
+	s.mu.Unlock()
+	if closed || h == nil {
+		return Stats{}
+	}
+	var cs C.q72e_stats_t
+	C.q72e_stats(h, &cs)
+	return Stats{
+		AdmittedPairs: uint64(cs.admitted_pairs),
+		DroppedPairs:  uint64(cs.dropped_pairs),
+		AdmittedEye:   [2]uint64{uint64(cs.admitted_eye[0]), uint64(cs.admitted_eye[1])},
+		CompletedEye:  [2]uint64{uint64(cs.completed_eye[0]), uint64(cs.completed_eye[1])},
+		KeyEye:        [2]uint64{uint64(cs.key_eye[0]), uint64(cs.key_eye[1])},
+		DroppedEye:    [2]uint64{uint64(cs.dropped_eye[0]), uint64(cs.dropped_eye[1])},
+		BytesEye:      [2]uint64{uint64(cs.bytes_eye[0]), uint64(cs.bytes_eye[1])},
+		Epoch:         uint32(cs.epoch),
+		Bad:           cs.bad != 0,
+		Error:         C.GoString(&cs.error[0]),
+	}
+}
+
+// Close destroys both VideoToolbox sessions and releases temporary shader files.
+func (s *Session) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	h := s.handle
+	s.handle = nil
+	cb := s.cbHandle
+	tmp := s.shaderTmpDir
+	s.mu.Unlock()
+
+	if h != nil {
+		C.q72e_destroy(h)
+	}
+	if cb != 0 {
+		cb.Delete()
+	}
+	if tmp != "" {
+		_ = os.RemoveAll(tmp)
+	}
+	return nil
+}
+
+func cStringFromBuf(b []byte) string {
+	for i, c := range b {
+		if c == 0 {
+			return string(b[:i])
+		}
+	}
+	return string(b)
+}

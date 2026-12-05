@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Architecture — opencloudxr</title>
+  <meta name="description" content="Interactive architectural diagrams of opencloudxr: dual-engine Apple Silicon VideoToolbox hevc.rtvc, 90 Hz self-optimizing control loop, adaptive Möbius foveation, and Q72 wire protocol.">
+  <link rel="stylesheet" href="./assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./index.html">
+      <span class="brand-mark">OX</span>
+      <span>opencloudxr</span>
+      <span class="badge green">v0.1 · MIT</span>
+    </a>
+    <nav class="topnav">
+      <a href="./index.html">Overview</a>
+      <a href="./quickstart.html">Quickstart</a>
+      <a class="active" href="./architecture.html">Architecture</a>
+      <a href="./cloudxr-js.html">vs. CloudXR.js</a>
+      <a href="https://github.com/simnova/open-cloudxr" target="_blank" rel="noopener">GitHub</a>
+      <button id="theme-toggle" class="icon-btn" type="button">Light</button>
+    </nav>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="sidebar-group">
+        <div class="sidebar-title">Getting Started</div>
+        <a href="./index.html">Overview</a>
+        <a href="./quickstart.html">Quickstart (3 min)</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-title">Architecture</div>
+        <a class="active" href="#pipeline">System Pipeline</a>
+        <a href="#control-loop">Self-Optimizing Loop</a>
+        <a href="#foveation">Adaptive Foveation</a>
+        <a href="#wire-protocol">Wire Protocol</a>
+        <a href="#silicon">Apple Silicon Quirks</a>
+        <a href="#benchmarks">Verified Benchmarks</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-title">Context</div>
+        <a href="./cloudxr-js.html">Inspired by CloudXR.js</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <h1 class="page-title">Architecture</h1>
+      <p class="page-subtitle">
+        Every layer of <code>opencloudxr</code> is designed around one invariant: sustain deterministic
+        <strong>90 Hz stereo frames</strong> without queuing stale poses or dropping into software fallbacks.
+        The controller, HTTP/3 transport, and WebXR viewer are 100% OS-agnostic — macOS Apple Silicon is the
+        first production encoder backend, with Windows and Linux GPU backends planned next.
+      </p>
+
+      <!-- DIAGRAM 1: Interactive End-to-End Pipeline -->
+      <h2 id="pipeline">1. End-to-End 90 Hz Stereo Pipeline</h2>
+      <p>
+        Click any block in the pipeline below to inspect its exact timing budget, repository source path,
+        and engineering invariants.
+      </p>
+
+      <div class="diagram-frame">
+        <div class="diagram-caption">
+          <span><strong>Interactive Pipeline</strong> — click any stage to inspect</span>
+          <span class="badge blue">M1–M5+ &rarr; WebXR 90 Hz</span>
+        </div>
+
+        <svg class="diagram-svg" viewBox="0 0 920 250" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Interactive end-to-end streaming pipeline">
+          <defs>
+            <marker id="p-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#3291ff"/>
+            </marker>
+            <marker id="p-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#00e599"/>
+            </marker>
+          </defs>
+
+          <!-- Zone Boxes -->
+          <rect x="8" y="10" width="668" height="176" rx="10" fill="none" stroke="#2c2c2c" stroke-dasharray="4 4"/>
+          <text x="20" y="28" fill="#737373" font-family="ui-monospace, monospace" font-size="10.5">MACOS ARM64 HOST (CGO + //go:embed SINGLE EXECUTABLE)</text>
+
+          <rect x="698" y="10" width="214" height="176" rx="10" fill="none" stroke="#2c2c2c" stroke-dasharray="4 4"/>
+          <text x="710" y="28" fill="#737373" font-family="ui-monospace, monospace" font-size="10.5">HEADSET BROWSER</text>
+
+          <!-- Stage 1: Scene -->
+          <g class="diag-node" data-node="scene">
+            <rect class="node-box" x="22" y="44" width="132" height="122" rx="8" fill="#111" stroke="#333"/>
+            <text x="34" y="66" fill="#737373" font-family="ui-monospace, monospace" font-size="9.5">01 · PRODUCER</text>
+            <text x="34" y="86" fill="#ededed" font-family="system-ui, sans-serif" font-size="13" font-weight="600">Stereo Scene</text>
+            <text x="34" y="106" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">WebGL2 / Metal</text>
+            <text x="34" y="122" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">3584×1792 BGRA</text>
+            <text x="34" y="138" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">or 4608×2304</text>
+            <text x="34" y="156" fill="#3291ff" font-family="ui-monospace, monospace" font-size="9.5">0-copy IOSurface</text>
+          </g>
+
+          <!-- Stage 2: Metal -->
+          <g class="diag-node" data-node="metal">
+            <rect class="node-box" x="180" y="44" width="144" height="122" rx="8" fill="#111" stroke="#333"/>
+            <text x="192" y="66" fill="#737373" font-family="ui-monospace, monospace" font-size="9.5">02 · GPU SHADER</text>
+            <text x="192" y="86" fill="#ededed" font-family="system-ui, sans-serif" font-size="13" font-weight="600">Metal Compute</text>
+            <text x="192" y="106" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">Möbius Warp</text>
+            <text x="192" y="122" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">+ BT.709 NV12</text>
+            <text x="192" y="138" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">Per-eye caches</text>
+            <text x="192" y="156" fill="#00e599" font-family="ui-monospace, monospace" font-size="9.5">1.03–1.14 ms</text>
+          </g>
+
+          <!-- Stage 3: VideoToolbox -->
+          <g class="diag-node selected" data-node="vt">
+            <rect class="node-box" x="350" y="44" width="150" height="122" rx="8" fill="#111" stroke="#00e599" stroke-width="2"/>
+            <text x="362" y="66" fill="#737373" font-family="ui-monospace, monospace" font-size="9.5">03 · HW ENCODE</text>
+            <text x="362" y="86" fill="#ededed" font-family="system-ui, sans-serif" font-size="13" font-weight="600">Dual hevc.rtvc</text>
+            <text x="362" y="106" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">workq[0] || workq[1]</text>
+            <text x="362" y="122" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">BaseFrameQP Pulse</text>
+            <text x="362" y="138" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">2 Media Engines</text>
+            <text x="362" y="156" fill="#00e599" font-family="ui-monospace, monospace" font-size="9.5">9.16 ms · |L-R| 0.08ms</text>
+          </g>
+
+          <!-- Stage 4: Transport + Controller -->
+          <g class="diag-node" data-node="transport">
+            <rect class="node-box" x="526" y="44" width="136" height="122" rx="8" fill="#111" stroke="#333"/>
+            <text x="538" y="66" fill="#737373" font-family="ui-monospace, monospace" font-size="9.5">04 · GO CORE</text>
+            <text x="538" y="86" fill="#ededed" font-family="system-ui, sans-serif" font-size="13" font-weight="600">WebTransport</text>
+            <text x="538" y="106" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">HTTP/3 QUIC</text>
+            <text x="538" y="122" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">ECDSA Pinning</text>
+            <text x="538" y="138" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">90 Hz Controller</text>
+            <text x="538" y="156" fill="#3291ff" font-family="ui-monospace, monospace" font-size="9.5">0 allocs/op</text>
+          </g>
+
+          <!-- Stage 5: WebXR Viewer -->
+          <g class="diag-node" data-node="viewer">
+            <rect class="node-box" x="712" y="44" width="186" height="122" rx="8" fill="#111" stroke="#333"/>
+            <text x="724" y="66" fill="#737373" font-family="ui-monospace, monospace" font-size="9.5">05 · ZERO-APK CLIENT</text>
+            <text x="724" y="86" fill="#ededed" font-family="system-ui, sans-serif" font-size="13" font-weight="600">WebCodecs + WebXR</text>
+            <text x="724" y="106" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">Dual HEVC Decoders</text>
+            <text x="724" y="122" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">Homography + Unwarp</text>
+            <text x="724" y="138" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">SRGB8_ALPHA8 @90</text>
+            <text x="724" y="156" fill="#00e599" font-family="ui-monospace, monospace" font-size="9.5">Decode p95: 8.6–12 ms</text>
+          </g>
+
+          <!-- Connectors -->
+          <line x1="154" y1="105" x2="176" y2="105" stroke="#3291ff" stroke-width="1.8" marker-end="url(#p-blue)"/>
+          <line x1="324" y1="105" x2="346" y2="105" stroke="#3291ff" stroke-width="1.8" marker-end="url(#p-blue)"/>
+          <line x1="500" y1="105" x2="522" y2="105" stroke="#3291ff" stroke-width="1.8" marker-end="url(#p-blue)"/>
+          <line x1="662" y1="105" x2="708" y2="105" stroke="#3291ff" stroke-width="2" marker-end="url(#p-blue)"/>
+
+          <!-- Return feedback loop -->
+          <path d="M 805 166 L 805 224 L 594 224 L 594 170" fill="none" stroke="#00e599" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#p-green)"/>
+          <text x="612" y="216" fill="#00e599" font-family="ui-monospace, monospace" font-size="10">Q72P (280B Pose) + Q72T (16B RTT) + 48B Feedback/Gaze</text>
+        </svg>
+
+        <div id="pipeline-inspector" class="inspector">
+          <div class="inspector-head">
+            <span class="inspector-title">Dual-Engine Apple Silicon VideoToolbox (hevc.rtvc)</span>
+            <code class="inspector-file">internal/encoder/dualvt_darwin.m</code>
+          </div>
+          <p class="inspector-body"></p>
+        </div>
+      </div>
+
+      <!-- DIAGRAM 2: Self-Optimizing Control Loop -->
+      <h2 id="control-loop">2. Self-Optimizing Control Loop (90 Hz + 10 Hz)</h2>
+      <p>
+        Rather than tuning static parameters for a single benchmark scene, <code>internal/controller</code> runs
+        closed-loop feedback control from every presented Quest frame across four coordinated actuators:
+      </p>
+
+      <div class="diagram-frame">
+        <div class="diagram-caption">
+          <span><strong>Closed-Loop Controller</strong> — 10,800-frame real 90 Hz head-pose replay verified in CI</span>
+          <span class="badge green">internal/controller/</span>
+        </div>
+        <svg class="diagram-svg" viewBox="0 0 920 240" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Self-optimizing control loop diagram">
+          <defs>
+            <marker id="c-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1a1a1"/>
+            </marker>
+          </defs>
+
+          <!-- Telemetry Input -->
+          <rect x="16" y="48" width="206" height="142" rx="8" fill="#111" stroke="#00e599"/>
+          <text x="30" y="72" fill="#00e599" font-family="ui-monospace, monospace" font-size="10">QUEST TELEMETRY (48B)</text>
+          <text x="30" y="96" fill="#ededed" font-family="ui-monospace, monospace" font-size="11">• RTT &amp; Decode Lag</text>
+          <text x="30" y="114" fill="#ededed" font-family="ui-monospace, monospace" font-size="11">• Age-at-Draw &amp; Gaps</text>
+          <text x="30" y="132" fill="#ededed" font-family="ui-monospace, monospace" font-size="11">• Yaw / Pitch Rates</text>
+          <text x="30" y="150" fill="#ededed" font-family="ui-monospace, monospace" font-size="11">• Still-Artifact Vote</text>
+          <text x="30" y="168" fill="#ededed" font-family="ui-monospace, monospace" font-size="11">• Gaze (u,v) + Conf</text>
+
+          <!-- Center State Machine -->
+          <rect x="274" y="64" width="212" height="110" rx="8" fill="#111" stroke="#3291ff"/>
+          <text x="290" y="88" fill="#3291ff" font-family="ui-monospace, monospace" font-size="10">CONTROLLER STATE MACHINE</text>
+          <text x="290" y="110" fill="#ededed" font-family="ui-monospace, monospace" font-size="11">BOOT_PROBE &rarr; WARMUP</text>
+          <text x="290" y="128" fill="#ededed" font-family="ui-monospace, monospace" font-size="11">TRACK &harr; STILL</text>
+          <text x="290" y="146" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">RECOVERY · THERMAL · LINK</text>
+
+          <!-- 4 Actuators -->
+          <rect x="548" y="14" width="354" height="46" rx="7" fill="#111" stroke="#333"/>
+          <text x="562" y="34" fill="#ededed" font-family="system-ui, sans-serif" font-size="12" font-weight="600">10 Hz AIMD Bitrate &amp; DRL</text>
+          <text x="562" y="50" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">β=0.85 backoff · +5%/-15%/s slopes · oscillation lock</text>
+
+          <rect x="548" y="70" width="354" height="46" rx="7" fill="#111" stroke="#333"/>
+          <text x="562" y="90" fill="#ededed" font-family="system-ui, sans-serif" font-size="12" font-weight="600">90 Hz Projective Trig + Keystone Overscan</text>
+          <text x="562" y="106" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">oX ∈ [1.12, 1.45] · oY ≥ 1 + 0.55(oX−1) · -67% borders</text>
+
+          <rect x="548" y="126" width="354" height="46" rx="7" fill="#111" stroke="#333"/>
+          <text x="562" y="146" fill="#ededed" font-family="system-ui, sans-serif" font-size="12" font-weight="600">Alternating-Eye BaseFrameQP Still Pulses</text>
+          <text x="562" y="162" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">2-frame QP 28&rarr;26 dip · 300 KB cap · +10–15.5 dB still</text>
+
+          <rect x="548" y="182" width="354" height="46" rx="7" fill="#111" stroke="#333"/>
+          <text x="562" y="202" fill="#ededed" font-family="system-ui, sans-serif" font-size="12" font-weight="600">3-Tier Adaptive Möbius Foveation</text>
+          <text x="562" y="218" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10">Tier 0 Off · Tier 1 Fixed (0.30–0.45) · Tier 2 Eye + Saccade Guard</text>
+
+          <!-- Arrows -->
+          <line x1="222" y1="119" x2="270" y2="119" stroke="#00e599" stroke-width="1.8" marker-end="url(#c-arrow)"/>
+          <path d="M 486 98 L 516 98 L 516 37 L 544 37" fill="none" stroke="#a1a1a1" stroke-width="1.4" marker-end="url(#c-arrow)"/>
+          <path d="M 486 112 L 544 93" fill="none" stroke="#a1a1a1" stroke-width="1.4" marker-end="url(#c-arrow)"/>
+          <path d="M 486 128 L 544 149" fill="none" stroke="#a1a1a1" stroke-width="1.4" marker-end="url(#c-arrow)"/>
+          <path d="M 486 140 L 516 140 L 516 205 L 544 205" fill="none" stroke="#a1a1a1" stroke-width="1.4" marker-end="url(#c-arrow)"/>
+        </svg>
+      </div>
+
+      <!-- DIAGRAM 3: Interactive Möbius Foveation -->
+      <h2 id="foveation">3. Interactive Möbius Foveation Visualizer</h2>
+      <p>
+        <code>opencloudxr</code> uses a separable analytical Möbius bijection fused directly into the Metal
+        BGRA&rarr;NV12 compute pass (<code>1.03–1.14 ms</code>) and inverted with zero extra GPU passes inside
+        Quest's WebGL2 reprojection shader:
+        <code>g(s) = (1+k)s / (1+ks)</code> and <code>g⁻¹(y) = y / (1+k−ky)</code>.
+        Drag the slider or click anywhere on the grid to move the gaze target:
+      </p>
+
+      <div class="diagram-frame">
+        <div class="fov-demo">
+          <canvas id="fov-canvas" class="fov-canvas" width="280" height="280" aria-label="Interactive Möbius foveation pixel density grid"></canvas>
+          <div class="fov-controls">
+            <label>
+              Warp Strength <code>k</code> = <strong id="fov-k-val">0.35</strong>
+              <input id="fov-k" type="range" min="0" max="1.2" step="0.05" value="0.35">
+            </label>
+            <div class="cta-row" style="margin-bottom: 12px;">
+              <button class="icon-btn" type="button" data-fov-preset data-k="0" data-cx="0.5" data-cy="0.5">Tier 0 · Uniform (k=0)</button>
+              <button class="icon-btn" type="button" data-fov-preset data-k="0.35" data-cx="0.5" data-cy="0.5">Tier 1 · Quest 3 (k=0.35)</button>
+              <button class="icon-btn" type="button" data-fov-preset data-k="0.85" data-cx="0.68" data-cy="0.38">Tier 2 · Eye-Tracked (k=0.85)</button>
+            </div>
+            <p style="color: var(--text-muted); font-size: 0.85rem; margin: 0 0 10px;">
+              Click or drag on the grid to move the gaze point <code>(u, v)</code>. Tighter grid spacing inside
+              the green foveal ring shows more encoded HEVC pixels allocated to where the user is looking.
+            </p>
+            <div class="fov-metrics">
+              <div class="fov-metric"><div class="v" id="fov-tier-val">Tier 1 (Quest 3)</div><div class="l">Active Tier</div></div>
+              <div class="fov-metric"><div class="v" id="fov-gain-val">1.35×</div><div class="l">Linear Foveal Density</div></div>
+              <div class="fov-metric"><div class="v" id="fov-edge-val">+15.6% edge</div><div class="l">Measured M1 Max Gain</div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="callout amber">
+        <strong>Key silicon finding: supersampling is mandatory for fixed foveation</strong>
+        <p>
+          Our 4-arm real M1 Max GPU + <code>hevc.rtvc</code> benchmark proved that warping a non-supersampled
+          <code>1792&rarr;1792</code> frame <em>loses</em> 0.79 dB due to double-bilinear blur, whereas warping a
+          supersampled <code>2304&rarr;1792</code> frame at <code>k = 0.35</code> gains <strong>+1.43 dB PSNR,
+          +0.093 SSIM, and +15.6% foveal edge retention</strong> at the exact same <code>9.16 ms</code> HEVC encode time.
+        </p>
+      </div>
+
+      <!-- DIAGRAM 4: Wire Protocol Byte Map -->
+      <h2 id="wire-protocol">4. 48-Byte Feedback + Gaze Wire Protocol</h2>
+      <p>
+        Tested byte-for-byte across Go and JavaScript with golden vectors and 20,000-iteration fuzz roundtrips
+        in CI (<code>make test</code>). Legacy v1 senders zero-fill bytes <code>36..47</code> and decode cleanly
+        as centered Tier 0.
+      </p>
+
+      <div class="diagram-frame">
+        <div class="diagram-caption">
+          <span><strong>Little-Endian 48-Byte Datagram</strong> — Quest &rarr; Mac</span>
+          <span class="badge">Go ↔ JS Parity Verified</span>
+        </div>
+        <svg class="diagram-svg" viewBox="0 0 920 120" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="48-byte feedback datagram layout">
+          <!-- Row 1: Core v1 0..35 -->
+          <rect x="10" y="12" width="120" height="44" rx="5" fill="#111" stroke="#3291ff"/>
+          <text x="18" y="30" fill="#ededed" font-family="ui-monospace, monospace" font-size="10.5">0..7 (8B)</text>
+          <text x="18" y="46" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="9.5">seq · epoch</text>
+
+          <rect x="136" y="12" width="164" height="44" rx="5" fill="#111" stroke="#3291ff"/>
+          <text x="144" y="30" fill="#ededed" font-family="ui-monospace, monospace" font-size="10.5">8..15 (8B)</text>
+          <text x="144" y="46" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="9.5">rtt·age·decode·p2s</text>
+
+          <rect x="306" y="12" width="120" height="44" rx="5" fill="#111" stroke="#3291ff"/>
+          <text x="314" y="30" fill="#ededed" font-family="ui-monospace, monospace" font-size="10.5">16..19 (4B)</text>
+          <text x="314" y="46" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="9.5">yaw·pitch dps</text>
+
+          <rect x="432" y="12" width="150" height="44" rx="5" fill="#111" stroke="#3291ff"/>
+          <text x="440" y="30" fill="#ededed" font-family="ui-monospace, monospace" font-size="10.5">20..31 (12B)</text>
+          <text x="440" y="46" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="9.5">auL · auR · ltrAck</text>
+
+          <rect x="588" y="12" width="110" height="44" rx="5" fill="#111" stroke="#3291ff"/>
+          <text x="596" y="30" fill="#ededed" font-family="ui-monospace, monospace" font-size="10.5">32..35 (4B)</text>
+          <text x="596" y="46" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="9.5">flags·eyes·v1</text>
+
+          <!-- Gaze Trailer 36..47 -->
+          <rect x="708" y="12" width="202" height="44" rx="5" fill="#111" stroke="#00e599" stroke-width="1.6"/>
+          <text x="716" y="30" fill="#00e599" font-family="ui-monospace, monospace" font-size="10.5">36..47 (12B Gaze Trailer)</text>
+          <text x="716" y="46" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="9.5">gazeU·V·conf·k·tier·flags</text>
+
+          <!-- Bracket labels -->
+          <line x1="10" y1="74" x2="698" y2="74" stroke="#3291ff" stroke-width="1.2"/>
+          <text x="270" y="94" fill="#3291ff" font-family="ui-monospace, monospace" font-size="10.5">OPENCLOUDXR-v1 Core (36 bytes)</text>
+
+          <line x1="708" y1="74" x2="910" y2="74" stroke="#00e599" stroke-width="1.2"/>
+          <text x="722" y="94" fill="#00e599" font-family="ui-monospace, monospace" font-size="10.5">FOV-v1 Extension (12 bytes)</text>
+        </svg>
+      </div>
+
+      <!-- Apple Silicon Empirical Quirks -->
+      <h2 id="silicon">5. Empirical Apple Silicon VideoToolbox Discoveries</h2>
+      <ul>
+        <li>
+          <strong><code>ave.hevc</code> silently ignores live <code>MaxAllowedFrameQP</code>:</strong> Standard
+          <code>com.apple.videotoolbox.videoencoder.ave.hevc</code> returns <code>noErr(0)</code> when changing
+          QP mid-stream, yet emits bit-for-bit identical bitstreams.
+        </li>
+        <li>
+          <strong><code>hevc.rtvc</code> unlocks per-frame <code>BaseFrameQP</code> &amp; <code>EnableLTR</code>:</strong>
+          Passing <code>EnableLowLatencyRateControl = @YES</code> selects <code>hevc.rtvc</code>. Its
+          <code>UsingHardwareAcceleratedVideoEncoder</code> readback returns <code>-12900</code> even though it is
+          hardware-accelerated, so <code>opencloudxr</code> verifies <code>EncoderID</code> ends in <code>.rtvc</code>
+          and never contains <code>vcp</code> (software).
+        </li>
+        <li>
+          <strong>Synchronous submit requires concurrent per-eye queues:</strong> Calling
+          <code>VTCompressionSessionEncodeFrame</code> sequentially on eye 0 then eye 1 halves throughput to ~44 Hz
+          on <code>hevc.rtvc</code>. Dispatching eye 0 and eye 1 concurrently onto independent per-eye GCD queues
+          (<code>workq[0]</code>, <code>workq[1]</code>) restores full <strong>85–90 Hz</strong> with
+          <code>|L-R| p50 = 0.08 ms</code>.
+        </li>
+      </ul>
+
+      <!-- Verified Benchmarks -->
+      <h2 id="benchmarks">6. Verified Benchmarks (Apple M1 Max &rarr; Meta Quest 3)</h2>
+      <p>
+        Measured on physical Apple M1 Max + Meta Quest 3 (<code>1792×1792/eye</code>, <code>15 Mbps/eye</code>,
+        shared 5 GHz Wi-Fi).
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Workload / Scene</th>
+              <th class="num">Fresh Stereo Hz</th>
+              <th class="num">XR Display Hz</th>
+              <th class="num">Pose&rarr;Submit p50 / p95</th>
+              <th class="num">Gaps &gt;50 ms</th>
+              <th class="num">Decode Lag p95</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Standalone Quest 3 (<code>Native A</code>, 1680×1760)</td>
+              <td class="num">~48.2 Hz</td>
+              <td class="num">~48.2 Hz</td>
+              <td class="num">— (local)</td>
+              <td class="num">0–1</td>
+              <td class="num">—</td>
+            </tr>
+            <tr>
+              <td>4-actor clinical scene (120 s, <code>hevc.rtvc</code>)</td>
+              <td class="num"><strong>85.25 Hz</strong></td>
+              <td class="num">89.43 Hz</td>
+              <td class="num">59.8 / 72.1 ms</td>
+              <td class="num">1</td>
+              <td class="num">12.0 ms</td>
+            </tr>
+            <tr>
+              <td><code>text_ui</code> — 1px grids + ECG (32 s)</td>
+              <td class="num"><strong>88.81 Hz</strong></td>
+              <td class="num">89.80 Hz</td>
+              <td class="num">46.6 / 59.0 ms</td>
+              <td class="num">0</td>
+              <td class="num">8.6 ms</td>
+            </tr>
+            <tr>
+              <td><code>particles</code> — 8,000 3D points (32 s)</td>
+              <td class="num"><strong>88.00 Hz</strong></td>
+              <td class="num">89.47 Hz</td>
+              <td class="num">48.4 / 61.6 ms</td>
+              <td class="num">0</td>
+              <td class="num">10.7 ms</td>
+            </tr>
+            <tr>
+              <td><code>dark_still</code> — dark gradients (32 s)</td>
+              <td class="num"><strong>85.33 Hz</strong></td>
+              <td class="num">89.84 Hz</td>
+              <td class="num">58.5 / 64.4 ms</td>
+              <td class="num">0</td>
+              <td class="num">10.7 ms</td>
+            </tr>
+            <tr>
+              <td><strong>8-minute endurance soak</strong> (480 s, 1.62 GB)</td>
+              <td class="num"><strong>83.12 Hz</strong></td>
+              <td class="num">88.97 Hz</td>
+              <td class="num">60.3 / 73.4 ms</td>
+              <td class="num">12</td>
+              <td class="num">11.4 ms</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <footer class="footer">
+        <span>Next: <a href="./cloudxr-js.html">CloudXR.js Inspiration &amp; Clean-Room Differences &rarr;</a></span>
+        <span><a href="./quickstart.html">&larr; Back to Quickstart</a></span>
+      </footer>
+    </main>
+  </div>
+  <script src="./assets/app.js"></script>
+</body>
+</html>

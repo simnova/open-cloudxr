@@ -1,0 +1,9 @@
+bin/
+build/
+*.o
+*.dylib
+*.metallib
+bench/fov_rtvc_bench
+bench/FOV-RTVC-RESULT.json
+.DS_Store
+*.log

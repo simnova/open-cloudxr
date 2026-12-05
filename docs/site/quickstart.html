@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quickstart — opencloudxr</title>
+  <meta name="description" content="Get up and running with opencloudxr in 3 minutes — with or without a VR headset. Single binary, zero Docker, zero sideloaded APKs.">
+  <link rel="stylesheet" href="./assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./index.html">
+      <span class="brand-mark">OX</span>
+      <span>opencloudxr</span>
+      <span class="badge green">v0.1 · MIT</span>
+    </a>
+    <nav class="topnav">
+      <a href="./index.html">Overview</a>
+      <a class="active" href="./quickstart.html">Quickstart</a>
+      <a href="./architecture.html">Architecture</a>
+      <a href="./cloudxr-js.html">vs. CloudXR.js</a>
+      <a href="https://github.com/simnova/open-cloudxr" target="_blank" rel="noopener">GitHub</a>
+      <button id="theme-toggle" class="icon-btn" type="button">Light</button>
+    </nav>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="sidebar-group">
+        <div class="sidebar-title">Getting Started</div>
+        <a href="./index.html">Overview</a>
+        <a class="active" href="./quickstart.html">Quickstart (3 min)</a>
+        <a href="#paths">Choose Your Path</a>
+        <a href="#cli">CLI Reference</a>
+        <a href="#troubleshooting">Troubleshooting</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-title">Architecture</div>
+        <a href="./architecture.html">System Pipeline</a>
+        <a href="./architecture.html#control-loop">Self-Optimizing Loop</a>
+        <a href="./architecture.html#foveation">Adaptive Foveation</a>
+        <a href="./architecture.html#wire-protocol">Wire Protocol</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-title">Context</div>
+        <a href="./cloudxr-js.html">Inspired by CloudXR.js</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <h1 class="page-title">Quickstart</h1>
+      <p class="page-subtitle">
+        Go from clone to live Apple Silicon hardware HEVC streaming in under 3 minutes — no NVIDIA account,
+        no Docker daemon, no <code>npm install</code>, and no sideloaded Quest APK.
+      </p>
+
+      <div class="callout green">
+        <strong>Prerequisites (building from source · v0.1 macOS first)</strong>
+        <p>
+          <strong>v0.1 host backend:</strong> macOS 14+ on Apple Silicon (<code>M1</code>–<code>M5+</code>),
+          Xcode Command Line Tools (<code>xcode-select --install</code>), and Go 1.24+ (<code>brew install go</code>).
+          Node.js 22+ is only needed for browser JS unit tests or <code>examples/scenes-server.mjs</code>.
+          <em>Windows and Linux host encoder backends are planned for future releases; the Go controller,
+          transport, and WebXR viewer already compile cross-platform.</em>
+        </p>
+      </div>
+
+      <h2 id="paths">Choose Your Path</h2>
+
+      <div class="tabs">
+        <div class="tab-bar" role="tablist">
+          <button class="tab-btn active" type="button">1. Try on Your Mac (No Headset, 2 min)</button>
+          <button class="tab-btn" type="button">2. Stream to Meta Quest 3 (Zero ADB, 3 min)</button>
+          <button class="tab-btn" type="button">3. Stream Your Own 3D Scene (5 min)</button>
+        </div>
+
+        <!-- Tab 1: No headset -->
+        <div class="tab-panel active">
+          <p>
+            Don't have a headset plugged in right now? Every single piece of the Apple Silicon pipeline —
+            Metal shaders, dual-engine <code>hevc.rtvc</code> encoder, 90 Hz controller, and optical foveation
+            benchmark — runs locally on your Mac.
+          </p>
+          <ol class="steps">
+            <li>
+              <strong>Clone and build the single executable</strong>
+              <div class="code-wrap">
+                <div class="code-head"><span>shell</span><button class="copy-btn" type="button">Copy</button></div>
+                <pre><code>git clone https://github.com/simnova/open-cloudxr.git
+cd open-cloudxr
+make build</code></pre>
+              </div>
+            </li>
+            <li>
+              <strong>Probe your Mac's Metal &amp; VideoToolbox capabilities</strong>
+              <div class="code-wrap">
+                <div class="code-head"><span>shell</span><button class="copy-btn" type="button">Copy</button></div>
+                <pre><code>./bin/opencloudxr probe</code></pre>
+              </div>
+              <p style="color: var(--text-muted); font-size: 0.88rem; margin-top: -8px;">
+                Prints your exact CPU/GPU cores, <code>SupportsBaseFrameQP</code>, <code>EnableLTR</code>, and live
+                <code>dual_engine_parallel</code> vs <code>single_engine_sbs</code> topology timings.
+              </p>
+            </li>
+            <li>
+              <strong>Verify live 90 Hz dual-eye <code>hevc.rtvc</code> encoding + full test suite</strong>
+              <div class="code-wrap">
+                <div class="code-head"><span>shell</span><button class="copy-btn" type="button">Copy</button></div>
+                <pre><code>./bin/opencloudxr encode-check --pairs 45
+make test
+make bench</code></pre>
+              </div>
+            </li>
+          </ol>
+        </div>
+
+        <!-- Tab 2: Meta Quest 3 -->
+        <div class="tab-panel">
+          <p>
+            Connect any standalone WebXR headset (Meta Quest 3 / 3S / Pro, Pico, Vision Pro) on the same Wi-Fi
+            network — no USB cable, no developer mode, and no ADB required.
+          </p>
+          <ol class="steps">
+            <li>
+              <strong>Start the single-binary streaming server on your Mac</strong>
+              <div class="code-wrap">
+                <div class="code-head"><span>shell</span><button class="copy-btn" type="button">Copy</button></div>
+                <pre><code>./bin/opencloudxr serve --test-pattern --bitrate 15 --foveation auto</code></pre>
+              </div>
+              <p style="color: var(--text-muted); font-size: 0.88rem; margin-top: -8px;">
+                The server mints a fresh 7-day ECDSA P-256 certificate, binds HTTP (<code>:8080</code>) and HTTP/3
+                WebTransport (<code>:4433</code>), and prints your LAN pairing URL:
+              </p>
+              <div class="code-wrap">
+                <div class="code-head"><span>example output</span></div>
+                <pre><code>Open on Meta Quest Browser (no ADB required):
+  http://192.168.1.42:8080/?hash=9a3f...e21c&amp;wt=https%3A%2F%2F192.168.1.42%3A4433%2Fq72b</code></pre>
+              </div>
+            </li>
+            <li>
+              <strong>Open the URL in Meta Quest Browser</strong>
+              <p style="color: var(--text-muted); font-size: 0.9rem;">
+                Both the WebTransport endpoint and the SHA-256 certificate pin auto-populate automatically.
+              </p>
+            </li>
+            <li>
+              <strong>Click "Enter XR / Connect"</strong>
+              <p style="color: var(--text-muted); font-size: 0.9rem;">
+                The embedded WebXR viewer establishes a pinned HTTP/3 WebTransport session, spins up dual hardware
+                WebCodecs HEVC decoders, and presents 90 Hz stereo frames with rotational reprojection.
+              </p>
+            </li>
+          </ol>
+        </div>
+
+        <!-- Tab 3: Custom Scene -->
+        <div class="tab-panel">
+          <p>
+            <code>opencloudxr</code> is completely scene-agnostic. Start from the built-in stereo stress scenes
+            or drop your own WebGL2 / Three.js / Metal renderer in.
+          </p>
+          <ol class="steps">
+            <li>
+              <strong>Launch the multi-scene stereo WebGL2 server</strong>
+              <div class="code-wrap">
+                <div class="code-head"><span>shell</span><button class="copy-btn" type="button">Copy</button></div>
+                <pre><code>node examples/scenes-server.mjs --port=8090</code></pre>
+              </div>
+              <p style="color: var(--text-muted); font-size: 0.88rem; margin-top: -8px;">
+                Includes <code>text_ui</code> (1px grids &amp; ECG), <code>particles</code> (8,000 3D points),
+                and <code>dark_still</code> (low-luminance banding test).
+              </p>
+            </li>
+            <li>
+              <strong>Copy the 40-line custom scene template</strong>
+              <div class="code-wrap">
+                <div class="code-head"><span>shell</span><button class="copy-btn" type="button">Copy</button></div>
+                <pre><code>cp examples/custom-scene-template.html my-scene.html</code></pre>
+              </div>
+              <p style="color: var(--text-muted); font-size: 0.88rem; margin-top: -8px;">
+                Implement <code>window.renderStereo(gl, leftMat, rightMat, leftProj, rightProj)</code> to render
+                side-by-side stereo eye views into the <code>3584×1792</code> framebuffer.
+              </p>
+            </li>
+            <li>
+              <strong>Or embed the Go encoder package directly in a native Mac app</strong>
+              <div class="code-wrap">
+                <div class="code-head"><span>Go</span><button class="copy-btn" type="button">Copy</button></div>
+                <pre><code>sess, err := encoder.Open(encoder.DefaultConfig(), server.SendEyeFrame)
+// Submit IOSurface-backed BGRA or BT.709 NV12 pairs at 90 Hz.</code></pre>
+              </div>
+            </li>
+          </ol>
+        </div>
+      </div>
+
+      <h2 id="cli">CLI Reference</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Command</th>
+              <th>Key Flags</th>
+              <th>Purpose</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>opencloudxr serve</code></td>
+              <td><code>--http :8080</code>, <code>--wt :4433</code>, <code>--bitrate 15</code>, <code>--foveation auto|fixed|eye|off</code>, <code>--test-pattern</code></td>
+              <td>Runs HTTP/3 WebTransport server + embedded WebXR viewer + 90 Hz controller + LAN pairing output.</td>
+            </tr>
+            <tr>
+              <td><code>opencloudxr probe</code></td>
+              <td><code>--json</code>, <code>--out profile.json</code></td>
+              <td>Probes Apple Silicon CPU/GPU cores, VideoToolbox <code>BaseFrameQP</code>/<code>LTR</code>, and dual Media Engine topology.</td>
+            </tr>
+            <tr>
+              <td><code>opencloudxr encode-check</code></td>
+              <td><code>--pairs 45</code>, <code>--bitrate 15</code></td>
+              <td>Encodes live <code>1792×1792</code> stereo pairs through dual <code>hevc.rtvc</code> hardware sessions to verify silicon health.</td>
+            </tr>
+            <tr>
+              <td><code>opencloudxr version</code></td>
+              <td>—</td>
+              <td>Prints release version, Git commit, Go runtime, and <code>darwin/arm64</code> target.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="troubleshooting">Network &amp; Troubleshooting Tips</h2>
+      <div class="cards-grid">
+        <div class="card">
+          <h3>Recommended Wi-Fi Setup</h3>
+          <p>
+            Shared 5 GHz Wi-Fi works for testing (83–89 Hz verified), but for zero-stall production streaming use
+            a <strong>dedicated 6 GHz / Wi-Fi 6E access point</strong> wired to your Mac via Ethernet.
+          </p>
+        </div>
+        <div class="card">
+          <h3>macOS Firewall &amp; UDP 4433</h3>
+          <p>
+            WebTransport runs over QUIC/UDP (default port <code>4433</code>). If macOS prompts to allow incoming
+            connections for <code>opencloudxr</code>, click <strong>Allow</strong> so your headset can reach UDP 4433.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Desktop Testing Without a Headset</h3>
+          <p>
+            Open the printed <code>http://127.0.0.1:8080/</code> URL in Chrome on your Mac and select
+            <strong>Mode: <code>noxr</code></strong> to preview live dual-eye WebCodecs decoding side-by-side on desktop.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Optional Local Lint Tools</h3>
+          <p>
+            <code>make test</code> requires zero extra installs. For full local parity with GitHub Actions CI,
+            install <code>brew install golangci-lint biome</code> and run <code>make lint</code>.
+          </p>
+        </div>
+      </div>
+
+      <footer class="footer">
+        <span>Next: <a href="./architecture.html">Interactive Architecture &amp; Diagrams &rarr;</a></span>
+        <span><a href="./cloudxr-js.html">Compare with CloudXR.js</a></span>
+      </footer>
+    </main>
+  </div>
+  <script src="./assets/app.js"></script>
+</body>
+</html>

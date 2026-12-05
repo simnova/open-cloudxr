@@ -1,0 +1,38 @@
+<!doctype html>
+<!-- Minimal 60-line scene template demonstrating the 2-method opencloudxr WebGL2 stereo contract.
+     Any Three.js, Babylon.js, IWSDK, or custom WebGL2 scene exposing window.lane72bWard.{ready, render}
+     on a 3584x1792 side-by-side canvas streams unmodified over opencloudxr at 90 Hz. -->
+<html>
+<head><meta charset="utf-8"><title>opencloudxr minimal stereo scene</title></head>
+<body style="margin:0;background:#000;overflow:hidden">
+<canvas id="view" width="3584" height="1792" style="width:3584px;height:1792px;display:block"></canvas>
+<script type="module">
+const EYE_W = 1792, EYE_H = 1792;
+const canvas = document.getElementById('view');
+const gl = canvas.getContext('webgl2', { antialias: true, alpha: false, depth: true });
+if (!gl) throw new Error('WebGL2 required');
+
+function render({ views, frame }) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.enable(gl.SCISSOR_TEST);
+  for (const v of views) {
+    const x = v.eye === 'left' ? 0 : EYE_W;
+    gl.viewport(x, 0, EYE_W, EYE_H);
+    gl.scissor(x, 0, EYE_W, EYE_H);
+    // Replace with your Three.js / Babylon.js / WebGL2 stereo eye draw using
+    // v.viewMatrix (camera-to-world Float32Array(16)) and v.projectionMatrix (Float32Array(16)).
+    const pulse = 0.08 + 0.04 * Math.sin(frame * 0.05);
+    gl.clearColor(v.eye === 'left' ? pulse : 0.04, 0.08, v.eye === 'right' ? pulse + 0.08 : 0.12, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  }
+  gl.disable(gl.SCISSOR_TEST);
+  return { frame, eyes: 2, raster: '1792x1792', eye: [EYE_W, EYE_H], width: EYE_W * 2, height: EYE_H };
+}
+
+window.lane72bWard = {
+  ready: Promise.resolve({ route: 'custom-minimal-v1', canvas: [EYE_W * 2, EYE_H], eye: [EYE_W, EYE_H] }),
+  render,
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,1283 @@
+// Q72B viewer: WebTransport pin + datagrams, bounded uni-stream reads, dual
+// WebCodecs HEVC latest-frame-wins decode, exact stereo pairing, XR layers
+// SRGB8_ALPHA8 @90 with rotational reprojection, paced no-XR mode, ring export.
+// Browser-only (WebTransport / WebCodecs / WebXR / WebGL). Pure logic in
+// q72-wire.mjs + q72-reproject.mjs (unit-tested under node).
+import {
+  POSE_LEN, FRAME_HDR_LEN, HVCC_CAP, AU_CAP,
+  encodePose, encodeRtt, decodeRtt, decodeFrameHeader, ageMs, rttEchoValid,
+  FrameSlot, StereoAssembler, FixedRing, FixedSubmitRing, RING_CAP,
+} from './q72-wire.mjs';
+import { computeReprojectHomography, homographyCoversViewport } from './q72-reproject.mjs';
+import { WgpuLiveProbe } from './q72-wgpu-live-probe.mjs';
+
+export const POSE_HZ = 90;
+const IDR_HOLD_MS = 1500;   // bounded repeat of IDR-request flag since needKey arose
+const STREAM_READ_MS = 2000; // bounded single-stream read budget
+const FIN_WAIT_MS = 250;    // bounded wait for FIN after AU
+const RTT_READY_WAIT_MS = 100; // opt-in ping-only readiness bound
+const RTS_MS = 1000;         // RTT ping cadence
+const MAX_STREAMS = 8;       // bounded concurrent uni streams
+const PENDING_CAP = 16;      // bounded decode-flight map per eye
+const PING_CAP = 64;         // bounded outstanding RTT pings
+const VEC_CAP = 512;         // bounded telemetry vectors (rtts/gaps)
+const SUBMIT_CAP = 16384;    // bounded paired-submit ring (120 s @90 Hz = 10800)
+
+function hexToBytes(hex) {
+  const s = hex.replace(/[^0-9a-fA-F]/g, '');
+  if (s.length !== 64) throw new Error('cert hash must hold 32 SHA-256 bytes');
+  const b = new Uint8Array(s.length / 2);
+  for (let i = 0; i < b.length; i++) b[i] = parseInt(s.slice(2 * i, 2 * i + 2), 16);
+  return b;
+}
+
+// ---- HEVC codec derivation from wire hvcC (ISO 14496-15) ----
+// hvcC[0]=version(1), [1]=space(2b)|tier(1b)|profile(5b), [2..5]=compat u32 BE,
+// [6..11]=constraints, [12]=level_idc. Codec string carries profile + level so
+// the decoder is configured ONLY by the real key (never a blind fixed guess).
+// Throws on malformed hvcC; caller treats as needKey + drop (no orphan state).
+export function deriveHevcCodec(hvcc) {
+  if (!(hvcc instanceof Uint8Array) || hvcc.length < 13) throw new Error('hvcc too short');
+  if (hvcc[0] !== 1) throw new Error('hvcc version != 1');
+  const space = (hvcc[1] >> 6) & 3, tier = (hvcc[1] >> 5) & 1, profile = hvcc[1] & 0x1f;
+  const compat = ((hvcc[2] << 24) | (hvcc[3] << 16) | (hvcc[4] << 8) | hvcc[5]) >>> 0;
+  const level = hvcc[12];
+  if (profile < 1 || profile > 3) throw new Error(`hvcc profile ${profile} unsupported (1-3)`);
+  if (level === 0) throw new Error('hvcc level 0 invalid');
+  const spaceStr = ['', 'A', 'B', 'C'][space];
+  const hex = compat.toString(16); // compat flags, minimal lowercase hex
+  return `hvc1.${spaceStr}${profile}.${hex}.L${level}.${tier ? 'H' : 'B'}0`;
+}
+
+// ---- Buffered chunk handling: retain remainder, never silently discard ----
+function streamToReader(stream) {
+  // Browser WebTransportReceiveStream is itself a ReadableStream.
+  if (stream && typeof stream.getReader === 'function') return stream.getReader();
+  if (stream && stream.readable && typeof stream.readable.getReader === 'function') {
+    return stream.readable.getReader(); // compat fallback only
+  }
+  throw new Error('stream not readable');
+}
+
+class ChunkBuffer {
+  constructor() { this.left = null; }
+  // Exactly n bytes or throw (cap/timeout/FIN). Extra bytes in a QUIC chunk
+  // are RETAINED in this.left for the next field (never discarded).
+  async readExactly(reader, n, cap, deadline) {
+    if (!Number.isInteger(n) || n < 1) throw new Error('read length invalid');
+    if (n > cap) throw new Error('read cap exceeded');
+    const out = new Uint8Array(n);
+    let off = 0;
+    if (this.left && this.left.length) {
+      const k = Math.min(this.left.length, n);
+      out.set(this.left.subarray(0, k), 0);
+      off = k;
+      this.left = k < this.left.length ? this.left.slice(k) : null;
+      if (off === n) return out;
+    }
+    while (off < n) {
+      const ms = deadline - performance.now();
+      if (!(ms > 0)) throw new Error('read-timeout (deadline)');
+      let r;
+      try {
+        r = await Promise.race([
+          reader.read(),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('read-timeout')), ms)),
+        ]);
+      } catch (e) { throw e; }
+      if (r.done) throw new Error(`stream FIN early (need ${n - off}B more)`);
+      const v = r.value;
+      if (!v || !v.length) continue;
+      const need = n - off;
+      if (v.length <= need) { out.set(v, off); off += v.length; }
+      else { out.set(v.subarray(0, need), off); off = n; this.left = v.slice(need); }
+    }
+    return out;
+  }
+}
+
+// Diagnostic pair-stream flag: explicit wire-only query pairStream=1,
+// honored ONLY in noxr mode. Default absent: zero behavior change. The flag
+// may ride on the page URL (bootstrap ?diag= page query) or on the
+// WebTransport server URL query; either satisfies the explicit harness gate.
+export function hasPairStreamFlag(pageSearch, serverUrl) {
+  try {
+    const q = new URLSearchParams(pageSearch || '');
+    if (q.get('pairStream') === '1') return true;
+  } catch { /* no page query */ }
+  try {
+    if (typeof serverUrl === 'string' && serverUrl.includes('pairStream=1')) {
+      const u = new URL(serverUrl, 'https://pair-stream.local/72b');
+      if (u.searchParams.get('pairStream') === '1') return true;
+    }
+  } catch { /* bad server URL: no flag */ }
+  return false;
+}
+
+// Read one WIRE frame stream: 176-B header, then hvcC + AU payloads, then FIN.
+// Strict: FIN is REQUIRED (timeout without FIN throws); any byte past the AU
+// (coalesced next-stream bytes or garbage) throws 'trailing bytes'.
+export async function readFrameStream(stream, opts = {}) {
+  const budgetMs = opts.budgetMs ?? STREAM_READ_MS;
+  const deadline = performance.now() + budgetMs;
+  const reader = streamToReader(stream);
+  const buf = new ChunkBuffer();
+  try {
+    const hdrBytes = await buf.readExactly(reader, FRAME_HDR_LEN, FRAME_HDR_LEN, deadline);
+    const h = decodeFrameHeader(hdrBytes); // strict: throws on any contract break
+    let hvcc = null;
+    if (h.hvccLen > 0) hvcc = await buf.readExactly(reader, h.hvccLen, HVCC_CAP, deadline);
+    const au = await buf.readExactly(reader, h.auLen, AU_CAP, deadline);
+    if (buf.left && buf.left.length) throw new Error('trailing bytes after AU');
+    const finMs = Math.min(FIN_WAIT_MS, Math.max(1, deadline - performance.now()));
+    let tail;
+    try {
+      tail = await Promise.race([
+        reader.read(),
+        new Promise((res) => setTimeout(() => res({ timeout: true }), finMs)),
+      ]);
+    } catch { throw new Error('FIN wait failed'); }
+    if (tail && tail.timeout) throw new Error('no FIN (timeout) after AU');
+    if (!tail.done) throw new Error('trailing bytes after AU');
+    const v = tail.value;
+    if (v && v.length) throw new Error('trailing bytes after AU');
+    return { h, hvcc, au };
+  } catch (e) {
+    try { if (typeof reader.cancel === 'function') await reader.cancel(e.message); } catch { /* noop */ }
+    throw e;
+  } finally {
+    try { reader.releaseLock(); } catch { /* noop */ }
+  }
+}
+
+// Read one pair-stream: two complete Q72F records concatenated L then R on
+// one uni stream (header/payload each via one reader readExactly), then a
+// single clean FIN with no trailing bytes. Strict: any read failure throws
+// before either eye is admitted (no partial single eyes); eye order must be
+// L,R; speculative reads are forbidden (one reader, sequential).
+export async function readPairStream(stream, opts = {}) {
+  const budgetMs = opts.budgetMs ?? STREAM_READ_MS;
+  const deadline = performance.now() + budgetMs;
+  const reader = streamToReader(stream);
+  const buf = new ChunkBuffer();
+  try {
+    const hdrL = await buf.readExactly(reader, FRAME_HDR_LEN, FRAME_HDR_LEN, deadline);
+    const hL = decodeFrameHeader(hdrL);
+    let hvccL = null;
+    if (hL.hvccLen > 0) hvccL = await buf.readExactly(reader, hL.hvccLen, HVCC_CAP, deadline);
+    const auL = await buf.readExactly(reader, hL.auLen, AU_CAP, deadline);
+    const hdrR = await buf.readExactly(reader, FRAME_HDR_LEN, FRAME_HDR_LEN, deadline);
+    const hR = decodeFrameHeader(hdrR);
+    let hvccR = null;
+    if (hR.hvccLen > 0) hvccR = await buf.readExactly(reader, hR.hvccLen, HVCC_CAP, deadline);
+    const auR = await buf.readExactly(reader, hR.auLen, AU_CAP, deadline);
+    if (buf.left && buf.left.length) throw new Error('trailing bytes after pair AU');
+    const finMs = Math.min(FIN_WAIT_MS, Math.max(1, deadline - performance.now()));
+    let tail;
+    try {
+      tail = await Promise.race([
+        reader.read(),
+        new Promise((res) => setTimeout(() => res({ timeout: true }), finMs)),
+      ]);
+    } catch { throw new Error('FIN wait failed'); }
+    if (tail && tail.timeout) throw new Error('no FIN (timeout) after pair AU');
+    if (!tail.done) throw new Error('trailing bytes after pair AU');
+    const v = tail.value;
+    if (v && v.length) throw new Error('trailing bytes after pair AU');
+    if (hL.eye !== 0 || hR.eye !== 1) throw new Error('pair-stream eye order must be L,R');
+    return { hL, hvccL, auL, hR, hvccR, auR };
+  } catch (e) {
+    try { if (typeof reader.cancel === 'function') await reader.cancel(e.message); } catch { /* noop */ }
+    throw e;
+  } finally {
+    try { reader.releaseLock(); } catch { /* noop */ }
+  }
+}
+
+// Synchronously request the immersive session in the click handler BEFORE any
+// await (user activation). Returns the promise; the viewer awaits it later.
+// Call this as the FIRST statement of the Start-button onclick.
+export function requestImmersiveSessionNow() {
+  if (!navigator.xr) throw new Error('no navigator.xr');
+  return navigator.xr.requestSession('immersive-vr', {
+    requiredFeatures: ['layers'],
+    optionalFeatures: ['local-floor'],
+  });
+}
+
+export class Q72Viewer {
+  constructor(opts) {
+    this.url = opts.url;
+    this.certHashHex = opts.certHashHex;
+    this.overscan = opts.overscan ?? 0.07;
+    this.mode = opts.mode ?? 'xr'; // 'xr' | 'noxr'
+    this.onLog = opts.onLog ?? (() => {});
+    this.xrSessionPromise = opts.xrSessionPromise ?? null; // pre-requested (activation-safe)
+    this.asm = new StereoAssembler({ holdMs: 25, encodeHoldMs: 100 });
+    this.ring = new FixedRing(RING_CAP);
+    this.submitRing = new FixedSubmitRing(SUBMIT_CAP); // one row per paired submit (120 s)
+    this.keyHvcc = [new Map(), new Map()]; // poseSeq -> hvcc for paired-key config
+    this.seq = 0;
+    this.running = false;
+    this.gen = 0; // stop generation: stale loops exit
+    this.transport = null;
+    this.uniReader = null;   // single stable reader for incomingUnidirectionalStreams
+    this.dgReader = null;    // single stable datagram reader
+    this.dgWriter = null;    // single cached datagram writer (latest-only, no await)
+    this.decoders = [null, null];
+    this.configured = [false, false];
+    this.configCodec = [null, null]; // derived codec string per eye
+    this.pendingDecode = [new Map(), new Map()]; // ts(us poseSeq) -> header, bounded
+    this.inflight = 0;
+    this.rtts = [];
+    this.pingSeq = 1;
+    this.pingAt = new Map();  // nonce -> {sendMs, sentNowMs, gen}, bounded PING_CAP
+    this.rttAttempted = 0; // rttLoop wakes that attempted one probe
+    this.rttSkipped = 0;    // local admission skip (desiredSize<=0 / no transport)
+    this.rttSent = 0;       // writes submitted to the datagram writer
+    this.rttRejected = 0;   // async write rejections (post-submit promise reject)
+    this.rttEchoes = 0;     // valid echoes total (unbounded count; rtts vector is p95 window)
+    this.rttReady = new URLSearchParams(globalThis.location?.search).get('rttReady') === '1';
+    this.fastSubmitIndex = new URLSearchParams(globalThis.location?.search).get('fastSubmitIndex') === '1';
+    // Opt-in diagnostic pair-stream: explicit wire-only query pairStream=1,
+    // honored ONLY in noxr mode (this.mode === 'noxr'). Default absent: zero
+    // behavior change (per-eye streams via readFrameStream/handleStream).
+    this.pairStream = hasPairStreamFlag(globalThis.location?.search, opts.url) && this.mode === 'noxr';
+    // Opt-in no-XR Quest WebGL2 VideoFrame upload-only arm (exact URL: ?noxrGlUpload=1).
+    // Honored ONLY in noxr mode (retainPair no-XR branch). Default '0'/absent:
+    // zero behavior change (no GL context, no uploads, no extra metrics cost).
+    this.noxrGlUpload = new URLSearchParams(globalThis.location?.search).get('noxrGlUpload') === '1';
+    this.glUploadPairs = 0;  // verified successful upload pairs (one gl.getError each)
+    this.glUploadFail = 0;   // failed upload pairs (first error kept, never thrown)
+    this.glUploadErrorFirst = null;
+    this.glUploadTimes = []; // bounded synchronous-issue ms per verified pair (VEC_CAP)
+    this.glUploadReady = false;
+    this.glRenderer = '';
+    this.glVendor = '';
+    // Opt-in no-XR Quest WebGPU importExternalTexture upload-only arm (exact
+    // URL: ?noxrWebGpu=1). Honored ONLY in noxr mode, mutually exclusive with
+    // the equivalent ?noxrGlUpload=1 flag (never stacked: active requires the
+    // GL flag absent; both set disables WebGPU with an explicit diagnostic).
+    // Default '0'/absent: zero behavior change (no adapter/device, no extra
+    // metrics cost).
+    this.noxrWebGpu = new URLSearchParams(globalThis.location?.search).get('noxrWebGpu') === '1';
+    this.noxrWebGpuActive = this.noxrWebGpu && this.mode === 'noxr' && !this.noxrGlUpload;
+    this.wgpuPairs = 0;   // verified successful upload pairs (one submit each)
+    this.wgpuFail = 0;    // failed upload pairs (first error kept, never thrown)
+    this.wgpuErrorFirst = null;
+    this.wgpuTimes = [];  // bounded synchronous-issue ms per verified pair (VEC_CAP)
+    this.wgpuReady = false;
+    this.wgpuAdapter = ''; // adapter census string only, NOT a hardware claim
+    this.wgpuInitMs = 0;
+    this.wgpuUnsupportedReason = (this.noxrWebGpu && !!this.noxrGlUpload)
+      ? 'mutually exclusive with noxrGlUpload; webgpu disabled'
+      : null;
+    this.wgpuValidationErrors = 0;
+    this.wgpuLost = 0;
+    this.wgpuProbe = null;
+    this.rttReadyWaited = 0;
+    this.rttReadyTimedOut = 0;
+    this.rttReadyWaitMaxMs = 0;
+    this.rttEvicted = 0;    // pending evictions to keep PING_CAP bounded
+    this.ingressStalls = 0;
+    this.lastReceiptMs = 0;
+    this.pairedCount = 0;
+    this.submittedPairs = 0;
+    this.freshUploads = 0;    // fresh GPU uploads (once per new pair identity)
+    this.reprojectDraws = 0;  // every-RAF reprojection draws from cached textures
+    this.decodedCount = [0, 0];
+    this.orphanOutputs = 0;
+    this.reconfigs = 0;
+    this.drawErrors = 0;
+    this.drawErrorFirst = null;
+    this.outOfRange = 0;
+    this.laterEyeGaps = [];
+    this.lastPairMs = 0;
+    this.xrSession = null;
+    this.xrRefSpace = null;
+    this.gl = null; this.xrBinding = null; this.projLayer = null;
+    this.xrFBO = null;         // private reusable FBO for texture-type layers
+    this.latestPair = null;   // retained source frames (closed on replacement), consumed ONLY in XR RAF
+    this.cachedPair = null;   // uploaded GPU textures: {poseSeq,epoch,capC2W_L,capProj_L,capC2W_R,capProj_R,sampleMs,recvMs,decodeMs}
+    this.poseMats = null;     // latest local pose matrices for uplink
+    this.rafTimes = [];       // XR RAF timestamps (exact-90 readback), bounded 16k
+    this.drawTimes = [];      // fresh app-draw timestamps (distinct from RAF), bounded 16k
+    this.noxrHz = 0;          // explicit no-XR scorer window rate (NOT native timing)
+    this._pairTimes = [];
+    this._lastLogAt = 0;
+    this._lastDropLogAt = 0;  // throttle dependency-drop logs (no per-frame log)
+  }
+  log(...a) {
+    const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    if (now - this._lastLogAt < 200 && String(a[0]).startsWith('eye')) return; // throttle hot path
+    this._lastLogAt = now;
+    this.onLog(a.join(' '));
+  }
+  dropLog(msg) {
+    // Dependency/transport drops: counted always, logged at most 1 Hz.
+    const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    if (now - this._lastDropLogAt < 1000) return;
+    this._lastDropLogAt = now;
+    this.onLog(msg);
+  }
+
+  async start() {
+    // Isolated WebGPU upload-arm warmup BEFORE the transport ready/start
+    // handshake: adapter/device + precreated 2x1792^2 targets/pipeline/
+    // sampler. Fail closed with an explicit diagnostic; never gates
+    // transport/decoders (baseline wire+decode still runs).
+    if (this.noxrWebGpuActive) {
+      const generation = this.gen;
+      try { await this.ensureNoxrWebGpu(); }
+      catch (e) {
+        this.wgpuReady = false;
+        if (!this.wgpuErrorFirst) this.wgpuErrorFirst = String((e && e.message) || e);
+        if (!this.wgpuUnsupportedReason) this.wgpuUnsupportedReason = String((e && e.message) || e);
+      }
+      if (generation !== this.gen) return;
+    }
+    const hashes = [hexToBytes(this.certHashHex)];
+    this.transport = new WebTransport(this.url, { allowPooling: false, serverCertificateHashes: hashes.map((b) => ({ algorithm: 'sha-256', value: b.buffer })) });
+    await this.transport.ready;
+    if (!this.running && this.gen === 0) { /* fall through: start below */ }
+    this.log('WT ready');
+    this.running = true;
+    const gen = this.gen;
+    this.setupDecoders();
+    // Single stable readers/writers (never a fresh lock per iteration).
+    try {
+      this.uniReader = this.transport.incomingUnidirectionalStreams.getReader();
+    } catch (e) { throw new Error(`uni streams reader: ${e.message}`); }
+    try {
+      this.dgReader = this.transport.datagrams.readable.getReader();
+      this.dgWriter = this.transport.datagrams.writable.getWriter();
+    } catch { /* datagrams optional-degraded: poseLoop falls back per-packet */ }
+    this.recvDatagrams(gen);
+    this.acceptStreams(gen);
+    this.rttLoop(gen);
+    if (this.mode === 'xr') {
+      this.poseFromRafOnly = true; // uplink driven by XR RAF (latest-only)
+      await this.startXR(gen);
+    } else {
+      this.poseLoop(gen);
+      this.noxrLoop();
+    }
+    if (this.xrSession) {
+      this.xrSession.addEventListener('end', () => { this.stop(); }, { once: true });
+    }
+  }
+
+  setupDecoders() {
+    for (let eye = 0; eye < 2; eye++) {
+      this.makeDecoder(eye);
+    }
+  }
+
+  makeDecoder(eye) {
+    const dec = new VideoDecoder({
+      // Key output.timestamp (µs integer poseSeq) -> header; bounded map, so
+      // concurrent decodes never overwrite each other's identity.
+      output: (frame) => this.onDecoded(eye, frame),
+      error: (e) => this.onDecoderError(eye, e),
+    });
+    this.decoders[eye] = dec;
+    this.configured[eye] = false;
+  }
+
+  onDecoderError(eye, e) {
+    // Reset without orphaned callbacks: drop flight map, mark unconfigured,
+    // demand key. The decoder instance stays valid after error per WebCodecs
+    // (error callback != closed); reset clears queues deterministically.
+    this.pendingDecode[eye].clear();
+    this.configured[eye] = false;
+    try { this.asm._setNeedKey(performance.now()); } catch { this.asm.needKey = true; }
+    try { this.decoders[eye].reset(); } catch { /* recreate lazily on next key */ }
+    this.log(`decoder${eye} error ${e && e.message ? e.message : e}; needKey (flight cleared)`);
+  }
+
+  onDecoded(eye, frame) {
+    const now = performance.now();
+    const ts = (frame && typeof frame.timestamp === 'number') ? Math.round(frame.timestamp) : NaN;
+    const map = this.pendingDecode[eye];
+    const h = map.get(ts);
+    if (!Number.isFinite(ts) || !h) {
+      this.orphanOutputs++;
+      try { frame.close(); } catch { /* noop */ }
+      return; // never backlog unknown output
+    }
+    map.delete(ts);
+    frame._poseSeq = h.poseSeq; frame._epoch = h.epoch; frame._recvMs = h._recvMs;
+    frame._sampleMs = h.sampleMs; frame._capC2W = h.c2w; frame._capProj = h.proj;
+    const dropped = this.asm.slots[eye].set(frame); // latest-frame-wins: closes superseded
+    if (dropped) this.log(`eye${eye} superseded close poseSeq=${h.poseSeq}`);
+    this.asm.decoded(h);
+    this.decodedCount[eye]++;
+    const rowIndex = this.ring.n;
+    if (this.ring.push([h.poseSeq, h.sampleMs, h._recvMs, now, 0, h.auLen, h.isKey ? 1 : 0, eye]) && this.fastSubmitIndex) {
+      frame._ringIdx = rowIndex;
+    }
+    this.retainPair(now);
+  }
+
+  retainPair(now) {
+    const pair = this.asm.pairReady(now);
+    if (!pair) return;
+    // Retain ONLY the latest source frames; a superseded retained pair is
+    // closed exactly once (no leak, no double-close: caller-owned frames).
+    // GPU upload + close happens in the XR RAF (fresh once per identity);
+    // cached textures reproject on every RAF thereafter.
+    if (this.latestPair) {
+      try { this.latestPair.L.close(); } catch { /* noop */ }
+      try { this.latestPair.R.close(); } catch { /* noop */ }
+    }
+    this.latestPair = pair;
+    this.pairedCount++;
+    if (this.lastPairMs) {
+      this.laterEyeGaps.push(now - this.lastPairMs);
+      if (this.laterEyeGaps.length > VEC_CAP) this.laterEyeGaps.shift();
+    }
+    this.lastPairMs = now;
+    if (this.mode === 'xr') {
+      // Draw happens ONLY inside the XR RAF (consumeLatestPair), never here.
+    } else {
+      if (this.noxrWebGpuActive) this.present2DWebGpuUploadOnly(pair);
+      if (this.noxrGlUpload) this.present2DGlUploadOnly(pair);
+      this.present2D(pair, now);
+      try { pair.L.close(); } catch { /* noop */ }
+      try { pair.R.close(); } catch { /* noop */ }
+      this.latestPair = null;
+      this.submittedPairs++;
+      // Mark first submit by exact identity: indexed fast path when carried,
+      // scan fallback otherwise (same row snapshot as the XR path).
+      this.ring.markSubmit(pair.poseSeq, 0, now, pair.L._ringIdx);
+      this.ring.markSubmit(pair.poseSeq, 1, now, pair.R._ringIdx);
+      this.submitRing.push([pair.poseSeq, pair.epoch, pair.L._sampleMs, pair.L._recvMs, now, now]);
+      this._pairTimes.push(now);
+      // 120 s window within 16,384 pairs: time-evict + hard cap.
+      while (this._pairTimes.length > 2 && now - this._pairTimes[0] > 120000) this._pairTimes.shift();
+      if (this._pairTimes.length > SUBMIT_CAP) this._pairTimes.splice(0, this._pairTimes.length - SUBMIT_CAP);
+      if (this._pairTimes.length >= 10) {
+        const span = this._pairTimes[this._pairTimes.length - 1] - this._pairTimes[0];
+        if (span > 0) this.noxrHz = (1000 * (this._pairTimes.length - 1)) / span;
+      }
+    }
+    const ageL = ageMs(now, pair.L._sampleMs);
+    this.metrics = { paired: this.pairedCount, ageMs: ageL };
+  }
+
+  async acceptStreams(gen) {
+    while (this.running && gen === this.gen) {
+      let next;
+      try {
+        next = await this.uniReader.read();
+      } catch { return; }
+      if (!next || next.done || !this.running || gen !== this.gen) return;
+      const stream = next.value;
+      const now = performance.now();
+      if (this.lastReceiptMs && now - this.lastReceiptMs > 30) this.ingressStalls++;
+      this.lastReceiptMs = now;
+      if (this.inflight >= MAX_STREAMS) {
+        this.log(`drop stream: concurrency cap ${MAX_STREAMS}`);
+        try { await stream.cancel?.('concurrency-cap'); } catch { /* noop */ }
+        try { stream.getReader?.().releaseLock?.(); } catch { /* noop */ }
+        continue;
+      }
+      this.inflight++;
+      const handler = this.pairStream ? this.handlePairStream(stream) : this.handleStream(stream);
+      handler.catch((e) => this.log(`stream reject: ${e.message}`)).finally(() => { this.inflight--; });
+    }
+  }
+
+  async handlePairStream(stream) {
+    // One uni stream carries exactly L then R complete records + one FIN.
+    // Timestamp BOTH eyes at the same complete-stream FIN; verify same pair
+    // identity BEFORE submitting either to the assembler; never admit a
+    // partial single eye (read failure throws first).
+    const { hL, hvccL, auL, hR, hvccR, auR } = await readPairStream(stream);
+    const now = performance.now(); // same-stream FIN, browser clock
+    if (hL.poseSeq !== hR.poseSeq || hL.epoch !== hR.epoch ||
+        hL.width !== hR.width || hL.height !== hR.height) {
+      this.dropLog(`drop pair-stream poseSeq=${hL.poseSeq}/${hR.poseSeq}: pair identity mismatch`);
+      return;
+    }
+    hL._recvMs = now; hR._recvMs = now;
+    hL._au = auL; hR._au = auR;
+    if (hL.isKey && hvccL) {
+      const km = this.keyHvcc[0];
+      if (km.size >= PENDING_CAP) km.delete(km.keys().next().value);
+      km.set(hL.poseSeq, hvccL);
+    }
+    if (hR.isKey && hvccR) {
+      const km = this.keyHvcc[1];
+      if (km.size >= PENDING_CAP) km.delete(km.keys().next().value);
+      km.set(hR.poseSeq, hvccR);
+    }
+    const aL = this.asm.admit(hL, now);
+    if (!aL.admit) { this.dropLog(`drop poseSeq=${hL.poseSeq} eye=0: ${aL.reason}`); return; }
+    const aR = this.asm.admit(hR, now);
+    if (!aR.admit) { this.dropLog(`drop poseSeq=${hR.poseSeq} eye=1: ${aR.reason}`); return; }
+    for (let eye = 0; eye < 2; eye++) {
+      let nxt;
+      while ((nxt = this.asm.nextReady(eye))) {
+        if (!this.submitEncoded(nxt, now)) break;
+      }
+    }
+  }
+
+  async handleStream(stream) {
+    const { h, hvcc, au } = await readFrameStream(stream);
+    const now = performance.now();
+    h._recvMs = now; // complete AU and clean FIN, on the browser's clock
+    h._au = au;
+    // Cache key hvcC by identity for paired-config (both eyes before submit).
+    if (h.isKey && hvcc) {
+      const km = this.keyHvcc[h.eye];
+      if (km.size >= PENDING_CAP) km.delete(km.keys().next().value);
+      km.set(h.poseSeq, hvcc);
+    }
+    const adm = this.asm.admit(h, now);
+    if (!adm.admit) { this.dropLog(`drop poseSeq=${h.poseSeq} eye=${h.eye}: ${adm.reason}`); return; }
+    // Drain in actual dependency order: submit parent before child even if
+    // the child stream completed first (buffered in assembler.encodeBuf).
+    for (let eye = 0; eye < 2; eye++) {
+      let nxt;
+      while ((nxt = this.asm.nextReady(eye))) {
+        if (!this.submitEncoded(nxt, now)) break;
+      }
+    }
+  }
+
+  submitEncoded(h, recvMs) {
+    const now = recvMs;
+    if (h.isKey) {
+      // Paired-IDR config: require the stored hvcC, same epoch already paired
+      // in the assembler. Configure ONLY by the real key.
+      const hvcc = this.keyHvcc[h.eye].get(h.poseSeq);
+      if (!hvcc) { this.dropLog(`drop key eye=${h.eye}: missing hvcC`); return true; }
+      let codec;
+      try { codec = deriveHevcCodec(hvcc); }
+      catch (e) { this.dropLog(`drop key: bad hvcC (${e.message})`); return true; }
+      try {
+        if (!this.configured[h.eye] || this.configCodec[h.eye] !== codec) {
+          this.decoders[h.eye].configure({ codec, description: hvcc, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware' });
+          this.configured[h.eye] = true; this.configCodec[h.eye] = codec;
+          this.reconfigs++;
+        }
+      } catch (e) {
+        this.pendingDecode[h.eye].clear();
+        try { this.decoders[h.eye].reset(); } catch { try { this.makeDecoder(h.eye); } catch { /* noop */ } }
+        this.configured[h.eye] = false;
+        return true;
+      }
+      this.keyHvcc[h.eye].delete(h.poseSeq);
+    }
+    if (!this.configured[h.eye]) return true; // await paired key; counted via needKey
+    const chunkType = h.isKey ? 'key' : 'delta';
+    const ts = h.poseSeq;
+    const map = this.pendingDecode[h.eye];
+    if (map.size >= PENDING_CAP) map.delete(map.keys().next().value);
+    map.set(ts, h);
+    try {
+      this.decoders[h.eye].decode(new EncodedVideoChunk({ type: chunkType, timestamp: ts, duration: 11111, data: h._au }));
+    } catch (e) {
+      map.delete(ts);
+      this.dropLog(`decode submit failed eye=${h.eye}: ${e.message}`);
+    }
+    return true;
+  }
+
+  currentFlags() {
+    let f = this.mode === 'noxr' ? 2 : 0; // bit1 bench/fixture
+    // IDR requests bounded by time since needKey arose (not lastKeyAt).
+    if (this.asm.needKey) {
+      const since = this.asm.needKeySince || performance.now();
+      if (performance.now() - since < IDR_HOLD_MS) f |= 1;
+    }
+    return f;
+  }
+
+  // Latest-only fire-and-forget datagram send: never await per packet.
+  // Returns true when the write was submitted, false on local admission skip.
+  // Optional onRejected fires async on write rejection; caller owns gen-guard.
+  sendLatest(dg, onRejected) {
+    try {
+      if (!this.dgWriter) {
+        const w = this.transport.datagrams.writable.getWriter();
+        w.write(dg).catch((e) => { try { onRejected?.(e); } catch { /* noop */ } })
+          .finally(() => { try { w.releaseLock(); } catch { /* noop */ } });
+        return true;
+      }
+      if (this.dgWriter.desiredSize != null && this.dgWriter.desiredSize <= 0) return false; // drop stale, keep latest
+      this.dgWriter.write(dg).catch((e) => { try { onRejected?.(e); } catch { /* noop */ } });
+      return true;
+    } catch { return false; /* never gates media path */ }
+  }
+
+  sampleAndSendPose(sampleMs, mats) {
+    if (!this.running) return;
+    this.seq = (this.seq % 0xffffffff) + 1;
+    try {
+      const dg = encodePose({ seq: this.seq, sampleMs, flags: this.currentFlags(), mats });
+      this.sendLatest(dg);
+    } catch { /* noop */ }
+  }
+
+  async poseLoop(gen) {
+    let last = performance.now();
+    while (this.running && gen === this.gen) {
+      const now = performance.now();
+      const wait = Math.max(0, (1000 / POSE_HZ) - (now - last));
+      await new Promise((r) => setTimeout(r, wait));
+      if (!this.running || gen !== this.gen) return;
+      last = performance.now();
+      const mats = this.poseMats ?? new Float32Array(64); // zeros = fixture/no-pose
+      this.sampleAndSendPose(last, mats);
+    }
+  }
+
+  async rttLoop(gen) {
+    while (this.running && gen === this.gen) {
+      await new Promise((r) => setTimeout(r, RTS_MS));
+      if (!this.running || gen !== this.gen) return;
+      try {
+        this.rttAttempted++;
+        const nonce = this.pingSeq++ >>> 0;
+        const genAtSend = gen;
+        const writer = this.dgWriter;
+        if (this.rttReady && writer?.desiredSize <= 0 && writer.ready) {
+          // Only the low-rate probe waits. The pose writer still drops stale
+          // datagrams without awaiting capacity.
+          const started = performance.now();
+          let timeout;
+          const status = await Promise.race([
+            writer.ready.then(() => 'ready', () => 'rejected'),
+            new Promise((resolve) => { timeout = setTimeout(() => resolve('timeout'), RTT_READY_WAIT_MS); }),
+          ]).finally(() => clearTimeout(timeout));
+          if (!this.running || genAtSend !== this.gen) return;
+          this.rttReadyWaitMaxMs = Math.max(this.rttReadyWaitMaxMs, performance.now() - started);
+          if (status !== 'ready') {
+            this.rttSkipped++;
+            if (status === 'timeout') this.rttReadyTimedOut++;
+            continue;
+          }
+          this.rttReadyWaited++;
+        }
+        // Timestamp just before submission: no await between nowMs and write.
+        const nowMs = performance.now();
+        let dg;
+        try {
+          dg = encodeRtt({ nonce, nowMs });
+        } catch {
+          this.rttSkipped++; // encode failure: never submitted, never pending
+          continue;
+        }
+        const admitted = this.sendLatest(dg, () => {
+          // Async rejection owns only its own slot in its own generation.
+          if (this.gen !== genAtSend) return;
+          const rec = this.pingAt.get(nonce);
+          if (rec && rec.sentNowMs === nowMs && rec.gen === genAtSend) {
+            this.pingAt.delete(nonce);
+            this.rttRejected++;
+          }
+        });
+        if (!admitted) {
+          this.rttSkipped++; // local backpressure / no transport: never pending
+          continue;
+        }
+        // Admitted only: own exactly one bounded pending slot.
+        if (this.pingAt.size >= PING_CAP) {
+          const oldest = this.pingAt.keys().next().value;
+          this.pingAt.delete(oldest);
+          this.rttEvicted++;
+        }
+        this.pingAt.set(nonce, { sendMs: nowMs, sentNowMs: nowMs, gen: genAtSend });
+        this.rttSent++;
+      } catch { /* low-rate check never gates poses */ }
+    }
+  }
+
+  async recvDatagrams(gen) {
+    while (this.running && gen === this.gen) {
+      let res;
+      try { res = await this.dgReader.read(); }
+      catch { return; }
+      if (!this.running || gen !== this.gen) return; // stale reader: never touch new run
+      if (!res || res.done) return;
+      const value = res.value;
+      try {
+        const r = decodeRtt(value);
+        const rec = this.pingAt.get(r.nonce);
+        // RTT requires exact nonce AND exact echoed time (verbatim echo).
+        // Own-slot check: only the generation that sent it may consume it.
+        if (rec !== undefined && rec.gen === gen && rttEchoValid(rec, r)) {
+          this.pingAt.delete(r.nonce);
+          this.rttEchoes++;
+          this.rtts.push(performance.now() - rec.sendMs); // same-clock RTT
+          if (this.rtts.length > VEC_CAP) this.rtts.shift();
+        }
+      } catch { /* pose path sends Q72P uplink only; ignore non-RTT */ }
+    }
+  }
+
+  // ---- WebXR: SRGB8_ALPHA8 projection layer, native 90 after first rAF ----
+  async startXR(gen) {
+    if (!navigator.xr) throw new Error('no navigator.xr');
+    let session = null;
+    if (this.xrSessionPromise) {
+      session = await this.xrSessionPromise; // requested synchronously in click
+    } else {
+      const ok = await navigator.xr.isSessionSupported('immersive-vr');
+      if (!ok) throw new Error('immersive-vr unsupported');
+      session = await navigator.xr.requestSession('immersive-vr', {
+        requiredFeatures: ['layers'], optionalFeatures: ['local-floor'],
+      });
+    }
+    if (!this.running || gen !== this.gen) { try { await session.end(); } catch { /* noop */ } return; }
+    this.xrSession = session;
+    try {
+      this.xrRefSpace = await session.requestReferenceSpace('local-floor');
+    } catch {
+      this.xrRefSpace = await session.requestReferenceSpace('viewer');
+    }
+    const canvas = document.getElementById('q72gl');
+    this.gl = canvas.getContext('webgl2', { xrCompatible: true, colorSpace: 'srgb' });
+    if (!this.gl) throw new Error('webgl2 unavailable');
+    await this.gl.makeXRCompatible();
+    this.xrBinding = new XRWebGLBinding(session, this.gl);
+    this.projLayer = this.xrBinding.createProjectionLayer({
+      textureType: 'texture', colorFormat: this.gl.SRGB8_ALPHA8, depthFormat: this.gl.DEPTH24,
+    });
+    session.updateRenderState({ layers: [this.projLayer] });
+    this.buildReprojectGL();
+    let first = true;
+    const tick = (t, frame) => {
+      if (!this.running || gen !== this.gen) return;
+      try { this.onXRFrame(t, frame); } catch (e) { this.noteDrawError(e); }
+      if (first) {
+        first = false;
+        try { session.updateTargetFrameRate?.(90); } catch { /* native 90 best-effort */ }
+      }
+      session.requestAnimationFrame(tick);
+    };
+    session.requestAnimationFrame(tick);
+  }
+
+  buildReprojectGL() {
+    // Per-pixel homography warp. sRGB note: decoded input is treated as sRGB
+    // once (UNPACK_COLORSPACE_CONVERSION) and the SRGB8_ALPHA8 framebuffer
+    // encodes once on write; no double conversion. No additional overscan
+    // scale: the header capture projection already carries the overscan.
+    // Quest BT.709/color-parity probe still required on device (see README).
+    const gl = this.gl;
+    const vs = `attribute vec2 p;varying vec2 v;void main(){v=p*0.5+0.5;gl_Position=vec4(p,0.,1.);}`;
+    const fs = `precision mediump float;varying vec2 v;uniform sampler2D t;uniform mat3 H;
+      uniform vec2 uFovCenter;uniform vec2 uFovK;
+      float fovFwd1D(float u,float c,float k){if(k<=0.00001)return u;float uc=clamp(u,0.,1.);
+        if(uc>=c){float sp=max(1.-c,0.00001);float s=clamp((uc-c)/sp,0.,1.);return clamp(c+sp*((1.+k)*s/(1.+k*s)),0.,1.);}
+        float sp=max(c,0.00001);float s=clamp((c-uc)/sp,0.,1.);return clamp(c-sp*((1.+k)*s/(1.+k*s)),0.,1.);}
+      void main(){vec3 c=H*vec3(v*2.-1.,1.);if(!(c.z>0.)){gl_FragColor=vec4(0.,0.,0.,1.);return;}
+      vec2 uv=c.xy/c.z*0.5+0.5;if(uv.x<0.||uv.x>1.||uv.y<0.||uv.y>1.){gl_FragColor=vec4(0.,0.,0.,1.);return;}
+      vec2 euv=vec2(fovFwd1D(uv.x,uFovCenter.x,uFovK.x),fovFwd1D(uv.y,uFovCenter.y,uFovK.y));
+      gl_FragColor=texture2D(t,euv);}`;
+    const comp = (t, s) => {
+      const o = gl.createShader(t);
+      gl.shaderSource(o, s); gl.compileShader(o);
+      if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) {
+        const info = gl.getShaderInfoLog(o);
+        gl.deleteShader(o);
+        throw new Error(`shader compile: ${info}`);
+      }
+      return o;
+    };
+    const pr = gl.createProgram();
+    gl.attachShader(pr, comp(gl.VERTEX_SHADER, vs));
+    gl.attachShader(pr, comp(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(pr);
+    if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) {
+      throw new Error(`program link: ${gl.getProgramInfoLog(pr)}`);
+    }
+    gl.useProgram(pr);
+    this.rprog = pr;
+    this.rloc = {
+      t: gl.getUniformLocation(pr, 't'),
+      H: gl.getUniformLocation(pr, 'H'),
+      p: gl.getAttribLocation(pr, 'p'),
+    };
+    const quad = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    this.rquad = quad;
+    this.rtex = [gl.createTexture(), gl.createTexture()];
+    for (const tx of this.rtex) {
+      gl.bindTexture(gl.TEXTURE_2D, tx);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    }
+    try {
+      if ('unpackColorSpace' in gl) gl.unpackColorSpace = 'srgb'; // decode once
+    } catch { /* noop */ }
+    // Private reusable FBO for texture-type projection layers (spec: no
+    // framebuffer on XRWebGLSubImage; attach colorTexture each frame).
+    this.xrFBO = gl.createFramebuffer();
+    try { gl.bindFramebuffer(gl.FRAMEBUFFER, null); } catch { /* noop */ }
+    try { gl.disable(gl.DEPTH_TEST); } catch { /* noop */ } // inactive depth
+    this.glReady = true;
+  }
+
+  noteDrawError(e) {
+    this.drawErrors++;
+    if (!this.drawErrorFirst) this.drawErrorFirst = String((e && e.message) || e);
+  }
+
+  onXRFrame(t, frame) {
+    // Same-clock sample: performance.now() at the moment getViewerPose runs.
+    const sampleMs = performance.now();
+    this.rafTimes.push(t);
+    if (this.rafTimes.length > SUBMIT_CAP) this.rafTimes.splice(0, this.rafTimes.length - SUBMIT_CAP);
+    let views = null;
+    try {
+      const pose = frame.getViewerPose(this.xrRefSpace);
+      views = pose ? pose.views : null;
+    } catch (e) { this.noteDrawError(e); return; }
+    // Never draw with stale XRView objects: only the current frame's views.
+    if (views && views.length >= 2) {
+      const m = new Float32Array(64);
+      // WIRE order: L c2w, L proj, R c2w, R proj (column-major, as provided).
+      m.set(views[0].transform.matrix, 0); m.set(views[0].projectionMatrix, 16);
+      m.set(views[1].transform.matrix, 32); m.set(views[1].projectionMatrix, 48);
+      this.poseMats = m;
+      // XR RAF uplink: latest-only, never awaited per packet.
+      this.sampleAndSendPose(sampleMs, m);
+      // Reproject LAST successful stereo pair on EVERY tracked XR RAF.
+      this.drawTrackedPair(views);
+    } else {
+      // Tracked RAF with no views: no draw, no pose uplink beyond latest.
+    }
+  }
+
+  drawTrackedPair(views) {
+    // Fresh upload once per new pair identity; otherwise reproject cached
+    // GPU textures with the current views' homography. App draw/submit
+    // timestamps (drawTimes) are distinct from RAF cadence (rafTimes).
+    const now = performance.now();
+    try {
+      const fresh = this.latestPair;
+      const isFresh = fresh && (!this.cachedPair || fresh.poseSeq !== this.cachedPair.poseSeq);
+      if (isFresh) {
+        // Upload BOTH eyes before any success claim; close exactly once.
+        const Hs = [null, null];
+        for (let eye = 0; eye < 2; eye++) {
+          const cap = eye === 0 ? fresh.L : fresh.R;
+          const curProj = views[eye].projectionMatrix;
+          const H = computeReprojectHomography(cap._capC2W, cap._capProj, views[eye].transform.matrix, curProj);
+          if (!homographyCoversViewport(H)) {
+            this.outOfRange++;
+            fresh.L.close(); fresh.R.close();
+            this.latestPair = null;
+            return;
+          }
+          Hs[eye] = H;
+        }
+        // Both homographies valid -> upload both textures, then draw both.
+        for (let eye = 0; eye < 2; eye++) {
+          const cap = eye === 0 ? fresh.L : fresh.R;
+          this.uploadEyeTexture(eye, cap);
+        }
+        for (let eye = 0; eye < 2; eye++) {
+          this.drawEye(eye, views[eye], Hs[eye]);
+        }
+        this.submittedPairs++;
+        this.freshUploads++;
+        this.reprojectDraws++;
+        this.ring.markSubmit(fresh.poseSeq, 0, now, fresh.L._ringIdx);
+        this.ring.markSubmit(fresh.poseSeq, 1, now, fresh.R._ringIdx);
+        this.submitRing.push([fresh.poseSeq, fresh.epoch, fresh.L._sampleMs, fresh.L._recvMs, now, now]);
+        this.drawTimes.push(now);
+        if (this.drawTimes.length > SUBMIT_CAP) this.drawTimes.splice(0, this.drawTimes.length - SUBMIT_CAP);
+        this.cachedPair = {
+          poseSeq: fresh.poseSeq, epoch: fresh.epoch,
+          capC2W_L: fresh.L._capC2W.slice(), capProj_L: fresh.L._capProj.slice(),
+          capC2W_R: fresh.R._capC2W.slice(), capProj_R: fresh.R._capProj.slice(),
+        };
+        try { fresh.L.close(); } catch { /* noop */ }
+        try { fresh.R.close(); } catch { /* noop */ }
+        this.latestPair = null;
+      } else if (this.cachedPair && this.glReady) {
+        // Validate both eyes before touching either XR sub-image.
+        const Hs = views.map((view, eye) => computeReprojectHomography(
+          eye === 0 ? this.cachedPair.capC2W_L : this.cachedPair.capC2W_R,
+          eye === 0 ? this.cachedPair.capProj_L : this.cachedPair.capProj_R,
+          view.transform.matrix, view.projectionMatrix,
+        ));
+        if (!Hs.every(homographyCoversViewport)) { this.outOfRange++; return; }
+        for (let eye = 0; eye < 2; eye++) this.drawEye(eye, views[eye], Hs[eye]);
+        this.reprojectDraws++;
+      }
+    } catch (e) {
+      this.noteDrawError(e);
+      // On failed fresh upload: close exactly once to avoid leaks, keep cache.
+      const fresh = this.latestPair;
+      if (fresh && (!this.cachedPair || fresh.poseSeq !== this.cachedPair.poseSeq)) {
+        try { fresh.L.close(); } catch { /* noop */ }
+        try { fresh.R.close(); } catch { /* noop */ }
+        this.latestPair = null;
+      }
+    }
+  }
+
+  uploadEyeTexture(eye, frame) {
+    const gl = this.gl;
+    if (!gl || !this.rtex) throw new Error('GL textures not ready');
+    gl.bindTexture(gl.TEXTURE_2D, this.rtex[eye]);
+    try {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.SRGB8_ALPHA8, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+    } catch (e) { throw new Error(`texImage2D eye${eye}: ${(e && e.message) || e}`); }
+  }
+
+  drawEye(eye, view, H) {
+    // Draw one eye into its XRWebGLSubImage within the current XR RAF.
+    // Spec: texture-type layers expose colorTexture/depthStencilTexture/
+    // imageIndex/viewport and NO framebuffer; attach colorTexture to our
+    // private reusable FBO each frame. Depth stays inactive.
+    const gl = this.gl;
+    if (!gl || !this.xrBinding || !this.projLayer) throw new Error('GL/XR binding not ready');
+    if (!view) throw new Error('no current view (stale views forbidden)');
+    if (eye !== 0 && eye !== 1) throw new Error('eye 0/1');
+    if (!H || H.length !== 9) throw new Error('homography 3x3 required');
+    for (let i = 0; i < 9; i++) if (!Number.isFinite(H[i])) throw new Error('homography non-finite');
+    const sub = this.xrBinding.getViewSubImage(this.projLayer, view);
+    // Actual spec names only: colorTexture + viewport (+imageIndex/depth).
+    if (!sub || !sub.colorTexture || !sub.viewport) throw new Error('missing XR sub-image colorTexture/viewport');
+    if ('framebuffer' in sub && sub.framebuffer !== undefined) {
+      // Texture-type layers must not expose a framebuffer; using our own FBO.
+      void 0;
+    }
+    if (!this.xrFBO) throw new Error('private XR FBO not ready');
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.xrFBO);
+    // Attach per-eye color texture each frame (reusable FBO, no per-frame alloc).
+    try {
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sub.colorTexture, 0);
+    } catch (e) { throw new Error(`FBO attach eye${eye}: ${(e && e.message) || e}`); }
+    const fbStatus = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    if (fbStatus !== gl.FRAMEBUFFER_COMPLETE) throw new Error(`FBO incomplete: ${fbStatus}`);
+    const vp = sub.viewport;
+    gl.viewport(vp.x, vp.y, vp.width, vp.height);
+    try { gl.disable(gl.DEPTH_TEST); } catch { /* inactive depth */ }
+    gl.useProgram(this.rprog);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.rquad);
+    gl.enableVertexAttribArray(this.rloc.p);
+    gl.vertexAttribPointer(this.rloc.p, 2, gl.FLOAT, false, 0, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.rtex[eye]); // cached upload, no VideoFrame here
+    gl.uniform1i(this.rloc.t, 0);
+    try {
+    const _fov = (typeof window !== 'undefined' && window.__q72Fov) || { cx: 0.5, cy: 0.5, kx: 0, ky: 0 };
+    if (this.reprojProg) {
+      const _lc = gl.getUniformLocation(this.reprojProg, 'uFovCenter');
+      const _lk = gl.getUniformLocation(this.reprojProg, 'uFovK');
+      if (_lc) gl.uniform2f(_lc, _fov.cx ?? 0.5, _fov.cy ?? 0.5);
+      if (_lk) gl.uniform2f(_lk, _fov.kx ?? 0, _fov.ky ?? 0);
+    }
+      gl.uniformMatrix3fv(this.rloc.H, false, H);
+    } catch (e) { throw new Error(`homography uniform eye${eye}: ${(e && e.message) || e}`); }
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const err = gl.getError();
+    if (err !== gl.NO_ERROR) throw new Error(`GL error eye${eye}: ${err}`);
+  }
+
+  // ---- Paced no-XR mode: same wire + dual decode, 2D canvas present ----
+  noxrLoop() {
+    const cvs = [document.getElementById('eyeL'), document.getElementById('eyeR')];
+    this.noxrCanvas = cvs;
+    const tick = () => {
+      if (!this.running) return;
+      // Present latest decoded (unpaired display allowed here ONLY as fixture
+      // monitor; scored metrics use exact pairs from retainPair).
+      for (let eye = 0; eye < 2; eye++) {
+        const f = this.asm.slots[eye].cur;
+        if (f && f._poseSeq !== this['_shown' + eye] && cvs[eye]) {
+          try { cvs[eye].getContext('2d').drawImage(f, 0, 0, cvs[eye].width, cvs[eye].height); } catch { /* noop */ }
+        }
+      }
+      // Pacing ~90 Hz monitor; decode/pairing still event-driven.
+      setTimeout(() => requestAnimationFrame(tick), 1000 / 90);
+    };
+    requestAnimationFrame(tick);
+  }
+
+  ensureNoxrGl() {
+    // One real hidden existing #q72gl WebGL2 sRGB context for the upload-only
+    // arm. Reuses the current buildReprojectGL() (exact SRGB8_ALPHA8
+    // texImage2D helper + two persistent textures). No XR session/binding,
+    // no makeXRCompatible, no drawing here. Renderer census via
+    // WEBGL_debug_renderer_info when present (adapter string only, NOT a
+    // hardware decode/copy claim).
+    if (this.glUploadReady) return;
+    if (typeof document === 'undefined') throw new Error('no document for #q72gl');
+    const cvs = document.getElementById('q72gl');
+    if (!cvs) throw new Error('missing #q72gl canvas');
+    const gl = cvs.getContext('webgl2', { colorSpace: 'srgb' });
+    if (!gl) throw new Error('webgl2 unavailable (upload-only arm)');
+    this.gl = gl;
+    this.buildReprojectGL();
+    try {
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      if (ext) {
+        this.glVendor = String(gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) ?? '');
+        this.glRenderer = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) ?? '');
+      } else {
+        this.glVendor = 'masked (no debug ext)';
+        this.glRenderer = String(gl.getParameter(gl.RENDERER) ?? '');
+      }
+    } catch {
+      if (!this.glVendor) this.glVendor = 'unknown';
+    }
+    this.glUploadReady = true;
+  }
+
+  present2DGlUploadOnly(pair) {
+    // Upload-only probe for exact 1792x1792/90 HEVC matched pairs on Quest.
+    // Isolates whether native GL uploads are a bottleneck beyond the current
+    // no-upload decoder gate. Uploads BOTH eyes via the exact
+    // uploadEyeTexture() helper, then ONE gl.getError for the pair: count
+    // ONLY on NO_ERROR, else fail clearly (counter + first error, no throw
+    // so the scored present2D path below still runs). No display, no pixel /
+    // texture readback, no timer queries, no sync fences; latency is
+    // synchronous issue time only (performance.now around the two uploads +
+    // getError), bounded VEC_CAP vector for p95. Never draws (no drawEye, no
+    // XR sub-image): no XR projection/compositor claims.
+    if (this.mode !== 'noxr' || !this.noxrGlUpload || !this.running) return;
+    const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    try {
+      if (!this.glUploadReady) this.ensureNoxrGl();
+      if (!this.glUploadReady || !this.gl) throw new Error('no-XR GL unavailable');
+      this.uploadEyeTexture(0, pair.L);
+      this.uploadEyeTexture(1, pair.R);
+      const gl = this.gl;
+      const err = gl.getError();
+      if (err !== gl.NO_ERROR) throw new Error(`GL error after upload pair: ${err}`);
+      this.glUploadPairs++;
+      const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      this.glUploadTimes.push(now - t0);
+      if (this.glUploadTimes.length > VEC_CAP) this.glUploadTimes.shift();
+    } catch (e) {
+      this.glUploadFail++;
+      if (!this.glUploadErrorFirst) this.glUploadErrorFirst = String((e && e.message) || e);
+    }
+  }
+
+  async ensureNoxrWebGpu() {
+    // Pre-transport warm init for the isolated WebGPU upload arm (adapter/
+    // device + persistent 2x1792^2 targets/pipeline/sampler + warm submit).
+    // Throws fail-closed Error('webgpu unsupported: ...') on platforms
+    // without WebGPU/importExternalTexture; start() records the diagnostic.
+    if (this.wgpuReady && this.wgpuProbe) return;
+    if (this.mode !== 'noxr') throw new Error('webgpu unsupported: noxr mode only');
+    if (!this.noxrWebGpuActive) throw new Error(`webgpu unsupported: ${this.wgpuUnsupportedReason || 'arm inactive'}`);
+    const generation = this.gen;
+    const probe = new WgpuLiveProbe();
+    await probe.init();
+    if (generation !== this.gen) {
+      probe.destroy();
+      throw new Error('WebGPU initialization interrupted');
+    }
+    this.wgpuProbe = probe;
+    this.wgpuAdapter = probe.adapterLabel;
+    this.wgpuInitMs = probe.initMs;
+    this.wgpuUnsupportedReason = null;
+    this.wgpuReady = true;
+  }
+
+  present2DWebGpuUploadOnly(pair) {
+    // Upload-only probe for exact 1792x1792/90 HEVC matched pairs on Quest:
+    // isolated optional WebGPU alternative to the WebGL2 texImage2D arm.
+    // Imports BOTH live eye frames via importExternalTexture and draws both
+    // with identity texture_external sampling in ONE command encoder to
+    // persistent offscreen render targets, in the SAME JS task while both
+    // VideoFrames are live (caller closes them afterwards). Counts ONLY on
+    // successful submit return, else fail clearly (counter + first error, no
+    // throw so the scored present2D path below still runs). No per-frame
+    // pipeline/big-texture alloc, no display, no pixel/texture readback, no
+    // copyTo, no sync/fence wait; latency is synchronous issue time only
+    // (performance.now around the single submit), bounded VEC_CAP vector for
+    // p95. Never touches XR compositor/session; no zero-copy or parity
+    // claims (import may copy internally; shader color not gated).
+    if (this.mode !== 'noxr' || !this.noxrWebGpuActive || !this.running) return;
+    const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    try {
+      if (!this.wgpuReady || !this.wgpuProbe) throw new Error(this.wgpuUnsupportedReason || 'no-XR WebGPU unavailable');
+      this.wgpuProbe.submitPair(pair.L, pair.R);
+      this.wgpuPairs++;
+      const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      this.wgpuTimes.push(now - t0);
+      if (this.wgpuTimes.length > VEC_CAP) this.wgpuTimes.shift();
+      // Sync async-only diagnostics (property reads, never awaited/blocking).
+      this.wgpuValidationErrors = this.wgpuProbe.validationErrors;
+      this.wgpuLost = this.wgpuProbe.lostCount;
+    } catch (e) {
+      this.wgpuFail++;
+      if (!this.wgpuErrorFirst) this.wgpuErrorFirst = String((e && e.message) || e);
+    }
+  }
+
+  present2D(pair) {
+    // Scored no-XR present: draw the EXACT pair (closure still owned by retainPair).
+    // Explicit scorer window: noxrHz (pair rate over trailing window) is the
+    // fixture score — NOT native XR timing (no compositor/decoder/radio here).
+    for (const [eye, f] of [[0, pair.L], [1, pair.R]]) {
+      const c = this.noxrCanvas?.[eye];
+      if (c) {
+        try { c.getContext('2d').drawImage(f, 0, 0, c.width, c.height); } catch { /* noop */ }
+        this['_shown' + eye] = f._poseSeq;
+      }
+    }
+  }
+
+  xrRafHz() {
+    if (this.rafTimes.length < 10) return 0;
+    const span = this.rafTimes[this.rafTimes.length - 1] - this.rafTimes[0];
+    if (!(span > 0)) return 0;
+    return (1000 * (this.rafTimes.length - 1)) / span;
+  }
+
+  metricsSummary() {
+    const q = (a, p) => { if (!a.length) return 0; const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
+    const drawHz = (() => {
+      if (this.drawTimes.length < 10) return 0;
+      const span = this.drawTimes[this.drawTimes.length - 1] - this.drawTimes[0];
+      if (!(span > 0)) return 0;
+      return (1000 * (this.drawTimes.length - 1)) / span;
+    })();
+    return {
+      paired: this.pairedCount,
+      submitted: this.submittedPairs,
+      freshUploads: this.freshUploads,
+      reprojectDraws: this.reprojectDraws,
+      appDrawHz: drawHz, // actual app draw cadence, distinct from RAF
+      decodedL: this.decodedCount[0],
+      decodedR: this.decodedCount[1],
+      orphanOutputs: this.orphanOutputs,
+      reconfigures: this.reconfigs,
+      laterEyeGapP95Ms: q(this.laterEyeGaps, 0.95),
+      ingressStallsOver30ms: this.ingressStalls,
+      rttP95Ms: q(this.rtts, 0.95),
+      rttN: this.rtts.length,
+      rttAttempted: this.rttAttempted,
+      rttSkipped: this.rttSkipped,
+      rttSent: this.rttSent,
+      rttRejected: this.rttRejected,
+      rttEchoes: this.rttEchoes,
+      rttEvicted: this.rttEvicted,
+      fastSubmitIndex: this.fastSubmitIndex,
+      rttReady: this.rttReady,
+      rttReadyWaited: this.rttReadyWaited,
+      rttReadyTimedOut: this.rttReadyTimedOut,
+      rttReadyWaitMaxMs: this.rttReadyWaitMaxMs,
+      pendingPingN: this.pingAt.size,
+      inflight: this.inflight,
+      needKey: this.asm.needKey,
+      needKeySince: this.asm.needKeySince,
+      droppedDep: this.asm.droppedDep,
+      expiredDrops: this.asm.expiredDrops,
+      mismatchRefused: this.asm.mismatchRefused,
+      supersededClosed: this.asm.slots[0].superseded + this.asm.slots[1].superseded,
+      drawErrors: this.drawErrors,
+      drawErrorFirst: this.drawErrorFirst,
+      outOfRange: this.outOfRange,
+      xrRafHz: this.xrRafHz(),   // exact-90 readback on device; 0 until XR RAF runs
+      noxrHz: this.noxrHz,       // fixture scorer window only, never native timing
+      noxrGlUpload: this.noxrGlUpload, // exact opt-in flag (?noxrGlUpload=1); false = untouched default
+      glUploadPairs: this.glUploadPairs, // verified upload-only pairs (one getError each)
+      glUploadFail: this.glUploadFail,
+      glUploadErrorFirst: this.glUploadErrorFirst,
+      glUploadN: this.glUploadTimes.length,
+      glUploadP95Ms: q(this.glUploadTimes, 0.95), // synchronous issue only, not decode/copy/VSYNC
+      glRenderer: this.glRenderer, // adapter string census only, not a hardware claim
+      glVendor: this.glVendor,
+      noxrWebGpu: this.noxrWebGpu, // exact opt-in flag (?noxrWebGpu=1); false = untouched default
+      noxrWebGpuActive: !!this.noxrWebGpuActive, // noxr-only AND GL flag absent (never stacked)
+      wgpuPairs: this.wgpuPairs, // verified upload-only pairs (one submit each)
+      wgpuFail: this.wgpuFail,
+      wgpuErrorFirst: this.wgpuErrorFirst,
+      wgpuN: this.wgpuTimes.length,
+      wgpuP95Ms: q(this.wgpuTimes, 0.95), // synchronous issue only, not decode/copy/VSYNC
+      wgpuReady: this.wgpuReady,
+      wgpuAdapter: this.wgpuAdapter, // adapter census string only, not a hardware claim
+      wgpuInitMs: this.wgpuInitMs,
+      wgpuValidationErrors: this.wgpuProbe ? this.wgpuProbe.validationErrors : this.wgpuValidationErrors,
+      wgpuLost: this.wgpuProbe ? this.wgpuProbe.lostCount : this.wgpuLost,
+      wgpuUnsupportedReason: this.wgpuUnsupportedReason,
+      ringRows: this.ring.n,
+      submitRows: this.submitRing.n,
+    };
+  }
+
+  // Export ONLY after stop: fixed numeric rows, no per-frame I/O in hot path.
+  exportRing() {
+    if (this.running) throw new Error('export only after stop');
+    return JSON.stringify({ ...this.ring.export(), receiptBasis: 'complete-au-fin', timeOriginMs: performance.timeOrigin, submits: this.submitRing.export(), metrics: this.metricsSummary() });
+  }
+
+  async stop() {
+    if (!this.running && this.gen !== 0 && !this.xrSession && !this.transport) return;
+    this.gen++;
+    this.running = false;
+    const s = this.xrSession; this.xrSession = null;
+    try { await s?.end(); } catch { /* noop */ }
+    try { this.uniReader?.cancel?.(); } catch { /* noop */ }
+    try { this.uniReader?.releaseLock?.(); } catch { /* noop */ }
+    try { this.dgReader?.cancel?.(); } catch { /* noop */ }
+    try { this.dgReader?.releaseLock?.(); } catch { /* noop */ }
+    try { this.dgWriter?.releaseLock?.(); } catch { /* noop */ }
+    this.uniReader = this.dgReader = this.dgWriter = null;
+    for (const d of this.decoders) try { d?.close(); } catch { /* noop */ }
+    this.decoders = [null, null];
+    this.pendingDecode[0].clear(); this.pendingDecode[1].clear();
+    this.keyHvcc[0].clear(); this.keyHvcc[1].clear();
+    this.pingAt.clear();
+    try { this.transport?.close(); } catch { /* noop */ }
+    this.transport = null;
+    try {
+      if (this.gl && this.xrFBO) { this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null); this.gl.deleteFramebuffer(this.xrFBO); }
+    } catch { /* noop */ }
+    this.xrFBO = null;
+    // Upload-only arm cleanup (generation-guarded via stop's gen++ above):
+    // delete the arm's GL resources so a later generation never draws with a
+    // stale context, and never touches a real XR session. Default runs
+    // (flag off / never ready) take no action here.
+    if (this.noxrGlUpload && this.glUploadReady) {
+      try {
+        const gl = this.gl;
+        if (gl) {
+          if (this.rtex) for (const tx of this.rtex) { try { gl.deleteTexture(tx); } catch { /* noop */ } }
+          if (this.rquad) { try { gl.deleteBuffer(this.rquad); } catch { /* noop */ } }
+          if (this.rprog) { try { gl.deleteProgram(this.rprog); } catch { /* noop */ } }
+        }
+      } catch { /* noop */ }
+      this.rtex = null; this.rquad = null; this.rprog = null; this.rloc = null;
+      try { this.gl?.getExtension?.('WEBGL_lose_context')?.loseContext(); } catch { /* noop */ }
+      this.gl = null;
+      this.glReady = false;
+      this.glUploadReady = false;
+    }
+    // WebGPU upload-only arm teardown (generation-guarded via stop's gen++
+    // above): destroy the device so a later generation never submits with a
+    // stale device; never touches XR/GL session state. Default runs (flag
+    // off / never ready) take no action here.
+    if (this.wgpuProbe) {
+      try { this.wgpuProbe.destroy(); } catch { /* noop */ }
+      this.wgpuProbe = null;
+    }
+    this.wgpuReady = false;
+    this.cachedPair = null;
+    // Final closure audit: retained pair + slots closed exactly once.
+    if (this.latestPair) {
+      try { this.latestPair.L.close(); } catch { /* noop */ }
+      try { this.latestPair.R.close(); } catch { /* noop */ }
+      this.latestPair = null;
+    }
+    for (const sl of this.asm.slots) { const f = sl.take(); if (f) { try { f.close(); } catch { /* noop */ } } }
+  }
+}

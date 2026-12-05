@@ -1,0 +1,70 @@
+package transport
+
+import (
+	"encoding/binary"
+	"math"
+	"testing"
+)
+
+func sampleFrameHeader() FrameHeader {
+	return FrameHeader{
+		PoseSeq:     1024,
+		PrevEncoded: 1023,
+		Eye:         0,
+		IsKey:       false,
+		SampleMs:    11388.88,
+		Width:       1792,
+		Height:      1792,
+		HVCCLen:     0,
+		AULen:       21450,
+		Epoch:       1,
+		CamToWorld:  IdentityMat4(),
+		Proj:        IdentityMat4(),
+	}
+}
+
+func samplePoseBytes() []byte {
+	b := make([]byte, PoseLen)
+	copy(b[0:4], "Q72P")
+	binary.LittleEndian.PutUint32(b[4:8], 42)
+	binary.LittleEndian.PutUint64(b[8:16], math.Float64bits(1234.5))
+	return b
+}
+
+func BenchmarkFrameHeaderEncode(b *testing.B) {
+	hdr := sampleFrameHeader()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := hdr.Encode(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDecodePose(b *testing.B) {
+	raw := samplePoseBytes()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := DecodePose(raw); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestWireHotPathZeroAllocs(t *testing.T) {
+	hdr := sampleFrameHeader()
+	if allocs := testing.AllocsPerRun(1000, func() {
+		_, _ = hdr.Encode()
+	}); allocs != 0 {
+		t.Fatalf("FrameHeader.Encode allocated %.1f times/op, want 0", allocs)
+	}
+
+	raw := samplePoseBytes()
+	if allocs := testing.AllocsPerRun(1000, func() {
+		_, _ = DecodePose(raw)
+	}); allocs != 0 {
+		t.Fatalf("DecodePose allocated %.1f times/op, want 0", allocs)
+	}
+}

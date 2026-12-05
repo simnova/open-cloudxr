@@ -1,0 +1,53 @@
+# golangci-lint v2 configuration for opencloudxr
+# Covers static analysis, dead-code detection (unused), and idiomatic Go hygiene.
+version: "2"
+
+run:
+  timeout: 3m
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - gocritic
+    - govet
+    - ineffassign
+    - misspell
+    - revive
+    - staticcheck
+    - unused
+  settings:
+    govet:
+      enable-all: false
+      enable:
+        - atomic
+        - copylocks
+        - nilfunc
+        - printf
+        - shadow
+        - unreachable
+    revive:
+      rules:
+        - name: blank-imports
+        - name: context-as-argument
+        - name: error-return
+        - name: error-strings
+        - name: exported
+          disabled: true
+        - name: increment-decrement
+        - name: indent-error-flow
+        - name: superfluous-else
+        - name: unreachable-code
+    gocritic:
+      disabled-checks:
+        - hugeParam
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+          - gocritic
+
+formatters:
+  enable:
+    - gofmt

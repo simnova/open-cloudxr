@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>opencloudxr — Apple Silicon to WebXR Stereo Streaming</title>
+  <meta name="description" content="Open-source, single-executable, self-optimizing Apple Silicon to WebXR stereo streaming engine. 83–89 Hz at 1792×1792/eye with zero sideloaded APKs.">
+  <link rel="stylesheet" href="./assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./index.html">
+      <span class="brand-mark">OX</span>
+      <span>opencloudxr</span>
+      <span class="badge green">v0.1 · MIT</span>
+    </a>
+    <nav class="topnav">
+      <a class="active" href="./index.html">Overview</a>
+      <a href="./quickstart.html">Quickstart</a>
+      <a href="./architecture.html">Architecture</a>
+      <a href="./cloudxr-js.html">vs. CloudXR.js</a>
+      <a href="https://github.com/simnova/open-cloudxr" target="_blank" rel="noopener">GitHub</a>
+      <button id="theme-toggle" class="icon-btn" type="button">Light</button>
+    </nav>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="sidebar-group">
+        <div class="sidebar-title">Getting Started</div>
+        <a class="active" href="./index.html">Overview</a>
+        <a href="./quickstart.html">Quickstart (3 min)</a>
+        <a href="./quickstart.html#cli">CLI Reference</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-title">Architecture</div>
+        <a href="./architecture.html">System Pipeline</a>
+        <a href="./architecture.html#control-loop">Self-Optimizing Loop</a>
+        <a href="./architecture.html#foveation">Adaptive Foveation</a>
+        <a href="./architecture.html#wire-protocol">Wire Protocol</a>
+        <a href="./architecture.html#benchmarks">Benchmarks</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-title">Context</div>
+        <a href="./cloudxr-js.html">Inspired by CloudXR.js</a>
+        <a href="./cloudxr-js.html#differences">Clean-Room Differences</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <section class="hero">
+        <div class="hero-eyebrow">
+          <span class="badge blue">macOS Apple Silicon Today · Windows &amp; Linux Planned</span>
+          <span class="badge green">HTTP/3 WebTransport + WebCodecs</span>
+          <span class="badge">Single 8 MB Native Binary</span>
+        </div>
+        <h1>Desktop-grade stereo XR streaming from your GPU — straight to Quest Browser.</h1>
+        <p class="lead">
+          <code>opencloudxr</code> is an open-source, self-optimizing stereo streaming engine shipping first on
+          <strong>Apple Silicon Macs</strong> (Metal + dual-engine VideoToolbox <code>hevc.rtvc</code>), with a
+          clean OS-agnostic Go + HTTP/3 WebTransport core designed to expand to <strong>Windows and Linux</strong>.
+          Stream arbitrary 3D scenes at <strong>83–89 Hz (1792×1792 per eye)</strong> with <strong>zero sideloaded APKs</strong>,
+          zero Docker containers, and zero <code>node_modules</code>.
+        </p>
+        <div class="cta-row">
+          <a class="btn primary" href="./quickstart.html">3-Minute Quickstart &rarr;</a>
+          <a class="btn secondary" href="./architecture.html">Interactive Architecture</a>
+          <a class="btn secondary" href="./cloudxr-js.html">CloudXR.js Parallels &amp; Differences</a>
+        </div>
+      </section>
+
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-value">85–89 Hz</div>
+          <div class="stat-label">Fresh stereo pairs/s on Quest 3 (~1.8× standalone ~48 Hz)</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-value">1792&times;1792</div>
+          <div class="stat-label">Native per-eye HEVC raster (+15.6% foveal detail w/ Tier 1)</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-value">8.0 MB</div>
+          <div class="stat-label">Single self-contained macOS binary (embedded shaders + viewer)</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-value">0 allocs/op</div>
+          <div class="stat-label">90 Hz wire + controller hot path (11–39 ns/op on M1 Max)</div>
+        </div>
+      </div>
+
+      <h2>Try It in 3 Commands (No Headset Required)</h2>
+      <p>
+        Unlike cloud-GPU or Windows-only XR streaming stacks, you can build, hardware-probe, and verify live
+        dual-eye VideoToolbox encoding on your Mac in under two minutes — even before putting on a headset.
+      </p>
+
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>macOS 14+ · Apple Silicon · Go 1.24+ · Xcode CLT</span>
+          <button class="copy-btn" type="button">Copy</button>
+        </div>
+        <pre><code>git clone https://github.com/simnova/open-cloudxr.git &amp;&amp; cd open-cloudxr
+make build
+./bin/opencloudxr probe &amp;&amp; ./bin/opencloudxr serve --test-pattern</code></pre>
+      </div>
+
+      <div class="callout green">
+        <strong>Zero-ADB Quest Browser pairing</strong>
+        <p>
+          Running <code>opencloudxr serve</code> automatically mints an in-memory 7-day ECDSA P-256 certificate,
+          discovers your Mac's LAN IP, and prints a ready-to-open Quest Browser URL with both the WebTransport
+          endpoint and SHA-256 certificate pin pre-filled.
+        </p>
+      </div>
+
+      <h2>How It Fits Together</h2>
+      <p>
+        Inspired by NVIDIA CloudXR.js's browser-first vision and built clean-room for Apple Silicon,
+        <code>opencloudxr</code> packs the GPU shader pipeline, dual Media Engine encoder, 90 Hz controller,
+        WebTransport server, and WebXR client into one binary.
+      </p>
+
+      <div class="diagram-frame">
+        <div class="diagram-caption">
+          <span><strong>High-Level Data Flow</strong> — Mac Apple Silicon Host &rarr; Direct-IP HTTP/3 &rarr; Headset Browser</span>
+          <a href="./architecture.html">Explore interactive diagram &rarr;</a>
+        </div>
+        <svg class="diagram-svg" viewBox="0 0 920 210" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="opencloudxr high-level architecture diagram">
+          <defs>
+            <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#3291ff"/>
+            </marker>
+            <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#00e599"/>
+            </marker>
+          </defs>
+          <!-- Host Group -->
+          <rect x="10" y="14" width="560" height="142" rx="10" fill="none" stroke="#333" stroke-dasharray="4 4"/>
+          <text x="24" y="34" fill="#737373" font-family="ui-monospace, monospace" font-size="11">APPLE SILICON MAC (SINGLE BINARY: bin/opencloudxr)</text>
+
+          <!-- Node 1: Metal -->
+          <rect x="26" y="48" width="156" height="90" rx="8" fill="#111" stroke="#333"/>
+          <text x="40" y="72" fill="#ededed" font-family="system-ui, sans-serif" font-size="13" font-weight="600">Metal Compute</text>
+          <text x="40" y="92" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">Möbius Foveation</text>
+          <text x="40" y="108" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">+ BT.709 NV12</text>
+          <text x="40" y="126" fill="#00e599" font-family="ui-monospace, monospace" font-size="10">1.03–1.14 ms</text>
+
+          <!-- Node 2: VideoToolbox -->
+          <rect x="212" y="48" width="164" height="90" rx="8" fill="#111" stroke="#333"/>
+          <text x="226" y="72" fill="#ededed" font-family="system-ui, sans-serif" font-size="13" font-weight="600">Dual VideoToolbox</text>
+          <text x="226" y="92" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">hevc.rtvc (L || R)</text>
+          <text x="226" y="108" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">BaseFrameQP Pulse</text>
+          <text x="226" y="126" fill="#00e599" font-family="ui-monospace, monospace" font-size="10">~9.1 ms · |L-R| 0.08ms</text>
+
+          <!-- Node 3: Go WebTransport + Controller -->
+          <rect x="406" y="48" width="148" height="90" rx="8" fill="#111" stroke="#3291ff"/>
+          <text x="420" y="72" fill="#ededed" font-family="system-ui, sans-serif" font-size="13" font-weight="600">Go Server</text>
+          <text x="420" y="92" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">HTTP/3 WebTransport</text>
+          <text x="420" y="108" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">90Hz AIMD/Overscan</text>
+          <text x="420" y="126" fill="#3291ff" font-family="ui-monospace, monospace" font-size="10">0 allocs/op</text>
+
+          <!-- Headset Group -->
+          <rect x="614" y="14" width="296" height="142" rx="10" fill="none" stroke="#333" stroke-dasharray="4 4"/>
+          <text x="628" y="34" fill="#737373" font-family="ui-monospace, monospace" font-size="11">HEADSET BROWSER (ZERO APK)</text>
+
+          <!-- Node 4: WebCodecs -->
+          <rect x="630" y="48" width="124" height="90" rx="8" fill="#111" stroke="#333"/>
+          <text x="642" y="72" fill="#ededed" font-family="system-ui, sans-serif" font-size="13" font-weight="600">WebCodecs</text>
+          <text x="642" y="92" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">Dual HEVC HW</text>
+          <text x="642" y="108" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">Exact Pair Join</text>
+          <text x="642" y="126" fill="#00e599" font-family="ui-monospace, monospace" font-size="10">8.6–12 ms p95</text>
+
+          <!-- Node 5: WebGL2 + WebXR -->
+          <rect x="774" y="48" width="122" height="90" rx="8" fill="#111" stroke="#333"/>
+          <text x="786" y="72" fill="#ededed" font-family="system-ui, sans-serif" font-size="13" font-weight="600">WebXR @ 90Hz</text>
+          <text x="786" y="92" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">Homography</text>
+          <text x="786" y="108" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">+ Möbius Unwarp</text>
+          <text x="786" y="126" fill="#00e599" font-family="ui-monospace, monospace" font-size="10">SRGB8_ALPHA8</text>
+
+          <!-- Forward Video Arrows -->
+          <line x1="182" y1="93" x2="208" y2="93" stroke="#3291ff" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+          <line x1="376" y1="93" x2="402" y2="93" stroke="#3291ff" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+          <line x1="554" y1="93" x2="626" y2="93" stroke="#3291ff" stroke-width="2" marker-end="url(#arr-blue)"/>
+          <text x="561" y="83" fill="#3291ff" font-family="ui-monospace, monospace" font-size="10">Q72F HEVC</text>
+          <line x1="754" y1="93" x2="770" y2="93" stroke="#3291ff" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+
+          <!-- Feedback Return Arrow -->
+          <path d="M 835 138 L 835 184 L 480 184 L 480 142" fill="none" stroke="#00e599" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#arr-green)"/>
+          <text x="530" y="177" fill="#00e599" font-family="ui-monospace, monospace" font-size="10.5">90 Hz Pose (Q72P) + 48B Feedback &amp; Gaze Datagrams</text>
+        </svg>
+      </div>
+
+      <h2>Why Engineers Choose <code>opencloudxr</code></h2>
+      <div class="cards-grid">
+        <div class="card">
+          <h3>Empirical Apple Silicon Engineering</h3>
+          <p>
+            Solves real VideoToolbox hardware quirks: concurrent dual-eye <code>hevc.rtvc</code> dispatch across
+            both Media Engines and 2-frame alternating-eye <code>BaseFrameQP</code> pulses (+10 to +15.5 dB still
+            sharpness, zero dropped frames).
+          </p>
+        </div>
+        <div class="card">
+          <h3>Self-Optimizing 90 Hz Control Loop</h3>
+          <p>
+            10 Hz AIMD bitrate pacing + exact projective trig &amp; yaw-keystone overscan
+            (<code>oX ∈ [1.12, 1.45]</code>) cut border clamp frames by 67% with zero WebCodecs reconfigures.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Adaptive 3-Tier Foveation</h3>
+          <p>
+            Fused Metal Möbius warp delivers <strong>+1.43 dB / +15.6% edge retention</strong> on Quest 3 today
+            (Tier 1 supersampled fixed) and scales automatically to eye-tracked headsets (Tier 2) via a
+            12-byte backward-compatible gaze trailer.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Cross-Platform Ready by Design</h3>
+          <p>
+            MIT-licensed, portable across M1–M5+ today via live hardware probing — with an OS-agnostic
+            controller, WebTransport server, and WebXR viewer ready for future <strong>Windows</strong> and
+            <strong>Linux</strong> GPU encoder backends.
+          </p>
+        </div>
+      </div>
+
+      <footer class="footer">
+        <span>opencloudxr · MIT License · Built for Apple Silicon &amp; Open WebXR</span>
+        <span>
+          <a href="./quickstart.html">Quickstart</a> &middot;
+          <a href="./architecture.html">Architecture</a> &middot;
+          <a href="./cloudxr-js.html">vs. CloudXR.js</a>
+        </span>
+      </footer>
+    </main>
+  </div>
+  <script src="./assets/app.js"></script>
+</body>
+</html>

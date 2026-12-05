@@ -1,0 +1,143 @@
+#pragma once
+// q72e_dualvt.h — Lane 72B dual-eye hardware HEVC encoder, C ABI.
+// Two persistent required-hardware VTCompressionSessions (L/R), native eye
+// rasters 1680x1760 and 1792x1792, 25-30 Mbps per eye, video-range 420v
+// BT.709, async completion callbacks (no polling), no B-frames, no periodic
+// IDR (single IDR at start + explicit rekey only).
+//
+// Threading: all functions are thread-safe. VT output callbacks arrive on
+// VT-owned threads; the user frame callback is invoked WITHOUT holding the
+// internal lock, exactly once per admitted eye-frame (success or terminal
+// status, including synchronous VT rejects and Metal convert failures).
+// Zero callbacks happen only if q72e_destroy retires the handle first
+// (pending in-flight dropped without delivery). See README.md for ownership /
+// backpressure / recovery contract.
+#include <CoreVideo/CoreVideo.h>
+#include <IOSurface/IOSurface.h>
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Raster selector: exact native eye buffers only.
+#define Q72E_RASTER_1680x1760 0
+#define Q72E_RASTER_1792x1792 1
+
+typedef struct q72e_cfg {
+  int raster;               // Q72E_RASTER_* (required)
+  int bitrate_mbps_per_eye; // 25..30 (required)
+  int fps;                  // must be 90
+  const char *metal_lib_path; // optional override for bgra shader; NULL = sibling metal file
+  int realtime_mode;        // 0 = driver-default (observe RealTime, no set; default compat),
+                            // 1 = force RealTime=TRUE (typed diagnostic; startup receipt verifies),
+                            // 2 = force RealTime=FALSE (typed explicit-false; matches vt-pixel-scaling 6.84ms p95 arm)
+} q72e_cfg_t;
+
+typedef struct q72e *q72e_t;
+
+// status delivered to the frame callback: 0 = coded AU valid; otherwise a
+// VT status / drop flag and au/hvcc pointers are NULL with lengths 0.
+typedef void (*q72e_frame_cb)(void *ctx,
+                              int eye,            // 0 = L, 1 = R
+                              uint64_t pair_id,   // caller pair tag
+                              int64_t pts_us,     // caller PTS echoed back
+                              int is_key,         // 1 = IDR/key
+                              uint32_t codec_epoch, // bumped on every explicit rekey (both eyes)
+                              const uint8_t *hvcc, size_t hvcc_len, // decoder config; present on key frames
+                              const uint8_t *au, size_t au_len,     // length-prefixed AU (AVCC, not Annex-B)
+                              int status);
+
+// Lifetime. Returns 0 on success; nonzero + *out NULL on failure (fail
+// closed: no software fallback, no partial session). Reads back and pins:
+// hardware acceleration == true, encoder ID, and every configured property.
+int q72e_create(const q72e_cfg_t *cfg, q72e_frame_cb cb, void *ctx, q72e_t *out);
+// Verbose create: same semantics, but always writes a startup per-property
+// set-vs-readback report (even on failure) and a short error identity.
+// errbuf/propbuf may be NULL. Returns the same rc as q72e_create; *out is
+// NULL on failure. The report is startup-only (one row per eye per key).
+int q72e_create_verbose(const q72e_cfg_t *cfg, q72e_frame_cb cb, void *ctx,
+                        q72e_t *out, char *errbuf, size_t errcap,
+                        char *propbuf, size_t propcap);
+// Process-wide last create error identity (startup property name + set/read
+// statuses). Valid after any q72e_create* return; empty string if none.
+const char *q72e_last_error(void);
+// Startup per-property report for a live handle (same text as propbuf).
+// Returns bytes written (excluding NUL), 0 if none.
+size_t q72e_startup_report(q72e_t e, char *out, size_t cap);
+void q72e_destroy(q72e_t e);
+
+// Max in-flight admitted pairs per eye (backpressure depth). Default 1
+// (per-pair latest-only, the sealed live profile). 2 is a SEPARATE
+// candidate only: VT completion is order-independent here (slot token
+// lookup, paired-by-pair_id audit, independent per-eye delivery), the
+// slot/nv12 pools hold 4 each so 2 fits, and the native submit ABI is
+// unchanged (setter only, no struct/layout change for existing producers).
+int q72e_set_max_inflight(q72e_t e, int n);
+
+// Pair submit. Both eyes share one pair_id/pts (same capture PTS).
+// Admission is per-PAIR latest-only BEFORE any GPU work or VT submit: if
+// either eye still has an in-flight frame, the whole pair is dropped and
+// 1 is returned (caller should offer the next pair; never queues).
+// Returns: 0 admitted, 1 dropped-busy, <0 fatal (bad session / bad args).
+// Direct NV12 entry: buffers must be 420v video-range WxH with BT.709
+// attachments (validated; mismatch = -2, no submit).
+int q72e_submit_nv12_pair(q72e_t e, uint64_t pair_id, int64_t pts_us,
+                          CVPixelBufferRef left_nv12, CVPixelBufferRef right_nv12);
+// Async Metal BGRA entry: buffers must be 32BGRA WxH IOSurface-backed.
+// Converted on the private serial queue into preallocated NV12 pool slots
+// (pool exhaustion also drops with return 1, before GPU work completes).
+// Same return codes as the NV12 entry.
+int q72e_submit_bgra_pair(q72e_t e, uint64_t pair_id, int64_t pts_us,
+                          CVPixelBufferRef left_bgra, CVPixelBufferRef right_bgra);
+
+// Explicit rekey/recovery: bumps the codec epoch (both eyes, simultaneously)
+// and forces the next admitted pair to IDR on both eyes. No periodic IDR is
+// ever configured (MaxKeyFrameInterval 16200 = 180 s @90 fps, beyond any
+// bounded 60/120 s run; final runs reject any non-explicit periodic key).
+void q72e_request_keyframe(q72e_t e);
+uint32_t q72e_epoch(q72e_t e);
+
+// Cached decoder config (retained from the first coded sample per eye).
+// Returns byte length, *out points at session-owned memory (valid until
+// destroy; do not free). 0 / NULL before the first key frame completes.
+size_t q72e_cached_hvcc(q72e_t e, int eye, const uint8_t **out);
+
+// Counters for logs/telemetry (monotonic, lock-protected snapshot).
+typedef struct q72e_stats {
+  uint64_t admitted_pairs, dropped_pairs;
+  uint64_t admitted_eye[2], completed_eye[2], key_eye[2], dropped_eye[2];
+  uint64_t bytes_eye[2];
+  uint32_t epoch;
+  int bad; // nonzero after a fail-closed fault (recreate the handle)
+  char error[160];
+} q72e_stats_t;
+void q72e_stats(q72e_t e, q72e_stats_t *out);
+
+// Live adaptive bitrate / DRL and QP control (MUSE-M9/M10 extensions).
+int q72e_live_set_bitrate_drl(q72e_t e, int eye, int bps, int drlBytes, double drlSec);
+int q72e_live_set_max_qp(q72e_t e, int eye, int maxQp);
+
+// Raster geometry helpers (no session required).
+int q72e_raster_dims(int raster, int *w, int *h);
+
+// CGO-safe create helper routing VT callbacks to exported Go trampoline.
+int cloudxr_encoder_create_cgo(const q72e_cfg_t *cfg, uintptr_t handle,
+                               q72e_t *out, char *errbuf, size_t errcap,
+                               char *propbuf, size_t propcap);
+
+// Synthetic stereo test-pattern NV12 submit helper (for `opencloudxr encode-check`
+// and `--test-pattern` streaming). Creates BT.709 420v buffers matching the
+// encoder's configured raster, draws an animated stereo pattern, and submits
+// through q72e_submit_nv12_pair.
+int cloudxr_submit_synthetic_nv12_pair(q72e_t e, uint64_t pair_id, int64_t pts_us);
+
+// Apple Silicon hardware capability prober (Metal + VideoToolbox + dual-engine
+// topology). Returns a heap-allocated NUL-terminated JSON string that the
+// caller must free() — or NULL on error.
+char *cloudxr_hw_probe_json(void);
+
+#ifdef __cplusplus
+}
+#endif

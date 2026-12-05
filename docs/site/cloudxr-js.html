@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Inspired by CloudXR.js — opencloudxr</title>
+  <meta name="description" content="How NVIDIA CloudXR.js inspired opencloudxr, and the clean-room architectural, silicon, transport, and licensing differences between the two.">
+  <link rel="stylesheet" href="./assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./index.html">
+      <span class="brand-mark">OX</span>
+      <span>opencloudxr</span>
+      <span class="badge green">v0.1 · MIT</span>
+    </a>
+    <nav class="topnav">
+      <a href="./index.html">Overview</a>
+      <a href="./quickstart.html">Quickstart</a>
+      <a href="./architecture.html">Architecture</a>
+      <a class="active" href="./cloudxr-js.html">vs. CloudXR.js</a>
+      <a href="https://github.com/simnova/open-cloudxr" target="_blank" rel="noopener">GitHub</a>
+      <button id="theme-toggle" class="icon-btn" type="button">Light</button>
+    </nav>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="sidebar-group">
+        <div class="sidebar-title">Getting Started</div>
+        <a href="./index.html">Overview</a>
+        <a href="./quickstart.html">Quickstart (3 min)</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-title">Architecture</div>
+        <a href="./architecture.html">System Pipeline</a>
+        <a href="./architecture.html#foveation">Adaptive Foveation</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-title">Context</div>
+        <a class="active" href="#inspiration">Shared Inspiration</a>
+        <a href="#differences">Clean-Room Differences</a>
+        <a href="#comparison">Side-by-Side Matrix</a>
+        <a href="#when-to-use">Which Should I Use?</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <h1 class="page-title">Inspired by NVIDIA CloudXR.js — Built Clean-Room &amp; Open Source</h1>
+      <p class="page-subtitle">
+        NVIDIA's <strong>CloudXR.js</strong> pioneered the vision of streaming heavy GPU-rendered stereo XR
+        straight into a standard WebXR headset browser with zero sideloaded apps. <code>opencloudxr</code> was
+        explicitly inspired by that goal — while engineered from scratch as an independent, MIT-licensed stack
+        starting on <strong>Apple Silicon Macs</strong>, with a pluggable encoder architecture planned to expand
+        to <strong>Windows and Linux</strong>.
+      </p>
+
+      <div class="callout">
+        <strong>Clean-Room Attribution &amp; Independence</strong>
+        <p>
+          <code>opencloudxr</code> is an independent open-source project and is <strong>not affiliated with,
+          endorsed by, or derived from NVIDIA CloudXR or CloudXR.js</strong>. It contains zero NVIDIA SDKs,
+          zero CloudXR runtime binaries, zero copied source code, and zero CloudXR wire protocols. Every layer —
+          from Metal shaders and VideoToolbox session dispatch to the HTTP/3 WebTransport wire format and
+          WebCodecs/WebGL2 viewer — was written from first principles.
+        </p>
+      </div>
+
+      <h2 id="inspiration">Where the Two Share a Common Vision</h2>
+      <div class="cards-grid">
+        <div class="card">
+          <h3>Zero-APK Browser-First XR</h3>
+          <p>
+            Both eliminate the painful native-client distribution loop (App Lab / sideloaded APKs) by delivering
+            stereo VR directly inside Meta Quest Browser and other WebXR-capable browsers.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Scene-Agnostic Self-Optimizing Transport</h3>
+          <p>
+            Both treat XR streaming as a general-purpose transport problem — adapting dynamically to arbitrary 3D
+            content, head motion, and Wi-Fi conditions rather than hardcoding per-scene hacks.
+          </p>
+        </div>
+      </div>
+
+      <h2 id="differences">Why Apple Silicon Required a Fundamentally Different Stack</h2>
+      <p>
+        Porting a Windows/Linux RTX NVENC + WebRTC architecture directly to macOS hits hard hardware walls:
+        Apple Silicon's VideoToolbox does not expose NVENC's public cyclic intra-refresh, per-CTU QP maps, or AV1
+        hardware encode, and its low-latency HEVC encoder (<code>hevc.rtvc</code>) blocks synchronously per session.
+        Meanwhile, direct-IP LAN streaming does not need WebRTC's ICE/STUN/TURN/SDP signaling machinery.
+      </p>
+
+      <div class="diagram-frame">
+        <div class="diagram-caption">
+          <span><strong>Architectural Contrast</strong> — NVIDIA CloudXR.js vs. opencloudxr</span>
+          <span class="badge">Different Silicon · Different Transport · Different Decode Path</span>
+        </div>
+        <svg class="diagram-svg" viewBox="0 0 920 236" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Architectural comparison between CloudXR.js and opencloudxr">
+          <!-- Row 1: CloudXR.js -->
+          <rect x="10" y="14" width="900" height="96" rx="8" fill="#111" stroke="#333"/>
+          <text x="26" y="38" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="11" font-weight="600">NVIDIA CloudXR.js (Inspiration · Proprietary RTX Ecosystem)</text>
+
+          <rect x="26" y="50" width="190" height="44" rx="6" fill="#0a0a0a" stroke="#444"/>
+          <text x="38" y="70" fill="#ededed" font-family="ui-monospace, monospace" font-size="11">Windows / Linux RTX</text>
+          <text x="38" y="85" fill="#737373" font-family="ui-monospace, monospace" font-size="9.5">OpenXR + NVENC</text>
+
+          <rect x="246" y="50" width="204" height="44" rx="6" fill="#0a0a0a" stroke="#444"/>
+          <text x="258" y="70" fill="#ededed" font-family="ui-monospace, monospace" font-size="11">CloudXR Runtime</text>
+          <text x="258" y="85" fill="#737373" font-family="ui-monospace, monospace" font-size="9.5">auto-webrtc · NGC SDK</text>
+
+          <rect x="480" y="50" width="190" height="44" rx="6" fill="#0a0a0a" stroke="#444"/>
+          <text x="492" y="70" fill="#ededed" font-family="ui-monospace, monospace" font-size="11">WebRTC (ICE/SRTP)</text>
+          <text x="492" y="85" fill="#737373" font-family="ui-monospace, monospace" font-size="9.5">Signaling + media track</text>
+
+          <rect x="700" y="50" width="194" height="44" rx="6" fill="#0a0a0a" stroke="#444"/>
+          <text x="712" y="70" fill="#ededed" font-family="ui-monospace, monospace" font-size="11">CloudXR.js Client</text>
+          <text x="712" y="85" fill="#737373" font-family="ui-monospace, monospace" font-size="9.5">npm/Docker + WebXR</text>
+
+          <!-- Row 2: opencloudxr -->
+          <rect x="10" y="126" width="900" height="96" rx="8" fill="#111" stroke="#3291ff"/>
+          <text x="26" y="150" fill="#3291ff" font-family="ui-monospace, monospace" font-size="11" font-weight="600">opencloudxr (Clean-Room · MIT Open Source for Apple Silicon)</text>
+
+          <rect x="26" y="162" width="190" height="44" rx="6" fill="#0a0a0a" stroke="#00e599"/>
+          <text x="38" y="182" fill="#ededed" font-family="ui-monospace, monospace" font-size="11">Apple Silicon M1–M5+</text>
+          <text x="38" y="197" fill="#00e599" font-family="ui-monospace, monospace" font-size="9.5">Metal + Dual hevc.rtvc</text>
+
+          <rect x="246" y="162" width="204" height="44" rx="6" fill="#0a0a0a" stroke="#00e599"/>
+          <text x="258" y="182" fill="#ededed" font-family="ui-monospace, monospace" font-size="11">Single 8 MB Go Binary</text>
+          <text x="258" y="197" fill="#00e599" font-family="ui-monospace, monospace" font-size="9.5">90Hz AIMD · BaseFrameQP</text>
+
+          <rect x="480" y="162" width="190" height="44" rx="6" fill="#0a0a0a" stroke="#3291ff"/>
+          <text x="492" y="182" fill="#ededed" font-family="ui-monospace, monospace" font-size="11">HTTP/3 WebTransport</text>
+          <text x="492" y="197" fill="#3291ff" font-family="ui-monospace, monospace" font-size="9.5">Direct-IP · ECDSA Pin</text>
+
+          <rect x="700" y="162" width="194" height="44" rx="6" fill="#0a0a0a" stroke="#3291ff"/>
+          <text x="712" y="182" fill="#ededed" font-family="ui-monospace, monospace" font-size="11">Embedded WebCodecs</text>
+          <text x="712" y="197" fill="#3291ff" font-family="ui-monospace, monospace" font-size="9.5">Zero-dep · Möbius Unwarp</text>
+        </svg>
+      </div>
+
+      <h2 id="comparison">Side-by-Side Technical Matrix</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Dimension</th>
+              <th>NVIDIA CloudXR.js</th>
+              <th><code>opencloudxr</code></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Host Hardware &amp; OS</strong></td>
+              <td>Windows / Linux with NVIDIA RTX GPU (local or cloud Brev/Omniverse)</td>
+              <td><strong>Today (v0.1):</strong> macOS 14+ Apple Silicon (<code>M1</code>–<code>M5+</code>) via live hardware probe.<br><strong>Roadmap (v0.2+):</strong> Pluggable Windows (D3D12/NVENC/AMF/QSV) &amp; Linux (Vulkan Video/VA-API/NVENC) backends sharing the same Go core &amp; viewer.</td>
+            </tr>
+            <tr>
+              <td><strong>Video Encoder</strong></td>
+              <td>NVENC (cyclic intra-refresh, per-CTU QP, H.264/HEVC/AV1)</td>
+              <td>Dual Apple VideoToolbox <code>hevc.rtvc</code> sessions dispatched in parallel across Media Engines + 2-frame alternating-eye <code>BaseFrameQP</code> still-hold pulses</td>
+            </tr>
+            <tr>
+              <td><strong>Transport Protocol</strong></td>
+              <td>WebRTC (<code>auto-webrtc</code>, SDP/ICE/STUN/SRTP)</td>
+              <td>Direct-IP <strong>HTTP/3 WebTransport</strong> (<code>quic-go</code> / <code>webtransport-go</code>), ephemeral 7-day ECDSA <code>serverCertificateHashes</code> pin, zero ICE/STUN overhead</td>
+            </tr>
+            <tr>
+              <td><strong>Client Decode &amp; Render</strong></td>
+              <td>WebRTC video track + CloudXR.js JS runtime</td>
+              <td>Zero-dependency <strong>WebCodecs</strong> dual <code>VideoDecoder</code> + single-pass WebGL2 rotational homography &amp; analytical Möbius foveation unwarp</td>
+            </tr>
+            <tr>
+              <td><strong>Overscan &amp; Foveation</strong></td>
+              <td>Managed inside proprietary CloudXR runtime</td>
+              <td>Open-source projective trig + yaw-keystone overscan (<code>oX ∈ [1.12, 1.45]</code>) + 3-tier Möbius foveation (<code>OPENCLOUDXR-FOV-v1</code>) with 12-byte eye-gaze wire trailer</td>
+            </tr>
+            <tr>
+              <td><strong>Developer Quickstart</strong></td>
+              <td>NVIDIA NGC account + CloudXR Runtime + OpenXR app + Docker or <code>npm install .tgz</code></td>
+              <td><code>make build &amp;&amp; ./bin/opencloudxr serve --test-pattern</code> (single 8 MB binary, zero Docker, zero <code>npm install</code>, auto-filled Quest pairing link)</td>
+            </tr>
+            <tr>
+              <td><strong>License &amp; Auditability</strong></td>
+              <td>Proprietary NVIDIA SDK / EULA</td>
+              <td><strong>MIT Open Source</strong> — every shader, control law, wire byte, and benchmark is open and reproducible</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="when-to-use">Which One Should You Use?</h2>
+      <div class="cards-grid">
+        <div class="card">
+          <h3>Choose NVIDIA CloudXR.js if…</h3>
+          <p>
+            You are deploying enterprise Omniverse, Isaac Lab, or Unreal OpenXR workloads on Windows/Linux
+            RTX servers or cloud GPU clusters (e.g., NVIDIA Brev) across public WAN networks.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Choose <code>opencloudxr</code> if…</h3>
+          <p>
+            You want an MIT-licensed, single-binary WebXR streaming engine with full control over GPU shaders,
+            encoder QP laws, WebTransport wire packets, and adaptive foveation — starting natively on Apple
+            Silicon Macs today and expanding to Windows and Linux in upcoming releases.
+          </p>
+        </div>
+      </div>
+
+      <footer class="footer">
+        <span>Ready to try it? <a href="./quickstart.html">3-Minute Quickstart &rarr;</a></span>
+        <span><a href="./architecture.html">&larr; Architecture</a></span>
+      </footer>
+    </main>
+  </div>
+  <script src="./assets/app.js"></script>
+</body>
+</html>
