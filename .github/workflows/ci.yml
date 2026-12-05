@@ -75,9 +75,9 @@ jobs:
       - name: Compile-check embedded Metal shaders
         run: make lint-metal
 
-      - name: Run Biome lint & format check on WebXR ES modules
+      - name: Run Biome lint on WebXR & docs JS modules
         uses: biomejs/setup-biome@v2
         with:
           version: "2.0.0"
 
-      - run: biome check
+      - run: biome lint

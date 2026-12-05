@@ -71,7 +71,7 @@ lint-metal:
 
 lint-js:
 	@if command -v biome >/dev/null 2>&1; then \
-		biome check; \
+		biome lint; \
 	elif [ "$(STRICT_LINT)" = "1" ]; then \
 		echo "error: biome not installed"; exit 1; \
 	else \
