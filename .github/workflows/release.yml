@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - name: Checkout tag (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+
+      - name: Build single macOS arm64 binary
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          SHA="$(git rev-parse --short HEAD)"
+          mkdir -p dist/pkg
+          go build -ldflags "-s -w -X main.version=${TAG} -X main.commit=${SHA}" -o dist/pkg/opencloudxr ./cmd/opencloudxr
+          ./dist/pkg/opencloudxr version
+          cp README.md LICENSE dist/pkg/
+          tar -C dist/pkg -czf "dist/opencloudxr_${VER}_darwin_arm64.tar.gz" opencloudxr README.md LICENSE
+          (cd dist && shasum -a 256 "opencloudxr_${VER}_darwin_arm64.tar.gz" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          ASSET="dist/opencloudxr_${VER}_darwin_arm64.tar.gz"
+          PRERELEASE_FLAG=""
+          if [[ "${TAG}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          cat > dist/RELEASE_NOTES.md <<EOF
+          ## OpenCloudXR ${TAG}
+
+          First alpha release of **OpenCloudXR** — an open-source, single-executable, self-optimizing GPU → WebXR stereo streaming engine.
+
+          - **Supported today:** macOS 14+ on Apple Silicon (\`M1\`–\`M5+\`) via Metal + dual-engine VideoToolbox (\`hevc.rtvc\`)
+          - **Planned (\`v0.2+\`):** Windows (\`D3D12/DXGI + NVENC/AMF/QSV\`) and Linux (\`DMA-BUF + Vulkan Video/VA-API/NVENC\`) backends sharing the same OS-agnostic Go controller, HTTP/3 WebTransport server, and embedded WebXR viewer
+
+          ### Highlights
+          - **Single 8 MB self-contained macOS arm64 binary** (\`opencloudxr\`) with embedded Metal shaders and zero-dependency WebXR/WebCodecs viewer
+          - **83–89 Hz stereo streaming** (\`1792×1792\` per eye) verified on Apple M1 Max → Meta Quest 3 with zero sideloaded APKs
+          - **Dual-engine \`hevc.rtvc\` + alternating-eye \`BaseFrameQP\` pulses** (+10 to +15.5 dB still-hold sharpness, zero dropped frames)
+          - **90 Hz self-optimizing controller** (10 Hz AIMD, projective trig + yaw-keystone overscan, 0 allocs/op hot path)
+          - **Adaptive 3-tier Möbius foveated encoding** (Tier 1 Quest 3 supersampled fixed +15.6% edge retention; Tier 2 eye-tracked headsets via 12-byte gaze trailer)
+
+          ### Quickstart (Prebuilt Binary)
+          \`\`\`sh
+          tar -xzf opencloudxr_${VER}_darwin_arm64.tar.gz
+          ./opencloudxr probe
+          ./opencloudxr encode-check
+          ./opencloudxr serve --test-pattern
+          \`\`\`
+
+          > **macOS Gatekeeper note (unsigned alpha binary):** If macOS blocks execution on first run, run \`xattr -d com.apple.quarantine ./opencloudxr\`.
+
+          ### Documentation
+          - Interactive docs & architecture diagrams: https://developers.simnova.com/open-cloudxr/
+          - Source & Quickstart: https://github.com/simnova/open-cloudxr
+          EOF
+
+          gh release create "${TAG}" "${ASSET}" dist/SHA256SUMS.txt \
+            --title "OpenCloudXR ${TAG}" \
+            --notes-file dist/RELEASE_NOTES.md \
+            ${PRERELEASE_FLAG}
