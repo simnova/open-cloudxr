@@ -21,7 +21,7 @@ func TestServerStartsAndServesEmbeddedViewer(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := srv.Start(ctx); err != nil {
+	if err = srv.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	defer func() {
@@ -48,7 +48,7 @@ func TestServerStartsAndServesEmbeddedViewer(t *testing.T) {
 		t.Fatalf("GET /api/status: %v", err)
 	}
 	var st StatusSnapshot
-	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+	if err = json.NewDecoder(resp.Body).Decode(&st); err != nil {
 		_ = resp.Body.Close()
 		t.Fatalf("decode /api/status: %v", err)
 	}

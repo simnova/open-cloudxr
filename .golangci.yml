@@ -40,7 +40,7 @@ linters:
         - name: unreachable-code
     gocritic:
       disabled-checks:
-        - hugeParam
+        - dupSubExpr
   exclusions:
     rules:
       - path: _test\.go

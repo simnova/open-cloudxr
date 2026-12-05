@@ -635,11 +635,10 @@ func (c *Controller) OnFeedback(fb Feedback, nowMs float64) {
 	if ky := clamp(1.0+0.55*(oXff-1.0), OYFloor, OYCap); ky > oYff {
 		oYff = ky
 	}
-	dtO := nowMs - c.lastOMs
 	if c.lastOMs < 0 {
-		dtO = 0
 		c.oX, c.oY = oXff, oYff // first sample: feedforward by definition
 	} else {
+		dtO := nowMs - c.lastOMs
 		if dtO < 0 {
 			dtO = 0
 		}

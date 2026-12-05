@@ -37,19 +37,20 @@ func runEncodeCheck(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer sess.Close()
+	defer func() { _ = sess.Close() }()
 
 	start := time.Now()
 	var admitted, busy uint64
 	for i := 1; i <= *pairs; i++ {
 		ptsUs := int64(i) * 11111
 		err := sess.SubmitSyntheticPair(uint64(i), ptsUs)
-		if err == encoder.ErrBusy {
-			busy++
-		} else if err != nil {
-			return err
-		} else {
+		switch err {
+		case nil:
 			admitted++
+		case encoder.ErrBusy:
+			busy++
+		default:
+			return err
 		}
 		time.Sleep(11 * time.Millisecond)
 	}

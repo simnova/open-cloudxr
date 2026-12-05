@@ -49,7 +49,7 @@ func runServe(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if err := srv.Start(ctx); err != nil {
+	if err = srv.Start(ctx); err != nil {
 		return err
 	}
 
@@ -61,7 +61,7 @@ func runServe(args []string) error {
 			_ = srv.Shutdown(context.Background())
 			return fmt.Errorf("open VideoToolbox encoder: %w", err)
 		}
-		defer enc.Close()
+		defer func() { _ = enc.Close() }()
 
 		go runTestPatternLoop(ctx, enc, logger)
 	}
