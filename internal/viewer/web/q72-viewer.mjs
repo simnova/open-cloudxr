@@ -123,9 +123,10 @@ function streamToReader(stream) {
 
 class ChunkBuffer {
   constructor() { this.left = null; }
-  // Exactly n bytes or throw (cap/timeout/FIN). Extra bytes in a QUIC chunk
-  // are RETAINED in this.left for the next field (never discarded).
-  async readExactly(reader, n, cap, deadline) {
+  // Read n bytes into a fresh Uint8Array. When deadline is Infinity (waiting
+  // between frames on a persistent Q72S stream), returns null cleanly on FIN
+  // when 0 bytes of the next record were read.
+  async readExactly(reader, n, cap, deadline, allowCleanFinAtStart = false) {
     if (!Number.isInteger(n) || n < 1) throw new Error('read length invalid');
     if (n > cap) throw new Error('read cap exceeded');
     const out = new Uint8Array(n);
@@ -134,25 +135,35 @@ class ChunkBuffer {
       const k = Math.min(this.left.length, n);
       out.set(this.left.subarray(0, k), 0);
       off = k;
-      this.left = k < this.left.length ? this.left.slice(k) : null;
+      this.left = k < this.left.length ? this.left.subarray(k) : null;
       if (off === n) return out;
     }
     while (off < n) {
-      const ms = deadline - performance.now();
-      if (!(ms > 0)) throw new Error('read-timeout (deadline)');
       let r;
-      try {
-        r = await Promise.race([
-          reader.read(),
-          new Promise((_, rej) => setTimeout(() => rej(new Error('read-timeout')), ms)),
-        ]);
-      } catch (e) { throw e; }
-      if (r.done) throw new Error(`stream FIN early (need ${n - off}B more)`);
+      if (Number.isFinite(deadline)) {
+        const ms = deadline - performance.now();
+        if (!(ms > 0)) throw new Error('read-timeout (deadline)');
+        let tid;
+        try {
+          r = await Promise.race([
+            reader.read(),
+            new Promise((_, rej) => { tid = setTimeout(() => rej(new Error('read-timeout')), ms); }),
+          ]);
+        } finally {
+          clearTimeout(tid);
+        }
+      } else {
+        r = await reader.read();
+      }
+      if (r.done) {
+        if (allowCleanFinAtStart && off === 0) return null;
+        throw new Error(`stream FIN early (need ${n - off}B more)`);
+      }
       const v = r.value;
       if (!v || !v.length) continue;
       const need = n - off;
       if (v.length <= need) { out.set(v, off); off += v.length; }
-      else { out.set(v.subarray(0, need), off); off = n; this.left = v.slice(need); }
+      else { out.set(v.subarray(0, need), off); off = n; this.left = v.subarray(need); }
     }
     return out;
   }
@@ -174,6 +185,63 @@ export function hasPairStreamFlag(pageSearch, serverUrl) {
     }
   } catch { /* bad server URL: no flag */ }
   return false;
+}
+
+// Consume an incoming eye uni-stream: supports both long-lived persistent 'Q72S'
+// streams (back-to-back self-delimited Q72F records with zero per-frame stream opens)
+// and legacy single-frame 'Q72F' streams (strict FIN, no trailing bytes).
+export async function consumeEyeStream(stream, onFrame, opts = {}) {
+  const budgetMs = opts.budgetMs ?? STREAM_READ_MS;
+  const isRunning = opts.isRunning ?? (() => true);
+  const reader = streamToReader(stream);
+  const buf = new ChunkBuffer();
+  try {
+    const magic = await buf.readExactly(reader, 4, 4, performance.now() + budgetMs);
+    if (magic[0] === 0x51 && magic[1] === 0x37 && magic[2] === 0x32 && magic[3] === 0x53) {
+      let count = 0;
+      while (isRunning()) {
+        const hdrBytes = await buf.readExactly(reader, FRAME_HDR_LEN, FRAME_HDR_LEN, Infinity, true);
+        if (!hdrBytes) return { mode: 'Q72S', count }; // clean EOF at record boundary
+        if (!isRunning()) return { mode: 'Q72S', count };
+        const h = decodeFrameHeader(hdrBytes);
+        const deadline = performance.now() + budgetMs;
+        let hvcc = null;
+        if (h.hvccLen > 0) hvcc = await buf.readExactly(reader, h.hvccLen, HVCC_CAP, deadline);
+        const au = await buf.readExactly(reader, h.auLen, AU_CAP, deadline);
+        onFrame(h, hvcc, au);
+        count++;
+      }
+      return { mode: 'Q72S', count };
+    }
+    const deadline = performance.now() + budgetMs;
+    const restHdr = await buf.readExactly(reader, FRAME_HDR_LEN - 4, FRAME_HDR_LEN - 4, deadline);
+    const hdrBytes = new Uint8Array(FRAME_HDR_LEN);
+    hdrBytes.set(magic, 0);
+    hdrBytes.set(restHdr, 4);
+    const h = decodeFrameHeader(hdrBytes);
+    let hvcc = null;
+    if (h.hvccLen > 0) hvcc = await buf.readExactly(reader, h.hvccLen, HVCC_CAP, deadline);
+    const au = await buf.readExactly(reader, h.auLen, AU_CAP, deadline);
+    if (buf.left && buf.left.length) throw new Error('trailing bytes after AU');
+    const finMs = Math.min(FIN_WAIT_MS, Math.max(1, deadline - performance.now()));
+    let tid;
+    let tail;
+    try {
+      tail = await Promise.race([
+        reader.read(),
+        new Promise((res) => { tid = setTimeout(() => res({ timeout: true }), finMs); }),
+      ]);
+    } finally { clearTimeout(tid); }
+    if (tail && tail.timeout) throw new Error('no FIN (timeout) after AU');
+    if (!tail.done || (tail.value && tail.value.length)) throw new Error('trailing bytes after AU');
+    onFrame(h, hvcc, au);
+    return { mode: 'Q72F', count: 1 };
+  } catch (e) {
+    try { if (typeof reader.cancel === 'function') await reader.cancel(e.message); } catch { /* noop */ }
+    throw e;
+  } finally {
+    try { reader.releaseLock(); } catch { /* noop */ }
+  }
 }
 
 // Read one WIRE frame stream: 176-B header, then hvcC + AU payloads, then FIN.
@@ -596,7 +664,7 @@ export class Q72Viewer {
         continue;
       }
       this.inflight++;
-      const handler = this.pairStream ? this.handlePairStream(stream) : this.handleStream(stream);
+      const handler = this.pairStream ? this.handlePairStream(stream) : this.handleStream(stream, gen);
       handler.catch((e) => {
         this.log(`stream reject: ${e.message}`);
         if (this.running && gen === this.gen) {
@@ -643,10 +711,11 @@ export class Q72Viewer {
     }
   }
 
-  async handleStream(stream) {
-    const { h, hvcc, au } = await readFrameStream(stream);
+  onWireFrame(h, hvcc, au) {
     const now = performance.now();
-    h._recvMs = now; // complete AU and clean FIN, on the browser's clock
+    if (this.lastReceiptMs && now - this.lastReceiptMs > 30) this.ingressStalls++;
+    this.lastReceiptMs = now;
+    h._recvMs = now; // complete AU on browser clock
     h._au = au;
     this.hudAuBytes += (au?.byteLength || 0);
     // Cache key hvcC by identity for paired-config (both eyes before submit).
@@ -665,6 +734,14 @@ export class Q72Viewer {
         if (!this.submitEncoded(nxt, now)) break;
       }
     }
+  }
+
+  async handleStream(stream, gen) {
+    await consumeEyeStream(
+      stream,
+      (h, hvcc, au) => this.onWireFrame(h, hvcc, au),
+      { isRunning: () => this.running && gen === this.gen },
+    );
   }
 
   submitEncoded(h, recvMs) {

@@ -228,8 +228,7 @@ func TestServerLinearPosePredictionAndClamps(t *testing.T) {
 
 	// Stale pose (>55 ms old) must fade prediction completely to zero.
 	srv.mu.Lock()
-	srv.smoothedVel = [3]float64{2.0, 0, 0}
-	srv.prevPoseTime = time.Now().Add(-60 * time.Millisecond)
+	srv.captureLaw.SetTestState([3]float64{2.0, 0, 0}, time.Now().Add(-60*time.Millisecond))
 	srv.mu.Unlock()
 	lStale, _, _, _ := srv.PrepareStereoPair(12)
 	if diff := math.Abs(float64(lStale[12] - (-0.032 + lastX + 1.50))); diff > 1e-5 {

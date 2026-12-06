@@ -111,20 +111,7 @@ type Server struct {
 	latestInput      InputDatagram
 	hasInput         bool
 	sessFirstPose    bool
-	prevPoseTime     time.Time
-	prevSampleMs     float64
-	prevFwd          [3]float64
-	prevPos          [3]float64
-	smoothedRateDps  float64
-	smoothedYawDps   float64 // signed head yaw rate (+right, deg/s)
-	smoothedPitchDps float64 // signed head pitch rate (+up, deg/s)
-	smoothedYawAcc   float64 // smoothed yaw acceleration magnitude (deg/s^2)
-	smoothedPitchAcc float64 // smoothed pitch acceleration magnitude (deg/s^2)
-	smoothedVel      [3]float64
-	smoothedLatMps   float64
-	rttEmaS          float64 // smoothed measured RTT in seconds for adaptive lead & overscan
-	heldOx           float64 // instant-rise / smooth-decay overscan X to prevent whip-pan tail clips
-	heldOy           float64 // instant-rise / smooth-decay overscan Y
+	captureLaw       CaptureLaw
 	lastPredShift    [3]float32
 	lastOverscan     [2]float32
 	lastIDRTime      time.Time
@@ -250,8 +237,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		lastFovTier:   initFovTier,
 		lastFovK:      initFovK,
 		sendCh: [2]chan encoder.EncodedFrame{
-			make(chan encoder.EncodedFrame, 8),
-			make(chan encoder.EncodedFrame, 8),
+			make(chan encoder.EncodedFrame, 12),
+			make(chan encoder.EncodedFrame, 12),
 		},
 	}
 	srv.targetBitrateBps.Store(uint32(cfg.BitrateMbpsPerEye) * 1_000_000)
@@ -479,43 +466,14 @@ func defaultEyeMatrices(eye int) (c2w, proj [16]float32) {
 // whip-pans gain extra coverage in the turn direction without wasting pixels.
 // Quest 3's homography uses the stamped capture proj directly, so asymmetric
 // P[8]/P[9] shifts unwarp with zero geometric distortion.
-func applyOverscan(p [16]float32, osX, osY, shiftX, shiftY float32) [16]float32 {
-	if osX > 1.0 {
-		p[0] /= osX
-		mx := (osX - 1.0) / osX
-		maxShiftX := 0.28 * mx
-		if shiftX > maxShiftX {
-			shiftX = maxShiftX
-		} else if shiftX < -maxShiftX {
-			shiftX = -maxShiftX
-		}
-		p[8] += shiftX
-	}
-	if osY > 1.0 {
-		p[5] /= osY
-		my := (osY - 1.0) / osY
-		maxShiftY := 0.28 * my
-		if shiftY > maxShiftY {
-			shiftY = maxShiftY
-		} else if shiftY < -maxShiftY {
-			shiftY = -maxShiftY
-		}
-		p[9] += shiftY
-	}
-	return p
-}
-
-// PrepareStereoPair snapshots one consistent pose + dynamic angular-velocity
-// overscanned capture projection for both eyes and assigns a strictly monotonic
-// poseSeq shared identically by Left and Right when VideoToolbox completes.
+// PrepareStereoPair snapshots one consistent pose + adaptive 6-DoF prediction
+// and per-axis directional overscan via the canonical CaptureLaw, assigning a
+// strictly monotonic poseSeq shared identically by Left and Right eyes.
 func (s *Server) PrepareStereoPair(pairID uint64) (leftC2W, leftProj, rightC2W, rightProj [16]float32) {
 	s.mu.Lock()
 	s.nextPoseSeq++
 	seq := s.nextPoseSeq
 	sampleMs := float64(time.Since(s.start).Microseconds()) / 1000.0
-	osX := float32(controller.OXFloor)
-	osY := float32(controller.OYFloor)
-	var shiftX, shiftY float32
 	if s.hasPose {
 		if s.latestPose.Seq > seq {
 			seq = s.latestPose.Seq
@@ -527,109 +485,23 @@ func (s *Server) PrepareStereoPair(pairID uint64) (leftC2W, leftProj, rightC2W, 
 		copy(rightC2W[:], s.latestPose.Mats[32:48])
 		copy(rightProj[:], s.latestPose.Mats[48:64])
 
-		// RTT-aware damped 6-DoF translational prediction: scales smoothly from ~27 ms
-		// on healthy 18 ms Wi-Fi up to 48 ms during a Wi-Fi burst (capped at 6-8.5 cm,
-		// faded to 0 if pose stream ages past 25-50 ms). Because the predicted c2w is
-		// stamped into pairMeta/Q72F headers, Quest 3's 90 Hz planar-parallax homography
-		// absorbs only the tiny residual without double-warping.
-		rttS := s.rttEmaS
-		if rttS <= 0 {
-			rttS = 0.018
+		ageSec := 0.0
+		if pt := s.captureLaw.PrevPoseTime(); !pt.IsZero() {
+			ageSec = time.Since(pt).Seconds()
 		}
-		baseLead := math.Max(0.016, math.Min(0.048, 0.5*rttS+0.018))
-		predMaxShiftM := 0.06
-		if baseLead > 0.036 {
-			predMaxShiftM = 0.085
-		}
-		var predShift [3]float32
-		if !s.prevPoseTime.IsZero() {
-			ageSec := time.Since(s.prevPoseTime).Seconds()
-			if ageSec >= 0 && ageSec < 0.050 {
-				fade := 1.0
-				if ageSec > 0.025 {
-					fade = (0.050 - ageSec) / 0.025
-				}
-				lead := baseLead * fade
-				px := s.smoothedVel[0] * lead
-				py := s.smoothedVel[1] * lead
-				pz := s.smoothedVel[2] * lead
-				pLen := math.Sqrt(px*px + py*py + pz*pz)
-				if pLen > predMaxShiftM {
-					sc := predMaxShiftM / pLen
-					px *= sc
-					py *= sc
-					pz *= sc
-				}
-				if pLen > 1e-5 {
-					predShift = [3]float32{float32(px), float32(py), float32(pz)}
-					leftC2W[12] += predShift[0]
-					leftC2W[13] += predShift[1]
-					leftC2W[14] += predShift[2]
-					rightC2W[12] += predShift[0]
-					rightC2W[13] += predShift[1]
-					rightC2W[14] += predShift[2]
-				}
-			}
-		}
-		s.lastPredShift = predShift
-
-		// Adaptive per-axis projective overscan driven by live RTT horizon, signed
-		// yaw/pitch angular rates + acceleration, and lateral sway speed, with a
-		// bounded directional frustum shift toward ongoing head turns.
-		projBaseX := math.Abs(float64(leftProj[0]))
-		if projBaseX < 0.2 {
-			projBaseX = controller.ProjBase0Default
-		}
-		projBaseY := math.Abs(float64(leftProj[5]))
-		if projBaseY < 0.2 {
-			projBaseY = controller.ProjBase5Default
-		}
-		latS := math.Max(0.060, math.Min(0.095, 0.055+0.5*rttS))
-		yawAbs := math.Abs(s.smoothedYawDps)
-		if s.smoothedRateDps > yawAbs {
-			yawAbs = s.smoothedRateDps
-		}
-		// Explicit 2.2 m planar-parallax tangent reserve (matches Quest's 0.18 m homography cap)
-		// plus per-axis yaw/pitch rate + acceleration so rapid combined sway+turns stay border-free.
-		vHoriz := math.Hypot(s.smoothedVel[0], s.smoothedVel[2])
-		vVert := math.Abs(s.smoothedVel[1])
-		parallaxX := math.Atan2(math.Min(0.18, math.Max(vHoriz, s.smoothedLatMps)*latS+0.015), 2.2)
-		parallaxY := math.Atan2(math.Min(0.18, vVert*latS+0.015), 2.2)
-		needX := controller.OverscanNeedXRad(yawAbs, s.smoothedYawAcc*0.30, s.smoothedLatMps*0.55, latS) + parallaxX
-		needX += 0.30 * math.Atan2(s.smoothedLatMps*latS, 0.85) * math.Min(1.0, yawAbs/120.0)
-		ffOx := controller.OverscanFeedforward(projBaseX, needX, controller.OXFloor, 1.55)
-
-		pitchAbs := math.Abs(s.smoothedPitchDps)
-		needY := controller.OverscanNeedYRad(pitchAbs, s.smoothedPitchAcc*0.30, latS) + parallaxY
-		oyPitch := controller.OverscanFeedforward(projBaseY, needY, controller.OYFloor, 1.52)
-		oyCoupled := math.Max(controller.OYFloor, math.Min(1.52, 1.0+0.65*(ffOx-1.0)))
-		ffOy := math.Max(oyPitch, oyCoupled)
-
-		// Instant rise, smooth 0.25/s fall so overscan never drops prematurely during whip-pan tails.
-		if ffOx >= s.heldOx || s.heldOx < controller.OXFloor {
-			s.heldOx = ffOx
-		} else {
-			s.heldOx = math.Max(ffOx, s.heldOx-0.003)
-		}
-		if ffOy >= s.heldOy || s.heldOy < controller.OYFloor {
-			s.heldOy = ffOy
-		} else {
-			s.heldOy = math.Max(ffOy, s.heldOy-0.003)
-		}
-		ox := s.heldOx
-		oy := s.heldOy
-
-		osX = float32(ox)
-		osY = float32(oy)
-		shiftX = float32(math.Tan(s.smoothedYawDps*(math.Pi/180.0)*latS*0.45) * projBaseX / ox)
-		shiftY = float32(math.Tan(s.smoothedPitchDps*(math.Pi/180.0)*latS*0.45) * projBaseY / oy)
-		s.lastOverscan = [2]float32{osX, osY}
+		dec := s.captureLaw.Apply(leftC2W, leftProj, rightC2W, rightProj, ageSec)
+		leftC2W = dec.LeftC2W
+		leftProj = dec.LeftProj
+		rightC2W = dec.RightC2W
+		rightProj = dec.RightProj
+		s.lastPredShift = dec.PredShift
+		s.lastOverscan = dec.Overscan
 	} else {
 		leftC2W, leftProj = defaultEyeMatrices(0)
 		rightC2W, rightProj = defaultEyeMatrices(1)
+		leftProj = ApplyOverscanShifted(leftProj, float32(controller.OXFloor), float32(controller.OYFloor), 0, 0)
+		rightProj = ApplyOverscanShifted(rightProj, float32(controller.OXFloor), float32(controller.OYFloor), 0, 0)
 	}
-	leftProj = applyOverscan(leftProj, osX, osY, shiftX, shiftY)
-	rightProj = applyOverscan(rightProj, osX, osY, shiftX, shiftY)
 
 	s.pairMeta[pairID%256] = pairSnapshot{
 		pairID:   pairID,
@@ -880,27 +752,57 @@ func (s *Server) markEyeNeedsIDR(eye int) {
 	}
 }
 
+var magicStream = [4]byte{'Q', '7', '2', 'S'}
+
 func (s *Server) sendLoop(eye int) {
+	var curSess *webtransport.Session
+	var curStream *webtransport.SendStream
+	var pktBuf []byte
+	closeStream := func(cancel bool) {
+		if curStream != nil {
+			if cancel {
+				curStream.CancelWrite(1)
+			} else {
+				_ = curStream.Close()
+			}
+			curStream = nil
+		}
+	}
+	defer closeStream(false)
+
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case f := <-s.sendCh[eye]:
-			s.writeEyeFrame(f)
+			s.writeEyeFramePersistent(f, &curSess, &curStream, &pktBuf)
 		}
 	}
 }
 
-func (s *Server) writeEyeFrame(f encoder.EncodedFrame) {
+func (s *Server) writeEyeFramePersistent(f encoder.EncodedFrame, curSess **webtransport.Session, curStream **webtransport.SendStream, pktBuf *[]byte) {
 	s.mu.Lock()
 	sess := s.sess
 	if sess == nil {
 		s.mu.Unlock()
+		if *curStream != nil {
+			_ = (*curStream).Close()
+			*curStream = nil
+		}
+		*curSess = nil
 		return
+	}
+	if sess != *curSess {
+		if *curStream != nil {
+			_ = (*curStream).Close()
+			*curStream = nil
+		}
+		*curSess = sess
 	}
 	// Never transmit a P-frame after any drop on this eye: wait for a clean IDR
 	// so Quest 3's hardware HEVC decoder never reconstructs against a missing ref.
-	if !f.IsKey && s.eyeNeedsIDR[f.Eye] {
+	wasDirty := s.eyeNeedsIDR[f.Eye]
+	if !f.IsKey && wasDirty {
 		s.mu.Unlock()
 		s.framesDropped[f.Eye].Add(1)
 		s.markEyeNeedsIDR(f.Eye)
@@ -954,56 +856,65 @@ func (s *Server) writeEyeFrame(f encoder.EncodedFrame) {
 		return
 	}
 
-	timeout := 350 * time.Millisecond
+	timeout := 450 * time.Millisecond
 	if f.IsKey {
-		// Large PBR scenes (e.g. 4.76M-tri Sponza) emit 60-300 KB IDRs that can take
-		// several RTTs during a 90+ ms Wi-Fi burst; never cancel keyframes prematurely
-		// into a RESET_STREAM / epoch-churn death spiral.
 		timeout = 1200 * time.Millisecond
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, timeout)
-	defer cancel()
 
-	str, err := sess.OpenUniStreamSync(ctx)
-	if err != nil {
-		s.framesDropped[f.Eye].Add(1)
-		s.netDrops[f.Eye].Add(1)
-		s.markEyeNeedsIDR(f.Eye)
-		return
+	// On recovery IDR after a drop/stall, rotate the persistent stream so the new
+	// keyframe bypasses any stale packets still retransmitting on the old stream.
+	if f.IsKey && wasDirty && *curStream != nil {
+		(*curStream).CancelWrite(1)
+		*curStream = nil
 	}
-	_ = str.SetWriteDeadline(time.Now().Add(timeout))
 
-	if _, err := str.Write(rawHdr[:]); err != nil {
-		str.CancelWrite(1)
-		s.framesDropped[f.Eye].Add(1)
-		s.netDrops[f.Eye].Add(1)
-		s.markEyeNeedsIDR(f.Eye)
-		return
-	}
-	if len(f.HVCC) > 0 {
-		if _, err := str.Write(f.HVCC); err != nil {
+	// Open ONE persistent Q72S uni-stream per eye per session (eliminates 180
+	// OpenUniStreamSync/s + MAX_STREAMS flow-control stalls over Wi-Fi!).
+	if *curStream == nil {
+		ctx, cancel := context.WithTimeout(s.ctx, timeout)
+		str, openErr := sess.OpenUniStreamSync(ctx)
+		cancel()
+		if openErr != nil {
+			s.framesDropped[f.Eye].Add(1)
+			s.netDrops[f.Eye].Add(1)
+			s.markEyeNeedsIDR(f.Eye)
+			return
+		}
+		_ = str.SetWriteDeadline(time.Now().Add(timeout))
+		if _, wErr := str.Write(magicStream[:]); wErr != nil {
 			str.CancelWrite(1)
 			s.framesDropped[f.Eye].Add(1)
 			s.netDrops[f.Eye].Add(1)
 			s.markEyeNeedsIDR(f.Eye)
 			return
 		}
+		*curStream = str
 	}
-	if _, err := str.Write(f.AU); err != nil {
+
+	// Assemble into one contiguous buffer so header + hvcc + AU enter QUIC in a single write.
+	needLen := len(rawHdr) + len(f.HVCC) + len(f.AU)
+	if cap(*pktBuf) < needLen {
+		*pktBuf = make([]byte, needLen)
+	}
+	buf := (*pktBuf)[:needLen]
+	off := copy(buf, rawHdr[:])
+	if len(f.HVCC) > 0 {
+		off += copy(buf[off:], f.HVCC)
+	}
+	copy(buf[off:], f.AU)
+
+	str := *curStream
+	_ = str.SetWriteDeadline(time.Now().Add(timeout))
+	if _, err := str.Write(buf); err != nil {
 		str.CancelWrite(1)
-		s.framesDropped[f.Eye].Add(1)
-		s.netDrops[f.Eye].Add(1)
-		s.markEyeNeedsIDR(f.Eye)
-		return
-	}
-	if err := str.Close(); err != nil {
+		*curStream = nil
 		s.framesDropped[f.Eye].Add(1)
 		s.netDrops[f.Eye].Add(1)
 		s.markEyeNeedsIDR(f.Eye)
 		return
 	}
 
-	// Advance prevSeq ONLY after the entire stream + FIN was cleanly committed.
+	// Advance prevSeq ONLY after the entire Q72F record was committed to the persistent stream.
 	s.mu.Lock()
 	if s.sess == sess {
 		s.prevSeq[f.Eye] = poseSeq
@@ -1359,19 +1270,9 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	s.hasInput = false
 	s.latestPose = PoseDatagram{}
 	s.latestInput = InputDatagram{}
-	s.smoothedRateDps = 0
-	s.smoothedYawDps = 0
-	s.smoothedPitchDps = 0
-	s.smoothedYawAcc = 0
-	s.smoothedPitchAcc = 0
-	s.smoothedVel = [3]float64{}
-	s.smoothedLatMps = 0
-	s.rttEmaS = 0
-	s.heldOx = 0
-	s.heldOy = 0
-	s.prevPos = [3]float64{}
-	s.prevSampleMs = 0
-	s.prevPoseTime = time.Time{}
+	s.captureLaw.Reset()
+	s.lastPredShift = [3]float32{}
+	s.lastOverscan = [2]float32{}
 	s.prevSeq = [2]uint32{}
 	s.eyeNeedsIDR = [2]bool{true, true}
 	s.nextPoseSeq = 0
@@ -1467,14 +1368,7 @@ func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
 		s.mu.Lock()
 		s.lastFb = fb
 		s.hasLastFb = true
-		if rttMs := fb.RttMs(); rttMs > 0 && rttMs < 500 {
-			rttS := rttMs / 1000.0
-			if s.rttEmaS <= 0 {
-				s.rttEmaS = rttS
-			} else {
-				s.rttEmaS += 0.15 * (rttS - s.rttEmaS)
-			}
-		}
+		s.captureLaw.ObserveRTT(fb.RttMs())
 		s.ctrl.OnFeedback(fb, nowMs)
 		fovDec := s.fovPol.Step(controller.FovInput{
 			NowMs:        nowMs,
@@ -1499,144 +1393,12 @@ func (s *Server) handlePose(pose PoseDatagram) {
 			"projL0", pose.Mats[16], "projL5", pose.Mats[21], "projL8", pose.Mats[24], "projL9", pose.Mats[25], "projL10", pose.Mats[26], "projL11", pose.Mats[27], "projL14", pose.Mats[30], "projL15", pose.Mats[31])
 	}
 	now := time.Now()
-	fwd := [3]float64{-float64(pose.Mats[8]), -float64(pose.Mats[9]), -float64(pose.Mats[10])}
-	fLen := math.Sqrt(fwd[0]*fwd[0] + fwd[1]*fwd[1] + fwd[2]*fwd[2])
-	if fLen > 1e-6 {
-		fwd[0] /= fLen
-		fwd[1] /= fLen
-		fwd[2] /= fLen
-	}
-
-	pos := [3]float64{float64(pose.Mats[12]), float64(pose.Mats[13]), float64(pose.Mats[14])}
-	right := [3]float64{float64(pose.Mats[0]), float64(pose.Mats[1]), float64(pose.Mats[2])}
-	if rLen := math.Sqrt(right[0]*right[0] + right[1]*right[1] + right[2]*right[2]); rLen > 1e-6 {
-		right[0] /= rLen
-		right[1] /= rLen
-		right[2] /= rLen
-	}
-	up := [3]float64{float64(pose.Mats[4]), float64(pose.Mats[5]), float64(pose.Mats[6])}
-	if uLen := math.Sqrt(up[0]*up[0] + up[1]*up[1] + up[2]*up[2]); uLen > 1e-6 {
-		up[0] /= uLen
-		up[1] /= uLen
-		up[2] /= uLen
-	}
+	var c2wL [16]float32
+	copy(c2wL[:], pose.Mats[0:16])
 
 	needIDR := false
 	s.mu.Lock()
-	if s.hasPose && !s.prevPoseTime.IsZero() {
-		// Prefer Quest's monotonic sensor SampleMs delta to reject Wi-Fi arrival jitter
-		// from linear & angular velocity estimation; fall back to host wall clock if absent.
-		dt := now.Sub(s.prevPoseTime).Seconds()
-		if pose.SampleMs > s.prevSampleMs && s.prevSampleMs > 0 {
-			sDt := (pose.SampleMs - s.prevSampleMs) / 1000.0
-			if sDt > 0.002 && sDt < 0.25 {
-				dt = sDt
-			}
-		}
-		if dt > 0.002 && dt < 0.25 {
-			dot := fwd[0]*s.prevFwd[0] + fwd[1]*s.prevFwd[1] + fwd[2]*s.prevFwd[2]
-			dot = math.Max(-1, math.Min(1, dot))
-			angDeg := math.Acos(dot) * (180.0 / math.Pi)
-			angDps := angDeg / dt
-
-			// Signed per-axis yaw (+right) and pitch (+up) rates & acceleration.
-			dfx, dfy, dfz := fwd[0]-s.prevFwd[0], fwd[1]-s.prevFwd[1], fwd[2]-s.prevFwd[2]
-			yawRad := math.Asin(math.Max(-1, math.Min(1, dfx*right[0]+dfy*right[1]+dfz*right[2])))
-			pitchRad := math.Asin(math.Max(-1, math.Min(1, dfx*up[0]+dfy*up[1]+dfz*up[2])))
-			yawDps := yawRad * (180.0 / math.Pi) / dt
-			pitchDps := pitchRad * (180.0 / math.Pi) / dt
-
-			// Instant whip-pan attack, smooth decay so sudden turns widen overscan immediately.
-			if angDps > s.smoothedRateDps {
-				s.smoothedRateDps = 0.85*angDps + 0.15*s.smoothedRateDps
-			} else {
-				s.smoothedRateDps = 0.06*angDps + 0.94*s.smoothedRateDps
-			}
-
-			// Damped 3D head linear velocity with hard reversal braking and snap-turn/teleport guard.
-			dx := pos[0] - s.prevPos[0]
-			dy := pos[1] - s.prevPos[1]
-			dz := pos[2] - s.prevPos[2]
-			stepDist := math.Sqrt(dx*dx + dy*dy + dz*dz)
-			if stepDist > 0.12 || angDeg > 12.0 {
-				// Discrete snap-turn, teleport, or sitting<->standing jump: zero velocity immediately.
-				s.smoothedVel = [3]float64{}
-				s.smoothedLatMps = 0
-				s.smoothedYawDps = 0
-				s.smoothedPitchDps = 0
-				s.smoothedYawAcc = 0
-				s.smoothedPitchAcc = 0
-			} else {
-				prevYaw, prevPitch := s.smoothedYawDps, s.smoothedPitchDps
-				if math.Abs(yawDps) > math.Abs(s.smoothedYawDps) {
-					s.smoothedYawDps = 0.80*yawDps + 0.20*s.smoothedYawDps
-				} else {
-					s.smoothedYawDps = 0.12*yawDps + 0.88*s.smoothedYawDps
-				}
-				if math.Abs(pitchDps) > math.Abs(s.smoothedPitchDps) {
-					s.smoothedPitchDps = 0.80*pitchDps + 0.20*s.smoothedPitchDps
-				} else {
-					s.smoothedPitchDps = 0.12*pitchDps + 0.88*s.smoothedPitchDps
-				}
-				yAcc := math.Min(1200.0, math.Abs(s.smoothedYawDps-prevYaw)/dt)
-				pAcc := math.Min(1200.0, math.Abs(s.smoothedPitchDps-prevPitch)/dt)
-				s.smoothedYawAcc = 0.35*yAcc + 0.65*s.smoothedYawAcc
-				s.smoothedPitchAcc = 0.35*pAcc + 0.65*s.smoothedPitchAcc
-
-				vx, vy, vz := dx/dt, dy/dt, dz/dt
-				spd := math.Sqrt(vx*vx + vy*vy + vz*vz)
-				const maxVelMps = 2.5
-				if spd > maxVelMps {
-					sc := maxVelMps / spd
-					vx *= sc
-					vy *= sc
-					vz *= sc
-					spd = maxVelMps
-				}
-				prevSpd := math.Sqrt(s.smoothedVel[0]*s.smoothedVel[0] + s.smoothedVel[1]*s.smoothedVel[1] + s.smoothedVel[2]*s.smoothedVel[2])
-				dotV := vx*s.smoothedVel[0] + vy*s.smoothedVel[1] + vz*s.smoothedVel[2]
-				if dotV < 0 && spd > 0.15 && prevSpd > 0.15 {
-					// Hard sway reversal brake: kill stale velocity immediately so sudden
-					// direction reversals never overshoot past the turnaround peak.
-					s.smoothedVel[0] = 0.45 * vx
-					s.smoothedVel[1] = 0.45 * vy
-					s.smoothedVel[2] = 0.45 * vz
-				} else {
-					alpha := 0.35
-					if dotV < 0 {
-						alpha = 0.65
-					} else if spd < prevSpd {
-						alpha = 0.55
-					}
-					s.smoothedVel[0] = alpha*vx + (1-alpha)*s.smoothedVel[0]
-					s.smoothedVel[1] = alpha*vy + (1-alpha)*s.smoothedVel[1]
-					s.smoothedVel[2] = alpha*vz + (1-alpha)*s.smoothedVel[2]
-				}
-				newSpd := math.Sqrt(s.smoothedVel[0]*s.smoothedVel[0] + s.smoothedVel[1]*s.smoothedVel[1] + s.smoothedVel[2]*s.smoothedVel[2])
-				if newSpd < 0.015 {
-					s.smoothedVel[0] *= 0.5
-					s.smoothedVel[1] *= 0.5
-					s.smoothedVel[2] *= 0.5
-				}
-				if spd > s.smoothedLatMps {
-					s.smoothedLatMps = 0.70*spd + 0.30*s.smoothedLatMps
-				} else {
-					s.smoothedLatMps = 0.08*spd + 0.92*s.smoothedLatMps
-				}
-			}
-		} else if dt >= 0.25 {
-			s.smoothedVel = [3]float64{}
-			s.smoothedLatMps = 0
-			s.smoothedYawDps = 0
-			s.smoothedPitchDps = 0
-			s.smoothedYawAcc = 0
-			s.smoothedPitchAcc = 0
-		}
-	}
-	s.prevFwd = fwd
-	s.prevPos = pos
-	s.prevSampleMs = pose.SampleMs
-	s.prevPoseTime = now
+	s.captureLaw.ObservePose(c2wL, pose.SampleMs, now)
 	s.latestPose = pose
 	s.hasPose = true
 	s.ctrl.NoteAlive(float64(now.Sub(s.start).Microseconds()) / 1000.0)
@@ -1657,13 +1419,14 @@ func (s *Server) handlePose(pose PoseDatagram) {
 	var traceSample TraceSample
 	recordTrace := s.trace != nil
 	if recordTrace {
+		vel := s.captureLaw.SmoothedVel()
 		traceSample = TraceSample{
 			TMs:        float64(now.Sub(s.start).Microseconds()) / 1000.0,
 			Seq:        pose.Seq,
 			SampleMs:   pose.SampleMs,
 			Flags:      pose.Flags,
-			Vel:        [3]float32{float32(s.smoothedVel[0]), float32(s.smoothedVel[1]), float32(s.smoothedVel[2])},
-			AngDps:     float32(s.smoothedRateDps),
+			Vel:        [3]float32{float32(vel[0]), float32(vel[1]), float32(vel[2])},
+			AngDps:     float32(s.captureLaw.SmoothedRateDps()),
 			PredShift:  s.lastPredShift,
 			Overscan:   s.lastOverscan,
 			BitrateBps: s.targetBitrateBps.Load(),

@@ -74,7 +74,10 @@ type ReplayComfortArm struct {
 }
 
 type ReplayComfort struct {
+	LatencyMode        string              `json:"latency_mode,omitempty"`
 	SimulatedLatencyMs float64             `json:"simulated_latency_ms"`
+	LatencyP50Ms       float64             `json:"latency_p50_ms,omitempty"`
+	LatencyP95Ms       float64             `json:"latency_p95_ms,omitempty"`
 	ParallaxDepthM     float64             `json:"parallax_depth_m"`
 	Baseline           ReplayComfortArm    `json:"baseline_rot_only"`
 	Current            ReplayComfortArm    `json:"current_planar_pred"`
@@ -106,6 +109,7 @@ type ReplayVisual struct {
 func runReplay(args []string) error {
 	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
 	latencyMs := fs.Float64("latency-ms", 55.0, "Simulated capture-to-display motion-to-photon latency (ms)")
+	recordedRTT := fs.Bool("recorded-rtt", false, "Use each sample's real recorded Wi-Fi RTT + 34 ms as display latency instead of fixed --latency-ms")
 	depthM := fs.Float64("depth", 2.2, "Reference planar-parallax plane depth in meters (Quest default 2.2)")
 	scenePath := fs.String("scene", "", "Optional .cxrscene PBR world to replay through real Metal + VideoToolbox HEVC")
 	demoRoom := fs.Bool("demo", false, "Replay through the built-in Metal 3D demo room + VideoToolbox HEVC")
@@ -117,7 +121,8 @@ func runReplay(args []string) error {
 	bitrate := fs.Int("bitrate", 18, "Target HEVC bitrate (Mbps/eye) for GPU replay (8..60)")
 	maxGPUFrames := fs.Int("max-gpu-frames", 450, "Maximum stereo pairs to run through live GPU/HEVC replay (default 450 = 5s @ 90 Hz)")
 	asJSON := fs.Bool("json", false, "Emit machine-readable JSON scorecard")
-	if err := fs.Parse(args); err != nil {
+	diagClips := fs.Bool("diagnose-clips", false, "Print top border-clipped frames for root-cause tuning")
+	if err := fs.Parse(reorderFlagsFirst(fs, args)); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
@@ -157,7 +162,7 @@ func runReplay(args []string) error {
 		replaySamples = normalizeTraceForScene(samples, [3]float64{ax, ay, az}, aYawDeg*(math.Pi/180.0), *radiusM)
 	}
 
-	rep := analyzeTrace(tracePath, meta, replaySamples, *latencyMs, *depthM)
+	rep := analyzeTraceOpts(tracePath, meta, replaySamples, *latencyMs, *depthM, *recordedRTT, *diagClips)
 	rep.TargetMode = targetMode
 	rep.Normalized = doNormalize
 
@@ -315,6 +320,10 @@ func sampleDtSec(prev, cur transport.TraceSample) float64 {
 }
 
 func analyzeTrace(path string, meta transport.TraceMeta, samples []transport.TraceSample, latencyMs, depthM float64) ReplayReport {
+	return analyzeTraceOpts(path, meta, samples, latencyMs, depthM, false, false)
+}
+
+func analyzeTraceOpts(path string, meta transport.TraceMeta, samples []transport.TraceSample, latencyMs, depthM float64, useRecordedRTT, diagClips bool) ReplayReport {
 	rep := ReplayReport{
 		TracePath: path,
 		Meta:      meta,
@@ -401,115 +410,47 @@ func analyzeTrace(path string, meta transport.TraceMeta, samples []transport.Tra
 	}
 
 	// 2. Closed-loop comfort simulation: Baseline (rot-only, no pred) vs Current
-	// (RTT-aware damped pred + per-axis yaw/pitch/accel directional overscan + 90 Hz planar-parallax).
-	var smoothedVel [3]float64
-	var smoothedRate, smoothedLat float64
-	var smoothedYaw, smoothedPitch, smoothedYawAcc, smoothedPitchAcc float64
-	var heldOx, heldOy float64
-	rttEmaS := 0.018
+	// using the EXACT canonical transport.CaptureLaw shared with live streaming.
+	var law transport.CaptureLaw
+	var smoothedRate float64
 	var basePosMm, curPosMm []float64
 	var baseRetArcm, curRetArcm []float64
 	var baseOverMm, curOverMm []float64
+	var effLats []float64
 	sweepDepths := []float64{0.8, 1.4, depthM, 5.0}
 	sweepBase := make([][]float64, len(sweepDepths))
 	sweepCur := make([][]float64, len(sweepDepths))
 	var baseCovered, curCovered, evalN int
+	tEpoch := time.Unix(0, 0)
 
 	for i := 0; i < n; i++ {
 		if samples[i].RttMs > 0 && samples[i].RttMs < 500 {
-			rttS := float64(samples[i].RttMs) / 1000.0
-			rttEmaS += 0.15 * (rttS - rttEmaS)
+			law.ObserveRTT(float64(samples[i].RttMs))
 		}
 		if i > 0 {
 			dt := sampleDtSec(samples[i-1], samples[i])
 			if dt > 0.002 && dt < 0.25 {
 				f0 := norm3f(-float64(samples[i-1].C2WL[8]), -float64(samples[i-1].C2WL[9]), -float64(samples[i-1].C2WL[10]))
 				f1 := norm3f(-float64(samples[i].C2WL[8]), -float64(samples[i].C2WL[9]), -float64(samples[i].C2WL[10]))
-				right := norm3f(float64(samples[i].C2WL[0]), float64(samples[i].C2WL[1]), float64(samples[i].C2WL[2]))
-				up := norm3f(float64(samples[i].C2WL[4]), float64(samples[i].C2WL[5]), float64(samples[i].C2WL[6]))
 				dot := clampf(f0[0]*f1[0]+f0[1]*f1[1]+f0[2]*f1[2], -1, 1)
-				angDeg := math.Acos(dot) * (180.0 / math.Pi)
-				angDps := angDeg / dt
-
-				dfx, dfy, dfz := f1[0]-f0[0], f1[1]-f0[1], f1[2]-f0[2]
-				yawDps := math.Asin(clampf(dfx*right[0]+dfy*right[1]+dfz*right[2], -1, 1)) * (180.0 / math.Pi) / dt
-				pitchDps := math.Asin(clampf(dfx*up[0]+dfy*up[1]+dfz*up[2], -1, 1)) * (180.0 / math.Pi) / dt
-
+				angDps := math.Acos(dot) * (180.0 / math.Pi) / dt
 				if angDps > smoothedRate {
 					smoothedRate = 0.85*angDps + 0.15*smoothedRate
 				} else {
 					smoothedRate = 0.06*angDps + 0.94*smoothedRate
 				}
-				dx := float64(samples[i].C2WL[12] - samples[i-1].C2WL[12])
-				dy := float64(samples[i].C2WL[13] - samples[i-1].C2WL[13])
-				dz := float64(samples[i].C2WL[14] - samples[i-1].C2WL[14])
-				step := math.Sqrt(dx*dx + dy*dy + dz*dz)
-				if step > 0.12 || angDeg > 12.0 {
-					smoothedVel = [3]float64{}
-					smoothedLat = 0
-					smoothedYaw, smoothedPitch = 0, 0
-					smoothedYawAcc, smoothedPitchAcc = 0, 0
-				} else {
-					prevY, prevP := smoothedYaw, smoothedPitch
-					if math.Abs(yawDps) > math.Abs(smoothedYaw) {
-						smoothedYaw = 0.80*yawDps + 0.20*smoothedYaw
-					} else {
-						smoothedYaw = 0.12*yawDps + 0.88*smoothedYaw
-					}
-					if math.Abs(pitchDps) > math.Abs(smoothedPitch) {
-						smoothedPitch = 0.80*pitchDps + 0.20*smoothedPitch
-					} else {
-						smoothedPitch = 0.12*pitchDps + 0.88*smoothedPitch
-					}
-					smoothedYawAcc = 0.35*math.Min(1200.0, math.Abs(smoothedYaw-prevY)/dt) + 0.65*smoothedYawAcc
-					smoothedPitchAcc = 0.35*math.Min(1200.0, math.Abs(smoothedPitch-prevP)/dt) + 0.65*smoothedPitchAcc
-
-					vx, vy, vz := dx/dt, dy/dt, dz/dt
-					spd := math.Sqrt(vx*vx + vy*vy + vz*vz)
-					if spd > 2.5 {
-						sc := 2.5 / spd
-						vx *= sc
-						vy *= sc
-						vz *= sc
-						spd = 2.5
-					}
-					prevSpd := math.Sqrt(smoothedVel[0]*smoothedVel[0] + smoothedVel[1]*smoothedVel[1] + smoothedVel[2]*smoothedVel[2])
-					dotV := vx*smoothedVel[0] + vy*smoothedVel[1] + vz*smoothedVel[2]
-					if dotV < 0 && spd > 0.15 && prevSpd > 0.15 {
-						smoothedVel = [3]float64{0.45 * vx, 0.45 * vy, 0.45 * vz}
-					} else {
-						alpha := 0.35
-						if dotV < 0 {
-							alpha = 0.65
-						} else if spd < prevSpd {
-							alpha = 0.55
-						}
-						smoothedVel[0] = alpha*vx + (1-alpha)*smoothedVel[0]
-						smoothedVel[1] = alpha*vy + (1-alpha)*smoothedVel[1]
-						smoothedVel[2] = alpha*vz + (1-alpha)*smoothedVel[2]
-					}
-					newSpd := math.Sqrt(smoothedVel[0]*smoothedVel[0] + smoothedVel[1]*smoothedVel[1] + smoothedVel[2]*smoothedVel[2])
-					if newSpd < 0.015 {
-						smoothedVel[0] *= 0.5
-						smoothedVel[1] *= 0.5
-						smoothedVel[2] *= 0.5
-					}
-					if spd > smoothedLat {
-						smoothedLat = 0.70*spd + 0.30*smoothedLat
-					} else {
-						smoothedLat = 0.08*spd + 0.92*smoothedLat
-					}
-				}
-			} else if dt >= 0.25 {
-				smoothedVel = [3]float64{}
-				smoothedLat = 0
-				smoothedYaw, smoothedPitch = 0, 0
-				smoothedYawAcc, smoothedPitchAcc = 0, 0
 			}
 		}
+		simNow := tEpoch.Add(time.Duration(samples[i].TMs * float64(time.Millisecond)))
+		law.ObservePose(samples[i].C2WL, samples[i].SampleMs, simNow)
 
-		// Find true recorded future pose at t_i + latencyMs.
-		dispC2W, dispProj, ok := samplePoseAtTime(samples, i, samples[i].TMs+latencyMs)
+		// Find true recorded future pose at t_i + effective latency.
+		effLatMs := latencyMs
+		if useRecordedRTT && samples[i].RttMs > 0 {
+			effLatMs = clampf(float64(samples[i].RttMs)+34.0, 35.0, 140.0)
+		}
+		effLats = append(effLats, effLatMs)
+		dispC2W, dispProj, ok := samplePoseAtTime(samples, i, samples[i].TMs+effLatMs)
 		if !ok {
 			break
 		}
@@ -536,13 +477,9 @@ func analyzeTrace(path string, meta transport.TraceMeta, samples []transport.Tra
 		if projBaseX < 0.2 {
 			projBaseX = controller.ProjBase0Default
 		}
-		projBaseY := math.Abs(float64(capProjBase[5]))
-		if projBaseY < 0.2 {
-			projBaseY = controller.ProjBase5Default
-		}
 		baseOx := controller.OverscanFeedforward(projBaseX, controller.OverscanNeedXRad(smoothedRate, 0, 0, 0.065), 1.08, controller.OXCap)
 		baseOy := math.Max(1.08, math.Min(controller.OYCap, 1.0+0.55*(baseOx-1.0)))
-		baseCapProj := scaleProjOverscanShifted(capProjBase, float32(baseOx), float32(baseOy), 0, 0)
+		baseCapProj := transport.ApplyOverscanShifted(capProjBase, float32(baseOx), float32(baseOy), 0, 0)
 		HBase := computeHomographyGo(capC2W, baseCapProj, dispC2W, dispProj, 0) // 0 = rotational-only
 
 		basePosMm = append(basePosMm, trueDist*1000.0)
@@ -552,55 +489,10 @@ func analyzeTrace(path string, meta transport.TraceMeta, samples []transport.Tra
 			baseCovered++
 		}
 
-		// --- Current: RTT-aware damped prediction + per-axis directional overscan + 90 Hz planar-parallax ---
-		lead := clampf(0.5*rttEmaS+0.018, 0.016, 0.048)
-		predMaxShiftM := 0.06
-		if lead > 0.036 {
-			predMaxShiftM = 0.085
-		}
-		px, py, pz := smoothedVel[0]*lead, smoothedVel[1]*lead, smoothedVel[2]*lead
-		pLen := math.Sqrt(px*px + py*py + pz*pz)
-		if pLen > predMaxShiftM {
-			sc := predMaxShiftM / pLen
-			px *= sc
-			py *= sc
-			pz *= sc
-		}
-		predC2W := capC2W
-		predC2W[12] += float32(px)
-		predC2W[13] += float32(py)
-		predC2W[14] += float32(pz)
-
-		latS := clampf(0.055+0.5*rttEmaS, 0.060, 0.095)
-		yawAbs := math.Max(math.Abs(smoothedYaw), smoothedRate)
-		vHoriz := math.Hypot(smoothedVel[0], smoothedVel[2])
-		vVert := math.Abs(smoothedVel[1])
-		parallaxX := math.Atan2(math.Min(0.18, math.Max(vHoriz, smoothedLat)*latS+0.015), 2.2)
-		parallaxY := math.Atan2(math.Min(0.18, vVert*latS+0.015), 2.2)
-		needX := controller.OverscanNeedXRad(yawAbs, smoothedYawAcc*0.30, smoothedLat*0.55, latS) + parallaxX
-		needX += 0.30 * math.Atan2(smoothedLat*latS, 0.85) * math.Min(1.0, yawAbs/120.0)
-		ffOx := controller.OverscanFeedforward(projBaseX, needX, controller.OXFloor, 1.55)
-
-		needY := controller.OverscanNeedYRad(math.Abs(smoothedPitch), smoothedPitchAcc*0.30, latS) + parallaxY
-		oyPitch := controller.OverscanFeedforward(projBaseY, needY, controller.OYFloor, 1.52)
-		oyCoupled := math.Max(controller.OYFloor, math.Min(1.52, 1.0+0.65*(ffOx-1.0)))
-		ffOy := math.Max(oyPitch, oyCoupled)
-
-		if ffOx >= heldOx || heldOx < controller.OXFloor {
-			heldOx = ffOx
-		} else {
-			heldOx = math.Max(ffOx, heldOx-0.003)
-		}
-		if ffOy >= heldOy || heldOy < controller.OYFloor {
-			heldOy = ffOy
-		} else {
-			heldOy = math.Max(ffOy, heldOy-0.003)
-		}
-		curOx, curOy := heldOx, heldOy
-
-		shiftX := float32(math.Tan(smoothedYaw*(math.Pi/180.0)*latS*0.45) * projBaseX / curOx)
-		shiftY := float32(math.Tan(smoothedPitch*(math.Pi/180.0)*latS*0.45) * projBaseY / curOy)
-		curCapProj := scaleProjOverscanShifted(capProjBase, float32(curOx), float32(curOy), shiftX, shiftY)
+		// --- Current: exact canonical CaptureLaw + 90 Hz planar-parallax homography ---
+		dec := law.Apply(capC2W, capProjBase, samples[i].C2WR, samples[i].ProjR, 0)
+		predC2W := dec.LeftC2W
+		curCapProj := dec.LeftProj
 		HCur := computeHomographyGo(predC2W, curCapProj, dispC2W, dispProj, depthM)
 
 		resDx := float64(dispC2W[12] - predC2W[12])
@@ -622,6 +514,32 @@ func analyzeTrace(path string, meta transport.TraceMeta, samples []transport.Tra
 		curOverMm = append(curOverMm, overshoot)
 		if homographyCoversGo(HCur) {
 			curCovered++
+		} else if diagClips {
+			var uMin, uMax, vMin, vMax = 1.0, 0.0, 1.0, 0.0
+			for _, c := range [4][2]float64{{-1, -1}, {1, -1}, {-1, 1}, {1, 1}} {
+				x := HCur[0]*c[0] + HCur[3]*c[1] + HCur[6]
+				y := HCur[1]*c[0] + HCur[4]*c[1] + HCur[7]
+				w := HCur[2]*c[0] + HCur[5]*c[1] + HCur[8]
+				u, v := (x/w)*0.5+0.5, (y/w)*0.5+0.5
+				if u < uMin {
+					uMin = u
+				}
+				if u > uMax {
+					uMax = u
+				}
+				if v < vMin {
+					vMin = v
+				}
+				if v > vMax {
+					vMax = v
+				}
+			}
+			rCap := norm3f(float64(capC2W[0]), float64(capC2W[1]), float64(capC2W[2]))
+			uCap := norm3f(float64(capC2W[4]), float64(capC2W[5]), float64(capC2W[6]))
+			spanY := math.Asin(clampf((fDisp[0]-fCap[0])*rCap[0]+(fDisp[1]-fCap[1])*rCap[1]+(fDisp[2]-fCap[2])*rCap[2], -1, 1)) * (180 / math.Pi)
+			spanP := math.Asin(clampf((fDisp[0]-fCap[0])*uCap[0]+(fDisp[1]-fCap[1])*uCap[1]+(fDisp[2]-fCap[2])*uCap[2], -1, 1)) * (180 / math.Pi)
+			fmt.Printf("CLIP t=%.2fs ox=%.2f oy=%.2f shX=%.3f shY=%.3f | spanYaw=%+5.1f° spanPitch=%+5.1f° dist=%.0fmm | u=[%.3f,%.3f] v=[%.3f,%.3f]\n",
+				samples[i].TMs/1000, dec.Overscan[0], dec.Overscan[1], dec.ShiftNDC[0], dec.ShiftNDC[1], spanY, spanP, trueDist*1000, uMin, uMax, vMin, vMax)
 		}
 		evalN++
 	}
@@ -675,8 +593,15 @@ func analyzeTrace(path string, meta transport.TraceMeta, samples []transport.Tra
 		sweep[di] = DepthErrorSummary{DepthM: dm, BaseP95Arcmin: bp, CurP95Arcmin: cp, ReductionPct: red}
 	}
 
+	latMode := "fixed"
+	if useRecordedRTT {
+		latMode = "recorded-rtt"
+	}
 	rep.Comfort = ReplayComfort{
+		LatencyMode:        latMode,
 		SimulatedLatencyMs: latencyMs,
+		LatencyP50Ms:       percentileFloat(effLats, 0.50),
+		LatencyP95Ms:       percentileFloat(effLats, 0.95),
 		ParallaxDepthM:     depthM,
 		Baseline:           baseArm,
 		Current:            curArm,
@@ -798,6 +723,8 @@ func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster 
 	mu.Unlock()
 
 	enc.RequestKeyframe()
+	var gpuLaw transport.CaptureLaw
+	tEpoch := time.Unix(0, 0)
 	t0 := time.Now()
 	const period = time.Second / 90
 	nextTick := t0
@@ -814,6 +741,11 @@ func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster 
 			pL = defaultSymProj()
 			pR = pL
 		}
+		if s.RttMs > 0 {
+			gpuLaw.ObserveRTT(float64(s.RttMs))
+		}
+		gpuLaw.ObservePose(s.C2WL, s.SampleMs, tEpoch.Add(time.Duration(s.TMs*float64(time.Millisecond))))
+		dec := gpuLaw.Apply(s.C2WL, pL, s.C2WR, pR, 0)
 		pid := uint64(1000 + i)
 		doneWG.Add(1)
 		mu.Lock()
@@ -826,9 +758,9 @@ func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster 
 		scene := encoder.DemoSceneParams{TimeSec: float32(s.TMs / 1000.0), FovK: fovK, FovCx: 0.5, FovCy: 0.5}
 		var subErr error
 		if useScene {
-			subErr = enc.SubmitScenePair(pid, int64(i)*11111, scene, s.C2WL, pL, s.C2WR, pR)
+			subErr = enc.SubmitScenePair(pid, int64(i)*11111, scene, dec.LeftC2W, dec.LeftProj, dec.RightC2W, dec.RightProj)
 		} else {
-			subErr = enc.SubmitDemoPair(pid, int64(i)*11111, scene, s.C2WL, pL, s.C2WR, pR)
+			subErr = enc.SubmitDemoPair(pid, int64(i)*11111, scene, dec.LeftC2W, dec.LeftProj, dec.RightC2W, dec.RightProj)
 		}
 		if subErr != nil {
 			mu.Lock()
@@ -988,6 +920,8 @@ func replayThroughURL(samples []transport.TraceSample, rawURL string, w, h, bitr
 	mu.Unlock()
 	bridge.RequestIDR()
 
+	var urlLaw transport.CaptureLaw
+	tEpochURL := time.Unix(0, 0)
 	t0 := time.Now()
 	const period = time.Second / 90
 	nextTick := t0
@@ -1001,11 +935,16 @@ func replayThroughURL(samples []transport.TraceSample, rawURL string, w, h, bitr
 			pL = defaultSymProj()
 			pR = pL
 		}
+		if s.RttMs > 0 {
+			urlLaw.ObserveRTT(float64(s.RttMs))
+		}
+		urlLaw.ObservePose(s.C2WL, s.SampleMs, tEpochURL.Add(time.Duration(s.TMs*float64(time.Millisecond))))
+		dec := urlLaw.Apply(s.C2WL, pL, s.C2WR, pR, 0)
 		pid := uint64(2000 + i)
 		mu.Lock()
 		pairStart[pid] = time.Now()
 		mu.Unlock()
-		bridge.PushPose(pid, uint32(2000+i), s.C2WL, pL, s.C2WR, pR, &zeroHands)
+		bridge.PushPose(pid, uint32(2000+i), dec.LeftC2W, dec.LeftProj, dec.RightC2W, dec.RightProj, &zeroHands)
 		nextTick = nextTick.Add(period)
 	}
 	time.Sleep(150 * time.Millisecond)
@@ -1237,30 +1176,34 @@ func homographyCoversGo(H [9]float64) bool {
 	return true
 }
 
-func scaleProjOverscanShifted(p [16]float32, osX, osY, shiftX, shiftY float32) [16]float32 {
-	if osX > 1.0 {
-		p[0] /= osX
-		mx := (osX - 1.0) / osX
-		maxShiftX := 0.28 * mx
-		if shiftX > maxShiftX {
-			shiftX = maxShiftX
-		} else if shiftX < -maxShiftX {
-			shiftX = -maxShiftX
+// reorderFlagsFirst moves flag tokens ahead of positional args so
+// `opencloudxr replay trace.jsonl.gz --recorded-rtt` works naturally.
+func reorderFlagsFirst(fs *flag.FlagSet, args []string) []string {
+	var flags, pos []string
+	boolFlags := map[string]bool{}
+	fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			boolFlags[f.Name] = true
 		}
-		p[8] += shiftX
-	}
-	if osY > 1.0 {
-		p[5] /= osY
-		my := (osY - 1.0) / osY
-		maxShiftY := 0.28 * my
-		if shiftY > maxShiftY {
-			shiftY = maxShiftY
-		} else if shiftY < -maxShiftY {
-			shiftY = -maxShiftY
+	})
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
 		}
-		p[9] += shiftY
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			flags = append(flags, a)
+			name := strings.TrimLeft(a, "-")
+			if !strings.Contains(name, "=") && !boolFlags[name] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		} else {
+			pos = append(pos, a)
+		}
 	}
-	return p
+	return append(flags, pos...)
 }
 
 func defaultSymProj() [16]float32 {
@@ -1385,8 +1328,12 @@ func formatReplayReport(r ReplayReport) string {
 		r.Cadence.PeakLinearMps, r.Cadence.PeakAngularDps, r.Cadence.SwayReversals, r.Cadence.TeleportOrResets)
 
 	b, c := r.Comfort.Baseline, r.Comfort.Current
-	out += fmt.Sprintf("  Closed-Loop Comfort @ %.0f ms MTP Latency (ref plane %.1f m, %d evaluated pairs):\n",
-		r.Comfort.SimulatedLatencyMs, r.Comfort.ParallaxDepthM, c.EvaluatedPairs)
+	latLabel := fmt.Sprintf("%.0f ms MTP Latency", r.Comfort.SimulatedLatencyMs)
+	if r.Comfort.LatencyMode == "recorded-rtt" {
+		latLabel = fmt.Sprintf("Recorded RTT+34ms (p50=%.1fms p95=%.1fms)", r.Comfort.LatencyP50Ms, r.Comfort.LatencyP95Ms)
+	}
+	out += fmt.Sprintf("  Closed-Loop Comfort @ %s (ref plane %.1f m, %d evaluated pairs):\n",
+		latLabel, r.Comfort.ParallaxDepthM, c.EvaluatedPairs)
 	out += fmt.Sprintf("    %-28s  %-18s  %-18s  %s\n", "Metric", "Before (Rot-Only)", "After (6-DoF+Pred)", "Delta")
 	out += fmt.Sprintf("    %-28s  %-18s  %-18s  %s\n", "----------------------------", "------------------", "------------------", "----------")
 	out += fmt.Sprintf("    %-28s  p50=%4.1f p95=%4.1f  p50=%4.1f p95=%4.1f  -%4.1f%%\n",

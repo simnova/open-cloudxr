@@ -1,0 +1,149 @@
+package transport
+
+import (
+	"math"
+	"testing"
+	"time"
+)
+
+func makePoseMatrix(x, y, z, yawRad, pitchRad, rollRad float64) [16]float32 {
+	cy, sy := math.Cos(yawRad), math.Sin(yawRad)
+	cp, sp := math.Cos(pitchRad), math.Sin(pitchRad)
+	cr, sr := math.Cos(rollRad), math.Sin(rollRad)
+	// R = Ry(yaw) * Rx(pitch) * Rz(roll), column-major.
+	r00 := cy*cr + sy*sp*sr
+	r10 := cp * sr
+	r20 := -sy*cr + cy*sp*sr
+
+	r01 := -cy*sr + sy*sp*cr
+	r11 := cp * cr
+	r21 := sy*sr + cy*sp*cr
+
+	r02 := sy * cp
+	r12 := -sp
+	r22 := cy * cp
+
+	return [16]float32{
+		float32(r00), float32(r10), float32(r20), 0,
+		float32(r01), float32(r11), float32(r21), 0,
+		float32(r02), float32(r12), float32(r22), 0,
+		float32(x), float32(y), float32(z), 1,
+	}
+}
+
+func questAsymProj() [16]float32 {
+	return [16]float32{
+		0.87, 0, 0, 0,
+		0, 0.90, 0, 0,
+		-0.2425, -0.1932, -1.001, -1.0,
+		0, 0, -0.10005, 0,
+	}
+}
+
+func TestCaptureLawLinearReversalBrake(t *testing.T) {
+	var law CaptureLaw
+	t0 := time.Unix(1000, 0)
+	// Move steadily +X at 1.0 m/s for 10 frames (90 Hz).
+	for i := 0; i < 10; i++ {
+		ts := float64(i) * (1000.0 / 90.0)
+		p := makePoseMatrix(float64(i)/90.0, 1.6, 0, 0, 0, 0)
+		law.ObservePose(p, ts, t0.Add(time.Duration(ts*float64(time.Millisecond))))
+	}
+	if law.SmoothedVel()[0] < 0.7 {
+		t.Fatalf("expected positive X velocity > 0.7 m/s, got %.3f", law.SmoothedVel()[0])
+	}
+	// Sudden reversal (-X at -1.0 m/s): velocity must flip sign immediately on the first reversed sample!
+	tsRev := 10.0 * (1000.0 / 90.0)
+	pRev := makePoseMatrix(8.0/90.0, 1.6, 0, 0, 0, 0)
+	law.ObservePose(pRev, tsRev, t0.Add(time.Duration(tsRev*float64(time.Millisecond))))
+	if law.SmoothedVel()[0] >= 0 {
+		t.Fatalf("expected reversal brake to flip velocity negative immediately, got %.4f", law.SmoothedVel()[0])
+	}
+}
+
+func TestCaptureLawAngularReversalBrakeAndRollOverscan(t *testing.T) {
+	var law CaptureLaw
+	proj := questAsymProj()
+	t0 := time.Unix(1000, 0)
+
+	// Pitch steadily up (+180 deg/s) for 8 frames.
+	for i := 0; i < 8; i++ {
+		ts := float64(i) * (1000.0 / 90.0)
+		pitch := float64(i) * (2.0 * math.Pi / 180.0)
+		p := makePoseMatrix(0, 1.6, 0, 0, pitch, 0)
+		law.ObservePose(p, ts, t0.Add(time.Duration(ts*float64(time.Millisecond))))
+	}
+	decUp := law.Apply(makePoseMatrix(0, 1.6, 0, 0, 0.25, 0), proj, makePoseMatrix(0.06, 1.6, 0, 0, 0.25, 0), proj, 0)
+	if decUp.ShiftNDC[1] <= 0 {
+		t.Fatalf("expected positive pitch directional shift while pitching up, got %.4f", decUp.ShiftNDC[1])
+	}
+
+	// Reverse pitch down immediately: ShiftNDC[1] must flip negative on the first reversed frame!
+	tsRev := 8.0 * (1000.0 / 90.0)
+	pDown := makePoseMatrix(0, 1.6, 0, 0, 5.0*(math.Pi/180.0), 0)
+	law.ObservePose(pDown, tsRev, t0.Add(time.Duration(tsRev*float64(time.Millisecond))))
+	decDown := law.Apply(pDown, proj, pDown, proj, 0)
+	if decDown.ShiftNDC[1] >= 0 {
+		t.Fatalf("expected pitch reversal brake to flip ShiftNDC[1] negative, got %.4f", decDown.ShiftNDC[1])
+	}
+
+	// Verify head roll expands both X and Y overscan above stationary floor.
+	var rollLaw CaptureLaw
+	for i := 0; i < 8; i++ {
+		ts := float64(i) * (1000.0 / 90.0)
+		roll := float64(i) * (1.8 * math.Pi / 180.0) // ~162 deg/s head tilt
+		p := makePoseMatrix(0, 1.6, 0, 0, 0, roll)
+		rollLaw.ObservePose(p, ts, t0.Add(time.Duration(ts*float64(time.Millisecond))))
+	}
+	decRoll := rollLaw.Apply(makePoseMatrix(0, 1.6, 0, 0, 0, 0.2), proj, makePoseMatrix(0.06, 1.6, 0, 0, 0, 0.2), proj, 0)
+	if decRoll.Overscan[0] <= 1.22 || decRoll.Overscan[1] <= 1.22 {
+		t.Fatalf("expected roll overscan > 1.22 on both axes, got ox=%.3f oy=%.3f", decRoll.Overscan[0], decRoll.Overscan[1])
+	}
+}
+
+func TestCaptureLawDiscreteJumpZeroesDerivatives(t *testing.T) {
+	var law CaptureLaw
+	t0 := time.Unix(1000, 0)
+	for i := 0; i < 6; i++ {
+		ts := float64(i) * (1000.0 / 90.0)
+		p := makePoseMatrix(float64(i)*0.015, 1.1, 0, 0, 0, 0)
+		law.ObservePose(p, ts, t0.Add(time.Duration(ts*float64(time.Millisecond))))
+	}
+	// Sudden sitting->standing / teleport jump of +0.45 m in one frame (> 0.12 m guard).
+	tsJump := 6.0 * (1000.0 / 90.0)
+	pJump := makePoseMatrix(0.09, 1.55, 0, 0, 0, 0)
+	law.ObservePose(pJump, tsJump, t0.Add(time.Duration(tsJump*float64(time.Millisecond))))
+	vel := law.SmoothedVel()
+	if vel != [3]float64{} {
+		t.Fatalf("expected discrete jump to zero velocity, got %+v", vel)
+	}
+}
+
+func TestCaptureLawRTTHorizonAndAsymmetricProjInvariance(t *testing.T) {
+	var lanLaw, burstLaw CaptureLaw
+	proj := questAsymProj()
+	lanLaw.ObserveRTT(15.0)
+	for i := 0; i < 20; i++ {
+		burstLaw.ObserveRTT(105.0)
+	}
+	decLAN := lanLaw.Apply(makePoseMatrix(0, 1.6, 0, 0, 0, 0), proj, makePoseMatrix(0.06, 1.6, 0, 0, 0, 0), proj, 0)
+	decBurst := burstLaw.Apply(makePoseMatrix(0, 1.6, 0, 0, 0, 0), proj, makePoseMatrix(0.06, 1.6, 0, 0, 0, 0), proj, 0)
+	if decBurst.HorizonS <= decLAN.HorizonS+0.05 {
+		t.Fatalf("expected Wi-Fi burst horizon >> LAN horizon, got LAN=%.3fs burst=%.3fs", decLAN.HorizonS, decBurst.HorizonS)
+	}
+	// With zero shift, Quest 3 asymmetric P[8]/P[9] must stay invariant.
+	scaled := ApplyOverscanShifted(proj, 1.25, 1.20, 0, 0)
+	if math.Abs(float64(scaled[8]-proj[8])) > 1e-6 || math.Abs(float64(scaled[9]-proj[9])) > 1e-6 {
+		t.Fatalf("expected asymmetric P[8]/P[9] invariant at shift=0, got P[8]=%.4f P[9]=%.4f", scaled[8], scaled[9])
+	}
+	// Extreme shift must be bounded to +/-0.78 * (os-1)/os.
+	clamped := ApplyOverscanShifted(proj, 1.50, 1.40, 9.9, -9.9)
+	wantMaxX := 0.78 * (1.50 - 1.0) / 1.50
+	wantMaxY := 0.78 * (1.40 - 1.0) / 1.40
+	if math.Abs(float64(clamped[8]-proj[8])-wantMaxX) > 1e-4 {
+		t.Fatalf("shiftX clamp mismatch: got %.5f want %.5f", clamped[8]-proj[8], wantMaxX)
+	}
+	if math.Abs(float64(clamped[9]-proj[9])+wantMaxY) > 1e-4 {
+		t.Fatalf("shiftY clamp mismatch: got %.5f want %.5f", clamped[9]-proj[9], -wantMaxY)
+	}
+}
