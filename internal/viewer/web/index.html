@@ -40,6 +40,9 @@
   <label style="display:inline-flex; align-items:center; gap:6px; margin:0; cursor:pointer;">
     <input id="audioMic" type="checkbox" style="width:auto; margin:0;"> Microphone (Quest &rarr; Mac)
   </label>
+  <label style="display:inline-flex; align-items:center; gap:6px; margin:0; cursor:pointer;">
+    <input id="vrHud" type="checkbox" style="width:auto; margin:0;"> In-VR Telemetry HUD
+  </label>
 </div>
 <p style="font-size:0.82rem;color:#8b949e;margin:6px 0 4px;">
   Controls: Left stick = Move &bull; Right stick L/R = Turn &bull; Right stick Fwd+Release = Teleport &bull; Trigger / Hand Pinch = Highlight sphere
@@ -67,6 +70,7 @@ if (params.get('mode') === 'noxr' || params.get('mode') === 'xr') $('mode').valu
 if (params.get('turn') === 'smooth' || params.get('turn') === 'snap') $('turnMode').value = params.get('turn');
 if (params.get('audio') === '0') $('audioSpeaker').checked = false;
 if (params.get('mic') === '1') $('audioMic').checked = true;
+if (params.get('hud') === '1') $('vrHud').checked = true;
 
 // Always sync analytical Möbius foveation factor from /api/status (unless ?fovK= overrides).
 const fovOverride = params.get('fovK');
@@ -111,6 +115,7 @@ $('start').onclick = () => {
       turnMode: $('turnMode').value,
       enableAudio,
       enableMic,
+      enableHud: $('vrHud').checked,
       audioEngine,
       onLog: log,
       xrSessionPromise: sessionPromise,

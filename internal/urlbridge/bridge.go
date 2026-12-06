@@ -409,13 +409,15 @@ func (b *Bridge) Start(ctx context.Context) error {
 		"--enable-gpu",
 		"--ignore-gpu-blocklist",
 		"--enable-features=PlatformHEVCEncoderSupport",
-		"--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessSendPreflights,BlockInsecurePrivateNetworkRequests",
+		"--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessSendPreflights,BlockInsecurePrivateNetworkRequests,AudioServiceOutOfProcess",
 		"--disable-background-timer-throttling",
 		"--disable-renderer-backgrounding",
 		"--disable-backgrounding-occluded-windows",
+		"--disable-background-media-suspend",
 		"--disable-frame-rate-limit",
 		"--autoplay-policy=no-user-gesture-required",
 		"--use-fake-ui-for-media-stream",
+		"--use-fake-device-for-media-stream",
 		fmt.Sprintf("--window-size=%d,%d", b.cfg.EyeWidth*2, b.cfg.EyeHeight),
 	}
 	if runtime.GOOS == "darwin" {
@@ -469,6 +471,7 @@ func (b *Bridge) Start(ctx context.Context) error {
 		_ = b.Close()
 		return callErr
 	}
+	_ = b.cdpCall("Page.setBypassCSP", map[string]any{"enabled": true})
 	if callErr := b.cdpCall("Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": injectSrc}); callErr != nil {
 		_ = b.Close()
 		return callErr

@@ -105,14 +105,25 @@
 </section>
 
 <section class="panel">
-  <h2>Meta Quest Browser Pairing URLs</h2>
-  <div id="pairingList"></div>
+  <h2>Meta Quest Browser Pairing URLs &amp; QR Code</h2>
+  <div style="display:flex; flex-wrap:wrap; gap:18px; align-items:flex-start;">
+    <div id="qrBox" style="background:#fff; padding:8px; border-radius:10px; min-width:176px; min-height:176px; display:flex; align-items:center; justify-content:center;"></div>
+    <div style="flex:1; min-width:240px;">
+      <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.85rem; color:var(--muted); margin-bottom:10px; cursor:pointer;">
+        <input id="qrHudToggle" type="checkbox" style="width:auto; margin:0;"> Include In-VR Telemetry HUD (<code>?hud=1</code>)
+      </label>
+      <div id="pairingList"></div>
+    </div>
+  </div>
 </section>
 
-<script>
+<script type="module">
+import { renderQRSVG } from './qr-svg.mjs';
 const $ = (id) => document.getElementById(id);
 let prevFrames = 0;
 let prevTime = performance.now();
+let lastQRUrl = '';
+let latestPairingURLs = [];
 const fpsHist = [];
 
 function drawSpark() {
@@ -165,12 +176,26 @@ async function poll() {
     if (s.activeURL) $('activeUrlText').textContent = 'Active URL: ' + s.activeURL;
 
     if (Array.isArray(s.pairingURLs)) {
-      $('pairingList').innerHTML = s.pairingURLs
-        .map((u) => `<div class="pairing"><a href="${u}" target="_blank" rel="noopener">${u}</a></div>`)
-        .join('');
+      latestPairingURLs = s.pairingURLs;
+      renderPairing();
     }
   } catch { /* retry next tick */ }
 }
+
+function renderPairing() {
+  const addHud = $('qrHudToggle').checked;
+  const urls = latestPairingURLs.map((u) => (addHud ? `${u}&hud=1` : u));
+  $('pairingList').innerHTML = urls
+    .map((u) => `<div class="pairing"><a href="${u}" target="_blank" rel="noopener">${u}</a></div>`)
+    .join('');
+  const primary = urls[0] || '';
+  if (primary && primary !== lastQRUrl) {
+    lastQRUrl = primary;
+    try { $('qrBox').innerHTML = renderQRSVG(primary, { size: 176 }); }
+    catch (e) { $('qrBox').textContent = e.message; }
+  }
+}
+$('qrHudToggle').onchange = renderPairing;
 
 async function switchTo(url) {
   if (!url) return;

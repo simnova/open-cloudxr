@@ -817,7 +817,9 @@
   const TAP_WORKLET_SRC = `
     class OcxrTap extends AudioWorkletProcessor {
       constructor() { super(); this.l = new Float32Array(480); this.r = new Float32Array(480); this.p = 0; }
-      process(inputs) {
+      process(inputs, outputs) {
+        const out = outputs[0];
+        if (out) { for (let c = 0; c < out.length; c++) out[c].fill(0); }
         const inp = inputs[0];
         if (!inp || !inp[0]) return true;
         const c0 = inp[0], c1 = inp[1] || inp[0];
@@ -835,59 +837,171 @@
     registerProcessor('ocxr-audio-tap', OcxrTap);
   `;
 
+  function resampleTo48k(src, srcRate) {
+    if (!srcRate || srcRate === 48000) return src;
+    const dstLen = 480;
+    const out = new Float32Array(dstLen);
+    const ratio = (src.length - 1) / Math.max(1, dstLen - 1);
+    for (let i = 0; i < dstLen; i++) {
+      const pos = i * ratio;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const a = src[idx] || 0;
+      const b = src[Math.min(idx + 1, src.length - 1)] || a;
+      out[i] = a + (b - a) * frac;
+    }
+    return out;
+  }
+
+  function emitTappedBlock(lRaw, rRaw, srcRate) {
+    if (!lRaw || !rRaw || !ws || ws.readyState !== WebSocket.OPEN) return;
+    const l = srcRate && srcRate !== 48000 ? resampleTo48k(lRaw, srcRate) : lRaw;
+    const r = srcRate && srcRate !== 48000 ? resampleTo48k(rRaw, srcRate) : rRaw;
+    if (audioUseOpus && audioEnc && audioEnc.state === 'configured') {
+      try {
+        const planar = new Float32Array(960);
+        planar.set(l, 0); planar.set(r, 480);
+        const ad = new AudioData({
+          format: 'f32-planar', sampleRate: 48000,
+          numberOfFrames: 480, numberOfChannels: 2,
+          timestamp: Math.round((audioRtpTs * 1_000_000) / 48000), data: planar,
+        });
+        audioEnc.encode(ad);
+        ad.close();
+        return;
+      } catch { audioUseOpus = false; }
+    }
+    const ulaw = new Uint8Array(960);
+    for (let i = 0; i < 480; i++) {
+      ulaw[i * 2] = floatToUlaw(l[i]);
+      ulaw[i * 2 + 1] = floatToUlaw(r[i]);
+    }
+    sendPageAudio(1, 3, 480, ulaw); // codec=MULAW, flags=STEREO|PLC_OK
+  }
+
+  const origNodeConnect = (typeof AudioNode !== 'undefined' && AudioNode.prototype?.connect)
+    ? AudioNode.prototype.connect : null;
+
+  function pinRunning(ctx) {
+    if (!ctx || ctx.__ocxrPinned) return;
+    ctx.__ocxrPinned = true;
+    const kick = () => { if (ctx.state !== 'running') ctx.resume?.().catch(() => {}); };
+    try { ctx.addEventListener('statechange', kick); } catch { /* noop */ }
+    kick();
+  }
+
+  function keepAlive(ctx) {
+    if (!ctx || ctx.__ocxrInternal || ctx.__ocxrKeep) return;
+    try {
+      const osc = ctx.createOscillator();
+      const z = ctx.createGain();
+      z.gain.value = 0;
+      if (origNodeConnect) {
+        origNodeConnect.call(osc, z);
+        origNodeConnect.call(z, ctx.destination);
+      } else {
+        osc.connect(z); z.connect(ctx.destination);
+      }
+      osc.start();
+      ctx.__ocxrKeep = { osc, z };
+      pinRunning(ctx);
+    } catch { /* noop */ }
+  }
+
+  function installScriptProcessorFallback(ctx, entry) {
+    if (entry.ready || typeof ctx.createScriptProcessor !== 'function') return;
+    try {
+      const sp = ctx.createScriptProcessor(1024, 2, 1);
+      const z = ctx.createGain();
+      z.gain.value = 0;
+      let accL = new Float32Array(480), accR = new Float32Array(480), pos = 0;
+      const blkN = Math.max(128, Math.round((ctx.sampleRate || 48000) * 0.01));
+      if (blkN !== 480) { accL = new Float32Array(blkN); accR = new Float32Array(blkN); }
+      sp.onaudioprocess = (ev) => {
+        const inp = ev.inputBuffer;
+        const c0 = inp.getChannelData(0);
+        const c1 = inp.numberOfChannels > 1 ? inp.getChannelData(1) : c0;
+        for (let i = 0; i < c0.length; i++) {
+          accL[pos] = c0[i]; accR[pos] = c1[i]; pos++;
+          if (pos >= blkN) {
+            emitTappedBlock(accL, accR, ctx.sampleRate || 48000);
+            pos = 0;
+          }
+        }
+        ev.outputBuffer.getChannelData(0).fill(0);
+      };
+      if (origNodeConnect) {
+        origNodeConnect.call(entry.bus, sp);
+        origNodeConnect.call(sp, z);
+        origNodeConnect.call(z, ctx.destination);
+      } else {
+        entry.bus.connect(sp); sp.connect(z); z.connect(ctx.destination);
+      }
+      entry.node = sp;
+      entry.sink = z;
+      entry.ready = true;
+    } catch { /* noop */ }
+  }
+
   function ensureContextTap(ctx) {
-    if (!ctx || tappedContexts.has(ctx) || ctx.__ocxrInternal) return tappedContexts.get(ctx) || null;
-    const entry = { bus: ctx.createGain(), ready: false };
+    if (!ctx || ctx.__ocxrInternal) return null;
+    if (tappedContexts.has(ctx)) return tappedContexts.get(ctx);
+    keepAlive(ctx);
+    const entry = { bus: ctx.createGain(), node: null, sink: null, ready: false };
     entry.bus.gain.value = 1.0;
     tappedContexts.set(ctx, entry);
     ensurePageAudioEncoder();
+    const sr = ctx.sampleRate || 48000;
     if (ctx.audioWorklet) {
       const url = URL.createObjectURL(new Blob([TAP_WORKLET_SRC], { type: 'application/javascript' }));
       ctx.audioWorklet.addModule(url).then(() => {
         URL.revokeObjectURL(url);
-        const node = new AudioWorkletNode(ctx, 'ocxr-audio-tap', { numberOfInputs: 1, numberOfOutputs: 0, channelCount: 2 });
+        const node = new AudioWorkletNode(ctx, 'ocxr-audio-tap', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 2 });
+        const z = ctx.createGain();
+        z.gain.value = 0;
         node.port.onmessage = (ev) => {
           const { l, r } = ev.data || {};
-          if (!l || !r || !ws || ws.readyState !== WebSocket.OPEN) return;
-          if (audioUseOpus && audioEnc && audioEnc.state === 'configured') {
-            try {
-              const planar = new Float32Array(960);
-              planar.set(l, 0); planar.set(r, 480);
-              const ad = new AudioData({
-                format: 'f32-planar', sampleRate: ctx.sampleRate || 48000,
-                numberOfFrames: 480, numberOfChannels: 2,
-                timestamp: Math.round((audioRtpTs * 1_000_000) / 48000), data: planar,
-              });
-              audioEnc.encode(ad);
-              ad.close();
-              return;
-            } catch { audioUseOpus = false; }
-          }
-          const ulaw = new Uint8Array(960);
-          for (let i = 0; i < 480; i++) {
-            ulaw[i * 2] = floatToUlaw(l[i]);
-            ulaw[i * 2 + 1] = floatToUlaw(r[i]);
-          }
-          sendPageAudio(1, 3, 480, ulaw); // codec=MULAW, flags=STEREO|PLC_OK
+          emitTappedBlock(l, r, sr);
         };
-        entry.bus.connect(node);
+        if (origNodeConnect) {
+          origNodeConnect.call(entry.bus, node);
+          origNodeConnect.call(node, z);
+          origNodeConnect.call(z, ctx.destination);
+        } else {
+          entry.bus.connect(node); node.connect(z); z.connect(ctx.destination);
+        }
+        entry.node = node;
+        entry.sink = z;
         entry.ready = true;
-      }).catch(() => {});
+      }).catch(() => {
+        URL.revokeObjectURL(url);
+        installScriptProcessorFallback(ctx, entry);
+      });
+    } else {
+      installScriptProcessorFallback(ctx, entry);
     }
     return entry;
   }
 
+  // Keep page AudioContexts alive in headless Chromium (no-op suspend on tapped contexts)
+  if (typeof AudioContext !== 'undefined' && AudioContext.prototype?.suspend) {
+    const origSuspend = AudioContext.prototype.suspend;
+    AudioContext.prototype.suspend = function hookedSuspend() {
+      if (tappedContexts.has(this)) return Promise.resolve();
+      return origSuspend.call(this);
+    };
+  }
+
   // Parallel-tap any Web Audio node that connects to ctx.destination
-  if (typeof AudioNode !== 'undefined' && AudioNode.prototype?.connect) {
-    const origConnect = AudioNode.prototype.connect;
+  if (origNodeConnect) {
     AudioNode.prototype.connect = function hookedConnect(dst, ...rest) {
-      const res = origConnect.call(this, dst, ...rest);
+      const res = origNodeConnect.call(this, dst, ...rest);
       try {
         const ctx = this.context;
         if (ctx && !ctx.__ocxrInternal && dst === ctx.destination) {
           const tap = ensureContextTap(ctx);
-          if (tap && this !== tap.bus) {
-            origConnect.call(this, tap.bus);
+          if (tap && this !== tap.bus && this !== tap.sink && (!ctx.__ocxrKeep || this !== ctx.__ocxrKeep.z)) {
+            origNodeConnect.call(this, tap.bus);
           }
         }
       } catch { /* never break page audio */ }
@@ -895,19 +1009,36 @@
     };
   }
 
-  // Also tap <audio> / <video> elements on play
-  document.addEventListener('play', (ev) => {
-    const el = ev.target;
+  // Shared 48 kHz context for tapping <audio> / <video> elements on play
+  let mediaElCtx = null;
+  function tapMediaElement(el) {
     if (!(el instanceof HTMLMediaElement) || tappedMediaEls.has(el)) return;
     tappedMediaEls.add(el);
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return;
-      const ctx = new AC({ sampleRate: 48000 });
-      const src = ctx.createMediaElementSource(el);
-      src.connect(ctx.destination); // hookedConnect automatically forks into tap bus
+      if (!mediaElCtx) mediaElCtx = new AC({ sampleRate: 48000 });
+      pinRunning(mediaElCtx);
+      let src = null;
+      try {
+        src = mediaElCtx.createMediaElementSource(el);
+      } catch {
+        if (typeof el.captureStream === 'function') {
+          src = mediaElCtx.createMediaStreamSource(el.captureStream());
+        }
+      }
+      if (src) src.connect(mediaElCtx.destination); // hookedConnect forks into tap bus
     } catch { /* CORS / already attached */ }
-  }, true);
+  }
+  document.addEventListener('play', (ev) => tapMediaElement(ev.target), true);
+  if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype?.play) {
+    const origPlay = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function hookedPlay() {
+      tapMediaElement(this);
+      if (mediaElCtx) pinRunning(mediaElCtx);
+      return origPlay.apply(this, arguments);
+    };
+  }
 
   // Quest 3 Microphone Injection -> hooked navigator.mediaDevices.getUserMedia
   let micCtx = null;

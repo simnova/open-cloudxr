@@ -20,14 +20,14 @@ import (
 
 // BenchReport is the structured output of `opencloudxr bench` (table, JSON, or Markdown).
 type BenchReport struct {
-	Version   string      `json:"version"`
-	Timestamp string      `json:"timestamp"`
-	Host      BenchHost   `json:"host"`
-	Video     BenchVideo  `json:"video"`
-	Audio     BenchAudio  `json:"audio"`
-	Wire      BenchWire   `json:"wire"`
-	OK        bool        `json:"ok"`
-	Notes     []string    `json:"notes,omitempty"`
+	Version   string     `json:"version"`
+	Timestamp string     `json:"timestamp"`
+	Host      BenchHost  `json:"host"`
+	Video     BenchVideo `json:"video"`
+	Audio     BenchAudio `json:"audio"`
+	Wire      BenchWire  `json:"wire"`
+	OK        bool       `json:"ok"`
+	Notes     []string   `json:"notes,omitempty"`
 }
 
 type BenchHost struct {

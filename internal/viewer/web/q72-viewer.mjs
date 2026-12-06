@@ -33,6 +33,26 @@ import {
 
 export const POSE_HZ = 90;
 const IDR_HOLD_MS = 1500;   // bounded repeat of IDR-request flag since needKey arose
+const HUD_DEPTH_M = 2.5;    // comfortable 2.5 m optical convergence for stereo HUD
+
+/**
+ * Computes per-eye nasal horizontal NDC vertex shift so an in-headset stereo HUD
+ * converges comfortably at depthMeters (~2.5 m) instead of optical infinity.
+ * Left eye shifts +X, right eye shifts -X (crossed/nasal disparity).
+ */
+export function computeHudShiftX(eye, views, depthMeters = HUD_DEPTH_M) {
+  if (!views || views.length < 2 || !views[eye] || !views[eye].projectionMatrix) return 0;
+  const pL = views[0]?.transform?.matrix;
+  const pR = views[1]?.transform?.matrix;
+  let ipd = 0.063;
+  if (pL && pR && pL.length >= 15 && pR.length >= 15) {
+    const d = Math.hypot(pR[12] - pL[12], pR[13] - pL[13], pR[14] - pL[14]);
+    if (Number.isFinite(d) && d >= 0.054 && d <= 0.074) ipd = d;
+  }
+  const p0 = views[eye].projectionMatrix[0];
+  if (!Number.isFinite(p0) || !(depthMeters > 0.2)) return 0;
+  return (eye === 0 ? 1 : -1) * p0 * (ipd * 0.5) / depthMeters;
+}
 const STREAM_READ_MS = 2000; // bounded single-stream read budget
 const FIN_WAIT_MS = 250;    // bounded wait for FIN after AU
 const RTT_READY_WAIT_MS = 100; // opt-in ping-only readiness bound
@@ -342,6 +362,18 @@ export class Q72Viewer {
     this._fbPrevStalls = 0;
     this._fbPrevOutOfRange = 0;
     this._fbPrevDrawErr = 0;
+    this.enableHud = opts.enableHud ?? (new URLSearchParams(globalThis.location?.search).get('hud') === '1');
+    this.hudAuBytes = 0;
+    this.hudBitrateMbps = 0;
+    this.hudLastPaintMs = 0;
+    this.hudDirty = false;
+    this.hudTimer = null;
+    this.hudProg = null;
+    this.hudLoc = null;
+    this.hudQuad = null;
+    this.hudTex = null;
+    this.hudCanvas = null;
+    this.hudCtx = null;
     this.gl = null; this.xrBinding = null; this.projLayer = null;
     this.xrFBO = null;         // private reusable FBO for texture-type layers
     this.latestPair = null;   // retained source frames (closed on replacement), consumed ONLY in XR RAF
@@ -560,6 +592,7 @@ export class Q72Viewer {
     }
     hL._recvMs = now; hR._recvMs = now;
     hL._au = auL; hR._au = auR;
+    this.hudAuBytes += (auL?.byteLength || 0) + (auR?.byteLength || 0);
     if (hL.isKey && hvccL) {
       const km = this.keyHvcc[0];
       if (km.size >= PENDING_CAP) km.delete(km.keys().next().value);
@@ -587,6 +620,7 @@ export class Q72Viewer {
     const now = performance.now();
     h._recvMs = now; // complete AU and clean FIN, on the browser's clock
     h._au = au;
+    this.hudAuBytes += (au?.byteLength || 0);
     // Cache key hvcC by identity for paired-config (both eyes before submit).
     if (h.isKey && hvcc) {
       const km = this.keyHvcc[h.eye];
@@ -1036,7 +1070,123 @@ export class Q72Viewer {
     this.xrFBO = gl.createFramebuffer();
     try { gl.bindFramebuffer(gl.FRAMEBUFFER, null); } catch { /* noop */ }
     try { gl.disable(gl.DEPTH_TEST); } catch { /* noop */ } // inactive depth
+    if (this.enableHud) this.buildHudGL();
     this.glReady = true;
+  }
+
+  buildHudGL() {
+    const gl = this.gl;
+    if (!gl || typeof document === 'undefined') return;
+    const vs = `precision highp float;attribute vec2 p;uniform vec4 uRect;uniform float uShiftX;varying vec2 vUV;
+      void main(){vUV=vec2(p.x,1.-p.y);gl_Position=vec4(uRect.x+p.x*uRect.z+uShiftX,uRect.y+p.y*uRect.w,0.,1.);}`;
+    const fs = `precision highp float;varying vec2 vUV;uniform sampler2D uHud;
+      void main(){gl_FragColor=texture2D(uHud,vUV);}`;
+    const comp = (t, s) => {
+      const o = gl.createShader(t);
+      gl.shaderSource(o, s); gl.compileShader(o);
+      if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) {
+        const info = gl.getShaderInfoLog(o);
+        gl.deleteShader(o);
+        throw new Error(`hud shader: ${info}`);
+      }
+      return o;
+    };
+    const pr = gl.createProgram();
+    gl.attachShader(pr, comp(gl.VERTEX_SHADER, vs));
+    gl.attachShader(pr, comp(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(pr);
+    if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) {
+      throw new Error(`hud link: ${gl.getProgramInfoLog(pr)}`);
+    }
+    this.hudProg = pr;
+    this.hudLoc = {
+      p: gl.getAttribLocation(pr, 'p'),
+      uRect: gl.getUniformLocation(pr, 'uRect'),
+      uShiftX: gl.getUniformLocation(pr, 'uShiftX'),
+      uHud: gl.getUniformLocation(pr, 'uHud'),
+    };
+    this.hudQuad = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.hudQuad);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 0, 1]), gl.STATIC_DRAW);
+
+    const cvs = document.createElement('canvas');
+    cvs.width = 512;
+    cvs.height = 48;
+    this.hudCanvas = cvs;
+    this.hudCtx = cvs.getContext('2d', { alpha: true });
+
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.SRGB8_ALPHA8, 512, 48, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    this.hudTex = tex;
+
+    this.hudLastPaintMs = performance.now();
+    this.paintHudCanvas();
+    this.hudTimer = setInterval(() => this.paintHudCanvas(), 500);
+  }
+
+  paintHudCanvas() {
+    if (!this.hudCtx || !this.hudCanvas) return;
+    const now = performance.now();
+    const dtSec = Math.max(0.1, (now - this.hudLastPaintMs) / 1000);
+    this.hudLastPaintMs = now;
+    this.hudBitrateMbps = (this.hudAuBytes * 8) / dtSec / 1e6;
+    this.hudAuBytes = 0;
+
+    const fps = this.xrRafHz() || this.noxrHz || 0;
+    const rtt = this.rtts.length > 0 ? this.rtts[this.rtts.length - 1] : 0;
+    const aBuf = this.audio ? (this.audio.bufferMs || 0) : 0;
+    const fovK = (typeof window !== 'undefined' && window.__q72Fov) ? (window.__q72Fov.kx || 0) : 0;
+    const line = `${Math.round(fps)}fps  ${rtt.toFixed(1)}ms  ${this.hudBitrateMbps.toFixed(1)}M  a${Math.round(aBuf)}ms  k${fovK.toFixed(2)}`;
+
+    const ctx = this.hudCtx;
+    ctx.clearRect(0, 0, 512, 48);
+    ctx.fillStyle = 'rgba(10, 14, 22, 0.72)';
+    ctx.beginPath();
+    ctx.roundRect ? ctx.roundRect(4, 4, 504, 40, 10) : ctx.rect(4, 4, 504, 40);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(56, 139, 253, 0.45)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.font = '600 22px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = '#e6edf3';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(line, 256, 25);
+    this.hudDirty = true;
+  }
+
+  uploadHudIfDirty() {
+    if (!this.enableHud || !this.hudDirty || !this.gl || !this.hudTex || !this.hudCanvas) return;
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.hudTex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.hudCanvas);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    this.hudDirty = false;
+  }
+
+  drawHud(eye, views) {
+    if (!this.enableHud || !this.hudProg || !this.hudTex || !this.gl) return;
+    const gl = this.gl;
+    const shiftX = computeHudShiftX(eye, views, HUD_DEPTH_M);
+    gl.useProgram(this.hudProg);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.hudQuad);
+    gl.enableVertexAttribArray(this.hudLoc.p);
+    gl.vertexAttribPointer(this.hudLoc.p, 2, gl.FLOAT, false, 0, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.hudTex);
+    gl.uniform1i(this.hudLoc.uHud, 0);
+    gl.uniform4f(this.hudLoc.uRect, -0.22, -0.72, 0.44, 0.070);
+    gl.uniform1f(this.hudLoc.uShiftX, shiftX);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    gl.disable(gl.BLEND);
   }
 
   noteDrawError(e) {
@@ -1111,8 +1261,9 @@ export class Q72Viewer {
           const cap = eye === 0 ? fresh.L : fresh.R;
           this.uploadEyeTexture(eye, cap);
         }
+        this.uploadHudIfDirty();
         for (let eye = 0; eye < 2; eye++) {
-          this.drawEye(eye, views[eye], Hs[eye]);
+          this.drawEye(eye, views[eye], Hs[eye], views);
         }
         this.submittedPairs++;
         this.freshUploads++;
@@ -1139,12 +1290,14 @@ export class Q72Viewer {
         ));
         if (!Hs.every((h) => h && h[8] > 1e-6)) { this.outOfRange++; return; }
         if (!Hs.every(homographyCoversViewport)) { this.outOfRange++; }
-        for (let eye = 0; eye < 2; eye++) this.drawEye(eye, views[eye], Hs[eye]);
+        this.uploadHudIfDirty();
+        for (let eye = 0; eye < 2; eye++) this.drawEye(eye, views[eye], Hs[eye], views);
         this.reprojectDraws++;
       } else if (this.glReady) {
         // Clean in-VR breathing dark-indigo loading state while awaiting first IDR pair.
         const pulse = 0.03 + 0.02 * Math.sin(now * 0.005);
-        for (let eye = 0; eye < 2; eye++) this.drawLoadingEye(views[eye], pulse);
+        this.uploadHudIfDirty();
+        for (let eye = 0; eye < 2; eye++) this.drawLoadingEye(eye, views[eye], pulse, views);
       }
     } catch (e) {
       this.noteDrawError(e);
@@ -1179,7 +1332,7 @@ export class Q72Viewer {
     } catch (e) { throw new Error(`texImage2D eye${eye}: ${(e && e.message) || e}`); }
   }
 
-  drawLoadingEye(view, pulse) {
+  drawLoadingEye(eye, view, pulse, views = null) {
     const gl = this.gl;
     if (!gl || !this.xrBinding || !this.projLayer || !this.xrFBO || !view) return;
     const sub = this.xrBinding.getViewSubImage(this.projLayer, view);
@@ -1192,10 +1345,11 @@ export class Q72Viewer {
     gl.scissor(vp.x, vp.y, vp.width, vp.height);
     gl.clearColor(0.015, 0.032 + pulse * 0.5, 0.065 + pulse, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
+    if (this.enableHud && views) this.drawHud(eye, views);
     gl.disable(gl.SCISSOR_TEST);
   }
 
-  drawEye(eye, view, H) {
+  drawEye(eye, view, H, views = null) {
     // Draw one eye into its XRWebGLSubImage within the current XR RAF.
     // Spec: texture-type layers expose colorTexture/depthStencilTexture/
     // imageIndex/viewport and NO framebuffer; attach colorTexture to our
@@ -1239,6 +1393,12 @@ export class Q72Viewer {
       gl.uniformMatrix3fv(this.rloc.H, false, H);
     } catch (e) { throw new Error(`homography uniform eye${eye}: ${(e && e.message) || e}`); }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (this.enableHud && views) {
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(vp.x, vp.y, vp.width, vp.height);
+      this.drawHud(eye, views);
+      gl.disable(gl.SCISSOR_TEST);
+    }
     const err = gl.getError();
     if (err !== gl.NO_ERROR) throw new Error(`GL error eye${eye}: ${err}`);
   }
@@ -1513,6 +1673,7 @@ export class Q72Viewer {
     if (!this.running && this.gen !== 0 && !this.xrSession && !this.transport) return;
     this.gen++;
     this.running = false;
+    if (this.hudTimer) { clearInterval(this.hudTimer); this.hudTimer = null; }
     try { await this.audio?.stop(); } catch { /* noop */ }
     const s = this.xrSession; this.xrSession = null;
     try { await s?.end(); } catch { /* noop */ }
