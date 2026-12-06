@@ -5,6 +5,8 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/simnova/open-cloudxr/internal/encoder"
 	"github.com/simnova/open-cloudxr/internal/transport"
+	"github.com/simnova/open-cloudxr/internal/urlbridge"
 )
 
 func runServe(args []string) error {
@@ -23,6 +26,10 @@ func runServe(args []string) error {
 	foveation := fs.String("foveation", "auto", "Foveation policy: auto, fixed, eye, off")
 	testPattern := fs.Bool("test-pattern", false, "Encode and stream live 6-DoF 3D Metal stereo frames via VideoToolbox")
 	scenePath := fs.String("scene", "", "Path to a baked .cxrscene PBR world (e.g. Sponza + ABeautifulGame) rendered on Metal 4x MSAA HDR")
+	targetURL := fs.String("url", "", "External WebXR URL rendered on host GPU via Chromium and reprojected to Quest 3")
+	chromeBin := fs.String("chrome-bin", "", "Optional explicit path to Chrome/Chromium binary for --url mode")
+	visibleChrome := fs.Bool("visible", false, "Show host Chromium window in --url mode (default: headless)")
+	autoEnterVR := fs.Bool("auto-enter-vr", true, "Automatically click the external page's Enter VR button in --url mode")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -45,18 +52,54 @@ func runServe(args []string) error {
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
+	fovMode := *foveation
+	var bridge *urlbridge.Bridge
+	var bridgeHandler http.Handler
+	var srv *transport.Server
 	var enc *encoder.Session
-	srv, err := transport.NewServer(transport.ServerConfig{
+
+	if *targetURL != "" {
+		// External WebXR URLs render uniform rectilinear stereo eyes in host Chromium.
+		fovMode = "off"
+		if *bitrate == 15 {
+			*bitrate = 35
+		}
+		bridge, err = urlbridge.New(urlbridge.Config{
+			TargetURL:         *targetURL,
+			ChromeBin:         *chromeBin,
+			EyeWidth:          encW,
+			EyeHeight:         encH,
+			BitrateMbpsPerEye: *bitrate,
+			Visible:           *visibleChrome,
+			AutoEnterVR:       *autoEnterVR,
+			Logger:            logger,
+			OnFrame: func(f encoder.EncodedFrame) {
+				if srv != nil {
+					srv.SendEyeFrame(f)
+				}
+			},
+		})
+		if err != nil {
+			return err
+		}
+		bridgeHandler = bridge.Handler()
+	}
+
+	srv, err = transport.NewServer(transport.ServerConfig{
 		HTTPAddr:          *httpAddr,
 		WTAddr:            *wtAddr,
 		Width:             uint16(encW),
 		Height:            uint16(encH),
 		BitrateMbpsPerEye: *bitrate,
-		FoveationMode:     *foveation,
+		FoveationMode:     fovMode,
 		Logger:            logger,
+		URLBridgeHandler:  bridgeHandler,
 		OnIDRRequest: func() {
 			if enc != nil {
 				enc.RequestKeyframe()
+			}
+			if bridge != nil {
+				bridge.RequestIDR()
 			}
 		},
 	})
@@ -71,7 +114,19 @@ func runServe(args []string) error {
 		return err
 	}
 
-	if *testPattern || *scenePath != "" {
+	if bridge != nil {
+		_, port, splitErr := net.SplitHostPort(srv.HTTPAddr())
+		if splitErr != nil {
+			port = "8080"
+		}
+		bridgeWSURL := fmt.Sprintf("ws://127.0.0.1:%s/api/url-bridge", port)
+		if startErr := bridge.StartWithWSURL(ctx, bridgeWSURL); startErr != nil {
+			_ = srv.Shutdown(context.Background())
+			return fmt.Errorf("start URL bridge: %w", startErr)
+		}
+		defer func() { _ = bridge.Close() }()
+		go runURLBridgeLoop(ctx, srv, bridge)
+	} else if *testPattern || *scenePath != "" {
 		ecfg := encoder.DefaultConfig()
 		ecfg.Raster = encRaster
 		ecfg.BitrateMbpsPerEye = *bitrate
@@ -98,10 +153,13 @@ func runServe(args []string) error {
 	fmt.Printf("  Viewer HTTP:       http://%s\n", srv.HTTPAddr())
 	fmt.Printf("  WebTransport UDP:  https://%s/q72b\n", srv.WTAddr())
 	fmt.Printf("  Cert SHA-256 pin:  %s\n", srv.CertFingerprint())
-	fmt.Printf("  Foveation mode:    %s\n", *foveation)
-	if *scenePath != "" {
+	fmt.Printf("  Foveation mode:    %s\n", fovMode)
+	switch {
+	case bridge != nil:
+		fmt.Printf("  External WebXR:    %s (%dx%d/eye @ 90 Hz, %d Mbps/eye via host GPU)\n", *targetURL, encW, encH, *bitrate)
+	case *scenePath != "":
 		fmt.Printf("  VideoToolbox:      Metal 4x MSAA HDR PBR scene (%s) %dx%d @ 90 Hz (%d Mbps/eye)\n", *scenePath, encW, encH, *bitrate)
-	} else if *testPattern {
+	case *testPattern:
 		fmt.Printf("  VideoToolbox:      live 6-DoF 3D Metal stereo demo %dx%d @ 90 Hz (%d Mbps/eye)\n", encW, encH, *bitrate)
 	}
 	fmt.Println("\nOpen on Meta Quest Browser (no ADB required):")
@@ -115,6 +173,34 @@ func runServe(args []string) error {
 	shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	return srv.Shutdown(shutCtx)
+}
+
+func runURLBridgeLoop(ctx context.Context, srv *transport.Server, bridge *urlbridge.Bridge) {
+	const targetPeriod = time.Second / 90
+	start := time.Now()
+	var pairID uint64
+	nextTick := start
+	for {
+		wait := time.Until(nextTick)
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		} else if ctx.Err() != nil {
+			return
+		}
+		now := time.Now()
+		pairID++
+		elapsed := now.Sub(start)
+		lC2W, lProj, rC2W, rProj := srv.PrepareStereoPair(pairID)
+		scene := srv.DemoSceneParams(float32(elapsed.Seconds()))
+		bridge.PushPose(pairID, uint32(pairID), lC2W, lProj, rC2W, rProj, &scene.Hands)
+		nextTick = now.Add(targetPeriod)
+	}
 }
 
 func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder.Session, useScene bool, log *slog.Logger) {

@@ -146,6 +146,7 @@ type FrameHeader struct {
 	PrevEncoded uint32
 	Eye         uint8
 	IsKey       bool
+	TopDown     bool
 	SampleMs    float64
 	Width       uint16
 	Height      uint16
@@ -192,9 +193,14 @@ func (h FrameHeader) Encode() ([FrameHdrLen]byte, error) {
 	binary.LittleEndian.PutUint32(out[4:8], h.PoseSeq)
 	binary.LittleEndian.PutUint32(out[8:12], h.PrevEncoded)
 	out[12] = h.Eye
+	var flags byte
 	if h.IsKey {
-		out[13] = 1
+		flags |= 1
 	}
+	if h.TopDown {
+		flags |= 2
+	}
+	out[13] = flags
 	binary.LittleEndian.PutUint64(out[16:24], math.Float64bits(h.SampleMs))
 	binary.LittleEndian.PutUint16(out[24:26], h.Width)
 	binary.LittleEndian.PutUint16(out[26:28], h.Height)

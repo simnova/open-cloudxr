@@ -70,7 +70,7 @@ export function decodeRtt(u8) {
 }
 
 // ---- Frame header (176 B) ----
-export function encodeFrameHeader({ poseSeq, prevEncoded, eye, isKey, sampleMs, width, height, hvccLen, auLen, epoch, camToWorld, proj }) {
+export function encodeFrameHeader({ poseSeq, prevEncoded, eye, isKey, topDown = false, sampleMs, width, height, hvccLen, auLen, epoch, camToWorld, proj }) {
   if (!Number.isInteger(poseSeq) || poseSeq < 1) throw new Error('frame: poseSeq >=1');
   if (eye !== 0 && eye !== 1) throw new Error('frame: eye 0/1');
   if (!Number.isInteger(epoch) || epoch < EPOCH_START) throw new Error('frame: epoch >=1');
@@ -83,7 +83,7 @@ export function encodeFrameHeader({ poseSeq, prevEncoded, eye, isKey, sampleMs, 
   const v = new DataView(b.buffer);
   v.setUint32(4, poseSeq >>> 0, true);
   v.setUint32(8, prevEncoded >>> 0, true);
-  b[12] = eye; b[13] = isKey ? 1 : 0; b[14] = 0; b[15] = 0;
+  b[12] = eye; b[13] = (isKey ? 1 : 0) | (topDown ? 2 : 0); b[14] = 0; b[15] = 0;
   v.setFloat64(16, sampleMs, true);
   v.setUint16(24, width, true); v.setUint16(26, height, true);
   v.setUint32(28, hvccLen >>> 0, true);
@@ -104,8 +104,9 @@ export function decodeFrameHeader(u8) {
   if (v.getUint32(44, true) !== 0) throw new Error('frame: reserved2 nonzero');
   const eye = u8[12], flags = u8[13];
   if (eye !== 0 && eye !== 1) throw new Error('frame: eye 0/1');
-  if (flags & ~1) throw new Error('frame: unknown flag bits');
+  if (flags & ~3) throw new Error('frame: unknown flag bits');
   const isKey = (flags & 1) === 1;
+  const topDown = (flags & 2) !== 0;
   const hvccLen = v.getUint32(28, true), auLen = v.getUint32(32, true);
   if (hvccLen > HVCC_CAP) throw new Error('frame: hvcc cap');
   if (auLen > AU_CAP || auLen < 1) throw new Error('frame: au cap/empty');
@@ -116,7 +117,7 @@ export function decodeFrameHeader(u8) {
   proj.set(new Float32Array(u8.buffer, u8.byteOffset + 112, 16));
   return {
     poseSeq: v.getUint32(4, true), prevEncoded: v.getUint32(8, true),
-    eye, isKey, sampleMs: v.getFloat64(16, true),
+    eye, isKey, topDown, sampleMs: v.getFloat64(16, true),
     width: v.getUint16(24, true), height: v.getUint16(26, true),
     hvccLen, auLen, epoch: v.getUint32(36, true), c2w, proj,
   };

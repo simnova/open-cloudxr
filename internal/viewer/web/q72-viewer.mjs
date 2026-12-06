@@ -424,6 +424,7 @@ export class Q72Viewer {
     map.delete(ts);
     frame._poseSeq = h.poseSeq; frame._epoch = h.epoch; frame._recvMs = h._recvMs;
     frame._sampleMs = h.sampleMs; frame._capC2W = h.c2w; frame._capProj = h.proj;
+    frame._topDown = !!h.topDown;
     const dropped = this.asm.slots[eye].set(frame); // latest-frame-wins: closes superseded
     if (dropped) this.log(`eye${eye} superseded close poseSeq=${h.poseSeq}`);
     this.asm.decoded(h);
@@ -852,13 +853,14 @@ export class Q72Viewer {
     // Single-tap blit keeps Adreno 740 locked at 90.0 Hz (CAS pre-sharpening
     // runs on the Mac Metal GPU at <0.2 ms before HEVC encode).
     const fs = `precision highp float;varying vec2 v;uniform sampler2D t;uniform mat3 H;
-      uniform vec2 uFovCenter;uniform vec2 uFovK;
+      uniform vec2 uFovCenter;uniform vec2 uFovK;uniform float uFlipY;
       float fovFwd1D(float u,float c,float k){if(k<=0.00001)return u;float uc=clamp(u,0.,1.);
         if(uc>=c){float sp=max(1.-c,0.00001);float s=clamp((uc-c)/sp,0.,1.);return clamp(c+sp*((1.+k)*s/(1.+k*s)),0.,1.);}
         float sp=max(c,0.00001);float s=clamp((c-uc)/sp,0.,1.);return clamp(c-sp*((1.+k)*s/(1.+k*s)),0.,1.);}
       void main(){vec3 c=H*vec3(v*2.-1.,1.);if(!(c.z>0.)){gl_FragColor=vec4(0.,0.,0.,1.);return;}
       vec2 uv=c.xy/c.z*0.5+0.5;if(uv.x<0.||uv.x>1.||uv.y<0.||uv.y>1.){gl_FragColor=vec4(0.,0.,0.,1.);return;}
       vec2 euv=vec2(fovFwd1D(uv.x,uFovCenter.x,uFovK.x),fovFwd1D(uv.y,uFovCenter.y,uFovK.y));
+      if(uFlipY>0.5)euv.y=1.-euv.y;
       gl_FragColor=texture2D(t,euv);}`;
     const comp = (t, s) => {
       const o = gl.createShader(t);
@@ -885,6 +887,7 @@ export class Q72Viewer {
       p: gl.getAttribLocation(pr, 'p'),
       uFovCenter: gl.getUniformLocation(pr, 'uFovCenter'),
       uFovK: gl.getUniformLocation(pr, 'uFovK'),
+      uFlipY: gl.getUniformLocation(pr, 'uFlipY'),
     };
     const quad = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, quad);
@@ -1035,6 +1038,8 @@ export class Q72Viewer {
     const fh = (frame && frame.displayHeight > 0) ? frame.displayHeight : this.texDims[eye][1];
     this.texDims[eye][0] = fw;
     this.texDims[eye][1] = fh;
+    this.texTopDown = this.texTopDown || [false, false];
+    this.texTopDown[eye] = !!(frame && frame._topDown);
     gl.bindTexture(gl.TEXTURE_2D, this.rtex[eye]);
     try {
       if (this.texAllocated[eye][0] === fw && this.texAllocated[eye][1] === fh) {
@@ -1103,6 +1108,7 @@ export class Q72Viewer {
       const _fov = (typeof window !== 'undefined' && window.__q72Fov) || { cx: 0.5, cy: 0.5, kx: 0, ky: 0 };
       if (this.rloc.uFovCenter) gl.uniform2f(this.rloc.uFovCenter, _fov.cx ?? 0.5, _fov.cy ?? 0.5);
       if (this.rloc.uFovK) gl.uniform2f(this.rloc.uFovK, _fov.kx ?? 0, _fov.ky ?? 0);
+      if (this.rloc.uFlipY) gl.uniform1f(this.rloc.uFlipY, (this.texTopDown && this.texTopDown[eye]) ? 1.0 : 0.0);
       gl.uniformMatrix3fv(this.rloc.H, false, H);
     } catch (e) { throw new Error(`homography uniform eye${eye}: ${(e && e.message) || e}`); }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -1262,11 +1268,15 @@ export class Q72Viewer {
       if (c) {
         try {
           const ctx = c.getContext('2d');
-          ctx.save();
-          ctx.translate(0, c.height);
-          ctx.scale(1, -1);
-          ctx.drawImage(f, 0, 0, c.width, c.height);
-          ctx.restore();
+          if (f._topDown) {
+            ctx.drawImage(f, 0, 0, c.width, c.height);
+          } else {
+            ctx.save();
+            ctx.translate(0, c.height);
+            ctx.scale(1, -1);
+            ctx.drawImage(f, 0, 0, c.width, c.height);
+            ctx.restore();
+          }
         } catch { /* noop */ }
         this['_shown' + eye] = f._poseSeq;
       }

@@ -90,6 +90,7 @@ type EncodedFrame struct {
 	CodecEpoch uint32
 	HVCC       []byte // decoder configuration record (present on key frames)
 	AU         []byte // length-prefixed AVCC HEVC access unit
+	TopDown    bool   // true when encoded row 0 is top of image (e.g. Chromium --url bridge)
 	Status     int    // 0 on success; nonzero on VideoToolbox error or drop
 }
 

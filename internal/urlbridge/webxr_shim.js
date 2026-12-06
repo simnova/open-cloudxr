@@ -1,0 +1,615 @@
+// webxr_shim.js — Injected Virtual WebXR 1.0 Runtime + Dual Hardware HEVC Bridge
+// Runs inside host Chromium (Apple M1-M5 Metal / NVENC / VA-API) BEFORE any page
+// script executes, letting any external WebXR URL render on the host desktop GPU
+// and stream stereo HEVC frames to Meta Quest 3 with 90 Hz rotational reprojection.
+(() => {
+  if (window.__opencloudxrShimInstalled) return;
+  window.__opencloudxrShimInstalled = true;
+
+  const cfg = window.__OPENCLOUDXR_BRIDGE_CFG || {};
+  const WS_URL = cfg.wsUrl || 'ws://127.0.0.1:8080/api/url-bridge';
+  const EYE_W = Number(cfg.eyeW) || 1792;
+  const EYE_H = Number(cfg.eyeH) || 1792;
+  const BITRATE_BPS = Number(cfg.bitrateBps) || 35_000_000;
+  const GOP_FRAMES = 270;
+
+  // ---- 1. Hook WebGL context creation so stereo canvas stays GPU-readable & XR-compatible ----
+  const origGetContext = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function hookedGetContext(type, attrs) {
+    let nextAttrs = attrs;
+    if (type === 'webgl2' || type === 'webgl' || type === 'experimental-webgl') {
+      nextAttrs = Object.assign({}, attrs || {}, {
+        preserveDrawingBuffer: true,
+        powerPreference: 'high-performance',
+      });
+    }
+    const ctx = origGetContext.call(this, type, nextAttrs);
+    if (ctx && (type === 'webgl2' || type === 'webgl' || type === 'experimental-webgl')) {
+      if (typeof ctx.makeXRCompatible !== 'function') {
+        ctx.makeXRCompatible = () => Promise.resolve();
+      } else {
+        ctx.makeXRCompatible = () => Promise.resolve();
+      }
+    }
+    return ctx;
+  };
+
+  // ---- 2. Minimal exact 3D math for XRRigidTransform ----
+  function mat4ToPosQuat(m) {
+    const px = m[12], py = m[13], pz = m[14];
+    const m00 = m[0], m10 = m[1], m20 = m[2];
+    const m01 = m[4], m11 = m[5], m21 = m[6];
+    const m02 = m[8], m12 = m[9], m22 = m[10];
+    const tr = m00 + m11 + m22;
+    let qx = 0, qy = 0, qz = 0, qw = 1;
+    if (tr > 0) {
+      const s = Math.sqrt(tr + 1.0) * 2.0;
+      qw = 0.25 * s;
+      qx = (m21 - m12) / s;
+      qy = (m02 - m20) / s;
+      qz = (m10 - m01) / s;
+    } else if (m00 > m11 && m00 > m22) {
+      const s = Math.sqrt(1.0 + m00 - m11 - m22) * 2.0;
+      qw = (m21 - m12) / s;
+      qx = 0.25 * s;
+      qy = (m01 + m10) / s;
+      qz = (m02 + m20) / s;
+    } else if (m11 > m22) {
+      const s = Math.sqrt(1.0 + m11 - m00 - m22) * 2.0;
+      qw = (m02 - m20) / s;
+      qx = (m01 + m10) / s;
+      qy = 0.25 * s;
+      qz = (m12 + m21) / s;
+    } else {
+      const s = Math.sqrt(1.0 + m22 - m00 - m11) * 2.0;
+      qw = (m10 - m01) / s;
+      qx = (m02 + m20) / s;
+      qy = (m12 + m21) / s;
+      qz = 0.25 * s;
+    }
+    return {
+      pos: { x: px, y: py, z: pz, w: 1 },
+      ori: { x: qx, y: qy, z: qz, w: qw },
+    };
+  }
+
+  function posQuatToMat4(pos, ori) {
+    const x = ori?.x || 0, y = ori?.y || 0, z = ori?.z || 0, w = ori?.w ?? 1;
+    const n = Math.hypot(x, y, z, w) || 1;
+    const nx = x / n, ny = y / n, nz = z / n, nw = w / n;
+    const xx = nx * nx, yy = ny * ny, zz = nz * nz;
+    const xy = nx * ny, xz = nx * nz, yz = ny * nz;
+    const wx = nw * nx, wy = nw * ny, wz = nw * nz;
+    const m = new Float32Array(16);
+    m[0] = 1 - 2 * (yy + zz); m[1] = 2 * (xy + wz);     m[2] = 2 * (xz - wy);     m[3] = 0;
+    m[4] = 2 * (xy - wz);     m[5] = 1 - 2 * (xx + zz); m[6] = 2 * (yz + wx);     m[7] = 0;
+    m[8] = 2 * (xz + wy);     m[9] = 2 * (yz - wx);     m[10] = 1 - 2 * (xx + yy); m[11] = 0;
+    m[12] = pos?.x || 0;      m[13] = pos?.y || 0;      m[14] = pos?.z || 0;      m[15] = 1;
+    return m;
+  }
+
+  function invertRigidMat4(m) {
+    const out = new Float32Array(16);
+    out[0] = m[0]; out[1] = m[4]; out[2] = m[8];  out[3] = 0;
+    out[4] = m[1]; out[5] = m[5]; out[6] = m[9];  out[7] = 0;
+    out[8] = m[2]; out[9] = m[6]; out[10] = m[10]; out[11] = 0;
+    const tx = m[12], ty = m[13], tz = m[14];
+    out[12] = -(out[0] * tx + out[4] * ty + out[8] * tz);
+    out[13] = -(out[1] * tx + out[5] * ty + out[9] * tz);
+    out[14] = -(out[2] * tx + out[6] * ty + out[10] * tz);
+    out[15] = 1;
+    return out;
+  }
+
+  function mulMat4(a, b) {
+    const out = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        out[c * 4 + r] =
+          a[0 * 4 + r] * b[c * 4 + 0] +
+          a[1 * 4 + r] * b[c * 4 + 1] +
+          a[2 * 4 + r] * b[c * 4 + 2] +
+          a[3 * 4 + r] * b[c * 4 + 3];
+      }
+    }
+    return out;
+  }
+
+  function lookMat4(pos, dir) {
+    const dl = Math.hypot(dir[0], dir[1], dir[2]) || 1;
+    const zx = -dir[0] / dl, zy = -dir[1] / dl, zz = -dir[2] / dl;
+    const upY = Math.abs(zy) > 0.92 ? 0 : 1;
+    const upX = Math.abs(zy) > 0.92 ? 1 : 0;
+    let rx = upY * zz - 0 * zy;
+    let ry = 0 * zx - upX * zz;
+    let rz = upX * zy - upY * zx;
+    const rl = Math.hypot(rx, ry, rz) || 1;
+    rx /= rl; ry /= rl; rz /= rl;
+    const ux = zy * rz - zz * ry;
+    const uy = zz * rx - zx * rz;
+    const uz = zx * ry - zy * rx;
+    return new Float32Array([
+      rx, ry, rz, 0,
+      ux, uy, uz, 0,
+      zx, zy, zz, 0,
+      pos[0], pos[1], pos[2], 1,
+    ]);
+  }
+
+  class VirtualXRRigidTransform {
+    constructor(posOrMat, ori) {
+      if (posOrMat instanceof Float32Array && posOrMat.length === 16) {
+        this._matrix = new Float32Array(posOrMat);
+        const pq = mat4ToPosQuat(this._matrix);
+        this.position = new DOMPointReadOnly(pq.pos.x, pq.pos.y, pq.pos.z, 1);
+        this.orientation = new DOMPointReadOnly(pq.ori.x, pq.ori.y, pq.ori.z, pq.ori.w);
+      } else {
+        const p = posOrMat || { x: 0, y: 0, z: 0, w: 1 };
+        const o = ori || { x: 0, y: 0, z: 0, w: 1 };
+        this.position = new DOMPointReadOnly(p.x || 0, p.y || 0, p.z || 0, 1);
+        this.orientation = new DOMPointReadOnly(o.x || 0, o.y || 0, o.z || 0, o.w ?? 1);
+        this._matrix = posQuatToMat4(this.position, this.orientation);
+      }
+      this._inverse = null;
+    }
+    get matrix() { return this._matrix; }
+    get inverse() {
+      if (!this._inverse) {
+        this._inverse = new VirtualXRRigidTransform(invertRigidMat4(this._matrix));
+        this._inverse._inverse = this;
+      }
+      return this._inverse;
+    }
+  }
+
+  class VirtualXRSpace extends EventTarget {
+    constructor(kind, offsetMat = null) {
+      super();
+      this._kind = kind;
+      this._offsetMat = offsetMat;
+    }
+  }
+
+  class VirtualXRReferenceSpace extends VirtualXRSpace {
+    constructor(type, offsetMat = null) {
+      super(type, offsetMat);
+      this._type = type;
+    }
+    getOffsetReferenceSpace(originOffset) {
+      const m = originOffset?.matrix || new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+      const combined = this._offsetMat ? mulMat4(this._offsetMat, m) : new Float32Array(m);
+      return new VirtualXRReferenceSpace(this._type, combined);
+    }
+  }
+
+  // ---- 3. Bridge State + Dual Hardware WebCodecs HEVC Encoders ----
+  let activeSession = null;
+  let activeLayer = null;
+  let ws = null;
+  let encoders = [null, null];
+  let lastHvcc = [null, null];
+  let frameCounters = [0, 0];
+  let pendingKey = [true, true];
+  let codecEpoch = 1;
+  let renderedFrames = 0;
+  let encodedFrames = [0, 0];
+  let skippedQueue = 0;
+  let skippedSize = 0;
+  let encodeCalls = 0;
+  const tsToPair = new Map();
+  let statsT0 = performance.now();
+
+  const defaultProj = new Float32Array([
+    0.92, 0, 0, 0,
+    0, 0.92, 0, 0,
+    0, 0, -1.001, -1,
+    0, 0, -0.10005, 0,
+  ]);
+  const state = {
+    pairID: 1n,
+    poseSeq: 1,
+    leftC2W: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, -0.032,1.6,0,1]),
+    leftProj: new Float32Array(defaultProj),
+    rightC2W: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0.032,1.6,0,1]),
+    rightProj: new Float32Array(defaultProj),
+    hands: [
+      { mode: 0, grip: [-0.25, 1.2, -0.4], aim: [0, 0, -1], trigger: 0, squeeze: 0 },
+      { mode: 0, grip: [0.25, 1.2, -0.4], aim: [0, 0, -1], trigger: 0, squeeze: 0 },
+    ],
+    prevTrigger: [false, false],
+  };
+
+  function sendEncodedChunk(eye, chunk, meta) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (meta?.decoderConfig?.description) {
+      const desc = meta.decoderConfig.description;
+      lastHvcc[eye] = desc instanceof ArrayBuffer
+        ? new Uint8Array(desc.slice(0))
+        : new Uint8Array(desc.buffer.slice(desc.byteOffset, desc.byteOffset + desc.byteLength));
+    }
+    const isKey = chunk.type === 'key';
+    const hvcc = isKey && lastHvcc[eye] ? lastHvcc[eye] : null;
+    const hvccLen = hvcc ? hvcc.byteLength : 0;
+    const auLen = chunk.byteLength;
+    const buf = new ArrayBuffer(28 + hvccLen + auLen);
+    const dv = new DataView(buf);
+    const u8 = new Uint8Array(buf);
+    dv.setUint8(0, 0x02); // message type: encoded eye frame
+    dv.setUint8(1, eye);
+    dv.setUint8(2, isKey ? 1 : 0);
+    dv.setUint8(3, 0);
+    dv.setUint16(4, hvccLen, true);
+    dv.setUint16(6, 0, true);
+    const tsKey = Math.round(chunk.timestamp);
+    const pairIDFromTs = tsToPair.get(tsKey) ?? BigInt(Math.max(1, Math.round(tsKey / 11111)));
+    dv.setBigUint64(8, pairIDFromTs, true);
+    dv.setBigInt64(16, BigInt(Math.max(0, Math.round(chunk.timestamp))), true);
+    dv.setUint32(24, codecEpoch, true);
+    if (hvccLen > 0) u8.set(hvcc, 28);
+    chunk.copyTo(u8.subarray(28 + hvccLen));
+    ws.send(buf);
+    encodedFrames[eye]++;
+    if (activeSession && pendingPairID !== 0n && !pumpScheduled) {
+      pumpScheduled = true;
+      setTimeout(pumpNextFrame, 0);
+    }
+  }
+
+  function initEncoders() {
+    if (encoders[0] && encoders[1]) return;
+    for (let eye = 0; eye < 2; eye++) {
+      const enc = new VideoEncoder({
+        output: (chunk, meta) => sendEncodedChunk(eye, chunk, meta),
+        error: (err) => console.error('[opencloudxr-urlbridge] encoder error eye=' + eye, err),
+      });
+      enc.configure({
+        codec: 'hvc1.1.6.L153.B0',
+        width: EYE_W,
+        height: EYE_H,
+        bitrate: BITRATE_BPS,
+        framerate: 90,
+        hardwareAcceleration: 'prefer-hardware',
+        latencyMode: 'realtime',
+        hevc: { format: 'hevc' },
+      });
+      encoders[eye] = enc;
+      pendingKey[eye] = true;
+      frameCounters[eye] = 0;
+    }
+    console.log('[opencloudxr-urlbridge] Dual hardware HEVC VideoEncoders ready:', EYE_W + 'x' + EYE_H, (BITRATE_BPS / 1e6).toFixed(0) + ' Mbps/eye');
+  }
+
+  function captureAndEncodeStereo(pairID) {
+    if (!activeLayer || !activeLayer._gl) return;
+    initEncoders();
+    const srcCanvas = activeLayer._gl.canvas;
+    if (!srcCanvas || srcCanvas.width < EYE_W * 2 || srcCanvas.height < EYE_H) {
+      skippedSize++;
+      return;
+    }
+    if (encoders[0].encodeQueueSize >= 3 || encoders[1].encodeQueueSize >= 3) {
+      skippedQueue++;
+      return;
+    }
+
+    encodeCalls++;
+    const ts = encodeCalls * 11111;
+    tsToPair.set(ts, pairID);
+    if (tsToPair.size > 64) tsToPair.delete(tsToPair.keys().next().value);
+    for (let eye = 0; eye < 2; eye++) {
+      const isKey = pendingKey[eye] || (frameCounters[eye] % GOP_FRAMES === 0);
+      pendingKey[eye] = false;
+      frameCounters[eye]++;
+      // Zero-copy GPU VideoFrame directly from the side-by-side stereo WebGL2 canvas
+      // using visibleRect per eye (eliminates 2D OffscreenCanvas copy overhead).
+      const vf = new VideoFrame(srcCanvas, {
+        timestamp: ts,
+        duration: 11111,
+        visibleRect: { x: eye * EYE_W, y: 0, width: EYE_W, height: EYE_H },
+      });
+      try {
+        encoders[eye].encode(vf, { keyFrame: isKey });
+      } finally {
+        vf.close();
+      }
+    }
+  }
+
+  // ---- 4. Virtual XRWebGLLayer + XRSession + XRFrame ----
+  class VirtualXRWebGLLayer {
+    constructor(session, gl, opts = {}) {
+      this._session = session;
+      this._gl = gl;
+      this.antialias = opts.antialias ?? true;
+      this.ignoreDepthValues = opts.ignoreDepthValues ?? false;
+      this.framebuffer = null;
+      this.framebufferWidth = EYE_W * 2;
+      this.framebufferHeight = EYE_H;
+      this.fixedFoveation = 0;
+      if (gl && gl.canvas) {
+        gl.canvas.width = EYE_W * 2;
+        gl.canvas.height = EYE_H;
+        gl.canvas.style.width = '100vw';
+        gl.canvas.style.height = '100vh';
+      }
+      activeLayer = this;
+    }
+    getViewport(view) {
+      const right = view && view.eye === 'right';
+      return { x: right ? EYE_W : 0, y: 0, width: EYE_W, height: EYE_H };
+    }
+    static getNativeFramebufferScaleFactor() { return 1.0; }
+  }
+
+  function makeInputSource(idx) {
+    const handedness = idx === 0 ? 'left' : 'right';
+    const gripSpace = new VirtualXRSpace('grip-' + idx);
+    const targetRaySpace = new VirtualXRSpace('ray-' + idx);
+    const h = state.hands[idx];
+    return {
+      handedness,
+      targetRayMode: 'tracked-pointer',
+      targetRaySpace,
+      gripSpace,
+      profiles: ['oculus-touch-v3', 'generic-trigger-squeeze-thumbstick'],
+      get gamepad() {
+        return {
+          id: 'opencloudxr-' + handedness,
+          index: idx,
+          connected: true,
+          mapping: 'xr-standard',
+          axes: [0, 0, 0, 0],
+          buttons: [
+            { pressed: h.trigger > 0.5, touched: h.trigger > 0.1, value: h.trigger },
+            { pressed: h.squeeze > 0.5, touched: h.squeeze > 0.1, value: h.squeeze },
+            { pressed: false, touched: false, value: 0 },
+            { pressed: false, touched: false, value: 0 },
+          ],
+        };
+      },
+    };
+  }
+
+  class VirtualXRSession extends EventTarget {
+    constructor(mode) {
+      super();
+      this._mode = mode;
+      this.visibilityState = 'visible';
+      this.environmentBlendMode = 'opaque';
+      this.interactionMode = 'world-space';
+      this.frameRate = 90;
+      this.supportedFrameRates = new Float32Array([90]);
+      this.renderState = { depthNear: 0.05, depthFar: 1000.0, baseLayer: null, inlineVerticalFieldOfView: Math.PI / 2 };
+      this._rafId = 1;
+      this._rafQueue = new Map();
+      this._ended = false;
+      this._inputs = [makeInputSource(0), makeInputSource(1)];
+      this.onend = null;
+      this.onselect = null;
+      this.onselectstart = null;
+      this.onselectend = null;
+      this.oninputsourceschange = null;
+      activeSession = this;
+      connectBridge();
+    }
+    get inputSources() { return this._inputs; }
+    updateTargetFrameRate() { return Promise.resolve(); }
+    updateRenderState(next) {
+      this.renderState = Object.assign({}, this.renderState, next || {});
+      if (next?.baseLayer) activeLayer = next.baseLayer;
+    }
+    requestReferenceSpace(type) {
+      return Promise.resolve(new VirtualXRReferenceSpace(type || 'local-floor'));
+    }
+    requestAnimationFrame(cb) {
+      const id = this._rafId++;
+      this._rafQueue.set(id, cb);
+      return id;
+    }
+    cancelAnimationFrame(id) {
+      this._rafQueue.delete(id);
+    }
+    end() {
+      if (this._ended) return Promise.resolve();
+      this._ended = true;
+      activeSession = null;
+      const ev = new Event('end');
+      this.dispatchEvent(ev);
+      if (typeof this.onend === 'function') this.onend(ev);
+      return Promise.resolve();
+    }
+    _stepFrame(pairID) {
+      if (this._ended || this._rafQueue.size === 0) return;
+      if (activeLayer && activeLayer._gl && activeLayer._gl.canvas) {
+        const cvs = activeLayer._gl.canvas;
+        if (cvs.width !== EYE_W * 2 || cvs.height !== EYE_H) {
+          cvs.width = EYE_W * 2;
+          cvs.height = EYE_H;
+        }
+      }
+      // Build XRFrame with exact overscanned Quest 3 stereo views
+      const c2wL = new Float32Array(state.leftC2W);
+      const projL = new Float32Array(state.leftProj);
+      const c2wR = new Float32Array(state.rightC2W);
+      const projR = new Float32Array(state.rightProj);
+      const midC2W = new Float32Array(c2wL);
+      midC2W[12] = 0.5 * (c2wL[12] + c2wR[12]);
+      midC2W[13] = 0.5 * (c2wL[13] + c2wR[13]);
+      midC2W[14] = 0.5 * (c2wL[14] + c2wR[14]);
+
+      const session = this;
+      const frame = {
+        session,
+        getViewerPose(refSpace) {
+          const invOff = refSpace?._offsetMat ? invertRigidMat4(refSpace._offsetMat) : null;
+          const mL = invOff ? mulMat4(invOff, c2wL) : c2wL;
+          const mR = invOff ? mulMat4(invOff, c2wR) : c2wR;
+          const mH = invOff ? mulMat4(invOff, midC2W) : midC2W;
+          return {
+            transform: new VirtualXRRigidTransform(mH),
+            emulatedPosition: false,
+            views: [
+              { eye: 'left', projectionMatrix: projL, transform: new VirtualXRRigidTransform(mL), recommendedViewportScale: 1.0 },
+              { eye: 'right', projectionMatrix: projR, transform: new VirtualXRRigidTransform(mR), recommendedViewportScale: 1.0 },
+            ],
+          };
+        },
+        getPose(space, baseSpace) {
+          if (!space) return null;
+          let m = null;
+          if (space._kind === 'grip-0' || space._kind === 'ray-0') {
+            if (state.hands[0].mode === 0) return null;
+            m = lookMat4(state.hands[0].grip, state.hands[0].aim);
+          } else if (space._kind === 'grip-1' || space._kind === 'ray-1') {
+            if (state.hands[1].mode === 0) return null;
+            m = lookMat4(state.hands[1].grip, state.hands[1].aim);
+          } else {
+            m = midC2W;
+          }
+          if (baseSpace?._offsetMat) m = mulMat4(invertRigidMat4(baseSpace._offsetMat), m);
+          return { transform: new VirtualXRRigidTransform(m), emulatedPosition: false };
+        },
+      };
+
+      // Dispatch select events on trigger edge transitions
+      for (let i = 0; i < 2; i++) {
+        const down = state.hands[i].trigger > 0.5;
+        if (down !== state.prevTrigger[i]) {
+          state.prevTrigger[i] = down;
+          const ev = Object.assign(new Event(down ? 'selectstart' : 'selectend'), {
+            frame,
+            inputSource: this._inputs[i],
+          });
+          this.dispatchEvent(ev);
+          if (!down) {
+            const sel = Object.assign(new Event('select'), { frame, inputSource: this._inputs[i] });
+            this.dispatchEvent(sel);
+          }
+        }
+      }
+
+      const cbs = Array.from(this._rafQueue.values());
+      this._rafQueue.clear();
+      const now = performance.now();
+      for (const cb of cbs) {
+        try { cb(now, frame); } catch (e) { console.error('[opencloudxr-urlbridge] rAF error:', e); }
+      }
+      renderedFrames++;
+      captureAndEncodeStereo(pairID);
+    }
+  }
+
+  // Expose standard WebXR constructors + navigator.xr
+  // Disable native XRWebGLBinding so Three.js / Babylon.js use our XRWebGLLayer cleanly.
+  window.XRRigidTransform = VirtualXRRigidTransform;
+  window.XRWebGLLayer = VirtualXRWebGLLayer;
+  window.XRSpace = VirtualXRSpace;
+  window.XRReferenceSpace = VirtualXRReferenceSpace;
+  window.XRSession = VirtualXRSession;
+  try { Object.defineProperty(window, 'XRWebGLBinding', { value: undefined, configurable: true }); } catch { /* noop */ }
+
+  const xrSystem = Object.assign(new EventTarget(), {
+    isSessionSupported(mode) {
+      return Promise.resolve(mode === 'immersive-vr' || mode === 'immersive-ar' || mode === 'inline');
+    },
+    requestSession(mode) {
+      console.log('[opencloudxr-urlbridge] requestSession:', mode);
+      return Promise.resolve(new VirtualXRSession(mode || 'immersive-vr'));
+    },
+  });
+  Object.defineProperty(navigator, 'xr', { value: xrSystem, configurable: true });
+
+  // ---- 5. Localhost Binary WebSocket Bridge to Go Server ----
+  // Coalesce incoming 90 Hz poses (latest-pose-wins) so Chrome's main thread and
+  // VideoEncoder output callbacks are never starved if a heavy scene takes >11 ms.
+  let pendingPairID = 0n;
+  let pumpScheduled = false;
+
+  function pumpNextFrame() {
+    pumpScheduled = false;
+    if (!activeSession || pendingPairID === 0n) return;
+    // Gate WebGL rendering on VideoEncoder queue depth so heavy scenes never
+    // starve Chromium's GPU process from draining hardware VideoToolbox frames!
+    if (encoders[0] && (encoders[0].encodeQueueSize >= 2 || encoders[1].encodeQueueSize >= 2)) {
+      skippedQueue++;
+      return;
+    }
+    const pid = pendingPairID;
+    pendingPairID = 0n;
+    activeSession._stepFrame(pid);
+  }
+
+  function handlePoseMessage(buf) {
+    if (buf.byteLength < 280) return;
+    const dv = new DataView(buf);
+    if (dv.getUint8(0) !== 0x01) return;
+    const pairID = dv.getBigUint64(8, true);
+    const poseSeq = dv.getUint32(16, true);
+    const flags = dv.getUint32(20, true);
+    state.pairID = pairID;
+    state.poseSeq = poseSeq;
+    if (flags & 1) {
+      pendingKey[0] = true;
+      pendingKey[1] = true;
+    }
+    const f32 = new Float32Array(buf, 24, 64);
+    state.leftC2W.set(f32.subarray(0, 16));
+    state.leftProj.set(f32.subarray(16, 32));
+    state.rightC2W.set(f32.subarray(32, 48));
+    state.rightProj.set(f32.subarray(48, 64));
+
+    // Optional compact controller state appended at byte 280 (2 hands * 36B = 72B -> 352B)
+    if (buf.byteLength >= 352) {
+      let off = 280;
+      for (let i = 0; i < 2; i++) {
+        const h = state.hands[i];
+        h.mode = dv.getUint32(off, true); off += 4;
+        h.grip[0] = dv.getFloat32(off, true); h.grip[1] = dv.getFloat32(off + 4, true); h.grip[2] = dv.getFloat32(off + 8, true); off += 12;
+        h.aim[0] = dv.getFloat32(off, true); h.aim[1] = dv.getFloat32(off + 4, true); h.aim[2] = dv.getFloat32(off + 8, true); off += 12;
+        h.trigger = dv.getFloat32(off, true); h.squeeze = dv.getFloat32(off + 4, true); off += 8;
+      }
+    }
+
+    pendingPairID = pairID;
+    if (activeSession && !pumpScheduled) {
+      pumpScheduled = true;
+      setTimeout(pumpNextFrame, 0);
+    }
+  }
+
+  function connectBridge() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    ws = new WebSocket(WS_URL);
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => console.log('[opencloudxr-urlbridge] connected to Go bridge:', WS_URL);
+    ws.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer) handlePoseMessage(ev.data);
+    };
+    ws.onclose = () => {
+      if (activeSession) setTimeout(connectBridge, 500);
+    };
+    ws.onerror = () => { /* onclose retries */ };
+  }
+
+  // Expose live diagnostics for benchmarking & CDP inspection
+  window.__opencloudxrBridgeStats = () => {
+    const dt = Math.max(0.001, (performance.now() - statsT0) / 1000);
+    return {
+      sessionActive: !!activeSession,
+      hasLayer: !!activeLayer,
+      eyeW: EYE_W,
+      eyeH: EYE_H,
+      renderedFrames,
+      encodeCalls,
+      skippedQueue,
+      skippedSize,
+      encQueue: [encoders[0]?.encodeQueueSize ?? -1, encoders[1]?.encodeQueueSize ?? -1],
+      srcSize: [activeLayer?._gl?.canvas?.width ?? 0, activeLayer?._gl?.canvas?.height ?? 0],
+      encodedL: encodedFrames[0],
+      encodedR: encodedFrames[1],
+      achievedFPS: +(renderedFrames / dt).toFixed(1),
+      encodedFPS: +(encodedFrames[0] / dt).toFixed(1),
+      wsReady: ws ? ws.readyState === WebSocket.OPEN : false,
+    };
+  };
+})();

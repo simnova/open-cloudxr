@@ -1,0 +1,494 @@
+package urlbridge
+
+import (
+	"context"
+	_ "embed"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/simnova/open-cloudxr/internal/encoder"
+)
+
+//go:embed webxr_shim.js
+var webxrShimJS string
+
+// Config configures the external WebXR URL host renderer bridge.
+type Config struct {
+	TargetURL         string
+	BridgeWSURL       string // e.g. ws://127.0.0.1:8080/api/url-bridge
+	ChromeBin         string // optional explicit browser binary
+	EyeWidth          int
+	EyeHeight         int
+	BitrateMbpsPerEye int
+	Visible           bool // show host Chrome window instead of --headless=new
+	AutoEnterVR       bool
+	Logger            *slog.Logger
+	OnFrame           func(encoder.EncodedFrame)
+}
+
+// Bridge manages the host Chromium process, CDP injection, and binary pose/HEVC
+// WebSocket pipe between Go and the external WebXR page.
+type Bridge struct {
+	cfg Config
+	log *slog.Logger
+
+	cmd     *exec.Cmd
+	userDir string
+	cdpWS   *WSConn
+	cdpMu   sync.Mutex
+	cdpSeq  int
+
+	mu         sync.Mutex
+	bridgeWS   *WSConn
+	forceIDR   atomic.Bool
+	poseBuf    [352]byte
+	closed     atomic.Bool
+	cancelLoop context.CancelFunc
+}
+
+// New creates a Bridge (call Handler() to mount /api/url-bridge, then Start()).
+func New(cfg Config) (*Bridge, error) {
+	if strings.TrimSpace(cfg.TargetURL) == "" {
+		return nil, errors.New("urlbridge: TargetURL is required")
+	}
+	if cfg.EyeWidth <= 0 {
+		cfg.EyeWidth = 1792
+	}
+	if cfg.EyeHeight <= 0 {
+		cfg.EyeHeight = 1792
+	}
+	if cfg.BitrateMbpsPerEye <= 0 {
+		cfg.BitrateMbpsPerEye = 35
+	}
+	log := cfg.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Bridge{cfg: cfg, log: log}, nil
+}
+
+// RequestIDR flags the next pose tick to force closed keyframes on both eyes.
+func (b *Bridge) RequestIDR() {
+	b.forceIDR.Store(true)
+}
+
+// Handler returns the HTTP handler for /api/url-bridge WebSocket connections.
+func (b *Bridge) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := UpgradeWS(w, r)
+		if err != nil {
+			b.log.Warn("urlbridge ws upgrade failed", "err", err)
+			return
+		}
+		b.mu.Lock()
+		prev := b.bridgeWS
+		b.bridgeWS = ws
+		b.mu.Unlock()
+		if prev != nil {
+			_ = prev.Close()
+		}
+		b.forceIDR.Store(true)
+		b.log.Info("urlbridge host Chromium WebXR shim connected")
+
+		defer func() {
+			b.mu.Lock()
+			if b.bridgeWS == ws {
+				b.bridgeWS = nil
+			}
+			b.mu.Unlock()
+			_ = ws.Close()
+		}()
+
+		for {
+			op, msg, readErr := ws.ReadMessage()
+			if readErr != nil {
+				return
+			}
+			if op != wsOpBinary || len(msg) < 28 || msg[0] != 0x02 {
+				continue
+			}
+			eye := int(msg[1])
+			if eye != 0 && eye != 1 {
+				continue
+			}
+			isKey := (msg[2] & 1) != 0
+			hvccLen := int(binary.LittleEndian.Uint16(msg[4:6]))
+			pairID := binary.LittleEndian.Uint64(msg[8:16])
+			pts := int64(binary.LittleEndian.Uint64(msg[16:24]))
+			epoch := binary.LittleEndian.Uint32(msg[24:28])
+			if 28+hvccLen > len(msg) {
+				continue
+			}
+			var hvcc []byte
+			if hvccLen > 0 {
+				hvcc = append([]byte(nil), msg[28:28+hvccLen]...)
+			}
+			au := append([]byte(nil), msg[28+hvccLen:]...)
+			if len(au) == 0 {
+				continue
+			}
+			if b.cfg.OnFrame != nil {
+				b.cfg.OnFrame(encoder.EncodedFrame{
+					Eye:        eye,
+					PairID:     pairID,
+					PTSMicros:  pts,
+					IsKey:      isKey,
+					CodecEpoch: epoch,
+					HVCC:       hvcc,
+					AU:         au,
+					TopDown:    true,
+				})
+			}
+		}
+	})
+}
+
+// PushPose sends the latest overscanned stereo pose & controller state to the
+// host Chromium WebXR runtime, triggering one stereo render + HEVC encode tick.
+func (b *Bridge) PushPose(pairID uint64, poseSeq uint32,
+	leftC2W, leftProj, rightC2W, rightProj [16]float32,
+	hands *[2]encoder.HandState) bool {
+	b.mu.Lock()
+	ws := b.bridgeWS
+	if ws == nil {
+		b.mu.Unlock()
+		return false
+	}
+	var flags uint32
+	if b.forceIDR.Swap(false) {
+		flags |= 1
+	}
+	buf := b.poseBuf[:]
+	clear(buf)
+	buf[0] = 0x01
+	binary.LittleEndian.PutUint64(buf[8:16], pairID)
+	binary.LittleEndian.PutUint32(buf[16:20], poseSeq)
+	binary.LittleEndian.PutUint32(buf[20:24], flags)
+
+	writeMat := func(off int, m [16]float32) {
+		for i := 0; i < 16; i++ {
+			binary.LittleEndian.PutUint32(buf[off+i*4:off+i*4+4], math.Float32bits(m[i]))
+		}
+	}
+	writeMat(24, leftC2W)
+	writeMat(88, leftProj)
+	writeMat(152, rightC2W)
+	writeMat(216, rightProj)
+
+	off := 280
+	for i := 0; i < 2; i++ {
+		h := hands[i]
+		binary.LittleEndian.PutUint32(buf[off:off+4], uint32(h.Mode))
+		off += 4
+		for k := 0; k < 3; k++ {
+			binary.LittleEndian.PutUint32(buf[off:off+4], math.Float32bits(h.Grip[k]))
+			off += 4
+		}
+		for k := 0; k < 3; k++ {
+			binary.LittleEndian.PutUint32(buf[off:off+4], math.Float32bits(h.Aim[k]))
+			off += 4
+		}
+		binary.LittleEndian.PutUint32(buf[off:off+4], math.Float32bits(h.Trigger))
+		off += 4
+		binary.LittleEndian.PutUint32(buf[off:off+4], math.Float32bits(h.Squeeze))
+		off += 4
+	}
+	// Copy to slice while holding mu so WriteBinary doesn't alias poseBuf across calls
+	pkt := append([]byte(nil), buf...)
+	b.mu.Unlock()
+
+	return ws.WriteBinary(pkt) == nil
+}
+
+// StartWithWSURL sets the runtime BridgeWSURL (after the HTTP server binds its port) and launches Chromium.
+func (b *Bridge) StartWithWSURL(ctx context.Context, wsURL string) error {
+	b.cfg.BridgeWSURL = wsURL
+	return b.Start(ctx)
+}
+
+// Start launches Chrome/Chromium with GPU Metal/ANGLE + HEVC WebCodecs, injects
+// webxr_shim.js via CDP, navigates to TargetURL, and auto-enters VR.
+func (b *Bridge) Start(ctx context.Context) error {
+	chromeBin, err := findChromeBin(b.cfg.ChromeBin)
+	if err != nil {
+		return err
+	}
+	cdpPort, err := pickFreePort()
+	if err != nil {
+		return fmt.Errorf("urlbridge: pick cdp port: %w", err)
+	}
+	userDir, err := os.MkdirTemp("", "opencloudxr-chrome-*")
+	if err != nil {
+		return fmt.Errorf("urlbridge: mkdtemp: %w", err)
+	}
+	b.userDir = userDir
+
+	args := []string{
+		fmt.Sprintf("--remote-debugging-port=%d", cdpPort),
+		"--user-data-dir=" + userDir,
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--enable-gpu",
+		"--ignore-gpu-blocklist",
+		"--enable-features=PlatformHEVCEncoderSupport",
+		"--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessSendPreflights,BlockInsecurePrivateNetworkRequests",
+		"--disable-background-timer-throttling",
+		"--disable-renderer-backgrounding",
+		"--disable-backgrounding-occluded-windows",
+		"--disable-frame-rate-limit",
+		"--autoplay-policy=no-user-gesture-required",
+		fmt.Sprintf("--window-size=%d,%d", b.cfg.EyeWidth*2, b.cfg.EyeHeight),
+	}
+	if runtime.GOOS == "darwin" {
+		args = append(args, "--use-gl=angle", "--use-angle=metal")
+	}
+	if !b.cfg.Visible {
+		args = append(args, "--headless=new")
+	}
+	args = append(args, "about:blank")
+
+	loopCtx, cancel := context.WithCancel(ctx)
+	b.cancelLoop = cancel
+	b.cmd = exec.CommandContext(loopCtx, chromeBin, args...) //nolint:gosec // user-requested browser launch
+	if startErr := b.cmd.Start(); startErr != nil {
+		_ = os.RemoveAll(userDir)
+		return fmt.Errorf("urlbridge: start chrome (%s): %w", chromeBin, startErr)
+	}
+	b.log.Info("urlbridge launched host Chromium", "bin", chromeBin, "cdpPort", cdpPort, "url", b.cfg.TargetURL)
+
+	// Wait for CDP HTTP endpoint to come up
+	wsURL, err := waitForCDPPage(loopCtx, cdpPort)
+	if err != nil {
+		_ = b.Close()
+		return err
+	}
+	cdpWS, err := DialWS(loopCtx, wsURL)
+	if err != nil {
+		_ = b.Close()
+		return fmt.Errorf("urlbridge: dial CDP: %w", err)
+	}
+	b.cdpWS = cdpWS
+
+	// Inject Virtual WebXR 1.0 + Dual Hardware HEVC shim before page scripts run
+	cfgJSON, mErr := json.Marshal(map[string]any{
+		"wsUrl":      b.cfg.BridgeWSURL,
+		"eyeW":       b.cfg.EyeWidth,
+		"eyeH":       b.cfg.EyeHeight,
+		"bitrateBps": b.cfg.BitrateMbpsPerEye * 1_000_000,
+	})
+	if mErr != nil {
+		_ = b.Close()
+		return mErr
+	}
+	injectSrc := fmt.Sprintf("window.__OPENCLOUDXR_BRIDGE_CFG = %s;\n%s", string(cfgJSON), webxrShimJS)
+
+	if callErr := b.cdpCall("Page.enable", nil); callErr != nil {
+		_ = b.Close()
+		return callErr
+	}
+	if callErr := b.cdpCall("Runtime.enable", nil); callErr != nil {
+		_ = b.Close()
+		return callErr
+	}
+	if callErr := b.cdpCall("Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": injectSrc}); callErr != nil {
+		_ = b.Close()
+		return callErr
+	}
+	if callErr := b.cdpCall("Page.navigate", map[string]any{"url": b.cfg.TargetURL}); callErr != nil {
+		_ = b.Close()
+		return callErr
+	}
+
+	// Drain CDP events & optionally auto-click the external site's "Enter VR" button
+	go b.cdpPump(loopCtx)
+	if b.cfg.AutoEnterVR {
+		go b.autoEnterVRLoop(loopCtx)
+	}
+	return nil
+}
+
+func (b *Bridge) cdpCall(method string, params map[string]any) error {
+	b.cdpMu.Lock()
+	b.cdpSeq++
+	id := b.cdpSeq
+	ws := b.cdpWS
+	b.cdpMu.Unlock()
+	if ws == nil {
+		return errors.New("urlbridge: cdp closed")
+	}
+	msg := map[string]any{"id": id, "method": method}
+	if params != nil {
+		msg["params"] = params
+	}
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	return ws.WriteText(raw)
+}
+
+func (b *Bridge) cdpPump(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		_, msg, err := b.cdpWS.ReadMessage()
+		if err != nil {
+			return
+		}
+		// Log console messages from our shim for live visibility
+		if strings.Contains(string(msg), "[opencloudxr-urlbridge]") {
+			b.log.Info("urlbridge page", "cdp", truncate(string(msg), 240))
+		}
+	}
+}
+
+func (b *Bridge) autoEnterVRLoop(ctx context.Context) {
+	const clickJS = `(() => {
+		if (window.__opencloudxrBridgeStats && window.__opencloudxrBridgeStats().sessionActive) return 'ACTIVE';
+		const selectors = [
+			'#VRButton', '#ARButton', '#XRButton', '.webxr-button', '.babylonVRiconbtn',
+			'.a-enter-vr-button', '[data-vr-button]', 'button', 'a'
+		];
+		for (const sel of selectors) {
+			for (const el of document.querySelectorAll(sel)) {
+				const txt = (el.textContent || el.getAttribute('aria-label') || el.title || '').trim();
+				if (sel !== 'button' && sel !== 'a') {
+					el.click();
+					return 'CLICKED:' + sel;
+				}
+				if (/^(enter\s*(vr|ar|xr)|start\s*(vr|ar|xr)|vr|ar|webxr)$/i.test(txt) || /enter\s*(vr|ar|xr)|start\s*(vr|ar|xr)/i.test(txt)) {
+					el.click();
+					return 'CLICKED:' + txt;
+				}
+			}
+		}
+		return 'WAITING';
+	})()`
+
+	ticker := time.NewTicker(900 * time.Millisecond)
+	defer ticker.Stop()
+	for i := 0; i < 30; i++ {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_ = b.cdpCall("Runtime.evaluate", map[string]any{
+				"expression":  clickJS,
+				"userGesture": true,
+			})
+		}
+	}
+}
+
+// Close terminates the host Chromium instance and cleans up its temporary profile.
+func (b *Bridge) Close() error {
+	if !b.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	if b.cancelLoop != nil {
+		b.cancelLoop()
+	}
+	b.mu.Lock()
+	if b.bridgeWS != nil {
+		_ = b.bridgeWS.Close()
+		b.bridgeWS = nil
+	}
+	b.mu.Unlock()
+	if b.cdpWS != nil {
+		_ = b.cdpWS.Close()
+	}
+	if b.cmd != nil && b.cmd.Process != nil {
+		_ = b.cmd.Process.Kill()
+		_, _ = b.cmd.Process.Wait()
+	}
+	if b.userDir != "" {
+		_ = os.RemoveAll(b.userDir)
+	}
+	return nil
+}
+
+func findChromeBin(explicit string) (string, error) {
+	if explicit != "" {
+		if _, err := os.Stat(explicit); err == nil {
+			return explicit, nil
+		}
+		return "", fmt.Errorf("urlbridge: chrome binary not found at %q", explicit)
+	}
+	candidates := []string{
+		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+		"/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+		"/Applications/Chromium.app/Contents/MacOS/Chromium",
+		"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+		"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+		"google-chrome",
+		"chromium",
+		"chromium-browser",
+	}
+	for _, c := range candidates {
+		if strings.HasPrefix(c, "/") {
+			if _, err := os.Stat(c); err == nil {
+				return c, nil
+			}
+		} else if p, err := exec.LookPath(c); err == nil {
+			return p, nil
+		}
+	}
+	return "", errors.New("urlbridge: no Chrome/Chromium browser found (pass --chrome-bin)")
+}
+
+func pickFreePort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = ln.Close() }()
+	return ln.Addr().(*net.TCPAddr).Port, nil
+}
+
+func waitForCDPPage(ctx context.Context, port int) (string, error) {
+	u := fmt.Sprintf("http://127.0.0.1:%d/json", port)
+	cli := &http.Client{Timeout: 1500 * time.Millisecond}
+	deadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		resp, err := cli.Get(u)
+		if err == nil {
+			var targets []struct {
+				Type                 string `json:"type"`
+				WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&targets)
+			_ = resp.Body.Close()
+			for _, t := range targets {
+				if t.Type == "page" && t.WebSocketDebuggerURL != "" {
+					return t.WebSocketDebuggerURL, nil
+				}
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return "", fmt.Errorf("urlbridge: timed out waiting for Chrome CDP on port %d", port)
+}
+
+func truncate(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen] + "..."
+}

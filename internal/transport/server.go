@@ -32,7 +32,8 @@ type ServerConfig struct {
 	BitrateMbpsPerEye int    // initial per-eye target bitrate (default 15)
 	FoveationMode     string // "auto", "off", "fixed", "eye"
 	Logger            *slog.Logger
-	OnIDRRequest      func() // invoked when a viewer requests an immediate keyframe
+	OnIDRRequest      func()       // invoked when a viewer requests an immediate keyframe
+	URLBridgeHandler  http.Handler // optional /api/url-bridge WebSocket handler for --url mode
 }
 
 // StatusSnapshot is served at GET /api/status for the WebXR viewer and tooling.
@@ -248,6 +249,9 @@ func (s *Server) Start(parent context.Context) error {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	httpMux.HandleFunc("/api/status", s.handleStatus)
+	if s.cfg.URLBridgeHandler != nil {
+		httpMux.Handle("/api/url-bridge", s.cfg.URLBridgeHandler)
+	}
 	httpMux.Handle("/", viewer.Handler())
 
 	s.httpSrv = &http.Server{
@@ -558,6 +562,7 @@ func (s *Server) writeEyeFrame(f encoder.EncodedFrame) {
 		PrevEncoded: prev,
 		Eye:         uint8(f.Eye),
 		IsKey:       f.IsKey,
+		TopDown:     f.TopDown,
 		SampleMs:    sampleMs,
 		Width:       s.cfg.Width,
 		Height:      s.cfg.Height,

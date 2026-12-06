@@ -37,6 +37,25 @@ func TestFrameHeaderEncodeMatchesJSContract(t *testing.T) {
 	if binary.LittleEndian.Uint16(raw[24:26]) != 1792 || binary.LittleEndian.Uint16(raw[26:28]) != 1792 {
 		t.Fatal("dimensions mismatch")
 	}
+
+	// Verify TopDown flag sets bit 1 without disturbing IsKey (bit 0).
+	hdr.TopDown = true
+	rawTD, err := hdr.Encode()
+	if err != nil {
+		t.Fatalf("Encode TopDown: %v", err)
+	}
+	if rawTD[13] != 3 {
+		t.Fatalf("expected flags=3 (IsKey|TopDown), got %d", rawTD[13])
+	}
+	hdr.IsKey = false
+	hdr.HVCCLen = 0
+	rawTDDelta, err := hdr.Encode()
+	if err != nil {
+		t.Fatalf("Encode TopDown delta: %v", err)
+	}
+	if rawTDDelta[13] != 2 {
+		t.Fatalf("expected flags=2 (TopDown only), got %d", rawTDDelta[13])
+	}
 }
 
 func TestPoseAndRTTDecode(t *testing.T) {

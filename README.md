@@ -39,6 +39,9 @@ Now probe your Mac, verify live hardware encoding, and start streaming:
 opencloudxr probe
 opencloudxr encode-check
 opencloudxr serve --test-pattern
+
+# Or stream ANY external WebXR URL rendered on your Mac GPU to Quest 3:
+opencloudxr serve --url https://fractalvr.org/ --raster 1792 --bitrate 35
 ```
 
 Open the printed LAN pairing URL in **Meta Quest Browser** — the WebTransport endpoint and SHA-256 certificate pin auto-fill automatically (zero ADB, zero sideloaded APK).
@@ -105,7 +108,31 @@ uv run --with numpy --with pillow python3 tools/bake_scene.py --chess-copies 3 -
 ./bench/quest-openxr-bench/build.sh && adb install -r bench/quest-openxr-bench/build/openxr-bench.apk
 ```
 
-### 2. Endurance & WebXR Stereo Cadence (`1792×1792/eye`, `15 Mbps/eye`, Shared 5 GHz Wi-Fi)
+### 2. Stream Any External WebXR URL on Your Mac GPU (`--url`)
+
+Point `opencloudxr serve --url <https://...>` at **any unmodified public WebXR URL** (Three.js, SparkJS 3D Gaussian Splats, raymarched shaders, Babylon.js, A-Frame). `opencloudxr` launches headless Chromium on your Mac's Metal GPU, injects a zero-dependency **Virtual WebXR 1.0 runtime** (`navigator.xr`) before page scripts execute, hardware-encodes dual `1792×1792` HEVC eyes directly via Apple Silicon VideoToolbox (`WebCodecs`, **zero macOS Screen Recording permissions**), and streams them to Meta Quest 3 with 90 Hz rotational homography reprojection and live 6-DoF controllers:
+
+```sh
+# Real-time 3D raymarched Mandelbulb fractals (crushes mobile GPUs; flies on Apple Silicon)
+./bin/opencloudxr serve --url https://fractalvr.org/ --raster 1792 --bitrate 35
+
+# World Labs SparkJS 3D Gaussian Splatting Alpine Valley
+./bin/opencloudxr serve --url https://sparkjs.dev/examples/webxr/ --raster 1792 --bitrate 35
+
+# Three.js VR Rollercoaster
+./bin/opencloudxr serve --url https://threejs.org/examples/webxr_vr_rollercoaster.html --raster 1792 --bitrate 35
+```
+
+| Public External WebXR URL | Workload | Direct Quest 3 Browser (`1280×670` mono, `0.86 MP`) | Mac M1 Max → Quest 3 (`--url`, `1792×1792/eye` = `6.42 MP` stereo) | Mac Advantage |
+|---|---|---:|---:|---:|
+| **`https://fractalvr.org/`** | Live 3D raymarched Mandelbulb fractals (ALU-bound shader) | **`34.09 FPS`** (`p50 33.3 ms`, `p95 44.6 ms`, `29.2 MP/s`) | **`79.0 FPS`** Mac render/HEVC · **`74.82 FPS`** live immersive Quest 3 `appDrawHz` · **`87.66 Hz`** Quest 3 `xrRafHz` (`4200×2200` `1.25×` layer, `20.6 ms` RTT p95, `0` drawErrors) = **`507.4 MP/s`** | **`2.3×` FPS @ `7.5×` pixels (`17.4×` raymarched pixel throughput)** |
+| **`https://sparkjs.dev/examples/webxr/`** | World Labs 3D Gaussian Splatting (`valley.spz`) | `89.9 FPS` mono 2D (`0.86 MP`) | **`87.07 FPS`** paired on Quest 3 (`1,727/1,745` = `99.0%`, `11.1 ms` RTT p95, `0` drops) | **`7.5×` stereo pixels @ `87.1 FPS`** |
+| **`https://threejs.org/examples/webxr_vr_rollercoaster.html`** | Procedural WebXR Rollercoaster | `90 FPS` mono 2D (`0.86 MP`) | **`86.80 FPS`** paired on Quest 3 (`1,723/1,738` = `99.1%`, `18.0 ms` RTT p95, `0` drops) | **`7.5×` stereo pixels @ `86.8 FPS`** |
+| **`https://threejs.org/examples/webxr_vr_sandbox.html`** | Dynamic 6-face HDR cubemap mirror reflection + PBR | `90 FPS` mono 2D (`0.86 MP`) | **`29.2 FPS`** paired on Quest 3 (`580/582` = `99.7%`, `7.1 ms` RTT p95, `0` drops) | Full 6-face dynamic HDR cubemap @ `6.42 MP` stereo |
+
+*(Zero-copy capture: Chromium encodes straight from the side-by-side stereo WebGL2 canvas via `VideoFrame(..., { visibleRect })` with zero CPU readback; the Q72F header sets `TopDown` flag bit 1 so the Quest 3 WebGL2 reprojection shader flips `UV.y` for free.)*
+
+### 3. Endurance & WebXR Stereo Cadence (`1792×1792/eye`, `15 Mbps/eye`, Shared 5 GHz Wi-Fi)
 
 *Unattended physical Quest 3 runs on shared 5 GHz Wi-Fi (`proofKind: headset_unworn`, `transportQualification: PENDING_DEDICATED_LINK` — dedicated 6 GHz / wired AP recommended for zero-stall production links).*
 
@@ -131,6 +158,7 @@ opencloudxr/
 │   ├── controller/       # 90 Hz AIMD, projective trig + keystone overscan, 48B feedback/gaze, 3-tier foveation
 │   ├── encoder/          # CGO bridge to Apple Silicon dual-engine VideoToolbox + embedded Metal shaders
 │   ├── transport/        # HTTP/3 WebTransport server, 7-day ECDSA cert pinning, Q72 wire codec, LAN pairing
+│   ├── urlbridge/        # External --url WebXR host Chromium bridge (stdlib RFC 6455 WS, CDP, Virtual WebXR 1.0 + WebCodecs HEVC)
 │   └── viewer/           # Embedded zero-dep WebXR/WebCodecs browser client + Node wire/bijection tests
 ├── examples/             # Standalone WebGL2 stereo stress scenes + custom scene template
 ├── bench/                # No-headset-required real Metal + hevc.rtvc optical foveation benchmark
