@@ -91,4 +91,18 @@ func TestDecodeInputMatchesJSContract(t *testing.T) {
 	if in.Hands[1].Mode != 2 || in.Hands[1].Tips[0][0] != 0.25 || in.Hands[1].Tips[0][3] != 1.0 {
 		t.Fatalf("unexpected right hand: %+v", in.Hands[1])
 	}
+
+	// Verify 536-byte atomic Q72X combined datagram roundtrip.
+	comb := make([]byte, CombinedLen)
+	copy(comb[0:4], "Q72X")
+	copy(comb[4:8], "Q72P")
+	binary.LittleEndian.PutUint32(comb[8:12], 555)
+	copy(comb[4+PoseLen:], raw)
+	cp, ci, err := DecodeCombined(comb)
+	if err != nil {
+		t.Fatalf("DecodeCombined: %v", err)
+	}
+	if cp.Seq != 555 || ci.Seq != 77 || !ci.TeleActive {
+		t.Fatalf("unexpected combined decode: pose=%+v in=%+v", cp, ci)
+	}
 }

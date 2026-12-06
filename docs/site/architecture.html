@@ -342,6 +342,64 @@
 
       <!-- Verified Benchmarks -->
       <h2 id="benchmarks">6. Verified Benchmarks (Apple M1 Max &rarr; Meta Quest 3)</h2>
+      <h3>6.1 Heavy 4.76M-Triangle PBR Shootout: Native Quest 3 OpenXR vs. OpenCloudXR</h3>
+      <p>
+        Apples-to-apples shootout loading the <strong>exact same <code>.cxrscene</code> binary</strong>
+        (Khronos Sponza Atrium + 3&times; ABeautifulGame chessboards = <strong>4,763,119 PBR triangles</strong>,
+        104 PBR textures, 4&times; MSAA, 2048px PCF sun shadows, 6 dynamic torches) on standalone Meta Quest 3
+        (native OpenXR 1.1 + GLES 3.2 APK, Adreno 740) vs. OpenCloudXR streaming from Apple M1 Max Metal
+        (with volumetric sun shafts, clearcoat GGX, and analytical M&ouml;bius foveation <code>k = 0.40</code>):
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Platform / Config</th>
+              <th class="num">Scene Tris</th>
+              <th class="num">Per-Eye Raster</th>
+              <th class="num">Measured FPS</th>
+              <th class="num">Frame Time / Wi-Fi RTT</th>
+              <th class="num">Speedup</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Standalone Quest 3 (Native OpenXR APK, Adreno 740)</td>
+              <td class="num">1.76M</td>
+              <td class="num">1680&times;1760 (4&times; MSAA)</td>
+              <td class="num">25.1 FPS</td>
+              <td class="num">39.2 ms p50</td>
+              <td class="num">1.0&times;</td>
+            </tr>
+            <tr>
+              <td>Standalone Quest 3 (Native OpenXR APK, Adreno 740)</td>
+              <td class="num"><strong>4.76M</strong></td>
+              <td class="num">1680&times;1760 (4&times; MSAA)</td>
+              <td class="num"><strong>18.3 FPS</strong></td>
+              <td class="num">54.4 ms p50</td>
+              <td class="num">1.0&times;</td>
+            </tr>
+            <tr>
+              <td><strong>OpenCloudXR 1792&times;1792 @ 35 Mbps/eye</strong> (Wi-Fi)</td>
+              <td class="num"><strong>4.76M</strong></td>
+              <td class="num">1792&times;1792 (2508px foveal eq.)</td>
+              <td class="num"><strong>84.3 FPS</strong></td>
+              <td class="num"><strong>7.2 ms</strong> RTT p95 (0 expired)</td>
+              <td class="num"><strong>4.61&times;</strong></td>
+            </tr>
+            <tr>
+              <td><strong>OpenCloudXR 2048&times;2048 @ 40 Mbps/eye</strong> (Wi-Fi)</td>
+              <td class="num"><strong>4.76M</strong></td>
+              <td class="num">2048&times;2048 (2867px foveal eq.)</td>
+              <td class="num"><strong>81.0 FPS</strong></td>
+              <td class="num"><strong>12.4 ms</strong> RTT p95 (0 expired)</td>
+              <td class="num"><strong>4.43&times;</strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>6.2 Endurance &amp; WebXR Stereo Cadence</h3>
       <p>
         Measured on physical Apple M1 Max + Meta Quest 3 (<code>1792×1792/eye</code>, <code>15 Mbps/eye</code>,
         shared 5 GHz Wi-Fi).

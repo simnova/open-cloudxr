@@ -2,8 +2,10 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   INPUT_LEN,
+  COMBINED_LEN,
   composeRigMat4,
   encodeInputDatagram,
+  encodeCombinedDatagram,
   IWSDKInputLocomotor,
 } from '../web/iwsdk-input-locomotion.mjs';
 import { computeReprojectHomography } from '../web/q72-reproject.mjs';
@@ -73,6 +75,15 @@ describe('IWSDKInputLocomotor & Q72I wire encoding', () => {
     assert.equal(dg[136], 2);
     assert.ok(Math.abs(v.getFloat32(136 + 36, true) - 0.25) < 1e-6);
     assert.equal(v.getFloat32(136 + 36 + 12, true), 1);
+
+    // Combined 536-byte Q72X wrapper
+    const fakePose = new Uint8Array(280);
+    fakePose.set(new TextEncoder().encode('Q72P'), 0);
+    const comb = encodeCombinedDatagram(fakePose, dg);
+    assert.equal(comb.length, COMBINED_LEN);
+    assert.equal(new TextDecoder().decode(comb.subarray(0, 4)), 'Q72X');
+    assert.equal(new TextDecoder().decode(comb.subarray(4, 8)), 'Q72P');
+    assert.equal(new TextDecoder().decode(comb.subarray(284, 288)), 'Q72I');
   });
 
   it('slides forward along head XZ direction and respects deadzone', () => {

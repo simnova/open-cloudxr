@@ -10,7 +10,7 @@ import {
 } from './q72-wire.mjs';
 import { computeReprojectHomography, homographyCoversViewport } from './q72-reproject.mjs';
 import { WgpuLiveProbe } from './q72-wgpu-live-probe.mjs';
-import { IWSDKInputLocomotor } from './iwsdk-input-locomotion.mjs';
+import { IWSDKInputLocomotor, encodeCombinedDatagram, COMBINED_LEN } from './iwsdk-input-locomotion.mjs';
 
 export const POSE_HZ = 90;
 const IDR_HOLD_MS = 1500;   // bounded repeat of IDR-request flag since needKey arose
@@ -18,8 +18,8 @@ const STREAM_READ_MS = 2000; // bounded single-stream read budget
 const FIN_WAIT_MS = 250;    // bounded wait for FIN after AU
 const RTT_READY_WAIT_MS = 100; // opt-in ping-only readiness bound
 const RTS_MS = 1000;         // RTT ping cadence
-const MAX_STREAMS = 8;       // bounded concurrent uni streams
-const PENDING_CAP = 16;      // bounded decode-flight map per eye
+const MAX_STREAMS = 32;      // bounded concurrent uni streams (absorbs Wi-Fi micro-bursts at 180 streams/s)
+const PENDING_CAP = 32;      // bounded decode-flight map per eye
 const PING_CAP = 64;         // bounded outstanding RTT pings
 const VEC_CAP = 512;         // bounded telemetry vectors (rtts/gaps)
 const SUBMIT_CAP = 16384;    // bounded paired-submit ring (120 s @90 Hz = 10800)
@@ -216,9 +216,15 @@ export class Q72Viewer {
     this.locomotor = new IWSDKInputLocomotor({ turnMode: this.turnMode });
     this.worldViewMats = [new Float32Array(16), new Float32Array(16)];
     this.poseBuf = new Float32Array(64);
+    this.combinedBuf = new Uint8Array(COMBINED_LEN);
+    this.texDims = [[2048, 2048], [2048, 2048]];
+    this.texAllocated = [[0, 0], [0, 0]];
+    this.layerWidth = 0;
+    this.layerHeight = 0;
+    this.layerScaleFactor = 1.0;
     this.onLog = opts.onLog ?? (() => {});
     this.xrSessionPromise = opts.xrSessionPromise ?? null; // pre-requested (activation-safe)
-    this.asm = new StereoAssembler({ holdMs: 25, encodeHoldMs: 100 });
+    this.asm = new StereoAssembler({ holdMs: 55, encodeHoldMs: 120 });
     this.ring = new FixedRing(RING_CAP);
     this.submitRing = new FixedSubmitRing(SUBMIT_CAP); // one row per paired submit (120 s)
     this.keyHvcc = [new Map(), new Map()]; // poseSeq -> hvcc for paired-key config
@@ -623,12 +629,16 @@ export class Q72Viewer {
     } catch { return false; /* never gates media path */ }
   }
 
-  sampleAndSendPose(sampleMs, mats) {
+  sampleAndSendPose(sampleMs, mats, inputDg = null) {
     if (!this.running) return;
     this.seq = (this.seq % 0xffffffff) + 1;
     try {
       const dg = encodePose({ seq: this.seq, sampleMs, flags: this.currentFlags(), mats });
-      this.sendLatest(dg);
+      if (inputDg) {
+        this.sendLatest(encodeCombinedDatagram(dg, inputDg, this.combinedBuf));
+      } else {
+        this.sendLatest(dg);
+      }
     } catch { /* noop */ }
   }
 
@@ -640,7 +650,27 @@ export class Q72Viewer {
       await new Promise((r) => setTimeout(r, wait));
       if (!this.running || gen !== this.gen) return;
       last = performance.now();
-      const mats = this.poseMats ?? new Float32Array(64); // zeros = fixture/no-pose
+      let mats = this.poseMats;
+      if (!mats) {
+        // Synthesize a valid standing 6-DoF stereo rig (y=1.6m, 64mm IPD, gentle yaw sweep)
+        // so desktop / noxr preview renders real 3D stereo motion rather than a degenerate zero matrix.
+        mats = this.poseBuf;
+        mats.fill(0);
+        const yaw = Math.sin(last * 0.00055) * 0.28;
+        const cy = Math.cos(yaw), sy = Math.sin(yaw);
+        const f = 1.0, zn = 0.05, zf = 100.0;
+        const a = -(zf + zn) / (zf - zn), b = -(2.0 * zf * zn) / (zf - zn);
+        for (let eye = 0; eye < 2; eye++) {
+          const ipd = eye === 0 ? -0.032 : 0.032;
+          const c = eye * 32;
+          mats[c + 0] = cy;  mats[c + 2] = -sy;
+          mats[c + 5] = 1.0;
+          mats[c + 8] = sy;  mats[c + 10] = cy;
+          mats[c + 12] = cy * ipd; mats[c + 13] = 1.60; mats[c + 14] = -sy * ipd; mats[c + 15] = 1.0;
+          const p = eye * 32 + 16;
+          mats[p + 0] = f; mats[p + 5] = f; mats[p + 10] = a; mats[p + 11] = -1.0; mats[p + 14] = b;
+        }
+      }
       this.sampleAndSendPose(last, mats);
     }
   }
@@ -750,13 +780,50 @@ export class Q72Viewer {
       this.xrRefSpace = await session.requestReferenceSpace('viewer');
     }
     const canvas = document.getElementById('q72gl');
-    this.gl = canvas.getContext('webgl2', { xrCompatible: true, colorSpace: 'srgb' });
+    this.gl = canvas.getContext('webgl2', {
+      xrCompatible: true,
+      colorSpace: 'srgb',
+      antialias: false,
+      depth: false,
+      stencil: false,
+      alpha: false,
+      powerPreference: 'high-performance',
+    });
     if (!this.gl) throw new Error('webgl2 unavailable');
     await this.gl.makeXRCompatible();
     this.xrBinding = new XRWebGLBinding(session, this.gl);
-    this.projLayer = this.xrBinding.createProjectionLayer({
-      textureType: 'texture', colorFormat: this.gl.SRGB8_ALPHA8, depthFormat: this.gl.DEPTH24,
-    });
+    // Target 1.25x (~2100x2200 per eye — 1:1 exact match to Quest 3's 2064x2208
+    // physical LCD panel) without depth attachment so Adreno 740 stays locked
+    // at 90.0 Hz (1.40x = 4704x2464 pushed fill-rate over the 11.1 ms budget).
+    let nativeScale = 1.0;
+    try {
+      if (typeof XRWebGLLayer !== 'undefined' && typeof XRWebGLLayer.getNativeFramebufferScaleFactor === 'function') {
+        nativeScale = XRWebGLLayer.getNativeFramebufferScaleFactor(session) || 1.0;
+      }
+    } catch { /* noop */ }
+    const candidates = [Math.min(1.25, Math.max(nativeScale, 1.25)), nativeScale, 1.0];
+    this.projLayer = null;
+    for (const sf of candidates) {
+      if (!(sf > 0)) continue;
+      try {
+        this.projLayer = this.xrBinding.createProjectionLayer({
+          textureType: 'texture',
+          colorFormat: this.gl.SRGB8_ALPHA8,
+          scaleFactor: sf,
+        });
+        this.layerScaleFactor = sf;
+        break;
+      } catch { /* try next scaleFactor */ }
+    }
+    if (!this.projLayer) {
+      this.projLayer = this.xrBinding.createProjectionLayer({
+        textureType: 'texture', colorFormat: this.gl.SRGB8_ALPHA8,
+      });
+      this.layerScaleFactor = 1.0;
+    }
+    this.layerWidth = this.projLayer.textureWidth || 0;
+    this.layerHeight = this.projLayer.textureHeight || 0;
+    this.log(`XR layer ${this.layerWidth}x${this.layerHeight} scale=${this.layerScaleFactor.toFixed(2)} (native=${nativeScale.toFixed(2)})`);
     session.updateRenderState({ layers: [this.projLayer] });
     this.buildReprojectGL();
     let first = true;
@@ -779,8 +846,12 @@ export class Q72Viewer {
     // scale: the header capture projection already carries the overscan.
     // Quest BT.709/color-parity probe still required on device (see README).
     const gl = this.gl;
-    const vs = `attribute vec2 p;varying vec2 v;void main(){v=p*0.5+0.5;gl_Position=vec4(p,0.,1.);}`;
-    const fs = `precision mediump float;varying vec2 v;uniform sampler2D t;uniform mat3 H;
+    const vs = `precision highp float;attribute vec2 p;varying vec2 v;void main(){v=p*0.5+0.5;gl_Position=vec4(p,0.,1.);}`;
+    // CRITICAL: precision highp float (IEEE fp32) is mandatory on Adreno 740;
+    // mediump (fp16) quantizes UVs to ~2px steps across a 2048x2048 eye texture!
+    // Single-tap blit keeps Adreno 740 locked at 90.0 Hz (CAS pre-sharpening
+    // runs on the Mac Metal GPU at <0.2 ms before HEVC encode).
+    const fs = `precision highp float;varying vec2 v;uniform sampler2D t;uniform mat3 H;
       uniform vec2 uFovCenter;uniform vec2 uFovK;
       float fovFwd1D(float u,float c,float k){if(k<=0.00001)return u;float uc=clamp(u,0.,1.);
         if(uc>=c){float sp=max(1.-c,0.00001);float s=clamp((uc-c)/sp,0.,1.);return clamp(c+sp*((1.+k)*s/(1.+k*s)),0.,1.);}
@@ -864,9 +935,9 @@ export class Q72Viewer {
       m.set(wL, 0); m.set(views[0].projectionMatrix, 16);
       m.set(wR, 32); m.set(views[1].projectionMatrix, 48);
       this.poseMats = m;
-      // XR RAF uplink: pose first (priority), then 252-byte Q72I input datagram.
-      this.sampleAndSendPose(sampleMs, m);
-      if (inputDg) this.sendLatest(inputDg);
+      // XR RAF uplink: single atomic 536-byte Q72X datagram (pose + hands/controllers)
+      // so WebTransport highWaterMark=1 never drops hand/controller updates.
+      this.sampleAndSendPose(sampleMs, m, inputDg);
       // Reproject LAST successful stereo pair using world rig matrices so
       // snap turns & locomotion stay 100% consistent with rotational warp.
       this.drawTrackedPair(views, this.worldViewMats);
@@ -940,6 +1011,10 @@ export class Q72Viewer {
         if (!Hs.every(homographyCoversViewport)) { this.outOfRange++; }
         for (let eye = 0; eye < 2; eye++) this.drawEye(eye, views[eye], Hs[eye]);
         this.reprojectDraws++;
+      } else if (this.glReady) {
+        // Clean in-VR breathing dark-indigo loading state while awaiting first IDR pair.
+        const pulse = 0.03 + 0.02 * Math.sin(now * 0.005);
+        for (let eye = 0; eye < 2; eye++) this.drawLoadingEye(views[eye], pulse);
       }
     } catch (e) {
       this.noteDrawError(e);
@@ -956,10 +1031,36 @@ export class Q72Viewer {
   uploadEyeTexture(eye, frame) {
     const gl = this.gl;
     if (!gl || !this.rtex) throw new Error('GL textures not ready');
+    const fw = (frame && frame.displayWidth > 0) ? frame.displayWidth : this.texDims[eye][0];
+    const fh = (frame && frame.displayHeight > 0) ? frame.displayHeight : this.texDims[eye][1];
+    this.texDims[eye][0] = fw;
+    this.texDims[eye][1] = fh;
     gl.bindTexture(gl.TEXTURE_2D, this.rtex[eye]);
     try {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.SRGB8_ALPHA8, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+      if (this.texAllocated[eye][0] === fw && this.texAllocated[eye][1] === fh) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.SRGB8_ALPHA8, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+        this.texAllocated[eye][0] = fw;
+        this.texAllocated[eye][1] = fh;
+      }
     } catch (e) { throw new Error(`texImage2D eye${eye}: ${(e && e.message) || e}`); }
+  }
+
+  drawLoadingEye(view, pulse) {
+    const gl = this.gl;
+    if (!gl || !this.xrBinding || !this.projLayer || !this.xrFBO || !view) return;
+    const sub = this.xrBinding.getViewSubImage(this.projLayer, view);
+    if (!sub || !sub.colorTexture || !sub.viewport) return;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.xrFBO);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sub.colorTexture, 0);
+    const vp = sub.viewport;
+    gl.viewport(vp.x, vp.y, vp.width, vp.height);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(vp.x, vp.y, vp.width, vp.height);
+    gl.clearColor(0.015, 0.032 + pulse * 0.5, 0.065 + pulse, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.disable(gl.SCISSOR_TEST);
   }
 
   drawEye(eye, view, H) {
@@ -1020,7 +1121,15 @@ export class Q72Viewer {
       for (let eye = 0; eye < 2; eye++) {
         const f = this.asm.slots[eye].cur;
         if (f && f._poseSeq !== this['_shown' + eye] && cvs[eye]) {
-          try { cvs[eye].getContext('2d').drawImage(f, 0, 0, cvs[eye].width, cvs[eye].height); } catch { /* noop */ }
+          try {
+            const ctx = cvs[eye].getContext('2d');
+            ctx.save();
+            ctx.translate(0, cvs[eye].height);
+            ctx.scale(1, -1);
+            ctx.drawImage(f, 0, 0, cvs[eye].width, cvs[eye].height);
+            ctx.restore();
+            this['_shown' + eye] = f._poseSeq;
+          } catch { /* noop */ }
         }
       }
       // Pacing ~90 Hz monitor; decode/pairing still event-driven.
@@ -1151,7 +1260,14 @@ export class Q72Viewer {
     for (const [eye, f] of [[0, pair.L], [1, pair.R]]) {
       const c = this.noxrCanvas?.[eye];
       if (c) {
-        try { c.getContext('2d').drawImage(f, 0, 0, c.width, c.height); } catch { /* noop */ }
+        try {
+          const ctx = c.getContext('2d');
+          ctx.save();
+          ctx.translate(0, c.height);
+          ctx.scale(1, -1);
+          ctx.drawImage(f, 0, 0, c.width, c.height);
+          ctx.restore();
+        } catch { /* noop */ }
         this['_shown' + eye] = f._poseSeq;
       }
     }
@@ -1233,6 +1349,11 @@ export class Q72Viewer {
       wgpuUnsupportedReason: this.wgpuUnsupportedReason,
       ringRows: this.ring.n,
       submitRows: this.submitRing.n,
+      layerWidth: this.layerWidth,
+      layerHeight: this.layerHeight,
+      layerScaleFactor: this.layerScaleFactor,
+      texWidth: this.texDims[0][0],
+      texHeight: this.texDims[0][1],
       locomotor: this.locomotor ? {
         x: Number(this.locomotor.rigX.toFixed(2)),
         z: Number(this.locomotor.rigZ.toFixed(2)),

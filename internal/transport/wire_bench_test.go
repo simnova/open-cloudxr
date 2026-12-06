@@ -94,4 +94,14 @@ func TestWireHotPathZeroAllocs(t *testing.T) {
 	}); allocs != 0 {
 		t.Fatalf("DecodeInput allocated %.1f times/op, want 0", allocs)
 	}
+
+	rawComb := make([]byte, CombinedLen)
+	copy(rawComb[0:4], "Q72X")
+	copy(rawComb[4:4+PoseLen], raw)
+	copy(rawComb[4+PoseLen:], rawIn)
+	if allocs := testing.AllocsPerRun(1000, func() {
+		_, _, _ = DecodeCombined(rawComb)
+	}); allocs != 0 {
+		t.Fatalf("DecodeCombined allocated %.1f times/op, want 0", allocs)
+	}
 }

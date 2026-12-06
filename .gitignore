@@ -1,5 +1,8 @@
 bin/
 build/
+bench/quest-openxr-bench/build/
+*.apk
+*.cxrscene
 *.o
 *.dylib
 *.metallib

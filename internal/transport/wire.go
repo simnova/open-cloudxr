@@ -10,6 +10,7 @@ import (
 const (
 	PoseLen     = 280
 	InputLen    = 252
+	CombinedLen = 4 + PoseLen + InputLen // 536-byte atomic Q72X (pose + hands/controllers)
 	RTTLen      = 16
 	FrameHdrLen = 176
 	HVCCCap     = 16384
@@ -17,11 +18,12 @@ const (
 )
 
 var (
-	magicPose  = [4]byte{'Q', '7', '2', 'P'}
-	magicInput = [4]byte{'Q', '7', '2', 'I'}
-	magicRTT   = [4]byte{'Q', '7', '2', 'T'}
-	magicFrame = [4]byte{'Q', '7', '2', 'F'}
-	fourccHVC1 = [4]byte{'h', 'v', 'c', '1'}
+	magicPose     = [4]byte{'Q', '7', '2', 'P'}
+	magicInput    = [4]byte{'Q', '7', '2', 'I'}
+	magicCombined = [4]byte{'Q', '7', '2', 'X'}
+	magicRTT      = [4]byte{'Q', '7', '2', 'T'}
+	magicFrame    = [4]byte{'Q', '7', '2', 'F'}
+	fourccHVC1    = [4]byte{'h', 'v', 'c', '1'}
 )
 
 // PoseFlagIDRRequest is set by the viewer when it needs an immediate keyframe.
@@ -109,6 +111,27 @@ func DecodeInput(b []byte) (InputDatagram, error) {
 		}
 	}
 	return out, nil
+}
+
+// DecodeCombined parses a 536-byte atomic Q72X datagram carrying both a 280-byte
+// Q72P stereo pose and a 252-byte Q72I IWSDK hand/controller update in a single
+// UDP datagram with zero heap allocations.
+func DecodeCombined(b []byte) (PoseDatagram, InputDatagram, error) {
+	if len(b) != CombinedLen {
+		return PoseDatagram{}, InputDatagram{}, errors.New("wire: invalid combined length")
+	}
+	if [4]byte(b[0:4]) != magicCombined {
+		return PoseDatagram{}, InputDatagram{}, errors.New("wire: invalid combined magic")
+	}
+	pose, err := DecodePose(b[4 : 4+PoseLen])
+	if err != nil {
+		return PoseDatagram{}, InputDatagram{}, err
+	}
+	in, err := DecodeInput(b[4+PoseLen : CombinedLen])
+	if err != nil {
+		return PoseDatagram{}, InputDatagram{}, err
+	}
+	return pose, in, nil
 }
 
 // IsRTTPing reports whether b is a valid 16-byte Q72T RTT echo probe.

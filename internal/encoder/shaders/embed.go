@@ -18,3 +18,9 @@ var FoveatedBGRANV12 []byte
 //
 //go:embed demo_stereo_nv12.metal
 var DemoStereoNV12 []byte
+
+// PBRScene is the Apple Silicon Metal 4x MSAA HDR Forward+ PBR stereo renderer
+// with 2048px PCF shadow map and foveated ACES/CAS/TPDF NV12 resolve.
+//
+//go:embed pbr_scene.metal
+var PBRScene []byte

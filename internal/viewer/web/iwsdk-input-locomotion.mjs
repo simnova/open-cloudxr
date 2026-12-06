@@ -9,7 +9,9 @@
 // Locomotor via window.__iwsdkLocomotor.
 
 export const INPUT_LEN = 252;
+export const COMBINED_LEN = 536; // 4 ('Q72X') + 280 (Q72P) + 252 (Q72I)
 const M_INPUT = new TextEncoder().encode('Q72I');
+const M_COMBINED = new TextEncoder().encode('Q72X');
 
 const HAND_TIPS = [
   'thumb-tip',
@@ -103,6 +105,15 @@ export function encodeInputDatagram(state) {
     }
   }
   return b;
+}
+
+// Pack a 280-byte Q72P pose and 252-byte Q72I input payload into one atomic
+// 536-byte Q72X datagram so WebTransport highWaterMark=1 never drops inputs.
+export function encodeCombinedDatagram(poseDg, inputDg, out = new Uint8Array(COMBINED_LEN)) {
+  out.set(M_COMBINED, 0);
+  out.set(poseDg, 4);
+  out.set(inputDg, 4 + poseDg.length);
+  return out;
 }
 
 // IWSDK-aligned comfort-first Locomotor + Unified Hand/Controller Input Manager.

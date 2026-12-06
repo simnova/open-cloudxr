@@ -104,11 +104,98 @@ static inline float3 skyColor(float3 rd, float3 lightDir) {
     return col;
 }
 
-// Shade room geometry (pedestal + hero/orbiting/background spheres). Used both
-// for primary rays and planar floor reflections.
+// Exact analytical box-filter integral of a 50% duty-cycle square wave over
+// one pixel footprint (eliminates Nyquist Moiré aliasing on 20-25 PPD bars).
+static inline float filteredBars(float x, float period, float pixelSize) {
+    float w = clamp(pixelSize / period, 0.001f, 1.0f);
+    float a = x / period - 0.5f * w;
+    float b = x / period + 0.5f * w;
+    float ia = floor(a) * 0.5f + max(fract(a) - 0.5f, 0.0f);
+    float ib = floor(b) * 0.5f + max(fract(b) - 0.5f, 0.0f);
+    return clamp((ib - ia) / w, 0.0f, 1.0f);
+}
+
+// High-contrast physical 10 / 15 / 20 / 25 PPD optical resolution chart on a
+// matte studio panel at z = -2.0 m (1 deg = 34.91 mm; Quest 3 LCD limit ~25 PPD).
+static inline float3 shadePPDChart(float2 lp, float pixelWorld) {
+    // lp.x in [-0.30, 0.30], lp.y in [-0.21, 0.21] (meters)
+    float3 bg = float3(0.92f, 0.94f, 0.96f);
+    // Crisp dark anodized frame with anti-aliased inner edge
+    float edgeDist = max(abs(lp.x) - 0.285f, abs(lp.y) - 0.195f);
+    if (edgeDist > 0.0f) {
+        return float3(0.08f, 0.10f, 0.14f);
+    }
+    // Thin cyan header bar at top
+    if (lp.y > 0.155f) {
+        float tick = filteredBars(lp.x + 0.28f, 0.04f, pixelWorld);
+        return mix(float3(0.06f, 0.18f, 0.32f), float3(0.10f, 0.58f, 0.88f), 0.25f + 0.15f * tick);
+    }
+
+    // 4 columns: 10 PPD | 15 PPD | 20 PPD | 25 PPD (left -> right)
+    // Top row: vertical line-pair bars; Bottom row: horizontal line-pair bars
+    float u = (lp.x + 0.27f) / 0.54f; // [0..1]
+    if (u >= 0.0f && u <= 1.0f && lp.y > -0.175f && lp.y < 0.135f) {
+        int colIdx = clamp(int(floor(u * 4.0f)), 0, 3);
+        float cu = fract(u * 4.0f);
+        // Inner padding inside each column
+        if (cu > 0.10f && cu < 0.90f) {
+            // Exact physical cycle periods at d = 2.0 m (meters per black+white cycle):
+            // 10 PPD -> 6.98 mm, 15 PPD -> 4.65 mm, 20 PPD -> 3.49 mm, 25 PPD -> 2.79 mm
+            const float periods[4] = { 0.00698f, 0.00465f, 0.00349f, 0.00279f };
+            float period = periods[colIdx];
+
+            // Upper band: vertical bars (y in [0.015, 0.125])
+            if (lp.y > 0.015f && lp.y < 0.125f) {
+                float bar = filteredBars(lp.x + 0.5f, period, pixelWorld);
+                return mix(float3(0.03f), float3(0.95f), bar);
+            }
+            // Lower band: horizontal bars (y in [-0.125, -0.015])
+            if (lp.y > -0.125f && lp.y < -0.015f) {
+                float bar = filteredBars(lp.y + 0.5f, period, pixelWorld);
+                return mix(float3(0.03f), float3(0.95f), bar);
+            }
+            // Bottom indicator pips: 1, 2, 3, or 4 dark squares marking 10/15/20/25 PPD
+            if (lp.y > -0.165f && lp.y < -0.140f) {
+                float pipSlot = (cu - 0.10f) / 0.80f; // [0..1]
+                float pipPos = pipSlot * 4.0f;
+                int pipIdx = int(floor(pipPos));
+                float pf = fract(pipPos);
+                if (pipIdx <= colIdx && pf > 0.25f && pf < 0.75f) {
+                    return (colIdx == 3) ? float3(0.04f, 0.65f, 0.45f) : float3(0.06f, 0.08f, 0.12f);
+                }
+            }
+        }
+    }
+    // Anti-aliased 1-mm center crosshair line
+    float ch = 1.0f - smoothstep(0.0007f, 0.0007f + pixelWorld, abs(lp.y));
+    if (ch > 0.0f && abs(lp.x) < 0.27f) {
+        return mix(bg, float3(0.10f, 0.52f, 0.85f), ch);
+    }
+    return bg;
+}
+
+// Shade room geometry (pedestal + hero/orbiting/background spheres + PPD chart).
 static inline bool traceRoomObjects(float3 ro, float3 rd, float tSec, float3 lightDir,
-                                    float heroGlow, thread float &bestT, thread float3 &hitCol) {
+                                    float heroGlow, float pixelRad, thread float &bestT, thread float3 &hitCol) {
     bool hit = false;
+
+    // Physical 10/15/20/25 PPD OpenXR fidelity chart panel at (0.68, 1.48, -2.0)
+    float3 chartN = float3(0.0f, 0.0f, 1.0f);
+    float3 chartCenter = float3(0.68f, 1.48f, -2.0f);
+    float tc = hitBox(ro, rd, chartCenter, float3(0.30f, 0.21f, 0.012f), chartN);
+    if (tc > 0.0f && tc < bestT) {
+        bestT = tc;
+        hit = true;
+        float3 p = ro + rd * tc;
+        if (chartN.z > 0.5f) {
+            float pixelWorld = max(tc * pixelRad, 0.0004f);
+            float3 albedo = shadePPDChart(p.xy - chartCenter.xy, pixelWorld);
+            hitCol = albedo * 0.94f;
+        } else {
+            float diff = max(dot(chartN, lightDir), 0.0f);
+            hitCol = float3(0.10f, 0.13f, 0.18f) * (0.35f + 0.65f * diff);
+        }
+    }
 
     // Central pedestal box at (0, 0.55, -2.2)
     float3 boxN = float3(0.0f, 1.0f, 0.0f);
@@ -311,7 +398,7 @@ static inline float3 traceFloorReflection(float3 ro, float3 rd, float tSec, floa
     return col;
 }
 
-static inline float3 shadeDemoRay(float3 ro, float3 rd, constant DemoUniforms &u, float heroGlow, bool doReflection) {
+static inline float3 shadeDemoRay(float3 ro, float3 rd, constant DemoUniforms &u, float heroGlow, float pixelRad, bool doReflection) {
     float tSec = u.params.x;
     float3 lightDir = normalize(float3(0.45f, 0.78f, 0.42f));
     float3 sky = skyColor(rd, lightDir);
@@ -361,7 +448,7 @@ static inline float3 shadeDemoRay(float3 ro, float3 rd, constant DemoUniforms &u
     }
 
     // 2. Room objects
-    if (traceRoomObjects(ro, rd, tSec, lightDir, heroGlow, bestT, hitCol)) {
+    if (traceRoomObjects(ro, rd, tSec, lightDir, heroGlow, pixelRad, bestT, hitCol)) {
         hit = true;
     }
 
@@ -404,13 +491,13 @@ static inline float tpdfDither(uint2 p, float phase) {
 static inline float3 evalRay(float fx, float fy, float invW, float invH, float cx, float cy,
                              float fovK, float p00, float p11, float3 right, float3 up,
                              float3 forward, float3 ro, constant DemoUniforms &u,
-                             float heroGlow, bool doReflection) {
+                             float heroGlow, float pixelRad, bool doReflection) {
     float lu = fovInv1D(fx * invW, cx, fovK);
     float lv = fovInv1D(fy * invH, cy, fovK);
     float vx = (lu * 2.0f - 1.0f + u.proj[2].x) / p00;
     float vy = (lv * 2.0f - 1.0f + u.proj[2].y) / p11;
     float3 rd = normalize(right * vx + up * vy + forward);
-    return shadeDemoRay(ro, rd, u, heroGlow, doReflection);
+    return shadeDemoRay(ro, rd, u, heroGlow, pixelRad, doReflection);
 }
 
 static inline float3 samplePixelRGB(float fx, float fy, constant DemoUniforms &u) {
@@ -426,18 +513,20 @@ static inline float3 samplePixelRGB(float fx, float fy, constant DemoUniforms &u
     float cx   = u.fovCenter.x;
     float cy   = u.fovCenter.y;
     float heroGlow = u.teleMeta.y;
+    // Angular footprint of one encoded pixel in the fovea (radians) for exact box-filtered charts.
+    float pixelRad = (2.0f * invW) / (max(abs(p00), 0.3f) * (1.0f + fovK));
 
-    bool inFovea = (abs(fx * invW - cx) < 0.34f && abs(fy * invH - cy) < 0.34f);
+    bool inFovea = (abs(fx * invW - cx) < 0.40f && abs(fy * invH - cy) < 0.40f);
 
     // Adaptive edge-aware 2x -> 4x RGSS MSAA: trace two diagonal rotated
     // samples first; fire the remaining two RGSS samples wherever contrast
     // indicates a geometric edge, silhouette, grid line, or highlight.
-    float3 c0 = evalRay(fx - 0.125f, fy - 0.375f, invW, invH, cx, cy, fovK, p00, p11, right, up, forward, ro, u, heroGlow, inFovea);
-    float3 c1 = evalRay(fx + 0.125f, fy + 0.375f, invW, invH, cx, cy, fovK, p00, p11, right, up, forward, ro, u, heroGlow, inFovea);
+    float3 c0 = evalRay(fx - 0.125f, fy - 0.375f, invW, invH, cx, cy, fovK, p00, p11, right, up, forward, ro, u, heroGlow, pixelRad, inFovea);
+    float3 c1 = evalRay(fx + 0.125f, fy + 0.375f, invW, invH, cx, cy, fovK, p00, p11, right, up, forward, ro, u, heroGlow, pixelRad, inFovea);
     float3 diff = c0 - c1;
     if (inFovea && dot(diff, diff) > 0.0016f) {
-        float3 c2 = evalRay(fx + 0.375f, fy - 0.125f, invW, invH, cx, cy, fovK, p00, p11, right, up, forward, ro, u, heroGlow, inFovea);
-        float3 c3 = evalRay(fx - 0.375f, fy + 0.125f, invW, invH, cx, cy, fovK, p00, p11, right, up, forward, ro, u, heroGlow, inFovea);
+        float3 c2 = evalRay(fx + 0.375f, fy - 0.125f, invW, invH, cx, cy, fovK, p00, p11, right, up, forward, ro, u, heroGlow, pixelRad, inFovea);
+        float3 c3 = evalRay(fx - 0.375f, fy + 0.125f, invW, invH, cx, cy, fovK, p00, p11, right, up, forward, ro, u, heroGlow, pixelRad, inFovea);
         return (c0 + c1 + c2 + c3) * 0.25f;
     }
     return (c0 + c1) * 0.5f;
@@ -459,15 +548,29 @@ kernel void demo_stereo_to_nv12(texture2d<float, access::write> dstY  [[texture(
     float3 rgb0 = inBounds ? (samplePixelRGB(float(gid.x) + 0.5f, float(gid.y) + 0.5f, u) * 255.0f) : float3(0.0f);
     tileRGB[lid.y][lid.x] = half3(rgb0);
 
+    // Sync tile for BOTH server-side pre-encode CAS luma sharpening (zero Quest GPU cost!)
+    // AND exact 2x2 quad-averaged chroma.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     if (inBounds) {
-        float dY = tpdfDither(gid, phase) * 0.75f;
         float yf = dot(rgb0, K_Y);
+        // Mild anti-ringing luma CAS inside the 16x16 on-chip tile (zero extra texture reads!)
+        if (lid.x > 0u && lid.x < 15u && lid.y > 0u && lid.y < 15u) {
+            float yn = dot(float3(tileRGB[lid.y - 1u][lid.x]), K_Y);
+            float ys = dot(float3(tileRGB[lid.y + 1u][lid.x]), K_Y);
+            float yw = dot(float3(tileRGB[lid.y][lid.x - 1u]), K_Y);
+            float ye = dot(float3(tileRGB[lid.y][lid.x + 1u]), K_Y);
+            float mn = min(min(min(yn, ys), min(yw, ye)), yf);
+            float mx = max(max(max(yn, ys), max(yw, ye)), yf);
+            float amp = clamp(min(mn, 255.0f - mx) / max(mx, 1.0f), 0.0f, 1.0f);
+            float w = -sqrt(amp) * 0.075f;
+            yf = clamp((yf + w * (yn + ys + yw + ye)) / (1.0f + 4.0f * w), 0.0f, 255.0f);
+        }
+        float dY = tpdfDither(gid, phase) * 0.75f;
         float yv = clamp(16.0f + 219.0f * yf / 255.0f + dY, 16.0f, 235.0f);
         dstY.write(float4(yv / 255.0f, 0.0f, 0.0f, 1.0f), gid);
     }
 
-    // Exact 2x2 quad-averaged chroma via 1.5 KB on-chip threadgroup tile (ZERO extra ray-traces!)
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (inBounds && (gid.x & 1u) == 0u && (gid.y & 1u) == 0u) {
         float3 mRGB = (float3(tileRGB[lid.y][lid.x]) +
                        float3(tileRGB[lid.y][lid.x + 1u]) +

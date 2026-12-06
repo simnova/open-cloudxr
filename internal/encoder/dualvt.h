@@ -24,6 +24,8 @@ extern "C" {
 // Raster selector: exact native eye buffers only.
 #define Q72E_RASTER_1680x1760 0
 #define Q72E_RASTER_1792x1792 1
+#define Q72E_RASTER_2048x2048 2
+#define Q72E_RASTER_2176x2176 3
 
 typedef struct q72e_cfg {
   int raster;               // Q72E_RASTER_* (required)
@@ -75,6 +77,8 @@ void q72e_destroy(q72e_t e);
 // slot/nv12 pools hold 4 each so 2 fits, and the native submit ABI is
 // unchanged (setter only, no struct/layout change for existing producers).
 int q72e_set_max_inflight(q72e_t e, int n);
+int q72e_is_busy(q72e_t e);
+int q72e_wait_ready(q72e_t e, int timeout_us);
 
 // Pair submit. Both eyes share one pair_id/pts (same capture PTS).
 // Admission is per-PAIR latest-only BEFORE any GPU work or VT submit: if
@@ -159,6 +163,18 @@ int cloudxr_demo_render_submit(cloudxr_demo_t d, q72e_t e, uint64_t pair_id,
                                const cloudxr_demo_scene_params_t *scene,
                                const float *left_c2w, const float *left_proj,
                                const float *right_c2w, const float *right_proj);
+
+// Heavy multi-million-triangle PBR .cxrscene Metal stereo renderer (Khronos
+// Sponza + ABeautifulGame with 4x MSAA HDR, 2048px PCF shadow map, 16x Aniso
+// PBR, 6 dynamic torch lights, 3D IWSDK hands/lasers, and foveated NV12 resolve).
+typedef struct cloudxr_scene *cloudxr_scene_t;
+int cloudxr_scene_create(int raster, const char *scene_path, const char *metal_src, cloudxr_scene_t *out);
+void cloudxr_scene_destroy(cloudxr_scene_t sc);
+int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
+                                int64_t pts_us,
+                                const cloudxr_demo_scene_params_t *scene,
+                                const float *left_c2w, const float *left_proj,
+                                const float *right_c2w, const float *right_proj);
 
 // Synthetic stereo test-pattern NV12 submit helper (for `opencloudxr encode-check`
 // and `--test-pattern` streaming). Creates BT.709 420v buffers matching the

@@ -14,8 +14,12 @@ type Raster int
 const (
 	// Raster1680x1760 is the Quest 3 default native eye raster.
 	Raster1680x1760 Raster = 0
-	// Raster1792x1792 is the high-sharpness square stereo raster (default).
+	// Raster1792x1792 is the balanced high-sharpness square stereo raster.
 	Raster1792x1792 Raster = 1
+	// Raster2048x2048 is the Quest 3 OpenXR-parity high-resolution square raster.
+	Raster2048x2048 Raster = 2
+	// Raster2176x2176 is the ultra-sharp supersampled stereo raster.
+	Raster2176x2176 Raster = 3
 )
 
 // Dimensions returns the width and height in pixels for the raster.
@@ -25,6 +29,10 @@ func (r Raster) Dimensions() (width, height int, err error) {
 		return 1680, 1760, nil
 	case Raster1792x1792:
 		return 1792, 1792, nil
+	case Raster2048x2048:
+		return 2048, 2048, nil
+	case Raster2176x2176:
+		return 2176, 2176, nil
 	default:
 		return 0, 0, errors.New("encoder: unsupported raster")
 	}
@@ -61,8 +69,8 @@ func (c Config) Validate() error {
 		return errors.New("encoder: fps must be 90")
 	}
 	if c.LowLatencyRTVC {
-		if c.BitrateMbpsPerEye < 8 || c.BitrateMbpsPerEye > 60 {
-			return errors.New("encoder: bitrate_mbps_per_eye must be in [8, 60]")
+		if c.BitrateMbpsPerEye < 8 || c.BitrateMbpsPerEye > 100 {
+			return errors.New("encoder: bitrate_mbps_per_eye must be in [8, 100]")
 		}
 	} else if c.BitrateMbpsPerEye < 25 || c.BitrateMbpsPerEye > 30 {
 		return errors.New("encoder: non-rtvc bitrate_mbps_per_eye must be in [25, 30]")

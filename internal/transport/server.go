@@ -81,13 +81,15 @@ type Server struct {
 	hasPose         bool
 	latestInput     InputDatagram
 	hasInput        bool
+	sessFirstPose   bool
 	prevPoseTime    time.Time
 	prevFwd         [3]float64
 	smoothedRateDps float64
 	lastIDRTime     time.Time
 	nextPoseSeq     uint32
-	pairMeta        [64]pairSnapshot
+	pairMeta        [256]pairSnapshot
 	prevSeq         [2]uint32
+	eyeNeedsIDR     [2]bool
 	sendCh          [2]chan encoder.EncodedFrame
 	lastCtrlState   string
 	lastFovTier     uint8
@@ -158,10 +160,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	initFovTier := uint8(0)
 	initFovK := 0.0
 	if cfg.FoveationMode != "off" {
-		// Analytical Möbius ray-gen (Tier 1 fixed k=0.35): +1.82x foveal pixel area
-		// with zero extra GPU pass and exact analytical WebGL2 unwarp on Quest 3.
+		// Analytical Möbius ray-gen (Tier 1 fixed k=0.40): 1.40x linear / 1.96x foveal
+		// pixel area with zero extra GPU pass and exact fp32 WebGL2 unwarp on Quest 3.
 		initFovTier = controller.FovTierAdaptiveFixed
-		initFovK = 0.35
+		initFovK = 0.40
 	}
 
 	return &Server{
@@ -382,8 +384,8 @@ func (s *Server) PrepareStereoPair(pairID uint64) (leftC2W, leftProj, rightC2W, 
 	s.nextPoseSeq++
 	seq := s.nextPoseSeq
 	sampleMs := float64(time.Since(s.start).Microseconds()) / 1000.0
-	osX := float32(1.10)
-	osY := float32(1.10)
+	osX := float32(1.08)
+	osY := float32(1.08)
 	if s.hasPose {
 		if s.latestPose.Seq > seq {
 			seq = s.latestPose.Seq
@@ -395,15 +397,15 @@ func (s *Server) PrepareStereoPair(pairID uint64) (leftC2W, leftProj, rightC2W, 
 		copy(rightC2W[:], s.latestPose.Mats[32:48])
 		copy(rightProj[:], s.latestPose.Mats[48:64])
 
-		// Dynamic projective overscan driven by live head angular rate (oX in [1.10, 1.45],
-		// coupled yaw-keystone oY >= 1 + 0.55*(oX - 1)): razor-sharp when still, wide on whip-pans.
+		// Dynamic projective overscan driven by live head angular rate (oX in [1.08, 1.45],
+		// coupled yaw-keystone oY >= 1 + 0.55*(oX - 1)): crisp when still, wide on whip-pans.
 		projBaseX := math.Abs(float64(leftProj[0]))
 		if projBaseX < 0.2 {
 			projBaseX = controller.ProjBase0Default
 		}
 		needRad := controller.OverscanNeedXRad(s.smoothedRateDps, 0, 0, 0.065)
-		ox := controller.OverscanFeedforward(projBaseX, needRad, 1.10, controller.OXCap)
-		oy := math.Max(1.10, math.Min(controller.OYCap, 1.0+0.55*(ox-1.0)))
+		ox := controller.OverscanFeedforward(projBaseX, needRad, 1.08, controller.OXCap)
+		oy := math.Max(1.08, math.Min(controller.OYCap, 1.0+0.55*(ox-1.0)))
 		osX = float32(ox)
 		osY = float32(oy)
 	} else {
@@ -413,7 +415,7 @@ func (s *Server) PrepareStereoPair(pairID uint64) (leftC2W, leftProj, rightC2W, 
 	leftProj = applyOverscan(leftProj, osX, osY)
 	rightProj = applyOverscan(rightProj, osX, osY)
 
-	s.pairMeta[pairID%64] = pairSnapshot{
+	s.pairMeta[pairID%256] = pairSnapshot{
 		pairID:   pairID,
 		poseSeq:  seq,
 		sampleMs: sampleMs,
@@ -459,6 +461,8 @@ func (s *Server) DemoSceneParams(timeSec float32) encoder.DemoSceneParams {
 
 // SendEyeFrame enqueues a completed encoded eye frame for asynchronous
 // WebTransport delivery so VideoToolbox callback threads never block on QUIC.
+// Any dropped delta frame immediately marks that eye dirty and requests a fresh
+// IDR so VideoToolbox's DPB reference chain can never corrupt on the decoder.
 func (s *Server) SendEyeFrame(f encoder.EncodedFrame) {
 	if f.Status != 0 || f.Eye < 0 || f.Eye > 1 || len(f.AU) == 0 {
 		return
@@ -466,7 +470,6 @@ func (s *Server) SendEyeFrame(f encoder.EncodedFrame) {
 	select {
 	case s.sendCh[f.Eye] <- f:
 	default:
-		// Channel full: drop oldest if not a keyframe to keep latency bounded.
 		if f.IsKey {
 			select {
 			case <-s.sendCh[f.Eye]:
@@ -479,6 +482,22 @@ func (s *Server) SendEyeFrame(f encoder.EncodedFrame) {
 			}
 		}
 		s.framesDropped[f.Eye].Add(1)
+		s.markEyeNeedsIDR(f.Eye)
+	}
+}
+
+func (s *Server) markEyeNeedsIDR(eye int) {
+	now := time.Now()
+	need := false
+	s.mu.Lock()
+	s.eyeNeedsIDR[eye] = true
+	if s.cfg.OnIDRRequest != nil && now.Sub(s.lastIDRTime) >= 120*time.Millisecond {
+		s.lastIDRTime = now
+		need = true
+	}
+	s.mu.Unlock()
+	if need {
+		s.cfg.OnIDRRequest()
 	}
 }
 
@@ -500,7 +519,15 @@ func (s *Server) writeEyeFrame(f encoder.EncodedFrame) {
 		s.mu.Unlock()
 		return
 	}
-	snap := s.pairMeta[f.PairID%64]
+	// Never transmit a P-frame after any drop on this eye: wait for a clean IDR
+	// so Quest 3's hardware HEVC decoder never reconstructs against a missing ref.
+	if !f.IsKey && s.eyeNeedsIDR[f.Eye] {
+		s.mu.Unlock()
+		s.framesDropped[f.Eye].Add(1)
+		s.markEyeNeedsIDR(f.Eye)
+		return
+	}
+	snap := s.pairMeta[f.PairID%256]
 	var poseSeq uint32
 	var sampleMs float64
 	var c2w, proj [16]float32
@@ -510,10 +537,8 @@ func (s *Server) writeEyeFrame(f encoder.EncodedFrame) {
 		c2w = snap.c2w[f.Eye]
 		proj = snap.proj[f.Eye]
 	} else {
-		poseSeq = uint32(f.PairID)
-		if poseSeq == 0 {
-			poseSeq = 1
-		}
+		s.nextPoseSeq++
+		poseSeq = s.nextPoseSeq
 		sampleMs = float64(f.PTSMicros) / 1000.0
 		c2w, proj = defaultEyeMatrices(f.Eye)
 	}
@@ -521,12 +546,11 @@ func (s *Server) writeEyeFrame(f encoder.EncodedFrame) {
 	if f.IsKey {
 		prev = 0
 	} else if poseSeq <= prev {
-		// Never emit a non-monotonic delta frame; wait for next pair.
 		s.mu.Unlock()
 		s.framesDropped[f.Eye].Add(1)
+		s.markEyeNeedsIDR(f.Eye)
 		return
 	}
-	s.prevSeq[f.Eye] = poseSeq
 	s.mu.Unlock()
 
 	hdr := FrameHeader{
@@ -546,12 +570,13 @@ func (s *Server) writeEyeFrame(f encoder.EncodedFrame) {
 	rawHdr, err := hdr.Encode()
 	if err != nil {
 		s.framesDropped[f.Eye].Add(1)
+		s.markEyeNeedsIDR(f.Eye)
 		return
 	}
 
-	timeout := 45 * time.Millisecond
+	timeout := 90 * time.Millisecond
 	if f.IsKey {
-		timeout = 120 * time.Millisecond
+		timeout = 200 * time.Millisecond
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, timeout)
 	defer cancel()
@@ -559,6 +584,7 @@ func (s *Server) writeEyeFrame(f encoder.EncodedFrame) {
 	str, err := sess.OpenUniStreamSync(ctx)
 	if err != nil {
 		s.framesDropped[f.Eye].Add(1)
+		s.markEyeNeedsIDR(f.Eye)
 		return
 	}
 	_ = str.SetWriteDeadline(time.Now().Add(timeout))
@@ -566,24 +592,38 @@ func (s *Server) writeEyeFrame(f encoder.EncodedFrame) {
 	if _, err := str.Write(rawHdr[:]); err != nil {
 		str.CancelWrite(1)
 		s.framesDropped[f.Eye].Add(1)
+		s.markEyeNeedsIDR(f.Eye)
 		return
 	}
 	if len(f.HVCC) > 0 {
 		if _, err := str.Write(f.HVCC); err != nil {
 			str.CancelWrite(1)
 			s.framesDropped[f.Eye].Add(1)
+			s.markEyeNeedsIDR(f.Eye)
 			return
 		}
 	}
 	if _, err := str.Write(f.AU); err != nil {
 		str.CancelWrite(1)
 		s.framesDropped[f.Eye].Add(1)
+		s.markEyeNeedsIDR(f.Eye)
 		return
 	}
 	if err := str.Close(); err != nil {
 		s.framesDropped[f.Eye].Add(1)
+		s.markEyeNeedsIDR(f.Eye)
 		return
 	}
+
+	// Advance prevSeq ONLY after the entire stream + FIN was cleanly committed.
+	s.mu.Lock()
+	if s.sess == sess {
+		s.prevSeq[f.Eye] = poseSeq
+		if f.IsKey {
+			s.eyeNeedsIDR[f.Eye] = false
+		}
+	}
+	s.mu.Unlock()
 	s.framesSent[f.Eye].Add(1)
 }
 
@@ -630,7 +670,9 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 		_ = s.sess.CloseWithError(1, "replaced by newer client")
 	}
 	s.sess = sess
+	s.sessFirstPose = false
 	s.prevSeq = [2]uint32{}
+	s.eyeNeedsIDR = [2]bool{true, true}
 	s.nextPoseSeq = 0
 	s.lastIDRTime = time.Now()
 	s.mu.Unlock()
@@ -662,57 +704,24 @@ func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
 	case IsRTTPing(dg):
 		_ = sess.SendDatagram(dg)
 
+	case len(dg) == CombinedLen:
+		pose, in, err := DecodeCombined(dg)
+		if err != nil {
+			return
+		}
+		s.inputsReceived.Add(1)
+		s.mu.Lock()
+		s.latestInput = in
+		s.hasInput = true
+		s.mu.Unlock()
+		s.handlePose(pose)
+
 	case len(dg) == PoseLen:
 		pose, err := DecodePose(dg)
 		if err != nil {
 			return
 		}
-		n := s.posesReceived.Add(1)
-		if n == 1 {
-			s.log.Info("first headset pose received",
-				"seq", pose.Seq,
-				"c2wL0", pose.Mats[0], "c2wL5", pose.Mats[5], "c2wL10", pose.Mats[10],
-				"projL0", pose.Mats[16], "projL5", pose.Mats[21], "projL8", pose.Mats[24], "projL9", pose.Mats[25], "projL10", pose.Mats[26], "projL11", pose.Mats[27], "projL14", pose.Mats[30], "projL15", pose.Mats[31])
-		}
-		now := time.Now()
-		fwd := [3]float64{-float64(pose.Mats[8]), -float64(pose.Mats[9]), -float64(pose.Mats[10])}
-		fLen := math.Sqrt(fwd[0]*fwd[0] + fwd[1]*fwd[1] + fwd[2]*fwd[2])
-		if fLen > 1e-6 {
-			fwd[0] /= fLen
-			fwd[1] /= fLen
-			fwd[2] /= fLen
-		}
-
-		needIDR := false
-		s.mu.Lock()
-		if s.hasPose && !s.prevPoseTime.IsZero() {
-			dt := now.Sub(s.prevPoseTime).Seconds()
-			if dt > 0.002 && dt < 0.25 {
-				dot := fwd[0]*s.prevFwd[0] + fwd[1]*s.prevFwd[1] + fwd[2]*s.prevFwd[2]
-				dot = math.Max(-1, math.Min(1, dot))
-				angDps := math.Acos(dot) * (180.0 / math.Pi) / dt
-				// Fast attack, smooth decay so whip-pans widen overscan immediately.
-				if angDps > s.smoothedRateDps {
-					s.smoothedRateDps = 0.6*angDps + 0.4*s.smoothedRateDps
-				} else {
-					s.smoothedRateDps = 0.08*angDps + 0.92*s.smoothedRateDps
-				}
-			}
-		}
-		s.prevFwd = fwd
-		s.prevPoseTime = now
-		s.latestPose = pose
-		s.hasPose = true
-		// Debounce viewer IDR requests (at most once per 300 ms) so a single
-		// dropped packet never triggers a 90 Hz keyframe storm.
-		if pose.Flags&PoseFlagIDRRequest != 0 && s.cfg.OnIDRRequest != nil && now.Sub(s.lastIDRTime) >= 300*time.Millisecond {
-			s.lastIDRTime = now
-			needIDR = true
-		}
-		s.mu.Unlock()
-		if needIDR {
-			s.cfg.OnIDRRequest()
-		}
+		s.handlePose(pose)
 
 	case len(dg) == InputLen:
 		in, err := DecodeInput(dg)
@@ -747,6 +756,59 @@ func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
 		s.lastFovTier = fovDec.Tier
 		s.lastFovK = fovDec.K
 		s.mu.Unlock()
+	}
+}
+
+func (s *Server) handlePose(pose PoseDatagram) {
+	n := s.posesReceived.Add(1)
+	if n == 1 {
+		s.log.Info("first headset pose received",
+			"seq", pose.Seq,
+			"c2wL0", pose.Mats[0], "c2wL5", pose.Mats[5], "c2wL10", pose.Mats[10],
+			"projL0", pose.Mats[16], "projL5", pose.Mats[21], "projL8", pose.Mats[24], "projL9", pose.Mats[25], "projL10", pose.Mats[26], "projL11", pose.Mats[27], "projL14", pose.Mats[30], "projL15", pose.Mats[31])
+	}
+	now := time.Now()
+	fwd := [3]float64{-float64(pose.Mats[8]), -float64(pose.Mats[9]), -float64(pose.Mats[10])}
+	fLen := math.Sqrt(fwd[0]*fwd[0] + fwd[1]*fwd[1] + fwd[2]*fwd[2])
+	if fLen > 1e-6 {
+		fwd[0] /= fLen
+		fwd[1] /= fLen
+		fwd[2] /= fLen
+	}
+
+	needIDR := false
+	s.mu.Lock()
+	if s.hasPose && !s.prevPoseTime.IsZero() {
+		dt := now.Sub(s.prevPoseTime).Seconds()
+		if dt > 0.002 && dt < 0.25 {
+			dot := fwd[0]*s.prevFwd[0] + fwd[1]*s.prevFwd[1] + fwd[2]*s.prevFwd[2]
+			dot = math.Max(-1, math.Min(1, dot))
+			angDps := math.Acos(dot) * (180.0 / math.Pi) / dt
+			// Instant whip-pan attack, smooth decay so sudden turns widen overscan immediately.
+			if angDps > s.smoothedRateDps {
+				s.smoothedRateDps = 0.85*angDps + 0.15*s.smoothedRateDps
+			} else {
+				s.smoothedRateDps = 0.06*angDps + 0.94*s.smoothedRateDps
+			}
+		}
+	}
+	s.prevFwd = fwd
+	s.prevPoseTime = now
+	s.latestPose = pose
+	s.hasPose = true
+	// Trigger an immediate IDR on the first live XR pose of a new session so
+	// Quest 3 gets a pose-locked stereo keyframe in < 40 ms instead of waiting.
+	if !s.sessFirstPose && s.cfg.OnIDRRequest != nil {
+		s.sessFirstPose = true
+		s.lastIDRTime = now
+		needIDR = true
+	} else if pose.Flags&PoseFlagIDRRequest != 0 && s.cfg.OnIDRRequest != nil && now.Sub(s.lastIDRTime) >= 300*time.Millisecond {
+		s.lastIDRTime = now
+		needIDR = true
+	}
+	s.mu.Unlock()
+	if needIDR {
+		s.cfg.OnIDRRequest()
 	}
 }
 

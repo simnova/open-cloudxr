@@ -31,6 +31,7 @@ type Session struct {
 	mu           sync.Mutex
 	handle       C.q72e_t
 	demo         C.cloudxr_demo_t
+	scene        C.cloudxr_scene_t
 	raster       Raster
 	cbHandle     cgo.Handle
 	shaderTmpDir string
@@ -146,6 +147,18 @@ func (s *Session) StartupReport() string {
 	return s.startupRep
 }
 
+// IsBusy reports whether either VideoToolbox eye still has an in-flight pair.
+func (s *Session) IsBusy() bool {
+	s.mu.Lock()
+	h := s.handle
+	closed := s.closed
+	s.mu.Unlock()
+	if closed || h == nil {
+		return true
+	}
+	return C.q72e_is_busy(h) != 0
+}
+
 // SubmitDemoPair renders the built-in 6-DoF head-tracked 3D Metal stereo room
 // directly into BT.709 NV12 on the Apple Silicon GPU (with optional analytical
 // Möbius foveated ray generation + live 3D hands/controllers) and submits it to
@@ -173,6 +186,26 @@ func (s *Session) SubmitDemoPair(pairID uint64, ptsMicros int64, scene DemoScene
 	s.mu.Unlock()
 
 	var cscene C.cloudxr_demo_scene_params_t
+	packDemoSceneParams(&cscene, scene)
+
+	rc := C.cloudxr_demo_render_submit(
+		d, h,
+		C.uint64_t(pairID), C.int64_t(ptsMicros), &cscene,
+		(*C.float)(unsafe.Pointer(&leftC2W[0])),
+		(*C.float)(unsafe.Pointer(&leftProj[0])),
+		(*C.float)(unsafe.Pointer(&rightC2W[0])),
+		(*C.float)(unsafe.Pointer(&rightProj[0])),
+	)
+	if rc == 1 {
+		return ErrBusy
+	}
+	if rc != 0 {
+		return fmt.Errorf("encoder: demo render submit failed (rc=%d)", int(rc))
+	}
+	return nil
+}
+
+func packDemoSceneParams(cscene *C.cloudxr_demo_scene_params_t, scene DemoSceneParams) {
 	cscene.time_sec = C.float(scene.TimeSec)
 	cscene.fov_k = C.float(scene.FovK)
 	cscene.fov_cx = C.float(scene.FovCx)
@@ -197,9 +230,51 @@ func (s *Session) SubmitDemoPair(pairID uint64, ptsMicros int64, scene DemoScene
 			}
 		}
 	}
+}
 
-	rc := C.cloudxr_demo_render_submit(
-		d, h,
+// LoadScene loads a baked .cxrscene binary PBR world onto the Apple Silicon GPU.
+func (s *Session) LoadScene(scenePath string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.handle == nil {
+		return errors.New("encoder: session closed")
+	}
+	if s.scene != nil {
+		C.cloudxr_scene_destroy(s.scene)
+		s.scene = nil
+	}
+	cPath := C.CString(scenePath)
+	cSrc := C.CString(string(shaders.PBRScene))
+	defer C.free(unsafe.Pointer(cPath))
+	defer C.free(unsafe.Pointer(cSrc))
+	var sc C.cloudxr_scene_t
+	if rc := C.cloudxr_scene_create(C.int(s.raster), cPath, cSrc, &sc); rc != 0 || sc == nil {
+		return fmt.Errorf("encoder: load Metal PBR scene %s failed (rc=%d)", scenePath, int(rc))
+	}
+	s.scene = sc
+	return nil
+}
+
+// SubmitScenePair renders the loaded .cxrscene PBR world (2560x2560 4x MSAA HDR
+// + 2048px PCF shadow map + 16x Aniso PBR + foveated ACES/CAS NV12 resolve) and
+// submits it through both VideoToolbox sessions.
+func (s *Session) SubmitScenePair(pairID uint64, ptsMicros int64, scene DemoSceneParams,
+	leftC2W, leftProj, rightC2W, rightProj [16]float32) error {
+	s.mu.Lock()
+	if s.closed || s.handle == nil {
+		s.mu.Unlock()
+		return errors.New("encoder: session closed")
+	}
+	h := s.handle
+	sc := s.scene
+	s.mu.Unlock()
+	if sc == nil {
+		return errors.New("encoder: no .cxrscene loaded")
+	}
+	var cscene C.cloudxr_demo_scene_params_t
+	packDemoSceneParams(&cscene, scene)
+	rc := C.cloudxr_scene_render_submit(
+		sc, h,
 		C.uint64_t(pairID), C.int64_t(ptsMicros), &cscene,
 		(*C.float)(unsafe.Pointer(&leftC2W[0])),
 		(*C.float)(unsafe.Pointer(&leftProj[0])),
@@ -210,7 +285,7 @@ func (s *Session) SubmitDemoPair(pairID uint64, ptsMicros int64, scene DemoScene
 		return ErrBusy
 	}
 	if rc != 0 {
-		return fmt.Errorf("encoder: demo render submit failed (rc=%d)", int(rc))
+		return fmt.Errorf("encoder: scene render submit failed (rc=%d)", int(rc))
 	}
 	return nil
 }
@@ -313,12 +388,17 @@ func (s *Session) Close() error {
 	s.handle = nil
 	d := s.demo
 	s.demo = nil
+	sc := s.scene
+	s.scene = nil
 	cb := s.cbHandle
 	tmp := s.shaderTmpDir
 	s.mu.Unlock()
 
 	if h != nil {
 		C.q72e_destroy(h)
+	}
+	if sc != nil {
+		C.cloudxr_scene_destroy(sc)
 	}
 	if d != nil {
 		C.cloudxr_demo_destroy(d)

@@ -30,6 +30,7 @@
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <pthread.h>
+#import <sys/time.h>
 #import <stdint.h>
 #import <stdlib.h>
 #import <string.h>
@@ -40,7 +41,7 @@
 #define Q72E_STILL_HOLD_FRAMES 27    // ~300 ms @ 90 Hz
 #define Q72E_STILL_COOLDOWN_FRAMES 45 // 500 ms @ 90 Hz
 #define Q72E_STILL_QP_START_DFLT 30
-#define Q72E_STILL_QP_FLOOR 18
+#define Q72E_STILL_QP_FLOOR 12
 #define Q72E_STILL_QP_ABORT_CAP 46
 #define Q72E_STILL_QP_STEADY 51
 #define Q72E_STILL_QP_FRAMES_DFLT 3
@@ -51,15 +52,18 @@
 
 #define Q72E_POOL 4
 #define Q72E_FPS 90
-// No periodic IDR: 16200 frames = 180 s @90 fps, beyond any bounded 60/120 s
-// run. Count key is strict; duration key is observe/record-only (may be
-// unsupported on some OS builds; the count alone covers bounded runs).
-#define Q72E_GOP_FAR 16200
-#define Q72E_GOP_DURATION_S 180.0
+// Bounded 3 s safety GOP (270 frames @ 90 Hz) in addition to instant drop-triggered
+// IDR so a decoder reference buffer can never stay corrupted indefinitely.
+#define Q72E_GOP_FAR 270
+#define Q72E_GOP_DURATION_S 3.0
 #define Q72E_W0 1680
 #define Q72E_H0 1760
 #define Q72E_W1 1792
 #define Q72E_H1 1792
+#define Q72E_W2 2048
+#define Q72E_H2 2048
+#define Q72E_W3 2176
+#define Q72E_H3 2176
 #ifndef kVTVideoEncoderNotReadyErr
 #define kVTVideoEncoderNotReadyErr -12908
 #endif
@@ -67,6 +71,8 @@
 int q72e_raster_dims(int raster, int *w, int *h) {
   if (raster == Q72E_RASTER_1680x1760) { if (w) *w = Q72E_W0; if (h) *h = Q72E_H0; return 0; }
   if (raster == Q72E_RASTER_1792x1792) { if (w) *w = Q72E_W1; if (h) *h = Q72E_H1; return 0; }
+  if (raster == Q72E_RASTER_2048x2048) { if (w) *w = Q72E_W2; if (h) *h = Q72E_H2; return 0; }
+  if (raster == Q72E_RASTER_2176x2176) { if (w) *w = Q72E_W3; if (h) *h = Q72E_H3; return 0; }
   return -1;
 }
 
@@ -85,6 +91,7 @@ struct q72e {
   q72e_frame_cb cb;
   void *ctx;
   pthread_mutex_t lock;
+  pthread_cond_t readyCond;
   VTCompressionSessionRef sess[2];
   q72e_slot slots[2][Q72E_POOL];
   CFDataRef hvcc[2];
@@ -546,6 +553,7 @@ static void q72e_output(void *ref, void *srcFrame, OSStatus status,
     CVPixelBufferRelease(s->pix); s->pix = NULL;
     if (s->poolSlot >= 0) e->nv12busy[eye][s->poolSlot] = 0;
     s->used = 0; s->poolSlot = -1;
+    pthread_cond_broadcast(&e->readyCond);
     deliver = YES;
   } while (0);
   if (e->stillPulseEnabled && deliver && cbStatus != 0) {
@@ -587,7 +595,7 @@ int q72e_create_verbose(const q72e_cfg_t *cfg, q72e_frame_cb cb, void *ctx, q72e
     int __apon = (__ap && __ap[0] == '1' && __ap[1] == '\0');
     const char *__rt = getenv("Q72E_LOW_LATENCY_RTVC");
     int __rton = (__rt && __rt[0] == '1' && __rt[1] == '\0');
-    int __ok_rt = (__rton && cfg->bitrate_mbps_per_eye >= 8 && cfg->bitrate_mbps_per_eye <= 60);
+    int __ok_rt = (__rton && cfg->bitrate_mbps_per_eye >= 8 && cfg->bitrate_mbps_per_eye <= 100);
     if (!(__ok_rt || (cfg->bitrate_mbps_per_eye == 15 && (__b15on || __apon)))) return -1;
   }
   if (cfg->fps != Q72E_FPS) return -1;
@@ -607,12 +615,18 @@ int q72e_create_verbose(const q72e_cfg_t *cfg, q72e_frame_cb cb, void *ctx, q72e
       e->lowLatencyRtvc = (rt && rt[0] == '1' && rt[1] == '\0') ? 1 : 0;
       const char *ap = getenv("Q72E_STILL_QP_PULSE");
       e->stillPulseEnabled = (ap && ap[0] == '1' && ap[1] == '\0') ? 1 : 0;
+      // High-bitrate fidelity mode (>=40 Mbps/eye) already pins BaseFrameQP=14
+      // symmetrically on every frame, so disable alternating-eye still pulses to
+      // keep L/R frame sizes and decode times 100% matched.
+      if (e->lowLatencyRtvc && e->bitrateMbps >= 40) {
+        e->stillPulseEnabled = 0;
+      }
       const char *sm = getenv("Q72E_STILL_MODE");
       if (sm && strcmp(sm, "baseqp") == 0) e->stillModeBaseQp = 1;
       else if (sm && strcmp(sm, "maxqp") == 0) e->stillModeBaseQp = 0;
       else e->stillModeBaseQp = e->lowLatencyRtvc ? 1 : 0;
     }
-    int dfltBaseQp = (e->bitrateMbps >= 35) ? 20 : ((e->bitrateMbps >= 25) ? 24 : 28);
+    int dfltBaseQp = (e->bitrateMbps >= 45) ? 14 : ((e->bitrateMbps >= 35) ? 16 : ((e->bitrateMbps >= 25) ? 20 : 28));
     e->stillQpStart = q72e_env_int("Q72E_STILL_QP_START",
                                    e->stillModeBaseQp ? dfltBaseQp : Q72E_STILL_QP_START_DFLT,
                                    Q72E_STILL_QP_FLOOR, Q72E_STILL_QP_STEADY);
@@ -629,6 +643,7 @@ int q72e_create_verbose(const q72e_cfg_t *cfg, q72e_frame_cb cb, void *ctx, q72e
     e->pulseEye = -1;
     e->lastPulseEndTick = (uint64_t)0 - (uint64_t)(Q72E_STILL_COOLDOWN_FRAMES + 1); // first pulse needs no wait
     pthread_mutex_init(&e->lock, NULL);
+    pthread_cond_init(&e->readyCond, NULL);
     for (int eye = 0; eye < 2; eye++)
       for (int i = 0; i < Q72E_POOL; i++) e->slots[eye][i].poolSlot = -1;
 
@@ -823,7 +838,8 @@ int q72e_create_verbose(const q72e_cfg_t *cfg, q72e_frame_cb cb, void *ctx, q72e
       q72e_observe(e, eye, e->sess[eye], kVTCompressionPropertyKey_MaxFrameDelayCount,
                    "MaxFrameDelayCount");
       q72e_set_optional(e, eye, e->sess[eye], kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
-                        "PrioritizeEncodingSpeedOverQuality", kCFBooleanTrue, "CFBoolean");
+                        "PrioritizeEncodingSpeedOverQuality",
+                        (e->bitrateMbps >= 40) ? kCFBooleanFalse : kCFBooleanTrue, "CFBoolean");
       if (e->stillPulseEnabled && !e->stillModeBaseQp) {
         // MUSE-M9 steady state: MaxAllowedFrameQP=51 on both eyes via the
         // portable dynamic key (record-only, never gates create). Sibling of
@@ -840,6 +856,9 @@ int q72e_create_verbose(const q72e_cfg_t *cfg, q72e_frame_cb cb, void *ctx, q72e
       NSNumber *gopDur = @(Q72E_GOP_DURATION_S);
       q72e_set_optional(e, eye, e->sess[eye], kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
                         "MaxKeyFrameIntervalDuration", (__bridge CFTypeRef)gopDur, "CFNumber");
+      // Force closed GOP so every forced keyframe is a true IDR (no CRA/RASL cross-GOP refs)
+      q72e_set_optional(e, eye, e->sess[eye], kVTCompressionPropertyKey_AllowOpenGOP,
+                        "AllowOpenGOP", kCFBooleanFalse, "CFBoolean");
       if (!good) {
         snprintf(gLastErr, sizeof(gLastErr), "%s", e->createErr);
         if (errbuf && errcap) snprintf(errbuf, errcap, "%s", e->createErr);
@@ -940,6 +959,7 @@ void q72e_destroy(q72e_t e) {
   if (!e) return;
   pthread_mutex_lock(&e->lock);
   e->bad = 1; // quiesce: late callbacks fault out instead of delivering
+  pthread_cond_broadcast(&e->readyCond);
   pthread_mutex_unlock(&e->lock);
   for (int eye = 0; eye < 2; eye++) {
     if (e->workq[eye]) { dispatch_sync(e->workq[eye], ^{ }); e->workq[eye] = nil; }
@@ -960,6 +980,7 @@ void q72e_destroy(q72e_t e) {
     if (e->mcache[eye]) { CFRelease(e->mcache[eye]); e->mcache[eye] = NULL; }
   }
   e->mps = nil; e->mq = nil; e->mdev = nil;
+  pthread_cond_destroy(&e->readyCond);
   pthread_mutex_destroy(&e->lock);
   free(e);
 }
@@ -1066,6 +1087,7 @@ static int q72e_encode_eye(struct q72e *e, int eye, uint64_t pair, int64_t pts,
       // path intentionally does NOT touch nv12busy. The slot is retired
       // (used=0, poolSlot=-1) so the async output path can never clear it.
       s->used = 0; s->poolSlot = -1;
+      pthread_cond_broadcast(&e->readyCond);
       if (es == kVTVideoEncoderNotReadyErr) { e->droppedEye[eye]++; }
       else if (!e->bad) { q72e_fault_locked(e, "EncodeFrame rejected"); }
       tcb = e->cb; tctx = e->ctx; // exactly-once terminal delivery below
@@ -1089,6 +1111,45 @@ static BOOL q72e_nv12_ok(CVPixelBufferRef px, int W, int H) {
   return q72e_attach_ok(px, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2) &&
          q72e_attach_ok(px, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2) &&
          q72e_attach_ok(px, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2);
+}
+
+static int q72e_is_busy_locked(struct q72e *e) {
+  if (e->bad) return 1;
+  for (int eye = 0; eye < 2; eye++) {
+    int used = e->pendingNv12[eye];
+    for (int i = 0; i < Q72E_POOL; i++) if (e->slots[eye][i].used) used++;
+    if (used >= e->maxInflight) return 1;
+  }
+  return 0;
+}
+
+int q72e_is_busy(q72e_t e) {
+  if (!e) return 1;
+  pthread_mutex_lock(&e->lock);
+  int busy = q72e_is_busy_locked(e);
+  pthread_mutex_unlock(&e->lock);
+  return busy;
+}
+
+int q72e_wait_ready(q72e_t e, int timeout_us) {
+  if (!e) return -1;
+  pthread_mutex_lock(&e->lock);
+  if (q72e_is_busy_locked(e) && !e->bad && timeout_us > 0) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    long long nsec = (long long)tv.tv_usec * 1000LL + (long long)timeout_us * 1000LL;
+    struct timespec ts;
+    ts.tv_sec = tv.tv_sec + (time_t)(nsec / 1000000000LL);
+    ts.tv_nsec = (long)(nsec % 1000000000LL);
+    while (q72e_is_busy_locked(e) && !e->bad) {
+      if (pthread_cond_timedwait(&e->readyCond, &e->lock, &ts) != 0) break;
+    }
+  }
+  int busy = q72e_is_busy_locked(e);
+  int bad = e->bad;
+  pthread_mutex_unlock(&e->lock);
+  if (bad) return -100;
+  return busy ? 1 : 0;
 }
 
 int q72e_submit_nv12_pair(q72e_t e, uint64_t pair_id, int64_t pts_us,
