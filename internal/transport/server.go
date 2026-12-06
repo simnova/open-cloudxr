@@ -1514,7 +1514,7 @@ func (s *Server) handlePose(pose PoseDatagram) {
 			s.drainSendChLocked(1)
 			needIDR = true
 		}
-	} else if pose.Flags&PoseFlagIDRRequest != 0 && s.cfg.OnIDRRequest != nil && now.Sub(s.lastIDRTime) >= 1500*time.Millisecond {
+	} else if pose.Flags&PoseFlagIDRRequest != 0 && s.cfg.OnIDRRequest != nil && now.Sub(s.lastIDRTime) >= 600*time.Millisecond {
 		s.lastIDRTime = now
 		s.eyeNeedsIDR = [2]bool{true, true}
 		s.lossGen[0]++

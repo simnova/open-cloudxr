@@ -282,14 +282,25 @@ func TestServerKeyframesFlushStaleDeltasAndPreventEpochChurn(t *testing.T) {
 		t.Fatalf("expected keyframe PairID=5 epoch=2 at front of queue, got %+v", f)
 	}
 
-	// Repeated IDR flag bursts within 1500 ms must NOT re-bump CodecEpoch mid-flight.
+	// Repeated IDR flag bursts within 600 ms must NOT re-bump CodecEpoch mid-flight.
 	p1 := makePoseAtX(1, 0)
 	p1.Flags = PoseFlagIDRRequest
 	srv.handlePose(p1) // first live pose triggers 1 IDR
 	p2 := makePoseAtX(2, 0)
 	p2.Flags = PoseFlagIDRRequest
-	srv.handlePose(p2) // immediate follow-up must be suppressed by 1500 ms cooldown
+	srv.handlePose(p2) // immediate follow-up must be suppressed by 600 ms cooldown
 	if idrCalls != 1 {
 		t.Fatalf("idrCalls = %d, want 1 (cooldown must prevent mid-flight epoch churn)", idrCalls)
+	}
+	// Once 600 ms has elapsed, a genuine follow-up IDR request must be honored promptly
+	// so back-to-back losses never stall the viewer for seconds.
+	srv.mu.Lock()
+	srv.lastIDRTime = time.Now().Add(-650 * time.Millisecond)
+	srv.mu.Unlock()
+	p3 := makePoseAtX(3, 0)
+	p3.Flags = PoseFlagIDRRequest
+	srv.handlePose(p3)
+	if idrCalls != 2 {
+		t.Fatalf("idrCalls = %d after 650 ms, want 2", idrCalls)
 	}
 }

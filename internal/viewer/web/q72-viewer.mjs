@@ -800,10 +800,11 @@ export class Q72Viewer {
   currentFlags() {
     let f = this.mode === 'noxr' ? 2 : 0; // bit1 bench/fixture
     // Bounded IDR request: short 220 ms burst on entry, then re-pulse briefly
-    // every 2.5s if still stranded in needKey so Mac never churns CodecEpoch mid-flight.
+    // every 800 ms (> server 600 ms cooldown) if still stranded in needKey so
+    // back-to-back losses never stall for 2.5s while still preventing epoch churn.
     if (this.asm.needKey) {
       const elapsed = performance.now() - (this.asm.needKeySince || performance.now());
-      if (elapsed < IDR_HOLD_MS || (elapsed % 2500) < 220) f |= 1;
+      if (elapsed < IDR_HOLD_MS || (elapsed % 800) < 220) f |= 1;
     }
     return f;
   }
@@ -1082,14 +1083,23 @@ export class Q72Viewer {
         this.log(`XR space reset (${reason}); absorbed transform continuously`);
         return;
       }
-      this.log(`XR space/visibility reset (${reason}); clearing stale cache & requesting fresh IDR`);
+      const needDecoderKey = !this.configured[0] || !this.configured[1];
+      this.log(`XR space/visibility reset (${reason}); clearing stale pose cache${needDecoderKey ? ' & requesting IDR' : ' (stream healthy)'}`);
       this.cachedPair = null;
+      this._prevXrFwd = null;
+      this.xrYawRateDps = 0;
+      this.xrPitchRateDps = 0;
       if (this.latestPair) {
         try { this.latestPair.L.close(); } catch { /* noop */ }
         try { this.latestPair.R.close(); } catch { /* noop */ }
         this.latestPair = null;
       }
-      try { this.asm._setNeedKey(performance.now()); } catch { this.asm.needKey = true; }
+      // Keep healthy HEVC decoders running instead of forcing need-key drops on
+      // Guardian/visibilitychange (avoids 1-2.5s blue-screen stalls); the very next
+      // decoded stereo pair (~15-25 ms) refreshes cachedPair in the new space.
+      if (needDecoderKey) {
+        try { this.asm._setNeedKey(performance.now()); } catch { this.asm.needKey = true; }
+      }
     };
     try {
       this.xrRefSpace.addEventListener('reset', (ev) => onSpaceReset('refSpace.reset', ev));
