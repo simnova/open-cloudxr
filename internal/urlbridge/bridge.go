@@ -361,7 +361,7 @@ func (b *Bridge) autoEnterVRLoop(ctx context.Context) {
 		if (window.__opencloudxrBridgeStats && window.__opencloudxrBridgeStats().sessionActive) return 'ACTIVE';
 		const selectors = [
 			'#VRButton', '#ARButton', '#XRButton', '.webxr-button', '.babylonVRiconbtn',
-			'.a-enter-vr-button', '[data-vr-button]', 'button', 'a'
+			'.a-enter-vr-button', '.sse-vrMode', '[data-vr-button]', 'button', 'a'
 		];
 		for (const sel of selectors) {
 			for (const el of document.querySelectorAll(sel)) {
