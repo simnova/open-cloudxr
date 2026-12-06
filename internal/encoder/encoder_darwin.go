@@ -30,6 +30,8 @@ var ErrBusy = errors.New("encoder: busy (pair dropped)")
 type Session struct {
 	mu           sync.Mutex
 	handle       C.q72e_t
+	demo         C.cloudxr_demo_t
+	raster       Raster
 	cbHandle     cgo.Handle
 	shaderTmpDir string
 	startupRep   string
@@ -132,6 +134,7 @@ func Open(cfg Config, onFrame FrameHandler) (*Session, error) {
 
 	return &Session{
 		handle:       raw,
+		raster:       cfg.Raster,
 		cbHandle:     cbHandle,
 		shaderTmpDir: tmpDir,
 		startupRep:   cStringFromBuf(propBuf),
@@ -141,6 +144,48 @@ func Open(cfg Config, onFrame FrameHandler) (*Session, error) {
 // StartupReport returns the per-property VideoToolbox set-vs-readback report.
 func (s *Session) StartupReport() string {
 	return s.startupRep
+}
+
+// SubmitDemoPair renders the built-in 6-DoF head-tracked 3D Metal stereo room
+// directly into BT.709 NV12 on the Apple Silicon GPU and submits it to both
+// VideoToolbox sessions.
+func (s *Session) SubmitDemoPair(pairID uint64, ptsMicros int64, timeSec float32,
+	leftC2W, leftProj, rightC2W, rightProj [16]float32) error {
+	s.mu.Lock()
+	if s.closed || s.handle == nil {
+		s.mu.Unlock()
+		return errors.New("encoder: session closed")
+	}
+	if s.demo == nil {
+		cSrc := C.CString(string(shaders.DemoStereoNV12))
+		var d C.cloudxr_demo_t
+		rc := C.cloudxr_demo_create(C.int(s.raster), cSrc, &d)
+		C.free(unsafe.Pointer(cSrc))
+		if rc != 0 || d == nil {
+			s.mu.Unlock()
+			return fmt.Errorf("encoder: create Metal 3D demo failed (rc=%d)", int(rc))
+		}
+		s.demo = d
+	}
+	h := s.handle
+	d := s.demo
+	s.mu.Unlock()
+
+	rc := C.cloudxr_demo_render_submit(
+		d, h,
+		C.uint64_t(pairID), C.int64_t(ptsMicros), C.float(timeSec),
+		(*C.float)(unsafe.Pointer(&leftC2W[0])),
+		(*C.float)(unsafe.Pointer(&leftProj[0])),
+		(*C.float)(unsafe.Pointer(&rightC2W[0])),
+		(*C.float)(unsafe.Pointer(&rightProj[0])),
+	)
+	if rc == 1 {
+		return ErrBusy
+	}
+	if rc != 0 {
+		return fmt.Errorf("encoder: demo render submit failed (rc=%d)", int(rc))
+	}
+	return nil
 }
 
 // SubmitSyntheticPair renders an animated stereo BT.709 NV12 test pattern and
@@ -239,12 +284,17 @@ func (s *Session) Close() error {
 	s.closed = true
 	h := s.handle
 	s.handle = nil
+	d := s.demo
+	s.demo = nil
 	cb := s.cbHandle
 	tmp := s.shaderTmpDir
 	s.mu.Unlock()
 
 	if h != nil {
 		C.q72e_destroy(h)
+	}
+	if d != nil {
+		C.cloudxr_demo_destroy(d)
 	}
 	if cb != 0 {
 		cb.Delete()

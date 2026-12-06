@@ -872,11 +872,17 @@ export class Q72Viewer {
           const cap = eye === 0 ? fresh.L : fresh.R;
           const curProj = views[eye].projectionMatrix;
           const H = computeReprojectHomography(cap._capC2W, cap._capProj, views[eye].transform.matrix, curProj);
-          if (!homographyCoversViewport(H)) {
+          if (!H || !(H[8] > 1e-6)) {
             this.outOfRange++;
             fresh.L.close(); fresh.R.close();
             this.latestPair = null;
             return;
+          }
+          if (!homographyCoversViewport(H)) {
+            this.outOfRange++;
+            // Graceful edge fallback: keep uploading and drawing the fresh frame
+            // (the GLSL shader masks out-of-bounds corner pixels cleanly to black)
+            // instead of dropping frames and stuttering during rapid whip-pans.
           }
           Hs[eye] = H;
         }
@@ -911,7 +917,8 @@ export class Q72Viewer {
           eye === 0 ? this.cachedPair.capProj_L : this.cachedPair.capProj_R,
           view.transform.matrix, view.projectionMatrix,
         ));
-        if (!Hs.every(homographyCoversViewport)) { this.outOfRange++; return; }
+        if (!Hs.every((h) => h && h[8] > 1e-6)) { this.outOfRange++; return; }
+        if (!Hs.every(homographyCoversViewport)) { this.outOfRange++; }
         for (let eye = 0; eye < 2; eye++) this.drawEye(eye, views[eye], Hs[eye]);
         this.reprojectDraws++;
       }
@@ -974,9 +981,9 @@ export class Q72Viewer {
     gl.uniform1i(this.rloc.t, 0);
     try {
     const _fov = (typeof window !== 'undefined' && window.__q72Fov) || { cx: 0.5, cy: 0.5, kx: 0, ky: 0 };
-    if (this.reprojProg) {
-      const _lc = gl.getUniformLocation(this.reprojProg, 'uFovCenter');
-      const _lk = gl.getUniformLocation(this.reprojProg, 'uFovK');
+    if (this.rprog) {
+      const _lc = gl.getUniformLocation(this.rprog, 'uFovCenter');
+      const _lk = gl.getUniformLocation(this.rprog, 'uFovK');
       if (_lc) gl.uniform2f(_lc, _fov.cx ?? 0.5, _fov.cy ?? 0.5);
       if (_lk) gl.uniform2f(_lk, _fov.kx ?? 0, _fov.ky ?? 0);
     }

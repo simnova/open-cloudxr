@@ -127,6 +127,17 @@ int cloudxr_encoder_create_cgo(const q72e_cfg_t *cfg, uintptr_t handle,
                                q72e_t *out, char *errbuf, size_t errcap,
                                char *propbuf, size_t propcap);
 
+// Built-in 6-DoF head-tracked Metal 3D stereo VR demo renderer (renders both
+// eyes directly into preallocated BT.709 NV12 IOSurfaces on GPU and submits
+// through q72e_submit_nv12_pair).
+typedef struct cloudxr_demo *cloudxr_demo_t;
+int cloudxr_demo_create(int raster, const char *metal_src, cloudxr_demo_t *out);
+void cloudxr_demo_destroy(cloudxr_demo_t d);
+int cloudxr_demo_render_submit(cloudxr_demo_t d, q72e_t e, uint64_t pair_id,
+                               int64_t pts_us, float time_sec,
+                               const float *left_c2w, const float *left_proj,
+                               const float *right_c2w, const float *right_proj);
+
 // Synthetic stereo test-pattern NV12 submit helper (for `opencloudxr encode-check`
 // and `--test-pattern` streaming). Creates BT.709 420v buffers matching the
 // encoder's configured raster, draws an animated stereo pattern, and submits

@@ -40,7 +40,7 @@
 #define Q72E_STILL_HOLD_FRAMES 27    // ~300 ms @ 90 Hz
 #define Q72E_STILL_COOLDOWN_FRAMES 45 // 500 ms @ 90 Hz
 #define Q72E_STILL_QP_START_DFLT 30
-#define Q72E_STILL_QP_FLOOR 26
+#define Q72E_STILL_QP_FLOOR 18
 #define Q72E_STILL_QP_ABORT_CAP 46
 #define Q72E_STILL_QP_STEADY 51
 #define Q72E_STILL_QP_FRAMES_DFLT 3
@@ -612,8 +612,9 @@ int q72e_create_verbose(const q72e_cfg_t *cfg, q72e_frame_cb cb, void *ctx, q72e
       else if (sm && strcmp(sm, "maxqp") == 0) e->stillModeBaseQp = 0;
       else e->stillModeBaseQp = e->lowLatencyRtvc ? 1 : 0;
     }
+    int dfltBaseQp = (e->bitrateMbps >= 35) ? 20 : ((e->bitrateMbps >= 25) ? 24 : 28);
     e->stillQpStart = q72e_env_int("Q72E_STILL_QP_START",
-                                   e->stillModeBaseQp ? 28 : Q72E_STILL_QP_START_DFLT,
+                                   e->stillModeBaseQp ? dfltBaseQp : Q72E_STILL_QP_START_DFLT,
                                    Q72E_STILL_QP_FLOOR, Q72E_STILL_QP_STEADY);
     e->stillQpFrames = q72e_env_int("Q72E_STILL_QP_FRAMES",
                                     e->stillModeBaseQp ? 2 : Q72E_STILL_QP_FRAMES_DFLT, 1, 10);
@@ -777,9 +778,13 @@ int q72e_create_verbose(const q72e_cfg_t *cfg, q72e_frame_cb cb, void *ctx, q72e
         snprintf(e->createErr, sizeof(e->createErr), "eye%d strict YCbCrMatrix mismatch (see report)", eye);
         good = NO;
       }
-      /* BITRATE lane-private: static VT peak cap, record-only (never gates create). */
+      /* Peak DataRateLimits scaled cleanly with configured bitrate_mbps_per_eye
+         (15 Mbps -> 250 KB/33ms; 45 Mbps -> 750 KB/33ms) so high-bitrate links
+         aren't artificially choked by the 15 Mbps ceiling. */
       if (1) {
-        long long b15b = (long long)250000; double b15w = (double)0.033;
+        long long b15b = (long long)((double)e->bitrateMbps * (250000.0 / 15.0));
+        if (b15b < 250000) b15b = 250000;
+        double b15w = (double)0.033;
         CFNumberRef b15bn = CFNumberCreate(NULL, kCFNumberLongLongType, &b15b);
         CFNumberRef b15wn = CFNumberCreate(NULL, kCFNumberDoubleType, &b15w);
         CFTypeRef b15vals[2] = {(CFTypeRef)b15bn, (CFTypeRef)b15wn};

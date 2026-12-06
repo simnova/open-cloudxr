@@ -13,3 +13,8 @@ var BGRANV12 []byte
 //
 //go:embed foveated_bgra_nv12.metal
 var FoveatedBGRANV12 []byte
+
+// DemoStereoNV12 is the built-in 6-DoF head-tracked 3D stereo VR room shader.
+//
+//go:embed demo_stereo_nv12.metal
+var DemoStereoNV12 []byte

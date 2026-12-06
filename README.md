@@ -18,11 +18,11 @@ Stream stereo 3D experiences from your desktop GPU directly to standalone VR hea
 
 ### Option A: Download Prebuilt Binary (Fastest — Zero Prerequisites)
 
-No Go, Xcode, Node, or Docker required — just macOS 14+ on Apple Silicon (`M1`–`M5+`). Grab the latest alpha from [GitHub Releases](https://github.com/simnova/open-cloudxr/releases/tag/v0.1.0-alpha.1):
+No Go, Xcode, Node, or Docker required — just macOS 14+ on Apple Silicon (`M1`–`M5+`). Grab the latest alpha from [GitHub Releases](https://github.com/simnova/open-cloudxr/releases/tag/v0.1.0-alpha.2):
 
 ```sh
-curl -LO https://github.com/simnova/open-cloudxr/releases/download/v0.1.0-alpha.1/opencloudxr_0.1.0-alpha.1_darwin_arm64.tar.gz
-tar -xzf opencloudxr_0.1.0-alpha.1_darwin_arm64.tar.gz
+curl -LO https://github.com/simnova/open-cloudxr/releases/download/v0.1.0-alpha.2/opencloudxr_0.1.0-alpha.2_darwin_arm64.tar.gz
+tar -xzf opencloudxr_0.1.0-alpha.2_darwin_arm64.tar.gz
 
 # Unsigned alpha binary: clear macOS Gatekeeper quarantine once
 xattr -d com.apple.quarantine ./opencloudxr

@@ -127,14 +127,13 @@ function rotOf(c2w) {
 }
 
 function relativeRotation4(capC2W, curC2W) {
-  const [a0, a1, a2] = rotOf(capC2W);
-  const [b0, b1, b2] = rotOf(curC2W);
-  const Rt = [[a0[0], a1[0], a2[0]], [a0[1], a1[1], a2[1]], [a0[2], a1[2], a2[2]]];
-  const B = [[b0[0], b1[0], b2[0]], [b0[1], b1[1], b2[1]], [b0[2], b1[2], b2[2]]];
+  const A = rotOf(capC2W); // columns [a0, a1, a2] of Rcap
+  const B = rotOf(curC2W); // columns [b0, b1, b2] of Rcur
   const R = new Float32Array(16);
   R[15] = 1;
+  // (transpose(Rcap) * Rcur)[r, c] = dot(col_r(Rcap), col_c(Rcur))
   for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
-    R[c * 4 + r] = Rt[r][0] * B[0][c] + Rt[r][1] * B[1][c] + Rt[r][2] * B[2][c];
+    R[c * 4 + r] = A[r][0] * B[c][0] + A[r][1] * B[c][1] + A[r][2] * B[c][2];
   }
   return R;
 }

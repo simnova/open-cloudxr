@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"sync"
@@ -50,6 +51,14 @@ type StatusSnapshot struct {
 	FoveationK      float64   `json:"foveationK"`
 }
 
+type pairSnapshot struct {
+	pairID   uint64
+	poseSeq  uint32
+	sampleMs float64
+	c2w      [2][16]float32
+	proj     [2][16]float32
+}
+
 // Server hosts both the embedded WebXR viewer (HTTP/1.1) and the low-latency
 // stereo HEVC WebTransport server (HTTP/3 over QUIC).
 type Server struct {
@@ -69,7 +78,14 @@ type Server struct {
 	sess            *webtransport.Session
 	latestPose      PoseDatagram
 	hasPose         bool
+	prevPoseTime    time.Time
+	prevFwd         [3]float64
+	smoothedRateDps float64
+	lastIDRTime     time.Time
+	nextPoseSeq     uint32
+	pairMeta        [64]pairSnapshot
 	prevSeq         [2]uint32
+	sendCh          [2]chan encoder.EncodedFrame
 	lastCtrlState   string
 	lastFovTier     uint8
 	lastFovK        float64
@@ -144,6 +160,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		fovPol:        fovPol,
 		start:         time.Now(),
 		lastCtrlState: ctrl.State().String(),
+		sendCh: [2]chan encoder.EncodedFrame{
+			make(chan encoder.EncodedFrame, 4),
+			make(chan encoder.EncodedFrame, 4),
+		},
 	}, nil
 }
 
@@ -233,6 +253,8 @@ func (s *Server) Start(parent context.Context) error {
 			},
 			QUICConfig: &quic.Config{
 				EnableDatagrams:                true,
+				KeepAlivePeriod:                5 * time.Second,
+				MaxIdleTimeout:                 30 * time.Second,
 				InitialConnectionReceiveWindow: win,
 				MaxConnectionReceiveWindow:     4 * win,
 				InitialStreamReceiveWindow:     win,
@@ -242,7 +264,7 @@ func (s *Server) Start(parent context.Context) error {
 		CheckOrigin: func(*http.Request) bool { return true },
 	}
 
-	s.wg.Add(2)
+	s.wg.Add(4)
 	go func() {
 		defer s.wg.Done()
 		if err := s.httpSrv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -255,6 +277,13 @@ func (s *Server) Start(parent context.Context) error {
 			s.log.Error("webtransport server error", "err", err)
 		}
 	}()
+	for eye := 0; eye < 2; eye++ {
+		e := eye
+		go func() {
+			defer s.wg.Done()
+			s.sendLoop(e)
+		}()
+	}
 
 	return nil
 }
@@ -298,38 +327,156 @@ func (s *Server) Status() StatusSnapshot {
 	}
 }
 
-// SendEyeFrame transmits a completed encoded eye frame to the currently
-// connected WebTransport viewer on a dedicated unidirectional stream.
+// defaultEyeMatrices builds a clean standing 64 mm IPD stereo camera at y=1.6 m
+// used before the first headset pose arrives (or in noxr desktop preview).
+func defaultEyeMatrices(eye int) (c2w, proj [16]float32) {
+	c2w = IdentityMat4()
+	if eye == 0 {
+		c2w[12] = -0.032
+	} else {
+		c2w[12] = 0.032
+	}
+	c2w[13] = 1.60
+	// Standard 90-deg vertical/horizontal OpenGL/WebXR perspective (near=0.05, far=100).
+	proj = [16]float32{
+		1.0, 0, 0, 0,
+		0, 1.0, 0, 0,
+		0, 0, -1.001, -1.0,
+		0, 0, -0.10005, 0,
+	}
+	return c2w, proj
+}
+
+// applyOverscan scales capture projection tangents by (osX, osY) while leaving
+// asymmetric optical center offsets P[8], P[9] invariant.
+func applyOverscan(p [16]float32, osX, osY float32) [16]float32 {
+	if osX > 1.0 {
+		p[0] /= osX
+	}
+	if osY > 1.0 {
+		p[5] /= osY
+	}
+	return p
+}
+
+// PrepareStereoPair snapshots one consistent pose + dynamic angular-velocity
+// overscanned capture projection for both eyes and assigns a strictly monotonic
+// poseSeq shared identically by Left and Right when VideoToolbox completes.
+func (s *Server) PrepareStereoPair(pairID uint64) (leftC2W, leftProj, rightC2W, rightProj [16]float32) {
+	s.mu.Lock()
+	s.nextPoseSeq++
+	seq := s.nextPoseSeq
+	sampleMs := float64(time.Since(s.start).Microseconds()) / 1000.0
+	osX := float32(1.10)
+	osY := float32(1.10)
+	if s.hasPose {
+		if s.latestPose.Seq > seq {
+			seq = s.latestPose.Seq
+			s.nextPoseSeq = seq
+		}
+		sampleMs = s.latestPose.SampleMs
+		copy(leftC2W[:], s.latestPose.Mats[0:16])
+		copy(leftProj[:], s.latestPose.Mats[16:32])
+		copy(rightC2W[:], s.latestPose.Mats[32:48])
+		copy(rightProj[:], s.latestPose.Mats[48:64])
+
+		// Dynamic projective overscan driven by live head angular rate (oX in [1.10, 1.45],
+		// coupled yaw-keystone oY >= 1 + 0.55*(oX - 1)): razor-sharp when still, wide on whip-pans.
+		projBaseX := math.Abs(float64(leftProj[0]))
+		if projBaseX < 0.2 {
+			projBaseX = controller.ProjBase0Default
+		}
+		needRad := controller.OverscanNeedXRad(s.smoothedRateDps, 0, 0, 0.065)
+		ox := controller.OverscanFeedforward(projBaseX, needRad, 1.10, controller.OXCap)
+		oy := math.Max(1.10, math.Min(controller.OYCap, 1.0+0.55*(ox-1.0)))
+		osX = float32(ox)
+		osY = float32(oy)
+	} else {
+		leftC2W, leftProj = defaultEyeMatrices(0)
+		rightC2W, rightProj = defaultEyeMatrices(1)
+	}
+	leftProj = applyOverscan(leftProj, osX, osY)
+	rightProj = applyOverscan(rightProj, osX, osY)
+
+	s.pairMeta[pairID%64] = pairSnapshot{
+		pairID:   pairID,
+		poseSeq:  seq,
+		sampleMs: sampleMs,
+		c2w:      [2][16]float32{leftC2W, rightC2W},
+		proj:     [2][16]float32{leftProj, rightProj},
+	}
+	s.mu.Unlock()
+	return leftC2W, leftProj, rightC2W, rightProj
+}
+
+// SendEyeFrame enqueues a completed encoded eye frame for asynchronous
+// WebTransport delivery so VideoToolbox callback threads never block on QUIC.
 func (s *Server) SendEyeFrame(f encoder.EncodedFrame) {
 	if f.Status != 0 || f.Eye < 0 || f.Eye > 1 || len(f.AU) == 0 {
 		return
 	}
+	select {
+	case s.sendCh[f.Eye] <- f:
+	default:
+		// Channel full: drop oldest if not a keyframe to keep latency bounded.
+		if f.IsKey {
+			select {
+			case <-s.sendCh[f.Eye]:
+			default:
+			}
+			select {
+			case s.sendCh[f.Eye] <- f:
+				return
+			default:
+			}
+		}
+		s.framesDropped[f.Eye].Add(1)
+	}
+}
 
+func (s *Server) sendLoop(eye int) {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case f := <-s.sendCh[eye]:
+			s.writeEyeFrame(f)
+		}
+	}
+}
+
+func (s *Server) writeEyeFrame(f encoder.EncodedFrame) {
 	s.mu.Lock()
 	sess := s.sess
 	if sess == nil {
 		s.mu.Unlock()
 		return
 	}
-	poseSeq := uint32(f.PairID)
-	if poseSeq == 0 {
-		poseSeq = 1
-	}
-	sampleMs := float64(f.PTSMicros) / 1000.0
-	c2w := IdentityMat4()
-	proj := IdentityMat4()
-	if s.hasPose {
-		if s.latestPose.Seq > 0 {
-			poseSeq = s.latestPose.Seq
+	snap := s.pairMeta[f.PairID%64]
+	var poseSeq uint32
+	var sampleMs float64
+	var c2w, proj [16]float32
+	if snap.pairID == f.PairID && snap.poseSeq > 0 {
+		poseSeq = snap.poseSeq
+		sampleMs = snap.sampleMs
+		c2w = snap.c2w[f.Eye]
+		proj = snap.proj[f.Eye]
+	} else {
+		poseSeq = uint32(f.PairID)
+		if poseSeq == 0 {
+			poseSeq = 1
 		}
-		sampleMs = s.latestPose.SampleMs
-		off := f.Eye * 32
-		copy(c2w[:], s.latestPose.Mats[off:off+16])
-		copy(proj[:], s.latestPose.Mats[off+16:off+32])
+		sampleMs = float64(f.PTSMicros) / 1000.0
+		c2w, proj = defaultEyeMatrices(f.Eye)
 	}
 	prev := s.prevSeq[f.Eye]
 	if f.IsKey {
 		prev = 0
+	} else if poseSeq <= prev {
+		// Never emit a non-monotonic delta frame; wait for next pair.
+		s.mu.Unlock()
+		s.framesDropped[f.Eye].Add(1)
+		return
 	}
 	s.prevSeq[f.Eye] = poseSeq
 	s.mu.Unlock()
@@ -354,7 +501,11 @@ func (s *Server) SendEyeFrame(f encoder.EncodedFrame) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(s.ctx, 18*time.Millisecond)
+	timeout := 45 * time.Millisecond
+	if f.IsKey {
+		timeout = 120 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, timeout)
 	defer cancel()
 
 	str, err := sess.OpenUniStreamSync(ctx)
@@ -362,7 +513,7 @@ func (s *Server) SendEyeFrame(f encoder.EncodedFrame) {
 		s.framesDropped[f.Eye].Add(1)
 		return
 	}
-	_ = str.SetWriteDeadline(time.Now().Add(18 * time.Millisecond))
+	_ = str.SetWriteDeadline(time.Now().Add(timeout))
 
 	if _, err := str.Write(rawHdr[:]); err != nil {
 		str.CancelWrite(1)
@@ -432,6 +583,8 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	}
 	s.sess = sess
 	s.prevSeq = [2]uint32{}
+	s.nextPoseSeq = 0
+	s.lastIDRTime = time.Now()
 	s.mu.Unlock()
 
 	if s.cfg.OnIDRRequest != nil {
@@ -466,12 +619,50 @@ func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
 		if err != nil {
 			return
 		}
-		s.posesReceived.Add(1)
+		n := s.posesReceived.Add(1)
+		if n == 1 {
+			s.log.Info("first headset pose received",
+				"seq", pose.Seq,
+				"c2wL0", pose.Mats[0], "c2wL5", pose.Mats[5], "c2wL10", pose.Mats[10],
+				"projL0", pose.Mats[16], "projL5", pose.Mats[21], "projL8", pose.Mats[24], "projL9", pose.Mats[25], "projL10", pose.Mats[26], "projL11", pose.Mats[27], "projL14", pose.Mats[30], "projL15", pose.Mats[31])
+		}
+		now := time.Now()
+		fwd := [3]float64{-float64(pose.Mats[8]), -float64(pose.Mats[9]), -float64(pose.Mats[10])}
+		fLen := math.Sqrt(fwd[0]*fwd[0] + fwd[1]*fwd[1] + fwd[2]*fwd[2])
+		if fLen > 1e-6 {
+			fwd[0] /= fLen
+			fwd[1] /= fLen
+			fwd[2] /= fLen
+		}
+
+		needIDR := false
 		s.mu.Lock()
+		if s.hasPose && !s.prevPoseTime.IsZero() {
+			dt := now.Sub(s.prevPoseTime).Seconds()
+			if dt > 0.002 && dt < 0.25 {
+				dot := fwd[0]*s.prevFwd[0] + fwd[1]*s.prevFwd[1] + fwd[2]*s.prevFwd[2]
+				dot = math.Max(-1, math.Min(1, dot))
+				angDps := math.Acos(dot) * (180.0 / math.Pi) / dt
+				// Fast attack, smooth decay so whip-pans widen overscan immediately.
+				if angDps > s.smoothedRateDps {
+					s.smoothedRateDps = 0.6*angDps + 0.4*s.smoothedRateDps
+				} else {
+					s.smoothedRateDps = 0.08*angDps + 0.92*s.smoothedRateDps
+				}
+			}
+		}
+		s.prevFwd = fwd
+		s.prevPoseTime = now
 		s.latestPose = pose
 		s.hasPose = true
+		// Debounce viewer IDR requests (at most once per 300 ms) so a single
+		// dropped packet never triggers a 90 Hz keyframe storm.
+		if pose.Flags&PoseFlagIDRRequest != 0 && s.cfg.OnIDRRequest != nil && now.Sub(s.lastIDRTime) >= 300*time.Millisecond {
+			s.lastIDRTime = now
+			needIDR = true
+		}
 		s.mu.Unlock()
-		if pose.Flags&PoseFlagIDRRequest != 0 && s.cfg.OnIDRRequest != nil {
+		if needIDR {
 			s.cfg.OnIDRRequest()
 		}
 

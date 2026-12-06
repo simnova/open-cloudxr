@@ -63,7 +63,7 @@ func runServe(args []string) error {
 		}
 		defer func() { _ = enc.Close() }()
 
-		go runTestPatternLoop(ctx, enc, logger)
+		go runTestPatternLoop(ctx, srv, enc, logger)
 	}
 
 	fmt.Printf("opencloudxr %s listening\n", version)
@@ -72,7 +72,7 @@ func runServe(args []string) error {
 	fmt.Printf("  Cert SHA-256 pin:  %s\n", srv.CertFingerprint())
 	fmt.Printf("  Foveation mode:    %s\n", *foveation)
 	if *testPattern {
-		fmt.Printf("  VideoToolbox:      live synthetic stereo test-pattern @ 90 Hz (%d Mbps/eye)\n", *bitrate)
+		fmt.Printf("  VideoToolbox:      live 6-DoF 3D Metal stereo demo @ 90 Hz (%d Mbps/eye)\n", *bitrate)
 	}
 	fmt.Println("\nOpen on Meta Quest Browser (no ADB required):")
 	for _, u := range srv.PairingURLs() {
@@ -87,7 +87,7 @@ func runServe(args []string) error {
 	return srv.Shutdown(shutCtx)
 }
 
-func runTestPatternLoop(ctx context.Context, enc *encoder.Session, log *slog.Logger) {
+func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder.Session, log *slog.Logger) {
 	ticker := time.NewTicker(time.Second / 90)
 	defer ticker.Stop()
 
@@ -99,9 +99,11 @@ func runTestPatternLoop(ctx context.Context, enc *encoder.Session, log *slog.Log
 			return
 		case now := <-ticker.C:
 			pairID++
-			ptsUs := now.Sub(start).Microseconds()
-			if err := enc.SubmitSyntheticPair(pairID, ptsUs); err != nil && err != encoder.ErrBusy {
-				log.Warn("synthetic submit failed", "pair", pairID, "err", err)
+			elapsed := now.Sub(start)
+			lC2W, lProj, rC2W, rProj := srv.PrepareStereoPair(pairID)
+			if err := enc.SubmitDemoPair(pairID, elapsed.Microseconds(), float32(elapsed.Seconds()),
+				lC2W, lProj, rC2W, rProj); err != nil && err != encoder.ErrBusy {
+				log.Warn("demo render/submit failed", "pair", pairID, "err", err)
 			}
 		}
 	}
