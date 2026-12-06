@@ -55,3 +55,21 @@ func TestWebSocketRoundTripTextAndLargeBinary(t *testing.T) {
 		t.Fatalf("binary echo mismatch: op=%d len=%d err=%v", op, len(gotBig), err)
 	}
 }
+
+func TestRewriteTargetURLSuperSplat(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"https://superspl.at/scene/86dd66c1", "https://superspl.at/s?id=86dd66c1&webgl="},
+		{"https://www.superspl.at/view?id=86dd66c1", "https://superspl.at/s?id=86dd66c1&webgl="},
+		{"https://superspl.at/s?id=86dd66c1", "https://superspl.at/s?id=86dd66c1&webgl="},
+		{"https://fractalvr.org/", "https://fractalvr.org/"},
+		{"https://evil.example/?next=https://superspl.at/scene/86dd66c1", "https://evil.example/?next=https://superspl.at/scene/86dd66c1"},
+	}
+	for _, tc := range cases {
+		if got := RewriteTargetURL(tc.in); got != tc.want {
+			t.Fatalf("RewriteTargetURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

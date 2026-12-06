@@ -10,8 +10,10 @@
 
 export const INPUT_LEN = 252;
 export const COMBINED_LEN = 536; // 4 ('Q72X') + 280 (Q72P) + 252 (Q72I)
+export const HAPTIC_LEN = 20;
 const M_INPUT = new TextEncoder().encode('Q72I');
 const M_COMBINED = new TextEncoder().encode('Q72X');
+const M_HAPTIC = new TextEncoder().encode('Q72H');
 
 const HAND_TIPS = [
   'thumb-tip',
@@ -24,6 +26,8 @@ const HAND_TIPS = [
 function emptyHand() {
   return {
     mode: 0, // 0=inactive, 1=controller, 2=hand
+    stick: [0, 0], // thumbstick X, Y in [-1, 1]
+    buttons: 0, // Touch v3 button mask (bit0..7)
     grip: [0, 0, 0],
     aim: [0, 0, -1],
     trigger: 0,
@@ -87,6 +91,11 @@ export function encodeInputDatagram(state) {
     const base = 20 + i * 116;
     const h = state.hands?.[i] || emptyHand();
     b[base] = h.mode & 0xff;
+    const sx = Math.max(-1, Math.min(1, h.stick?.[0] || 0));
+    const sy = Math.max(-1, Math.min(1, h.stick?.[1] || 0));
+    v.setInt8(base + 1, Math.round(sx * 127));
+    v.setInt8(base + 2, Math.round(sy * 127));
+    b[base + 3] = (h.buttons || 0) & 0xff;
     v.setFloat32(base + 4, h.grip[0] || 0, true);
     v.setFloat32(base + 8, h.grip[1] || 0, true);
     v.setFloat32(base + 12, h.grip[2] || 0, true);
@@ -114,6 +123,29 @@ export function encodeCombinedDatagram(poseDg, inputDg, out = new Uint8Array(COM
   out.set(poseDg, 4);
   out.set(inputDg, 4 + poseDg.length);
   return out;
+}
+
+export function isQ72H(u8) {
+  return (
+    u8 instanceof Uint8Array &&
+    u8.length === HAPTIC_LEN &&
+    u8[0] === M_HAPTIC[0] &&
+    u8[1] === M_HAPTIC[1] &&
+    u8[2] === M_HAPTIC[2] &&
+    u8[3] === M_HAPTIC[3]
+  );
+}
+
+export function decodeQ72H(u8) {
+  if (!isQ72H(u8) || u8[4] !== 1 || u8[5] > 1) throw new Error('Q72H: invalid haptic datagram');
+  const v = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  return {
+    hand: u8[5],
+    intensity: u8[6],
+    flags: u8[7],
+    durationMs: v.getUint32(8, true),
+    seq: v.getUint32(12, true),
+  };
 }
 
 // IWSDK-aligned comfort-first Locomotor + Unified Hand/Controller Input Manager.
@@ -287,6 +319,17 @@ export class IWSDKInputLocomotor {
             out.squeeze = pad.buttons?.[1]?.value ?? 0;
             const ax = pad.axes?.length >= 4 ? pad.axes[2] : (pad.axes?.[0] ?? 0);
             const ay = pad.axes?.length >= 4 ? pad.axes[3] : (pad.axes?.[1] ?? 0);
+            out.stick = [ax, ay];
+            let mask = 0;
+            if (pad.buttons?.[3]?.pressed) mask |= 1 << 0; // thumbstick click
+            if (pad.buttons?.[4]?.pressed) mask |= 1 << 1; // X / A pressed
+            if (pad.buttons?.[5]?.pressed) mask |= 1 << 2; // Y / B pressed
+            if (pad.buttons?.[3]?.touched) mask |= 1 << 3; // thumbstick touch
+            if (pad.buttons?.[4]?.touched) mask |= 1 << 4; // X / A touch
+            if (pad.buttons?.[5]?.touched) mask |= 1 << 5; // Y / B touch
+            if (idx === 0 && pad.buttons?.[6]?.pressed) mask |= 1 << 6; // left menu
+            if (pad.buttons?.[6]?.touched || pad.buttons?.[7]?.touched) mask |= 1 << 7; // thumbrest
+            out.buttons = mask;
             if (idx === 0) {
               leftStickX = ax;
               leftStickY = ay;
@@ -324,6 +367,8 @@ export class IWSDKInputLocomotor {
       const srcH = localHands[i];
       const dstH = hands[i];
       dstH.mode = srcH.mode;
+      dstH.stick = [srcH.stick[0], srcH.stick[1]];
+      dstH.buttons = srcH.buttons;
       dstH.trigger = srcH.trigger;
       dstH.squeeze = srcH.squeeze;
       if (srcH.mode > 0) {

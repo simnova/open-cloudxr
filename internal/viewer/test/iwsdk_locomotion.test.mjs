@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import {
   INPUT_LEN,
   COMBINED_LEN,
+  HAPTIC_LEN,
   composeRigMat4,
   encodeInputDatagram,
   encodeCombinedDatagram,
+  isQ72H,
+  decodeQ72H,
   IWSDKInputLocomotor,
 } from '../web/iwsdk-input-locomotion.mjs';
 import { computeReprojectHomography } from '../web/q72-reproject.mjs';
@@ -203,5 +206,36 @@ describe('IWSDKInputLocomotor & Q72I wire encoding', () => {
     assert.ok(loc.hands[1].trigger > 0.9, `expected pinch trigger > 0.9, got ${loc.hands[1].trigger}`);
     assert.equal(loc.hands[1].tips[0][3], 1);
     assert.equal(loc.hands[1].tips[4][3], 1);
+  });
+
+  it('packs Touch v3 thumbstick + buttons inside 252B Q72I pads and decodes 20B Q72H haptics', () => {
+    const dg = encodeInputDatagram({
+      seq: 5,
+      teleX: 0,
+      teleZ: 0,
+      teleActive: false,
+      hands: [
+        { mode: 1, stick: [-0.5, 1.0], buttons: 0x15, grip: [0, 1, 0], aim: [0, 0, -1], trigger: 0.9, squeeze: 0.2 },
+        { mode: 0, stick: [0, 0], buttons: 0, grip: [0, 0, 0], aim: [0, 0, -1], trigger: 0, squeeze: 0 },
+      ],
+    });
+    assert.equal(dg.length, INPUT_LEN);
+    const dv = new DataView(dg.buffer);
+    assert.equal(dv.getInt8(21), -63);
+    assert.equal(dv.getInt8(22), 127);
+    assert.equal(dg[23], 0x15);
+
+    const h = new Uint8Array(HAPTIC_LEN);
+    h.set(new TextEncoder().encode('Q72H'), 0);
+    h[4] = 1;
+    h[5] = 1;
+    h[6] = 200;
+    h[7] = 1;
+    const hdv = new DataView(h.buffer);
+    hdv.setUint32(8, 35, true);
+    hdv.setUint32(12, 9, true);
+    assert.equal(isQ72H(h), true);
+    const dec = decodeQ72H(h);
+    assert.deepEqual(dec, { hand: 1, intensity: 200, flags: 1, durationMs: 35, seq: 9 });
   });
 });

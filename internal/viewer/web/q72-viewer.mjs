@@ -10,7 +10,13 @@ import {
 } from './q72-wire.mjs';
 import { computeReprojectHomography, homographyCoversViewport } from './q72-reproject.mjs';
 import { WgpuLiveProbe } from './q72-wgpu-live-probe.mjs';
-import { IWSDKInputLocomotor, encodeCombinedDatagram, COMBINED_LEN } from './iwsdk-input-locomotion.mjs';
+import {
+  IWSDKInputLocomotor,
+  encodeCombinedDatagram,
+  COMBINED_LEN,
+  isQ72H,
+  decodeQ72H,
+} from './iwsdk-input-locomotion.mjs';
 import { Q72AudioEngine, isQ72A } from './q72-audio.mjs';
 
 export const POSE_HZ = 90;
@@ -317,6 +323,8 @@ export class Q72Viewer {
     this.lastPairMs = 0;
     this.xrSession = null;
     this.xrRefSpace = null;
+    this.lastHapticSeq = [0, 0];
+    this.hapticsPlayed = 0;
     this.gl = null; this.xrBinding = null; this.projLayer = null;
     this.xrFBO = null;         // private reusable FBO for texture-type layers
     this.latestPair = null;   // retained source frames (closed on replacement), consumed ONLY in XR RAF
@@ -765,6 +773,10 @@ export class Q72Viewer {
         this.audio.onDownlinkDatagram(value);
         continue;
       }
+      if (isQ72H(value)) {
+        try { this.playHaptic(decodeQ72H(value)); } catch { /* noop */ }
+        continue;
+      }
       try {
         const r = decodeRtt(value);
         const rec = this.pingAt.get(r.nonce);
@@ -777,6 +789,35 @@ export class Q72Viewer {
           if (this.rtts.length > VEC_CAP) this.rtts.shift();
         }
       } catch { /* pose path sends Q72P uplink only; ignore non-RTT */ }
+    }
+  }
+
+  playHaptic(h) {
+    if (!this.xrSession || !h || h.hand > 1) return;
+    if (h.seq > 0 && h.seq <= this.lastHapticSeq[h.hand]) return;
+    if (h.seq > 0) this.lastHapticSeq[h.hand] = h.seq;
+    const want = h.hand === 0 ? 'left' : 'right';
+    const strength = Math.max(0, Math.min(1, h.intensity / 255));
+    const dur = Math.max(1, Math.min(4000, h.durationMs || 25));
+    for (const src of this.xrSession.inputSources || []) {
+      if (src.handedness !== want || !src.gamepad) continue;
+      const gp = src.gamepad;
+      try {
+        if (gp.hapticActuators && gp.hapticActuators[0] && typeof gp.hapticActuators[0].pulse === 'function') {
+          gp.hapticActuators[0].pulse(strength, dur).catch(() => {});
+          this.hapticsPlayed++;
+          return;
+        }
+        if (gp.vibrationActuator && typeof gp.vibrationActuator.playEffect === 'function') {
+          gp.vibrationActuator.playEffect('dual-rumble', {
+            duration: dur,
+            strongMagnitude: (h.flags & 2) ? strength * 0.5 : strength,
+            weakMagnitude: strength,
+          }).catch(() => {});
+          this.hapticsPlayed++;
+          return;
+        }
+      } catch { /* ignore unsupported actuator */ }
     }
   }
 
@@ -1391,6 +1432,7 @@ export class Q72Viewer {
         turnMode: this.locomotor.turnMode,
       } : null,
       audio: this.audio ? this.audio.summary() : null,
+      hapticsPlayed: this.hapticsPlayed,
     };
   }
 

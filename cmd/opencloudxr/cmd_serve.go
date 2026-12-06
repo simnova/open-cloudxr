@@ -102,6 +102,17 @@ func runServe(args []string) error {
 					SamplesPerCh: samplesPerCh,
 				}, payload)
 			},
+			OnHaptic: func(hand, intensity, flags uint8, durationMs, seq uint32) {
+				if srv != nil {
+					srv.SendHaptic(transport.HapticDatagram{
+						Hand:       hand,
+						Intensity:  intensity,
+						Flags:      flags,
+						DurationMs: durationMs,
+						Seq:        seq,
+					})
+				}
+			},
 		})
 		if err != nil {
 			return err
@@ -124,6 +135,20 @@ func runServe(args []string) error {
 			}
 			if bridge != nil {
 				bridge.RequestIDR()
+			}
+		},
+		OnEyeIDR: func(eye int) {
+			if bridge != nil {
+				bridge.RequestEyeIDR(eye)
+				return
+			}
+			if enc != nil {
+				enc.RequestKeyframe()
+			}
+		},
+		OnBitrateUpdate: func(bpsPerEye uint32) {
+			if bridge != nil {
+				bridge.UpdateBitrate(bpsPerEye)
 			}
 		},
 		OnMicAudio: func(hdr transport.AudioHeader, payload []byte) {
@@ -267,7 +292,7 @@ func runSpatialAudioLoop(ctx context.Context, srv *transport.Server, eng *audio.
 
 	var pcm [audio.FrameSamples10ms * 2]int16
 	var ulaw [audio.FrameSamples10ms * 2]byte
-	var seq, rtpTs uint32
+	var seq, rtpTs, hapSeq uint32
 	var prevTele bool
 	var prevTrig [2]bool
 
@@ -283,12 +308,16 @@ func runSpatialAudioLoop(ctx context.Context, srv *transport.Server, eng *audio.
 		scene := srv.DemoSceneParams(0)
 		if scene.TeleActive && !prevTele {
 			eng.TriggerChime([3]float32{scene.TeleX, 0.2, scene.TeleZ}, 0)
+			hapSeq++
+			srv.SendHaptic(transport.HapticDatagram{Hand: 1, Intensity: 140, Flags: 2, DurationMs: 30, Seq: hapSeq})
 		}
 		prevTele = scene.TeleActive
 		for i := 0; i < 2; i++ {
 			down := scene.Hands[i].Trigger > 0.5
 			if down && !prevTrig[i] {
 				eng.TriggerChime(scene.Hands[i].Grip, 1)
+				hapSeq++
+				srv.SendHaptic(transport.HapticDatagram{Hand: uint8(i), Intensity: 110, Flags: 1, DurationMs: 22, Seq: hapSeq})
 			}
 			prevTrig[i] = down
 		}

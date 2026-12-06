@@ -12,6 +12,7 @@ const (
 	InputLen    = 252
 	CombinedLen = 4 + PoseLen + InputLen // 536-byte atomic Q72X (pose + hands/controllers)
 	RTTLen      = 16
+	HapticLen   = 20
 	FrameHdrLen = 176
 	HVCCCap     = 16384
 	AUCap       = 2097152
@@ -22,6 +23,7 @@ var (
 	magicInput    = [4]byte{'Q', '7', '2', 'I'}
 	magicCombined = [4]byte{'Q', '7', '2', 'X'}
 	magicRTT      = [4]byte{'Q', '7', '2', 'T'}
+	magicHaptic   = [4]byte{'Q', '7', '2', 'H'}
 	magicFrame    = [4]byte{'Q', '7', '2', 'F'}
 	fourccHVC1    = [4]byte{'h', 'v', 'c', '1'}
 )
@@ -63,6 +65,8 @@ func DecodePose(b []byte) (PoseDatagram, error) {
 // HandInput is one controller or articulated hand decoded from a Q72I datagram.
 type HandInput struct {
 	Mode    uint8
+	Stick   [2]float32 // thumbstick X, Y in [-1, 1] unpacked from base+1..+2
+	Buttons uint8      // Touch v3 button bitmask unpacked from base+3
 	Grip    [3]float32
 	Aim     [3]float32
 	Trigger float32
@@ -101,6 +105,11 @@ func DecodeInput(b []byte) (InputDatagram, error) {
 		base := 20 + i*116
 		h := &out.Hands[i]
 		h.Mode = b[base]
+		h.Stick = [2]float32{
+			float32(int8(b[base+1])) / 127.0,
+			float32(int8(b[base+2])) / 127.0,
+		}
+		h.Buttons = b[base+3]
 		h.Grip = [3]float32{readF32(base + 4), readF32(base + 8), readF32(base + 12)}
 		h.Aim = [3]float32{readF32(base + 16), readF32(base + 20), readF32(base + 24)}
 		h.Trigger = readF32(base + 28)
@@ -137,6 +146,57 @@ func DecodeCombined(b []byte) (PoseDatagram, InputDatagram, error) {
 // IsRTTPing reports whether b is a valid 16-byte Q72T RTT echo probe.
 func IsRTTPing(b []byte) bool {
 	return len(b) == RTTLen && [4]byte(b[0:4]) == magicRTT
+}
+
+// HapticDatagram is a 20-byte host-to-headset Q72H controller rumble pulse.
+type HapticDatagram struct {
+	Hand       uint8  // 0=left, 1=right
+	Intensity  uint8  // 0..255
+	Flags      uint8  // bit0=strong, bit1=weak
+	DurationMs uint32 // 0..4000
+	Seq        uint32
+}
+
+// IsHapticDownlink reports whether b is a valid 20-byte Q72H haptic datagram.
+func IsHapticDownlink(b []byte) bool {
+	return len(b) == HapticLen && [4]byte(b[0:4]) == magicHaptic
+}
+
+// EncodeQ72H serializes a Q72H haptic pulse into a 20-byte little-endian buffer.
+func EncodeQ72H(h HapticDatagram) ([HapticLen]byte, error) {
+	var out [HapticLen]byte
+	if h.Hand > 1 {
+		return out, errors.New("wire: haptic hand must be 0 or 1")
+	}
+	dur := h.DurationMs
+	if dur > 4000 {
+		dur = 4000
+	}
+	copy(out[0:4], magicHaptic[:])
+	out[4] = 1 // ver
+	out[5] = h.Hand
+	out[6] = h.Intensity
+	out[7] = h.Flags
+	binary.LittleEndian.PutUint32(out[8:12], dur)
+	binary.LittleEndian.PutUint32(out[12:16], h.Seq)
+	return out, nil
+}
+
+// DecodeQ72H parses a 20-byte Q72H haptic pulse datagram with zero allocations.
+func DecodeQ72H(b []byte) (HapticDatagram, error) {
+	if !IsHapticDownlink(b) {
+		return HapticDatagram{}, errors.New("wire: invalid Q72H datagram")
+	}
+	if b[4] != 1 || b[5] > 1 {
+		return HapticDatagram{}, errors.New("wire: invalid Q72H version or hand")
+	}
+	return HapticDatagram{
+		Hand:       b[5],
+		Intensity:  b[6],
+		Flags:      b[7],
+		DurationMs: binary.LittleEndian.Uint32(b[8:12]),
+		Seq:        binary.LittleEndian.Uint32(b[12:16]),
+	}, nil
 }
 
 // FrameHeader is the 176-byte Q72F header prepended to each unidirectional

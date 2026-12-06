@@ -32,7 +32,9 @@ type ServerConfig struct {
 	BitrateMbpsPerEye int    // initial per-eye target bitrate (default 15)
 	FoveationMode     string // "auto", "off", "fixed", "eye"
 	Logger            *slog.Logger
-	OnIDRRequest      func()                    // invoked when a viewer requests an immediate keyframe
+	OnIDRRequest      func()                    // invoked when a viewer requests an immediate paired keyframe
+	OnEyeIDR          func(eye int)             // optional single-eye IDR recovery hook (falls back to OnIDRRequest)
+	OnBitrateUpdate   func(bpsPerEye uint32)    // optional 10 Hz AIMD bitrate update hook
 	OnMicAudio        func(AudioHeader, []byte) // invoked on incoming Q72M Quest microphone datagrams
 	URLBridgeHandler  http.Handler              // optional /api/url-bridge WebSocket handler for --url mode
 }
@@ -51,6 +53,8 @@ type StatusSnapshot struct {
 	FramesDropped    [2]uint64 `json:"framesDropped"`
 	AudioDownPackets uint64    `json:"audioDownPackets"`
 	AudioMicPackets  uint64    `json:"audioMicPackets"`
+	HapticsSent      uint64    `json:"hapticsSent"`
+	TargetBitrateBps uint32    `json:"targetBitrateBps"`
 	ControllerState  string    `json:"controllerState"`
 	FoveationTier    uint8     `json:"foveationTier"`
 	FoveationK       float64   `json:"foveationK"`
@@ -105,6 +109,8 @@ type Server struct {
 	framesDropped    [2]atomic.Uint64
 	audioDownPackets atomic.Uint64
 	audioMicPackets  atomic.Uint64
+	hapticsSent      atomic.Uint64
+	targetBitrateBps atomic.Uint32
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -143,11 +149,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, err
 	}
 
+	ctrlCfg := controller.CtrlConfig{
+		BCeilMax: float64(cfg.BitrateMbpsPerEye) * 1e6,
+	}
 	ctrl := controller.NewController(controller.Capability{
 		DualEngineParallel: true,
 		BaseFrameQP:        true,
 		StillMaxQP:         true,
-	}, controller.CtrlConfig{})
+	}, ctrlCfg)
 	ctrl.ProbeComplete(0)
 
 	fovCfg := controller.DefaultFovConfig()
@@ -172,7 +181,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		initFovK = 0.40
 	}
 
-	return &Server{
+	srv := &Server{
 		cfg:           cfg,
 		log:           cfg.Logger,
 		cert:          cert,
@@ -186,7 +195,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			make(chan encoder.EncodedFrame, 4),
 			make(chan encoder.EncodedFrame, 4),
 		},
-	}, nil
+	}
+	srv.targetBitrateBps.Store(uint32(cfg.BitrateMbpsPerEye) * 1_000_000)
+	return srv, nil
 }
 
 // CertFingerprint returns the 64-char hex SHA-256 hash pinned by WebTransport clients.
@@ -289,7 +300,11 @@ func (s *Server) Start(parent context.Context) error {
 		CheckOrigin: func(*http.Request) bool { return true },
 	}
 
-	s.wg.Add(4)
+	s.wg.Add(5)
+	go func() {
+		defer s.wg.Done()
+		s.aimdLoop()
+	}()
 	go func() {
 		defer s.wg.Done()
 		if err := s.httpSrv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -349,6 +364,8 @@ func (s *Server) Status() StatusSnapshot {
 		FramesDropped:    [2]uint64{s.framesDropped[0].Load(), s.framesDropped[1].Load()},
 		AudioDownPackets: s.audioDownPackets.Load(),
 		AudioMicPackets:  s.audioMicPackets.Load(),
+		HapticsSent:      s.hapticsSent.Load(),
+		TargetBitrateBps: s.targetBitrateBps.Load(),
 		ControllerState:  ctrlState,
 		FoveationTier:    fovTier,
 		FoveationK:       fovK,
@@ -463,6 +480,8 @@ func (s *Server) DemoSceneParams(timeSec float32) encoder.DemoSceneParams {
 				Aim:     in.Hands[i].Aim,
 				Trigger: in.Hands[i].Trigger,
 				Squeeze: in.Hands[i].Squeeze,
+				Stick:   in.Hands[i].Stick,
+				Buttons: in.Hands[i].Buttons,
 				Tips:    in.Hands[i].Tips,
 			}
 		}
@@ -481,6 +500,96 @@ func (s *Server) LatestHeadC2W() ([16]float32, bool) {
 	}
 	s.mu.RUnlock()
 	return c2w, has
+}
+
+// SendHaptic transmits a 20-byte Q72H controller haptic pulse datagram to the
+// connected headset without heap allocations.
+func (s *Server) SendHaptic(h HapticDatagram) bool {
+	s.mu.RLock()
+	sess := s.sess
+	s.mu.RUnlock()
+	if sess == nil {
+		return false
+	}
+	pkt, err := EncodeQ72H(h)
+	if err != nil {
+		return false
+	}
+	if sendErr := sess.SendDatagram(pkt[:]); sendErr != nil {
+		return false
+	}
+	s.hapticsSent.Add(1)
+	return true
+}
+
+func (s *Server) aimdLoop() {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	initBps := uint32(s.cfg.BitrateMbpsPerEye) * 1_000_000
+	curBps := initBps
+	lastSentBps := initBps
+	floorBps := max(uint32(12_000_000), initBps/2)
+	var prevDrops uint64
+	var cleanTicks int
+	gHat := math.Max(200e6, float64(s.cfg.BitrateMbpsPerEye)*3.5e6)
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		nowMs := float64(time.Since(s.start).Microseconds()) / 1000.0
+		curDrops := s.framesDropped[0].Load() + s.framesDropped[1].Load()
+		lossEvent := curDrops > prevDrops
+		prevDrops = curDrops
+
+		s.mu.Lock()
+		connected := s.sess != nil
+		hasFeedback := s.feedbackPackets.Load() > 0
+		var nextBps uint32
+		if connected {
+			if hasFeedback {
+				ageMs := 22.0
+				if lossEvent {
+					ageMs = 68.0
+				}
+				s.ctrl.Tick10Hz(nowMs, gHat, ageMs, 0, lossEvent)
+				s.lastCtrlState = s.ctrl.State().String()
+				nextBps = uint32(s.ctrl.BEye())
+			} else {
+				// Without 48B feedback datagrams, pace cleanly from live QUIC stream drops:
+				// multiplicative 0.85x backoff on loss, gentle +5%/s recovery after 2s drop-free.
+				if lossEvent {
+					cleanTicks = 0
+					curBps = max(floorBps, uint32(float64(curBps)*0.85))
+					s.lastCtrlState = "RECOVERY"
+				} else {
+					cleanTicks++
+					if cleanTicks >= 20 && curBps < initBps {
+						curBps = min(initBps, uint32(float64(curBps)*1.005))
+					}
+					s.lastCtrlState = "TRACK"
+				}
+				nextBps = curBps
+			}
+		}
+		s.mu.Unlock()
+		if !connected || nextBps == 0 {
+			continue
+		}
+		s.targetBitrateBps.Store(nextBps)
+		if s.cfg.OnBitrateUpdate != nil {
+			diff := int64(nextBps) - int64(lastSentBps)
+			if diff < 0 {
+				diff = -diff
+			}
+			thresh := max(int64(500_000), int64(lastSentBps)/25) // >= 4% or 500 kbps
+			if diff >= thresh {
+				lastSentBps = nextBps
+				s.cfg.OnBitrateUpdate(nextBps)
+			}
+		}
+	}
 }
 
 // SendAudioDownlink transmits one Q72A speaker audio datagram to the active
@@ -536,13 +645,17 @@ func (s *Server) markEyeNeedsIDR(eye int) {
 	need := false
 	s.mu.Lock()
 	s.eyeNeedsIDR[eye] = true
-	if s.cfg.OnIDRRequest != nil && now.Sub(s.lastIDRTime) >= 120*time.Millisecond {
+	if (s.cfg.OnEyeIDR != nil || s.cfg.OnIDRRequest != nil) && now.Sub(s.lastIDRTime) >= 120*time.Millisecond {
 		s.lastIDRTime = now
 		need = true
 	}
 	s.mu.Unlock()
 	if need {
-		s.cfg.OnIDRRequest()
+		if s.cfg.OnEyeIDR != nil {
+			s.cfg.OnEyeIDR(eye)
+		} else if s.cfg.OnIDRRequest != nil {
+			s.cfg.OnIDRRequest()
+		}
 	}
 }
 

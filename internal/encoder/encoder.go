@@ -105,6 +105,8 @@ type HandState struct {
 	Aim     [3]float32    // world unit aim direction
 	Trigger float32       // 0..1 trigger or pinch strength
 	Squeeze float32       // 0..1 grip squeeze
+	Stick   [2]float32    // thumbstick X, Y in [-1, 1]
+	Buttons uint8         // Touch v3 button bitmask (stick/X-A/Y-B pressed+touched)
 	Tips    [5][4]float32 // thumb, index, middle, ring, pinky -> (x, y, z, valid)
 }
 

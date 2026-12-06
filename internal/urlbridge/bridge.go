@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"runtime"
@@ -38,6 +39,7 @@ type Config struct {
 	Logger            *slog.Logger
 	OnFrame           func(encoder.EncodedFrame)
 	OnAudioDown       func(rtpTs uint32, codec, flags uint8, samplesPerCh uint16, payload []byte)
+	OnHaptic          func(hand, intensity, flags uint8, durationMs, seq uint32)
 }
 
 // Bridge manages the host Chromium process, CDP injection, and binary pose/HEVC
@@ -55,9 +57,37 @@ type Bridge struct {
 	mu         sync.Mutex
 	bridgeWS   *WSConn
 	forceIDR   atomic.Bool
-	poseBuf    [352]byte
+	ctrlSeq    atomic.Uint32
+	poseBuf    [536]byte // 352B base + 24B Touch v3 stick/buttons + 160B articulated hand tips
 	closed     atomic.Bool
 	cancelLoop context.CancelFunc
+}
+
+// RewriteTargetURL normalizes well-known WebXR share/embed URLs (such as
+// PlayCanvas SuperSplat share links) into their direct fullscreen WebGL WebXR
+// player URL before Chrome navigates.
+func RewriteTargetURL(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return rawURL
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "superspl.at" || host == "www.superspl.at" {
+		p := strings.Trim(u.Path, "/")
+		q := u.Query()
+		var id string
+		switch {
+		case strings.HasPrefix(p, "scene/"):
+			id = strings.TrimPrefix(p, "scene/")
+			id = strings.SplitN(id, "/", 2)[0]
+		case p == "view" || p == "s":
+			id = q.Get("id")
+		}
+		if id != "" {
+			return fmt.Sprintf("https://superspl.at/s?id=%s&webgl=", url.QueryEscape(id))
+		}
+	}
+	return rawURL
 }
 
 // New creates a Bridge (call Handler() to mount /api/url-bridge, then Start()).
@@ -65,6 +95,7 @@ func New(cfg Config) (*Bridge, error) {
 	if strings.TrimSpace(cfg.TargetURL) == "" {
 		return nil, errors.New("urlbridge: TargetURL is required")
 	}
+	cfg.TargetURL = RewriteTargetURL(cfg.TargetURL)
 	if cfg.EyeWidth <= 0 {
 		cfg.EyeWidth = 1792
 	}
@@ -84,6 +115,41 @@ func New(cfg Config) (*Bridge, error) {
 // RequestIDR flags the next pose tick to force closed keyframes on both eyes.
 func (b *Bridge) RequestIDR() {
 	b.forceIDR.Store(true)
+}
+
+// RequestEyeIDR asks host Chromium over binary control msg 0x05 to emit a
+// single-eye keyframe without disturbing the healthy sibling eye.
+func (b *Bridge) RequestEyeIDR(eye int) bool {
+	if eye != 0 && eye != 1 {
+		return false
+	}
+	return b.sendControl(uint8(1<<eye), 0, 0)
+}
+
+// UpdateBitrate pushes a live AIMD per-eye bitrate target over binary control
+// msg 0x05 so host Chromium adapts VideoEncoder bitrate without stuttering.
+func (b *Bridge) UpdateBitrate(bpsPerEye uint32) bool {
+	if bpsPerEye < 4_000_000 || bpsPerEye > 100_000_000 {
+		return false
+	}
+	return b.sendControl(0, 1, bpsPerEye)
+}
+
+func (b *Bridge) sendControl(eyeMask, flags uint8, bpsPerEye uint32) bool {
+	b.mu.Lock()
+	ws := b.bridgeWS
+	b.mu.Unlock()
+	if ws == nil {
+		return false
+	}
+	var pkt [24]byte
+	pkt[0] = 0x05
+	pkt[1] = 1 // ver
+	pkt[2] = eyeMask
+	pkt[3] = flags
+	binary.LittleEndian.PutUint32(pkt[4:8], b.ctrlSeq.Add(1))
+	binary.LittleEndian.PutUint32(pkt[8:12], bpsPerEye)
+	return ws.WriteBinary(pkt[:]) == nil
 }
 
 // Handler returns the HTTP handler for /api/url-bridge WebSocket connections.
@@ -130,6 +196,18 @@ func (b *Bridge) Handler() http.Handler {
 				payload := msg[12:]
 				if len(payload) > 0 && b.cfg.OnAudioDown != nil {
 					b.cfg.OnAudioDown(rtpTs, codec, flags, samplesPerCh, payload)
+				}
+				continue
+			}
+			// 0x06: controller haptic pulse (Chrome -> Go -> Q72H Quest rumble)
+			if msg[0] == 0x06 && len(msg) >= 12 {
+				hand := msg[1]
+				intensity := msg[2]
+				flags := msg[3]
+				durMs := binary.LittleEndian.Uint32(msg[4:8])
+				seq := binary.LittleEndian.Uint32(msg[8:12])
+				if hand <= 1 && b.cfg.OnHaptic != nil {
+					b.cfg.OnHaptic(hand, intensity, flags, durMs, seq)
 				}
 				continue
 			}
@@ -221,6 +299,25 @@ func (b *Bridge) PushPose(pairID uint64, poseSeq uint32,
 		off += 4
 		binary.LittleEndian.PutUint32(buf[off:off+4], math.Float32bits(h.Squeeze))
 		off += 4
+	}
+	// Extended Touch v3 thumbstick + buttons (2 * 12B = 24B @ offset 352..376)
+	for i := 0; i < 2; i++ {
+		h := hands[i]
+		binary.LittleEndian.PutUint32(buf[off:off+4], math.Float32bits(h.Stick[0]))
+		off += 4
+		binary.LittleEndian.PutUint32(buf[off:off+4], math.Float32bits(h.Stick[1]))
+		off += 4
+		binary.LittleEndian.PutUint32(buf[off:off+4], uint32(h.Buttons))
+		off += 4
+	}
+	// Articulated hand fingertips (2 * 5 * 16B = 160B @ offset 376..536)
+	for i := 0; i < 2; i++ {
+		for f := 0; f < 5; f++ {
+			for k := 0; k < 4; k++ {
+				binary.LittleEndian.PutUint32(buf[off:off+4], math.Float32bits(hands[i].Tips[f][k]))
+				off += 4
+			}
+		}
 	}
 	// Copy to slice while holding mu so WriteBinary doesn't alias poseBuf across calls
 	pkt := append([]byte(nil), buf...)

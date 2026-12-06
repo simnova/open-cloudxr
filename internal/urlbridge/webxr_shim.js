@@ -213,14 +213,35 @@
     rightC2W: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0.032,1.6,0,1]),
     rightProj: new Float32Array(defaultProj),
     hands: [
-      { mode: 0, grip: [-0.25, 1.2, -0.4], aim: [0, 0, -1], trigger: 0, squeeze: 0 },
-      { mode: 0, grip: [0.25, 1.2, -0.4], aim: [0, 0, -1], trigger: 0, squeeze: 0 },
+      { mode: 0, grip: [-0.25, 1.2, -0.4], aim: [0, 0, -1], trigger: 0, squeeze: 0, stick: [0, 0], buttons: 0, tips: [[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]] },
+      { mode: 0, grip: [0.25, 1.2, -0.4], aim: [0, 0, -1], trigger: 0, squeeze: 0, stick: [0, 0], buttons: 0, tips: [[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]] },
     ],
     prevTrigger: [false, false],
   };
 
+  let currentBitrateBps = BITRATE_BPS;
+  let pendingBitrateBps = 0;
+  let lastCtrlSeq = 0;
+  let probeBitrateReconfig = false;
+  let configureForcesKey = false;
+  let hapticSeq = 0;
+  const baseEncCfg = {
+    codec: 'hvc1.1.6.L153.B0',
+    width: EYE_W,
+    height: EYE_H,
+    bitrate: BITRATE_BPS,
+    framerate: 90,
+    hardwareAcceleration: 'prefer-hardware',
+    latencyMode: 'realtime',
+    hevc: { format: 'hevc' },
+  };
+
   function sendEncodedChunk(eye, chunk, meta) {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (probeBitrateReconfig && eye === 0) {
+      probeBitrateReconfig = false;
+      if (chunk.type === 'key') configureForcesKey = true;
+    }
     if (meta?.decoderConfig?.description) {
       const desc = meta.decoderConfig.description;
       lastHvcc[eye] = desc instanceof ArrayBuffer
@@ -262,16 +283,7 @@
         output: (chunk, meta) => sendEncodedChunk(eye, chunk, meta),
         error: (err) => console.error('[opencloudxr-urlbridge] encoder error eye=' + eye, err),
       });
-      enc.configure({
-        codec: 'hvc1.1.6.L153.B0',
-        width: EYE_W,
-        height: EYE_H,
-        bitrate: BITRATE_BPS,
-        framerate: 90,
-        hardwareAcceleration: 'prefer-hardware',
-        latencyMode: 'realtime',
-        hevc: { format: 'hevc' },
-      });
+      enc.configure({ ...baseEncCfg, bitrate: currentBitrateBps });
       encoders[eye] = enc;
       pendingKey[eye] = true;
       frameCounters[eye] = 0;
@@ -341,32 +353,101 @@
     static getNativeFramebufferScaleFactor() { return 1.0; }
   }
 
+  function sendHapticPulse(hand, strength, durationMs, flags = 1) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const buf = new ArrayBuffer(12);
+    const dv = new DataView(buf);
+    dv.setUint8(0, 0x06);
+    dv.setUint8(1, hand & 1);
+    dv.setUint8(2, Math.max(0, Math.min(255, Math.round((strength || 0) * 255))));
+    dv.setUint8(3, flags & 0xff);
+    dv.setUint32(4, Math.max(1, Math.min(4000, Math.round(durationMs || 25))), true);
+    dv.setUint32(8, ++hapticSeq, true);
+    ws.send(buf);
+  }
+
+  const TIP_NAMES = [
+    'thumb-tip',
+    'index-finger-tip',
+    'middle-finger-tip',
+    'ring-finger-tip',
+    'pinky-finger-tip',
+  ];
+
   function makeInputSource(idx) {
     const handedness = idx === 0 ? 'left' : 'right';
     const gripSpace = new VirtualXRSpace('grip-' + idx);
     const targetRaySpace = new VirtualXRSpace('ray-' + idx);
-    const h = state.hands[idx];
+    const axes = new Float32Array(4);
+    const buttons = [
+      { pressed: false, touched: false, value: 0 }, // 0: trigger
+      { pressed: false, touched: false, value: 0 }, // 1: squeeze
+      { pressed: false, touched: false, value: 0 }, // 2: unused touchpad
+      { pressed: false, touched: false, value: 0 }, // 3: thumbstick
+      { pressed: false, touched: false, value: 0 }, // 4: X / A
+      { pressed: false, touched: false, value: 0 }, // 5: Y / B
+    ];
+    const hapticActuators = [{
+      type: 'vibration',
+      pulse(val, dur) {
+        sendHapticPulse(idx, val, dur, 1);
+        return Promise.resolve(true);
+      },
+    }];
+    const vibrationActuator = {
+      type: 'dual-rumble',
+      playEffect(_type, params = {}) {
+        const mag = Math.max(params.strongMagnitude || 0, params.weakMagnitude || 0);
+        const flags = (params.strongMagnitude || 0) >= (params.weakMagnitude || 0) ? 1 : 2;
+        sendHapticPulse(idx, mag, params.duration || 25, flags);
+        return Promise.resolve('complete');
+      },
+      reset() { return Promise.resolve('complete'); },
+    };
+    const gamepad = {
+      id: 'opencloudxr-' + handedness,
+      index: idx,
+      connected: true,
+      mapping: 'xr-standard',
+      axes,
+      buttons,
+      hapticActuators,
+      vibrationActuator,
+    };
+    const handMap = new Map();
+    handMap.set('wrist', new VirtualXRSpace(`joint-${idx}-wrist`));
+    for (let f = 0; f < TIP_NAMES.length; f++) {
+      handMap.set(TIP_NAMES[f], new VirtualXRSpace(`joint-${idx}-tip-${f}`));
+    }
+    const syncGamepad = () => {
+      const h = state.hands[idx];
+      axes[0] = 0; axes[1] = 0;
+      axes[2] = h.stick[0]; axes[3] = h.stick[1];
+      buttons[0].value = h.trigger; buttons[0].pressed = h.trigger > 0.5; buttons[0].touched = h.trigger > 0.1;
+      buttons[1].value = h.squeeze; buttons[1].pressed = h.squeeze > 0.5; buttons[1].touched = h.squeeze > 0.1;
+      const m = h.buttons | 0;
+      buttons[3].pressed = (m & 1) !== 0; buttons[3].value = buttons[3].pressed ? 1 : 0; buttons[3].touched = (m & 8) !== 0 || buttons[3].pressed;
+      buttons[4].pressed = (m & 2) !== 0; buttons[4].value = buttons[4].pressed ? 1 : 0; buttons[4].touched = (m & 16) !== 0 || buttons[4].pressed;
+      buttons[5].pressed = (m & 4) !== 0; buttons[5].value = buttons[5].pressed ? 1 : 0; buttons[5].touched = (m & 32) !== 0 || buttons[5].pressed;
+    };
     return {
       handedness,
       targetRayMode: 'tracked-pointer',
       targetRaySpace,
       gripSpace,
-      profiles: ['oculus-touch-v3', 'generic-trigger-squeeze-thumbstick'],
-      get gamepad() {
-        return {
-          id: 'opencloudxr-' + handedness,
-          index: idx,
-          connected: true,
-          mapping: 'xr-standard',
-          axes: [0, 0, 0, 0],
-          buttons: [
-            { pressed: h.trigger > 0.5, touched: h.trigger > 0.1, value: h.trigger },
-            { pressed: h.squeeze > 0.5, touched: h.squeeze > 0.1, value: h.squeeze },
-            { pressed: false, touched: false, value: 0 },
-            { pressed: false, touched: false, value: 0 },
-          ],
-        };
+      get profiles() {
+        return state.hands[idx].mode === 2
+          ? ['generic-hand-select-grasp', 'generic-hand']
+          : ['oculus-touch-v3', 'generic-trigger-squeeze-thumbstick', 'generic-trigger-squeeze'];
       },
+      get hand() {
+        return state.hands[idx].mode === 2 ? handMap : null;
+      },
+      get gamepad() {
+        syncGamepad();
+        return gamepad;
+      },
+      _syncGamepad: syncGamepad,
     };
   }
 
@@ -469,7 +550,26 @@
           if (baseSpace?._offsetMat) m = mulMat4(invertRigidMat4(baseSpace._offsetMat), m);
           return { transform: new VirtualXRRigidTransform(m), emulatedPosition: false };
         },
+        getJointPose(jointSpace, baseSpace) {
+          if (!jointSpace || typeof jointSpace._kind !== 'string' || !jointSpace._kind.startsWith('joint-')) return null;
+          const parts = jointSpace._kind.split('-');
+          const hi = Number(parts[1]);
+          const h = state.hands[hi];
+          if (!h || h.mode !== 2) return null;
+          let pos = h.grip;
+          if (parts[2] === 'tip') {
+            const tip = h.tips[Number(parts[3])];
+            if (!tip || tip[3] < 0.5) return null;
+            pos = [tip[0], tip[1], tip[2]];
+          }
+          let m = lookMat4(pos, h.aim);
+          if (baseSpace?._offsetMat) m = mulMat4(invertRigidMat4(baseSpace._offsetMat), m);
+          return { transform: new VirtualXRRigidTransform(m), radius: 0.008, emulatedPosition: false };
+        },
       };
+
+      // Sync stable gamepad axes/buttons in place before rAF callbacks read cached refs
+      for (let i = 0; i < 2; i++) this._inputs[i]._syncGamepad();
 
       // Dispatch select events on trigger edge transitions
       for (let i = 0; i < 2; i++) {
@@ -528,6 +628,28 @@
   function pumpNextFrame() {
     pumpScheduled = false;
     if (!activeSession || pendingPairID === 0n) return;
+    // Apply pending AIMD bitrate reconfigure cleanly between frames (never inside output cb
+    // and never in the same tick as encode()).
+    if (pendingBitrateBps > 0 && encoders[0] && encoders[1]) {
+      const nextBps = pendingBitrateBps;
+      pendingBitrateBps = 0;
+      const ratio = nextBps / Math.max(1, currentBitrateBps);
+      const shouldApply = !configureForcesKey || ratio <= 0.85;
+      if (shouldApply && encoders[0].state === 'configured' && encoders[1].state === 'configured') {
+        currentBitrateBps = nextBps;
+        probeBitrateReconfig = !configureForcesKey;
+        try {
+          encoders[0].configure({ ...baseEncCfg, bitrate: nextBps });
+          encoders[1].configure({ ...baseEncCfg, bitrate: nextBps });
+        } catch { /* keep existing session */ }
+        // Skip encoding this tick so VideoToolbox finishes parameter update cleanly
+        if (!pumpScheduled) {
+          pumpScheduled = true;
+          setTimeout(pumpNextFrame, 4);
+        }
+        return;
+      }
+    }
     // Gate WebGL rendering on VideoEncoder queue depth so heavy scenes never
     // starve Chromium's GPU process from draining hardware VideoToolbox frames!
     if (encoders[0] && (encoders[0].encodeQueueSize >= 2 || encoders[1].encodeQueueSize >= 2)) {
@@ -537,6 +659,22 @@
     const pid = pendingPairID;
     pendingPairID = 0n;
     activeSession._stepFrame(pid);
+  }
+
+  function handleControlMessage(buf) {
+    if (buf.byteLength < 12) return;
+    const dv = new DataView(buf);
+    const eyeMask = dv.getUint8(2);
+    const flags = dv.getUint8(3);
+    const seq = dv.getUint32(4, true);
+    const bps = dv.getUint32(8, true);
+    if (seq > 0 && seq <= lastCtrlSeq) return;
+    if (seq > 0) lastCtrlSeq = seq;
+    if (eyeMask & 1) pendingKey[0] = true;
+    if (eyeMask & 2) pendingKey[1] = true;
+    if ((flags & 1) && bps >= 4_000_000 && bps <= 100_000_000) {
+      pendingBitrateBps = bps;
+    }
   }
 
   function handlePoseMessage(buf) {
@@ -567,6 +705,28 @@
         h.grip[0] = dv.getFloat32(off, true); h.grip[1] = dv.getFloat32(off + 4, true); h.grip[2] = dv.getFloat32(off + 8, true); off += 12;
         h.aim[0] = dv.getFloat32(off, true); h.aim[1] = dv.getFloat32(off + 4, true); h.aim[2] = dv.getFloat32(off + 8, true); off += 12;
         h.trigger = dv.getFloat32(off, true); h.squeeze = dv.getFloat32(off + 4, true); off += 8;
+      }
+    }
+    // Extended Touch v3 thumbstick + buttons (2 * 12B = 24B @ 352..376)
+    if (buf.byteLength >= 376) {
+      let off = 352;
+      for (let i = 0; i < 2; i++) {
+        const h = state.hands[i];
+        h.stick[0] = dv.getFloat32(off, true); h.stick[1] = dv.getFloat32(off + 4, true);
+        h.buttons = dv.getUint32(off + 8, true) & 0xff;
+        off += 12;
+      }
+    }
+    // Articulated hand fingertips (2 * 5 * 16B = 160B @ 376..536)
+    if (buf.byteLength >= 536) {
+      let off = 376;
+      for (let i = 0; i < 2; i++) {
+        for (let f = 0; f < 5; f++) {
+          const tip = state.hands[i].tips[f];
+          tip[0] = dv.getFloat32(off, true); tip[1] = dv.getFloat32(off + 4, true);
+          tip[2] = dv.getFloat32(off + 8, true); tip[3] = dv.getFloat32(off + 12, true);
+          off += 16;
+        }
       }
     }
 
@@ -846,6 +1006,7 @@
       const typ = new Uint8Array(ev.data, 0, 1)[0];
       if (typ === 0x01) handlePoseMessage(ev.data);
       else if (typ === 0x04) handleMicAudioMessage(ev.data);
+      else if (typ === 0x05) handleControlMessage(ev.data);
     };
     ws.onclose = () => {
       if (activeSession) setTimeout(connectBridge, 500);
@@ -873,6 +1034,8 @@
       encodedFPS: +(encodedFrames[0] / dt).toFixed(1),
       audioTxPackets,
       audioMicRxPackets,
+      currentBitrateMbps: +(currentBitrateBps / 1e6).toFixed(1),
+      configureForcesKey,
       wsReady: ws ? ws.readyState === WebSocket.OPEN : false,
     };
   };
