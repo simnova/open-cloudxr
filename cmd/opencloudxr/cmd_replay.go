@@ -679,7 +679,7 @@ func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster 
 	if err != nil {
 		return nil, err
 	}
-	defer enc.Close()
+	defer func() { _ = enc.Close() }()
 
 	mode := "metal-demo-room"
 	useScene := false
@@ -854,7 +854,7 @@ func replayThroughURL(samples []transport.TraceSample, rawURL string, w, h, bitr
 	if err != nil {
 		return nil, err
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	mux := http.NewServeMux()
 	mux.Handle("/api/url-bridge", bridge.Handler())
 	httpSrv := &http.Server{Handler: mux}
@@ -1122,7 +1122,7 @@ func computeHomographyGo(capC2W, capProj, curC2W, curProj [16]float32, refDepthM
 	}
 }
 
-func retinalErrorArcmin(capC2W, capProj, curC2W, curProj [16]float32, H [9]float64, depthM float64) float64 {
+func retinalErrorArcmin(capC2W, capProj, curC2W, curProj [16]float32, h [9]float64, depthM float64) float64 {
 	fwdCur := norm3f(-float64(curC2W[8]), -float64(curC2W[9]), -float64(curC2W[10]))
 	wx := float64(curC2W[12]) + depthM*fwdCur[0]
 	wy := float64(curC2W[13]) + depthM*fwdCur[1]
@@ -1151,9 +1151,9 @@ func retinalErrorArcmin(capC2W, capProj, curC2W, curProj [16]float32, H [9]float
 
 	curCenterNdcX := -float64(curProj[8])
 	curCenterNdcY := -float64(curProj[9])
-	hx := H[0]*curCenterNdcX + H[3]*curCenterNdcY + H[6]
-	hy := H[1]*curCenterNdcX + H[4]*curCenterNdcY + H[7]
-	hw := H[2]*curCenterNdcX + H[5]*curCenterNdcY + H[8]
+	hx := h[0]*curCenterNdcX + h[3]*curCenterNdcY + h[6]
+	hy := h[1]*curCenterNdcX + h[4]*curCenterNdcY + h[7]
+	hw := h[2]*curCenterNdcX + h[5]*curCenterNdcY + h[8]
 	if hw <= 1e-6 {
 		return 0
 	}
@@ -1174,12 +1174,12 @@ func retinalErrorArcmin(capC2W, capProj, curC2W, curProj [16]float32, H [9]float
 	return angRad * (180.0 / math.Pi) * 60.0
 }
 
-func homographyCoversGo(H [9]float64) bool {
+func homographyCoversGo(h [9]float64) bool {
 	corners := [4][2]float64{{-1, -1}, {1, -1}, {-1, 1}, {1, 1}}
 	for _, c := range corners {
-		x := H[0]*c[0] + H[3]*c[1] + H[6]
-		y := H[1]*c[0] + H[4]*c[1] + H[7]
-		w := H[2]*c[0] + H[5]*c[1] + H[8]
+		x := h[0]*c[0] + h[3]*c[1] + h[6]
+		y := h[1]*c[0] + h[4]*c[1] + h[7]
+		w := h[2]*c[0] + h[5]*c[1] + h[8]
 		if w <= 1e-9 {
 			return false
 		}

@@ -60,11 +60,12 @@ func (l *CaptureLaw) ObserveRTT(rttMs float64) {
 		return
 	}
 	rttS := rttMs / 1000.0
-	if l.rttEmaS <= 0 {
+	switch {
+	case l.rttEmaS <= 0:
 		l.rttEmaS = rttS
-	} else if rttS > l.rttEmaS {
+	case rttS > l.rttEmaS:
 		l.rttEmaS += 0.45 * (rttS - l.rttEmaS)
-	} else {
+	default:
 		l.rttEmaS += 0.12 * (rttS - l.rttEmaS)
 	}
 }
@@ -145,20 +146,22 @@ func (l *CaptureLaw) ObservePose(c2wL [16]float32, sampleMs float64, now time.Ti
 				l.smoothedPitchAcc = 0
 			} else {
 				prevYaw, prevPitch := l.smoothedYawDps, l.smoothedPitchDps
-				if yawDps*l.smoothedYawDps < 0 && math.Abs(yawDps) > 8.0 {
+				switch {
+				case yawDps*l.smoothedYawDps < 0 && math.Abs(yawDps) > 8.0:
 					// Head yaw reversal brake: immediately kill stale opposite-sign shift so frustum never leads backward.
 					l.smoothedYawDps = 0.55 * yawDps
-				} else if math.Abs(yawDps) > math.Abs(l.smoothedYawDps) {
+				case math.Abs(yawDps) > math.Abs(l.smoothedYawDps):
 					l.smoothedYawDps = 0.80*yawDps + 0.20*l.smoothedYawDps
-				} else {
+				default:
 					l.smoothedYawDps = 0.28*yawDps + 0.72*l.smoothedYawDps
 				}
-				if pitchDps*l.smoothedPitchDps < 0 && math.Abs(pitchDps) > 8.0 {
+				switch {
+				case pitchDps*l.smoothedPitchDps < 0 && math.Abs(pitchDps) > 8.0:
 					// Head pitch reversal brake: immediately re-center frustum when nodding reverses.
 					l.smoothedPitchDps = 0.55 * pitchDps
-				} else if math.Abs(pitchDps) > math.Abs(l.smoothedPitchDps) {
+				case math.Abs(pitchDps) > math.Abs(l.smoothedPitchDps):
 					l.smoothedPitchDps = 0.80*pitchDps + 0.20*l.smoothedPitchDps
-				} else {
+				default:
 					l.smoothedPitchDps = 0.28*pitchDps + 0.72*l.smoothedPitchDps
 				}
 				if rollDps > l.smoothedRollDps {

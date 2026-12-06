@@ -307,7 +307,7 @@ func LoadTrace(path string) (TraceMeta, []TraceSample, error) {
 	if err != nil {
 		return TraceMeta{}, nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var r io.Reader = f
 	if strings.HasSuffix(strings.ToLower(path), ".gz") {
@@ -315,7 +315,7 @@ func LoadTrace(path string) (TraceMeta, []TraceSample, error) {
 		if err != nil {
 			return TraceMeta{}, nil, err
 		}
-		defer gz.Close()
+		defer func() { _ = gz.Close() }()
 		r = gz
 	}
 
