@@ -192,6 +192,62 @@ xattr -d com.apple.quarantine ./opencloudxr
         </p>
       </div>
 
+      <h2 id="external-webxr">Stream Any External WebXR URL on Your Mac GPU (<code>--url</code>)</h2>
+      <p>
+        Pass any unmodified public WebXR URL to <code>opencloudxr serve --url</code> to render scenes standalone
+        headsets cannot handle on your Mac's Metal GPU, hardware-encode dual <code>1792&times;1792</code> HEVC eyes
+        via zero-copy WebCodecs (<strong>zero macOS Screen Recording permissions</strong>), and stream at 90 Hz
+        with rotational reprojection to Meta Quest 3.
+      </p>
+
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>shell · ready-to-test external WebXR stress scenes</span>
+          <button class="copy-btn" type="button">Copy</button>
+        </div>
+        <pre><code># 7.4M 3D Gaussian Splats (91 MB Castle Reichenstein Museum — exceeds standalone Quest 3 memory/fillrate)
+./opencloudxr serve --url "https://superspl.at/s?id=86dd66c1&amp;webgl=" --raster 1792 --bitrate 24
+
+# Live 3D raymarched Mandelbulb fractals (74.8 FPS live stereo / 87.7 Hz Quest XR vs. 34.1 FPS mono on Quest 3)
+./opencloudxr serve --url https://fractalvr.org/ --raster 1792 --bitrate 35
+
+# World Labs SparkJS 3D Gaussian Splatting Alpine Valley (87.1 FPS stereo on Quest 3)
+./opencloudxr serve --url https://sparkjs.dev/examples/webxr/ --raster 1792 --bitrate 35</code></pre>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>External WebXR Demo</th>
+              <th>Workload</th>
+              <th>Standalone Quest 3 Browser</th>
+              <th>Mac M1 Max &rarr; Quest 3 (<code>1792&times;1792/eye</code>)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><a href="https://superspl.at/scene/86dd66c1" target="_blank" rel="noopener"><strong>Castle Reichenstein Museum</strong></a><br><code>superspl.at/s?id=86dd66c1&amp;webgl=</code></td>
+              <td><strong>7,391,071</strong> 3D Gaussian Splats (<code>91.09 MB</code>)</td>
+              <td>Exceeds mobile WebGL splat budget (~1–2M cap / OOM)</td>
+              <td><strong>32.0 FPS</strong> full stereo (<code>3584&times;1792</code>, <code>24 Mbps/eye</code>) + <strong>90 Hz</strong> Quest reprojection</td>
+            </tr>
+            <tr>
+              <td><a href="https://fractalvr.org/" target="_blank" rel="noopener"><strong>FractalVR</strong></a><br><code>fractalvr.org</code></td>
+              <td>Live 3D raymarched Mandelbulb shaders</td>
+              <td><strong>34.09 FPS</strong> even in 2D mono (<code>1280&times;670</code>, <code>29.2 MP/s</code>)</td>
+              <td><strong>79.0 FPS</strong> Mac · <strong>74.82 FPS</strong> Quest stereo · <strong>87.66 Hz</strong> XR (<strong>17.4&times;</strong> pixel throughput)</td>
+            </tr>
+            <tr>
+              <td><a href="https://sparkjs.dev/examples/webxr/" target="_blank" rel="noopener"><strong>SparkJS Alpine Valley</strong></a><br><code>sparkjs.dev/examples/webxr/</code></td>
+              <td>World Labs 3D Gaussian Splatting (<code>valley.spz</code>)</td>
+              <td>89.9 FPS 2D mono (<code>0.86 MP</code>)</td>
+              <td><strong>87.07 FPS</strong> stereo paired (<code>99.0%</code>, <code>11.1 ms</code> RTT p95, <code>0</code> drops)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
       <h2>How It Fits Together</h2>
       <p>
         Inspired by NVIDIA CloudXR.js's browser-first vision and built clean-room for Apple Silicon,

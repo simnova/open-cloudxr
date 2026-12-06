@@ -113,6 +113,9 @@ uv run --with numpy --with pillow python3 tools/bake_scene.py --chess-copies 3 -
 Point `opencloudxr serve --url <https://...>` at **any unmodified public WebXR URL** (Three.js, SparkJS 3D Gaussian Splats, raymarched shaders, Babylon.js, A-Frame). `opencloudxr` launches headless Chromium on your Mac's Metal GPU, injects a zero-dependency **Virtual WebXR 1.0 runtime** (`navigator.xr`) before page scripts execute, hardware-encodes dual `1792×1792` HEVC eyes directly via Apple Silicon VideoToolbox (`WebCodecs`, **zero macOS Screen Recording permissions**), and streams them to Meta Quest 3 with 90 Hz rotational homography reprojection and live 6-DoF controllers:
 
 ```sh
+# 7.4M 3D Gaussian Splats (91 MB Castle Reichenstein Museum — exceeds standalone Quest 3 memory/fillrate)
+./bin/opencloudxr serve --url "https://superspl.at/s?id=86dd66c1&webgl=" --raster 1792 --bitrate 24
+
 # Real-time 3D raymarched Mandelbulb fractals (crushes mobile GPUs; flies on Apple Silicon)
 ./bin/opencloudxr serve --url https://fractalvr.org/ --raster 1792 --bitrate 35
 
@@ -125,6 +128,7 @@ Point `opencloudxr serve --url <https://...>` at **any unmodified public WebXR U
 
 | Public External WebXR URL | Workload | Direct Quest 3 Browser (`1280×670` mono, `0.86 MP`) | Mac M1 Max → Quest 3 (`--url`, `1792×1792/eye` = `6.42 MP` stereo) | Mac Advantage |
 |---|---|---:|---:|---:|
+| **`https://superspl.at/s?id=86dd66c1&webgl=`** | **7,391,071** 3D Gaussian Splats (`91.09 MB` Castle Reichenstein Museum) | Exceeds Quest 3 standalone WebGL budget (~1–2M splat cap / OOM) | **`32.0 FPS`** full stereo (`3584×1792`, `24 Mbps/eye`) + **`90 Hz`** Quest rotational reprojection | Runs 7.4M-splat museum impossible on standalone Quest 3 |
 | **`https://fractalvr.org/`** | Live 3D raymarched Mandelbulb fractals (ALU-bound shader) | **`34.09 FPS`** (`p50 33.3 ms`, `p95 44.6 ms`, `29.2 MP/s`) | **`79.0 FPS`** Mac render/HEVC · **`74.82 FPS`** live immersive Quest 3 `appDrawHz` · **`87.66 Hz`** Quest 3 `xrRafHz` (`4200×2200` `1.25×` layer, `20.6 ms` RTT p95, `0` drawErrors) = **`507.4 MP/s`** | **`2.3×` FPS @ `7.5×` pixels (`17.4×` raymarched pixel throughput)** |
 | **`https://sparkjs.dev/examples/webxr/`** | World Labs 3D Gaussian Splatting (`valley.spz`) | `89.9 FPS` mono 2D (`0.86 MP`) | **`87.07 FPS`** paired on Quest 3 (`1,727/1,745` = `99.0%`, `11.1 ms` RTT p95, `0` drops) | **`7.5×` stereo pixels @ `87.1 FPS`** |
 | **`https://threejs.org/examples/webxr_vr_rollercoaster.html`** | Procedural WebXR Rollercoaster | `90 FPS` mono 2D (`0.86 MP`) | **`86.80 FPS`** paired on Quest 3 (`1,723/1,738` = `99.1%`, `18.0 ms` RTT p95, `0` drops) | **`7.5×` stereo pixels @ `86.8 FPS`** |

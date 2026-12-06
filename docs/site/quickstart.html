@@ -207,7 +207,10 @@ make build
               <strong>Stream any external WebXR URL on your Mac GPU (<code>--url</code>)</strong>
               <div class="code-wrap">
                 <div class="code-head"><span>shell · zero-modification external WebXR offloading</span><button class="copy-btn" type="button">Copy</button></div>
-                <pre><code># Raymarched 3D fractals: 74.8 FPS live stereo (1792×1792/eye, 87.7 Hz Quest XR) vs. 34.1 FPS mono on Quest 3
+                <pre><code># 7.4M 3D Gaussian Splats (91 MB Castle Reichenstein Museum — exceeds standalone Quest 3 memory/fillrate)
+./opencloudxr serve --url "https://superspl.at/s?id=86dd66c1&amp;webgl=" --raster 1792 --bitrate 24
+
+# Raymarched 3D fractals: 74.8 FPS live stereo (1792×1792/eye, 87.7 Hz Quest XR) vs. 34.1 FPS mono on Quest 3
 ./opencloudxr serve --url https://fractalvr.org/ --raster 1792 --bitrate 35
 
 # World Labs SparkJS 3D Gaussian Splatting Alpine Valley (87.1 FPS stereo on Quest 3)
