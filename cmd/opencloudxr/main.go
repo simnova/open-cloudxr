@@ -28,6 +28,8 @@ func main() {
 		err = runProbe(os.Args[2:])
 	case "encode-check":
 		err = runEncodeCheck(os.Args[2:])
+	case "bench":
+		err = runBench(os.Args[2:])
 	case "version", "-v", "--version":
 		fmt.Printf("opencloudxr %s (%s, %s/%s, %s)\n",
 			version, commit, runtime.GOOS, runtime.GOARCH, runtime.Version())
@@ -57,6 +59,7 @@ Commands:
   serve         Start the WebTransport (HTTP/3) server + embedded WebXR viewer
   probe         Probe Apple Silicon Metal, VideoToolbox, and dual-engine topology
   encode-check  Run a live hardware hevc.rtvc dual-eye encode sanity check
+  bench         Run an end-to-end Metal, VideoToolbox, Audio & Q72 wire benchmark
   version       Print version and platform metadata
 
 Run "opencloudxr <command> -h" for command-specific flags.

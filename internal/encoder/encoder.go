@@ -8,6 +8,12 @@ package encoder
 
 import "errors"
 
+// ErrUnsupportedPlatform is returned on hosts whose native GPU encoder backend
+// has not been implemented yet. macOS (Apple Silicon Metal + VideoToolbox) is
+// the first production backend in v0.1; Windows (D3D12/NVENC/AMF/QSV) and
+// Linux (Vulkan Video/VA-API/NVENC) backends are planned via OS build tags.
+var ErrUnsupportedPlatform = errors.New("encoder: native GPU backend not yet implemented for this OS (macOS Apple Silicon supported in v0.1; Windows/Linux planned)")
+
 // Raster selects one of the native per-eye stereo encode resolutions.
 type Raster int
 

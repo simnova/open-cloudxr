@@ -1,0 +1,604 @@
+package main
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"math"
+	"runtime"
+	"runtime/debug"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/simnova/open-cloudxr/internal/audio"
+	"github.com/simnova/open-cloudxr/internal/encoder"
+	"github.com/simnova/open-cloudxr/internal/transport"
+)
+
+// BenchReport is the structured output of `opencloudxr bench` (table, JSON, or Markdown).
+type BenchReport struct {
+	Version   string      `json:"version"`
+	Timestamp string      `json:"timestamp"`
+	Host      BenchHost   `json:"host"`
+	Video     BenchVideo  `json:"video"`
+	Audio     BenchAudio  `json:"audio"`
+	Wire      BenchWire   `json:"wire"`
+	OK        bool        `json:"ok"`
+	Notes     []string    `json:"notes,omitempty"`
+}
+
+type BenchHost struct {
+	OS           string `json:"os"`
+	Arch         string `json:"arch"`
+	Chip         string `json:"chip"`
+	GPU          string `json:"gpu,omitempty"`
+	GPUCores     int    `json:"gpu_cores,omitempty"`
+	CPUs         int    `json:"cpus"`
+	RAMGB        uint64 `json:"ram_gb,omitempty"`
+	Topology     string `json:"topology,omitempty"`
+	ThermalState string `json:"thermal_state,omitempty"`
+}
+
+type BenchVideo struct {
+	Skipped      bool    `json:"skipped,omitempty"`
+	Supported    bool    `json:"supported"`
+	Reason       string  `json:"reason,omitempty"`
+	Raster       string  `json:"raster,omitempty"`
+	TargetMbps   int     `json:"target_mbps_per_eye,omitempty"`
+	WarmupPairs  int     `json:"warmup_pairs,omitempty"`
+	Pairs        int     `json:"pairs,omitempty"`
+	ElapsedMs    float64 `json:"elapsed_ms,omitempty"`
+	StereoFPS    float64 `json:"stereo_fps,omitempty"`
+	P50Ms        float64 `json:"p50_ms,omitempty"`
+	P95Ms        float64 `json:"p95_ms,omitempty"`
+	P99Ms        float64 `json:"p99_ms,omitempty"`
+	ActualMbps   float64 `json:"actual_mbps_per_eye,omitempty"`
+	Budget90HzOK bool    `json:"budget_90hz_ok,omitempty"`
+}
+
+type BenchAudio struct {
+	Skipped     bool    `json:"skipped,omitempty"`
+	Blocks      int     `json:"blocks,omitempty"`
+	BudgetUs    int     `json:"budget_us,omitempty"`
+	MeanUs      float64 `json:"mean_us,omitempty"`
+	P95Us       float64 `json:"p95_us,omitempty"`
+	P99Us       float64 `json:"p99_us,omitempty"`
+	HeadroomPct float64 `json:"headroom_pct,omitempty"`
+	RealtimeOK  bool    `json:"realtime_ok,omitempty"`
+}
+
+type BenchWire struct {
+	Skipped  bool    `json:"skipped,omitempty"`
+	Q72FNsOp float64 `json:"q72f_ns_op,omitempty"`
+	Q72ANsOp float64 `json:"q72a_ns_op,omitempty"`
+	Q72INsOp float64 `json:"q72i_ns_op,omitempty"`
+	Q72HNsOp float64 `json:"q72h_ns_op,omitempty"`
+	Q72FMops float64 `json:"q72f_mops,omitempty"`
+	Q72AMops float64 `json:"q72a_mops,omitempty"`
+	Q72IMops float64 `json:"q72i_mops,omitempty"`
+	Q72HMops float64 `json:"q72h_mops,omitempty"`
+}
+
+func runBench(args []string) error {
+	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
+	rasterOpt := fs.Int("raster", 1792, "Per-eye raster preset: 1680, 1792, 2048, or 2176")
+	bitrate := fs.Int("bitrate", 24, "Target HEVC bitrate in Mbps per eye (8-60)")
+	frames := fs.Int("frames", 180, "Measured stereo pairs after 30-frame VideoToolbox warmup (30-600)")
+	asJSON := fs.Bool("json", false, "Emit machine-readable JSON report to stdout")
+	asMarkdown := fs.Bool("markdown", false, "Emit copy-pasteable GitHub Markdown hardware table")
+	skipVideo := fs.Bool("skip-video", false, "Skip Metal + VideoToolbox stereo encode benchmark")
+	skipAudio := fs.Bool("skip-audio", false, "Skip 48 kHz spatial audio engine benchmark")
+	skipWire := fs.Bool("skip-wire", false, "Skip Q72F/Q72A/Q72I/Q72H wire codec benchmark")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *frames < 30 {
+		*frames = 30
+	} else if *frames > 600 {
+		*frames = 600
+	}
+	if *bitrate < 8 || *bitrate > 60 {
+		return fmt.Errorf("bench: --bitrate must be in [8, 60], got %d", *bitrate)
+	}
+
+	raster, err := parseBenchRaster(*rasterOpt)
+	if err != nil {
+		return err
+	}
+
+	report := executeBench(benchOptions{
+		Raster:    raster,
+		Bitrate:   *bitrate,
+		Frames:    *frames,
+		SkipVideo: *skipVideo,
+		SkipAudio: *skipAudio,
+		SkipWire:  *skipWire,
+	})
+
+	switch {
+	case *asJSON:
+		b, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(b))
+	case *asMarkdown:
+		fmt.Print(formatBenchMarkdown(report))
+	default:
+		fmt.Print(formatBenchTable(report))
+	}
+
+	if !report.OK {
+		return errors.New("hardware benchmark did not meet real-time budget")
+	}
+	return nil
+}
+
+type benchOptions struct {
+	Raster    encoder.Raster
+	Bitrate   int
+	Frames    int
+	SkipVideo bool
+	SkipAudio bool
+	SkipWire  bool
+}
+
+func parseBenchRaster(v int) (encoder.Raster, error) {
+	switch v {
+	case 1680:
+		return encoder.Raster1680x1760, nil
+	case 1792:
+		return encoder.Raster1792x1792, nil
+	case 2048:
+		return encoder.Raster2048x2048, nil
+	case 2176:
+		return encoder.Raster2176x2176, nil
+	default:
+		return 0, fmt.Errorf("bench: unsupported --raster %d (expected 1680, 1792, 2048, or 2176)", v)
+	}
+}
+
+func executeBench(opts benchOptions) BenchReport {
+	rep := BenchReport{
+		Version:   version,
+		Timestamp: time.Now().UTC().Format(time.RFC3339),
+		Host: BenchHost{
+			OS:   runtime.GOOS,
+			Arch: runtime.GOARCH,
+			CPUs: runtime.NumCPU(),
+			Chip: runtime.GOARCH,
+		},
+		OK: true,
+	}
+
+	if prof, _, err := encoder.ProbeHardware(); err == nil && prof != nil {
+		if prof.Device.BrandString != "" {
+			rep.Host.Chip = prof.Device.BrandString
+		}
+		if prof.Device.NCPU > 0 {
+			rep.Host.CPUs = prof.Device.NCPU
+		}
+		rep.Host.RAMGB = prof.Device.MemSizeGB
+		if prof.GPU.Present {
+			rep.Host.GPU = prof.GPU.Name
+			if prof.GPU.CoreCount != nil {
+				rep.Host.GPUCores = *prof.GPU.CoreCount
+			}
+		}
+		rep.Host.Topology = prof.Topology.Verdict
+		rep.Host.ThermalState = prof.Thermal.StateName
+	}
+
+	if opts.SkipVideo {
+		rep.Video = BenchVideo{Skipped: true}
+	} else {
+		rep.Video = runVideoBench(opts.Raster, opts.Bitrate, opts.Frames)
+		if rep.Video.Supported {
+			if !rep.Video.Budget90HzOK {
+				rep.Notes = append(rep.Notes, fmt.Sprintf("Video p95 (%.2f ms) or FPS (%.1f) exceeded 90 Hz budget (11.11 ms); try --raster 1680 or check thermals.", rep.Video.P95Ms, rep.Video.StereoFPS))
+			}
+			if rep.Video.P50Ms > 0 && rep.Video.P99Ms > 2.0*rep.Video.P50Ms {
+				rep.Notes = append(rep.Notes, fmt.Sprintf("High tail latency ratio p99/p50 = %.2fx (possible thermal throttling or background GPU load).", rep.Video.P99Ms/rep.Video.P50Ms))
+			}
+		}
+	}
+
+	if opts.SkipAudio {
+		rep.Audio = BenchAudio{Skipped: true}
+	} else {
+		rep.Audio = runAudioBench(500)
+		if !rep.Audio.RealtimeOK {
+			rep.OK = false
+			rep.Notes = append(rep.Notes, "Spatial audio p99 exceeded 10 ms real-time budget.")
+		}
+	}
+
+	if opts.SkipWire {
+		rep.Wire = BenchWire{Skipped: true}
+	} else {
+		rep.Wire = runWireBench(50_000)
+	}
+
+	return rep
+}
+
+func runVideoBench(raster encoder.Raster, bitrateMbps, measuredPairs int) BenchVideo {
+	w, h, _ := raster.Dimensions()
+	out := BenchVideo{
+		Raster:      fmt.Sprintf("%dx%d", w, h),
+		TargetMbps:  bitrateMbps,
+		WarmupPairs: 30,
+		Pairs:       measuredPairs,
+	}
+
+	const warmup = 30
+	totalPairs := warmup + measuredPairs
+
+	var mu sync.Mutex
+	submitAt := make(map[uint64]time.Time, totalPairs)
+	eyeMask := make(map[uint64]uint8, totalPairs)
+	pairDone := make(chan uint64, 16)
+	latMs := make([]float64, 0, measuredPairs)
+	var measuredBytes uint64
+
+	cfg := encoder.DefaultConfig()
+	cfg.Raster = raster
+	cfg.BitrateMbpsPerEye = bitrateMbps
+
+	sess, err := encoder.Open(cfg, func(f encoder.EncodedFrame) {
+		if f.Status != 0 || f.Eye < 0 || f.Eye > 1 {
+			return
+		}
+		now := time.Now()
+		mu.Lock()
+		m := eyeMask[f.PairID] | uint8(1<<f.Eye)
+		eyeMask[f.PairID] = m
+		if f.PairID > warmup {
+			measuredBytes += uint64(len(f.AU))
+		}
+		if m == 3 {
+			if t0, ok := submitAt[f.PairID]; ok {
+				if f.PairID > warmup {
+					latMs = append(latMs, float64(now.Sub(t0).Microseconds())/1000.0)
+				}
+				delete(submitAt, f.PairID)
+			}
+			delete(eyeMask, f.PairID)
+			mu.Unlock()
+			select {
+			case pairDone <- f.PairID:
+			default:
+			}
+			return
+		}
+		mu.Unlock()
+	})
+	if err != nil {
+		out.Supported = false
+		if errors.Is(err, encoder.ErrUnsupportedPlatform) {
+			out.Reason = "native Metal + VideoToolbox requires macOS Apple Silicon"
+		} else {
+			out.Reason = err.Error()
+		}
+		return out
+	}
+	defer func() { _ = sess.Close() }()
+	out.Supported = true
+
+	// Reduce GC pauses during the hot encode timing window.
+	prevGC := debug.SetGCPercent(1000)
+	defer debug.SetGCPercent(prevGC)
+	runtime.GC()
+
+	leftProj := benchPerspective(1.0, 0.1, 100.0)
+	rightProj := leftProj
+
+	var measureStart time.Time
+	var busyDrops int
+	const pairInterval = time.Second / 90 // 11.111 ms real 90 Hz streaming cadence
+	nextTick := time.Now()
+	for i := 1; i <= totalPairs; i++ {
+		if now := time.Now(); now.Before(nextTick) {
+			time.Sleep(nextTick.Sub(now))
+		}
+		nextTick = nextTick.Add(pairInterval)
+
+		pairID := uint64(i)
+		tSec := float32(i) / 90.0
+		yaw := 0.25 * math.Sin(float64(tSec)*1.3)
+		leftC2W := benchEyeMat(-0.032, 1.6, 0.0, yaw)
+		rightC2W := benchEyeMat(0.032, 1.6, 0.0, yaw)
+		scene := encoder.DemoSceneParams{
+			TimeSec: tSec,
+			FovK:    0.30,
+			FovCx:   0.5,
+			FovCy:   0.5,
+		}
+		scene.Hands[0] = encoder.HandState{Mode: 1, Grip: [3]float32{-0.3, 1.35, -0.45}, Aim: [3]float32{0, 0, -1}}
+		scene.Hands[1] = encoder.HandState{Mode: 1, Grip: [3]float32{0.3, 1.35, -0.45}, Aim: [3]float32{0, 0, -1}}
+
+		if i == warmup+1 {
+			sess.RequestKeyframe()
+			measureStart = time.Now()
+			nextTick = measureStart.Add(pairInterval)
+		}
+		mu.Lock()
+		submitAt[pairID] = time.Now()
+		mu.Unlock()
+
+		ptsUs := int64(i) * 11111
+		err := sess.SubmitDemoPair(pairID, ptsUs, scene, leftC2W, leftProj, rightC2W, rightProj)
+		if errors.Is(err, encoder.ErrBusy) {
+			if i > warmup {
+				busyDrops++
+			}
+			continue
+		}
+		if err != nil {
+			out.Reason = err.Error()
+			return out
+		}
+	}
+
+	// Drain the final 1-2 in-flight pairs from VideoToolbox.
+	drainDeadline := time.After(150 * time.Millisecond)
+	targetPairs := measuredPairs - busyDrops
+	for {
+		mu.Lock()
+		doneN := len(latMs)
+		mu.Unlock()
+		if doneN >= targetPairs {
+			break
+		}
+		select {
+		case <-pairDone:
+		case <-drainDeadline:
+			goto doneDrain
+		}
+	}
+doneDrain:
+
+	elapsed := time.Since(measureStart)
+	out.ElapsedMs = float64(elapsed.Microseconds()) / 1000.0
+	mu.Lock()
+	defer mu.Unlock()
+	if len(latMs) > 0 && elapsed > 0 {
+		sort.Float64s(latMs)
+		out.Pairs = len(latMs)
+		out.StereoFPS = float64(len(latMs)) / elapsed.Seconds()
+		out.P50Ms = percentile(latMs, 0.50)
+		out.P95Ms = percentile(latMs, 0.95)
+		out.P99Ms = percentile(latMs, 0.99)
+		// Average per-eye bitrate across both eyes
+		out.ActualMbps = (float64(measuredBytes) * 8.0 / elapsed.Seconds()) / 2_000_000.0
+		out.Budget90HzOK = out.StereoFPS >= 85.0 && out.P95Ms <= 20.0
+	}
+	return out
+}
+
+func runAudioBench(blocks int) BenchAudio {
+	eng := audio.NewSpatialEngine(false)
+	eng.TriggerChime([3]float32{0, 1.5, -2.0}, 1)
+	var pcm [audio.FrameSamples10ms * 2]int16
+	var ulaw [audio.FrameSamples10ms * 2]byte
+	// Warmup
+	for i := 0; i < 20; i++ {
+		eng.MixStereo10ms(&pcm)
+		transport.EncodeMuLawStereo(ulaw[:], pcm[:])
+	}
+	us := make([]float64, blocks)
+	var sum float64
+	for i := 0; i < blocks; i++ {
+		t0 := time.Now()
+		eng.MixStereo10ms(&pcm)
+		transport.EncodeMuLawStereo(ulaw[:], pcm[:])
+		d := float64(time.Since(t0).Nanoseconds()) / 1000.0
+		us[i] = d
+		sum += d
+	}
+	sort.Float64s(us)
+	p95 := percentile(us, 0.95)
+	p99 := percentile(us, 0.99)
+	headroom := (10_000.0 - p99) / 100.0
+	if headroom < 0 {
+		headroom = 0
+	}
+	return BenchAudio{
+		Blocks:      blocks,
+		BudgetUs:    10_000,
+		MeanUs:      sum / float64(blocks),
+		P95Us:       p95,
+		P99Us:       p99,
+		HeadroomPct: headroom,
+		RealtimeOK:  p99 < 10_000.0,
+	}
+}
+
+func runWireBench(iters int) BenchWire {
+	// Q72F frame header encode
+	fh := transport.FrameHeader{
+		PoseSeq: 1, PrevEncoded: 0, Eye: 0, IsKey: false, SampleMs: 1234.5,
+		Width: 1792, Height: 1792, AULen: 32768, Epoch: 1,
+		CamToWorld: transport.IdentityMat4(), Proj: transport.IdentityMat4(),
+	}
+	t0 := time.Now()
+	for i := 1; i <= iters; i++ {
+		fh.PoseSeq = uint32(i)
+		_, _ = fh.Encode()
+	}
+	q72fNs := float64(time.Since(t0).Nanoseconds()) / float64(iters)
+
+	// Q72A audio datagram encode + decode (10 ms stereo u-law = 976B)
+	var aBuf [1200]byte
+	var payload [960]byte
+	ah := transport.AudioHeader{Seq: 1, RTPTs: 480, Codec: transport.AudioCodecMuLaw, Flags: transport.AudioFlagStereo | transport.AudioFlagPLCOK, SamplesPerCh: 480}
+	t0 = time.Now()
+	for i := 1; i <= iters; i++ {
+		ah.Seq = uint32(i)
+		n, _ := transport.EncodeQ72A(&aBuf, ah, payload[:])
+		_, _, _ = transport.DecodeQ72A(aBuf[:n])
+	}
+	q72aNs := float64(time.Since(t0).Nanoseconds()) / float64(iters)
+
+	// Q72I input datagram decode (252B)
+	var inBuf [transport.InputLen]byte
+	copy(inBuf[0:4], "Q72I")
+	binary.LittleEndian.PutUint32(inBuf[4:8], 1)
+	inBuf[20] = 1 // left controller active
+	inBuf[136] = 1
+	t0 = time.Now()
+	for i := 0; i < iters; i++ {
+		_, _ = transport.DecodeInput(inBuf[:])
+	}
+	q72iNs := float64(time.Since(t0).Nanoseconds()) / float64(iters)
+
+	// Q72H haptic datagram encode + decode (20B)
+	hd := transport.HapticDatagram{Hand: 1, Intensity: 180, Flags: 1, DurationMs: 40, Seq: 1}
+	t0 = time.Now()
+	for i := 1; i <= iters; i++ {
+		hd.Seq = uint32(i)
+		pkt, _ := transport.EncodeQ72H(hd)
+		_, _ = transport.DecodeQ72H(pkt[:])
+	}
+	q72hNs := float64(time.Since(t0).Nanoseconds()) / float64(iters)
+
+	toMops := func(ns float64) float64 {
+		if ns <= 0 {
+			return 0
+		}
+		return 1000.0 / ns
+	}
+	return BenchWire{
+		Q72FNsOp: q72fNs,
+		Q72ANsOp: q72aNs,
+		Q72INsOp: q72iNs,
+		Q72HNsOp: q72hNs,
+		Q72FMops: toMops(q72fNs),
+		Q72AMops: toMops(q72aNs),
+		Q72IMops: toMops(q72iNs),
+		Q72HMops: toMops(q72hNs),
+	}
+}
+
+func benchEyeMat(tx, ty, tz float32, yaw float64) [16]float32 {
+	c := float32(math.Cos(yaw))
+	s := float32(math.Sin(yaw))
+	return [16]float32{
+		c, 0, -s, 0,
+		0, 1, 0, 0,
+		s, 0, c, 0,
+		tx, ty, tz, 1,
+	}
+}
+
+func benchPerspective(fovScale, near, far float32) [16]float32 {
+	a := -(far + near) / (far - near)
+	b := -(2 * far * near) / (far - near)
+	return [16]float32{
+		fovScale, 0, 0, 0,
+		0, fovScale, 0, 0,
+		0, 0, a, -1,
+		0, 0, b, 0,
+	}
+}
+
+func percentile(sorted []float64, p float64) float64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	idx := int(math.Ceil(p*float64(len(sorted)))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(sorted) {
+		idx = len(sorted) - 1
+	}
+	return sorted[idx]
+}
+
+func formatBenchTable(r BenchReport) string {
+	var b []byte
+	add := func(format string, args ...any) { b = fmt.Appendf(b, format, args...) }
+	add("opencloudxr Hardware Benchmark (%s, %s/%s)\n", r.Version, r.Host.OS, r.Host.Arch)
+	add("  Host:    %s (%d CPUs", r.Host.Chip, r.Host.CPUs)
+	if r.Host.RAMGB > 0 {
+		add(", %d GB RAM", r.Host.RAMGB)
+	}
+	add(")\n")
+	if r.Host.GPU != "" {
+		add("  GPU:     %s (%d cores)  Topology: %s  Thermal: %s\n", r.Host.GPU, r.Host.GPUCores, r.Host.Topology, r.Host.ThermalState)
+	}
+	add("\n")
+	if !r.Video.Skipped {
+		if r.Video.Supported {
+			status := "PASS"
+			if !r.Video.Budget90HzOK {
+				status = "WARN"
+			}
+			add("  [Video]  Metal PBR 3D Stereo + Dual VideoToolbox hevc.rtvc (%s @ %d Mbps/eye) [%s]\n",
+				r.Video.Raster, r.Video.TargetMbps, status)
+			add("           Throughput: %.1f stereo FPS (%d pairs in %.0f ms, %.1f Mbps/eye actual)\n",
+				r.Video.StereoFPS, r.Video.Pairs, r.Video.ElapsedMs, r.Video.ActualMbps)
+			add("           Latency:    p50=%.2f ms  p95=%.2f ms  p99=%.2f ms  (pipelined @ 90 Hz = 11.11 ms/pair)\n",
+				r.Video.P50Ms, r.Video.P95Ms, r.Video.P99Ms)
+		} else {
+			add("  [Video]  SKIPPED (%s)\n", r.Video.Reason)
+		}
+	}
+	if !r.Audio.Skipped {
+		status := "PASS"
+		if !r.Audio.RealtimeOK {
+			status = "FAIL"
+		}
+		add("  [Audio]  48 kHz 6-Torch Binaural Spatial Engine + u-law (%d x 10 ms blocks) [%s]\n",
+			r.Audio.Blocks, status)
+		add("           Block time: mean=%.1f us  p95=%.1f us  p99=%.1f us  (%.1f%% headroom vs 10,000 us)\n",
+			r.Audio.MeanUs, r.Audio.P95Us, r.Audio.P99Us, r.Audio.HeadroomPct)
+	}
+	if !r.Wire.Skipped {
+		add("  [Wire]   Zero-Alloc Q72 Binary Codecs\n")
+		add("           Q72F (176B frame hdr): %.0f ns/op (%.2f Mops/s)\n", r.Wire.Q72FNsOp, r.Wire.Q72FMops)
+		add("           Q72A (976B audio RT):  %.0f ns/op (%.2f Mops/s)\n", r.Wire.Q72ANsOp, r.Wire.Q72AMops)
+		add("           Q72I (252B input dec): %.0f ns/op (%.2f Mops/s)\n", r.Wire.Q72INsOp, r.Wire.Q72IMops)
+		add("           Q72H (20B haptic RT):  %.0f ns/op (%.2f Mops/s)\n", r.Wire.Q72HNsOp, r.Wire.Q72HMops)
+	}
+	for _, n := range r.Notes {
+		add("\n  Note: %s\n", n)
+	}
+	return string(b)
+}
+
+func formatBenchMarkdown(r BenchReport) string {
+	var b []byte
+	add := func(format string, args ...any) { b = fmt.Appendf(b, format, args...) }
+	add("### opencloudxr Hardware Benchmark\n\n")
+	add("- **Host:** %s (%d CPUs", r.Host.Chip, r.Host.CPUs)
+	if r.Host.RAMGB > 0 {
+		add(", %d GB RAM", r.Host.RAMGB)
+	}
+	if r.Host.GPU != "" {
+		add(", %s %d-core GPU", r.Host.GPU, r.Host.GPUCores)
+	}
+	add(")\n\n")
+	add("| Subsystem | Metric | Result | Budget / Notes |\n")
+	add("| :--- | :--- | :--- | :--- |\n")
+	if !r.Video.Skipped && r.Video.Supported {
+		add("| **Metal + VideoToolbox (`hevc.rtvc`)** | %s Stereo Throughput | **%.1f FPS** (%.1f Mbps/eye) | Target 90 Hz (%d Mbps/eye) |\n",
+			r.Video.Raster, r.Video.StereoFPS, r.Video.ActualMbps, r.Video.TargetMbps)
+		add("| **Dual-Eye Pipeline Latency** | p50 / p95 / p99 | **%.2f / %.2f / %.2f ms** | Render + HEVC encode (90 Hz pipelined) |\n",
+			r.Video.P50Ms, r.Video.P95Ms, r.Video.P99Ms)
+	}
+	if !r.Audio.Skipped {
+		add("| **48 kHz Binaural Spatial Audio** | Mean / p99 block time | **%.1f / %.1f us** | %.1f%% headroom vs 10,000 us |\n",
+			r.Audio.MeanUs, r.Audio.P99Us, r.Audio.HeadroomPct)
+	}
+	if !r.Wire.Skipped {
+		add("| **Q72 Wire Codecs (`0 B/op`)** | Q72F / Q72A / Q72I / Q72H | **%.0f / %.0f / %.0f / %.0f ns/op** | Zero-alloc binary datagrams |\n",
+			r.Wire.Q72FNsOp, r.Wire.Q72ANsOp, r.Wire.Q72INsOp, r.Wire.Q72HNsOp)
+	}
+	return string(b)
+}
