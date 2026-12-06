@@ -207,8 +207,8 @@ make build
               <strong>Stream any external WebXR URL on your Mac GPU (<code>--url</code>)</strong>
               <div class="code-wrap">
                 <div class="code-head"><span>shell · zero-modification external WebXR offloading</span><button class="copy-btn" type="button">Copy</button></div>
-                <pre><code># 7.4M 3D Gaussian Splats (91 MB Castle Reichenstein Museum — exceeds standalone Quest 3 memory/fillrate)
-./opencloudxr serve --url "https://superspl.at/s?id=86dd66c1&amp;webgl=" --raster 1792 --bitrate 24
+                <pre><code># 7.4M 3D Gaussian Splats (91 MB Castle Reichenstein Museum — share URLs auto-rewrite to WebGL VR!)
+./opencloudxr serve --url https://superspl.at/scene/86dd66c1 --raster 1792 --bitrate 24
 
 # Raymarched 3D fractals: 74.8 FPS live stereo (1792×1792/eye, 87.7 Hz Quest XR) vs. 34.1 FPS mono on Quest 3
 ./opencloudxr serve --url https://fractalvr.org/ --raster 1792 --bitrate 35
@@ -269,8 +269,8 @@ make build
           <tbody>
             <tr>
               <td><code>opencloudxr serve</code></td>
-              <td><code>--url https://...</code>, <code>--scene world.cxrscene</code>, <code>--raster 1792|2048</code>, <code>--http :8080</code>, <code>--wt :4433</code>, <code>--bitrate 35</code>, <code>--foveation auto|fixed|eye|off</code>, <code>--test-pattern</code>, <code>--visible</code></td>
-              <td>Runs HTTP/3 WebTransport server + embedded WebXR viewer + 90 Hz controller + LAN pairing; streams built-in Metal PBR, baked <code>.cxrscene</code> worlds, or any external WebXR <code>--url</code>.</td>
+              <td><code>--url https://...</code>, <code>--scene world.cxrscene</code>, <code>--raster 1792|2048</code>, <code>--bitrate 24</code>, <code>--audio</code>, <code>--audio-loopback</code>, <code>--foveation auto|fixed|eye|off</code>, <code>--test-pattern</code>, <code>--visible</code></td>
+              <td>Runs HTTP/3 WebTransport server + embedded WebXR viewer + <code>/dashboard</code> hot world switcher + 48 kHz bidirectional audio + <code>Q72H</code> haptics + 10 Hz AIMD controller.</td>
             </tr>
             <tr>
               <td><code>opencloudxr probe</code></td>

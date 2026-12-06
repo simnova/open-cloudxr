@@ -73,6 +73,9 @@ Produces a single self-contained `arm64` Mach-O binary at `./bin/opencloudxr` wi
 NVIDIA CloudXR excels on Windows/Linux RTX servers, but Apple Silicon's hardware VideoToolbox stack behaves very differently from NVENC (no public cyclic intra-refresh, no per-CTU QP maps, no AV1 encode, and synchronous per-session blocking in low-latency mode). `opencloudxr` is engineered from empirical Apple Silicon measurements:
 
 - **Dual-Engine Low-Latency HEVC (`hevc.rtvc` + `BaseFrameQP`):** Solves persistent still-hold compression artifacts (`+10 to +15.5 dB` PSNR, `0.998–0.9998` SSIM across 4 scenes) via Apple's `EnableLowLatencyRateControl` encoder + alternating-eye 2-frame `BaseFrameQP` pulses, dispatched concurrently across independent per-eye queues (`|L-R| p50 = 0.08 ms`).
+- **48 kHz Bidirectional WebXR Audio (`Q72A` Speaker + `Q72M` Microphone):** Zero-dependency, zero-alloc (`950 ns/op`, `0 B/op`) 48 kHz stereo speaker downlink + mono Quest 3 mic uplink over WebTransport datagrams — featuring a pure-Go 6-torch binaural ITD/ILD spatial audio engine for native scenes (`99.4%` Wi-Fi delivery, `15.3 ms` AudioWorklet buffer, `0` underruns) AND automatic page speaker tap + `getUserMedia` Quest 3 mic injection for `--url` external WebXR sites.
+- **Full Touch v3 Controllers, Hand Tracking & `Q72H` Haptics:** Packs thumbsticks, A/B/X/Y/menu buttons, triggers, grip, and 5 articulated fingertips into the sealed 252B `Q72I` / 536B `Q72X` wire contract, with 20B `Q72H` haptic rumble pulses back to Quest 3 controllers.
+- **Live Companion Dashboard (`/dashboard`) & Zero-Reconnect World Switcher:** Open `http://<mac>:8080/dashboard` for live FPS/bitrate/audio telemetry, real-time bitrate slider (`/api/bitrate`), and 1-click hot-switching between external WebXR worlds (`/api/switch-url`) without restarting the server or disconnecting Quest 3.
 - **Dynamic Projective Overscan + Yaw-Keystone Coupling:** Exact projective trig feedforward (`oX ∈ [1.12, 1.45]`, `oY >= 1 + 0.55*(oX - 1)`) eliminates wide-FOV vertical corner keystoning (`coverageBorderFrames -67.2%`, `outOfRange -65.1%`, zero WebCodecs reconfigures).
 - **Adaptive 3-Tier Foveated Encoding (`OPENCLOUDXR-FOV-v1`):** Single-pass fused Metal Möbius warp → `1792 × 1792` NV12 (`1.03–1.14 ms` on M1 Max) paired with zero-extra-pass WebGL2 unwarp inside the Quest reprojection shader:
   - **Tier 0:** Uniform (`k = 0`)
@@ -113,8 +116,8 @@ uv run --with numpy --with pillow python3 tools/bake_scene.py --chess-copies 3 -
 Point `opencloudxr serve --url <https://...>` at **any unmodified public WebXR URL** (Three.js, SparkJS 3D Gaussian Splats, raymarched shaders, Babylon.js, A-Frame). `opencloudxr` launches headless Chromium on your Mac's Metal GPU, injects a zero-dependency **Virtual WebXR 1.0 runtime** (`navigator.xr`) before page scripts execute, hardware-encodes dual `1792×1792` HEVC eyes directly via Apple Silicon VideoToolbox (`WebCodecs`, **zero macOS Screen Recording permissions**), and streams them to Meta Quest 3 with 90 Hz rotational homography reprojection and live 6-DoF controllers:
 
 ```sh
-# 7.4M 3D Gaussian Splats (91 MB Castle Reichenstein Museum — exceeds standalone Quest 3 memory/fillrate)
-./bin/opencloudxr serve --url "https://superspl.at/s?id=86dd66c1&webgl=" --raster 1792 --bitrate 24
+# 7.4M 3D Gaussian Splats (91 MB Castle Reichenstein Museum — share URLs auto-rewrite to WebGL VR!)
+./bin/opencloudxr serve --url https://superspl.at/scene/86dd66c1 --raster 1792 --bitrate 24
 
 # Real-time 3D raymarched Mandelbulb fractals (crushes mobile GPUs; flies on Apple Silicon)
 ./bin/opencloudxr serve --url https://fractalvr.org/ --raster 1792 --bitrate 35
@@ -159,11 +162,12 @@ Point `opencloudxr serve --url <https://...>` at **any unmodified public WebXR U
 opencloudxr/
 ├── cmd/opencloudxr/      # Single executable CLI (serve, probe, encode-check, version)
 ├── internal/
+│   ├── audio/            # Zero-alloc 48 kHz binaural ITD/ILD spatial audio engine + mic loopback monitor
 │   ├── controller/       # 90 Hz AIMD, projective trig + keystone overscan, 48B feedback/gaze, 3-tier foveation
-│   ├── encoder/          # CGO bridge to Apple Silicon dual-engine VideoToolbox + embedded Metal shaders
-│   ├── transport/        # HTTP/3 WebTransport server, 7-day ECDSA cert pinning, Q72 wire codec, LAN pairing
-│   ├── urlbridge/        # External --url WebXR host Chromium bridge (stdlib RFC 6455 WS, CDP, Virtual WebXR 1.0 + WebCodecs HEVC)
-│   └── viewer/           # Embedded zero-dep WebXR/WebCodecs browser client + Node wire/bijection tests
+│   ├── encoder/          # CGO bridge to Apple Silicon dual-engine VideoToolbox + Metal PBR (Contact AO + 6-DoF grab)
+│   ├── transport/        # HTTP/3 WebTransport server, Q72F/P/I/X/A/M/H codecs, /dashboard & /api/switch-url
+│   ├── urlbridge/        # External --url WebXR host Chromium bridge (stdlib WS, CDP, Touch v3/Hands, Audio/Mic, AIMD 0x05)
+│   └── viewer/           # Embedded WebXR/WebCodecs viewer, AudioWorklet engine, Companion Dashboard + 30 Node tests
 ├── examples/             # Standalone WebGL2 stereo stress scenes + custom scene template
 ├── bench/                # No-headset-required real Metal + hevc.rtvc optical foveation benchmark
 ├── docs/

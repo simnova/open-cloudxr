@@ -120,6 +120,18 @@ func runServe(args []string) error {
 		bridgeHandler = bridge.Handler()
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var switchURLFn func(string) (string, error)
+	var activeURLFn func() string
+	if bridge != nil {
+		switchURLFn = func(rawURL string) (string, error) {
+			return bridge.Navigate(ctx, rawURL)
+		}
+		activeURLFn = bridge.CurrentURL
+	}
+
 	srv, err = transport.NewServer(transport.ServerConfig{
 		HTTPAddr:          *httpAddr,
 		WTAddr:            *wtAddr,
@@ -129,6 +141,8 @@ func runServe(args []string) error {
 		FoveationMode:     fovMode,
 		Logger:            logger,
 		URLBridgeHandler:  bridgeHandler,
+		OnSwitchURL:       switchURLFn,
+		ActiveURL:         activeURLFn,
 		OnIDRRequest: func() {
 			if enc != nil {
 				enc.RequestKeyframe()
@@ -184,9 +198,6 @@ func runServe(args []string) error {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	if err = srv.Start(ctx); err != nil {
 		return err
 	}
@@ -231,6 +242,7 @@ func runServe(args []string) error {
 
 	fmt.Printf("opencloudxr %s listening\n", version)
 	fmt.Printf("  Viewer HTTP:       http://%s\n", srv.HTTPAddr())
+	fmt.Printf("  Companion UI:      http://%s/dashboard\n", srv.HTTPAddr())
 	fmt.Printf("  WebTransport UDP:  https://%s/q72b\n", srv.WTAddr())
 	fmt.Printf("  Cert SHA-256 pin:  %s\n", srv.CertFingerprint())
 	fmt.Printf("  Foveation mode:    %s\n", fovMode)

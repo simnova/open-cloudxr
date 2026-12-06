@@ -56,6 +56,7 @@ type Bridge struct {
 
 	mu         sync.Mutex
 	bridgeWS   *WSConn
+	targetURL  string
 	forceIDR   atomic.Bool
 	ctrlSeq    atomic.Uint32
 	poseBuf    [536]byte // 352B base + 24B Touch v3 stick/buttons + 160B articulated hand tips
@@ -109,7 +110,36 @@ func New(cfg Config) (*Bridge, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Bridge{cfg: cfg, log: log}, nil
+	return &Bridge{cfg: cfg, log: log, targetURL: cfg.TargetURL}, nil
+}
+
+// CurrentURL returns the currently loaded external WebXR URL.
+func (b *Bridge) CurrentURL() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.targetURL
+}
+
+// Navigate hot-switches the host Chromium tab to a new external WebXR URL
+// without restarting the server or dropping the Quest 3 WebTransport session.
+func (b *Bridge) Navigate(ctx context.Context, rawURL string) (string, error) {
+	rewritten := RewriteTargetURL(rawURL)
+	u, err := url.Parse(rewritten)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", errors.New("urlbridge: invalid http/https URL")
+	}
+	b.mu.Lock()
+	b.targetURL = rewritten
+	b.mu.Unlock()
+	b.forceIDR.Store(true)
+	if err := b.cdpCall("Page.navigate", map[string]any{"url": rewritten}); err != nil {
+		return "", err
+	}
+	b.log.Info("urlbridge hot-switched external WebXR URL", "url", rewritten)
+	if b.cfg.AutoEnterVR {
+		go b.autoEnterVRLoop(ctx)
+	}
+	return rewritten, nil
 }
 
 // RequestIDR flags the next pose tick to force closed keyframes on both eyes.

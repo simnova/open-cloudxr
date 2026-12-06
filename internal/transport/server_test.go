@@ -13,9 +13,19 @@ import (
 )
 
 func TestServerStartsAndServesEmbeddedViewer(t *testing.T) {
+	var switchedTo string
+	var updatedBps uint32
 	srv, err := NewServer(ServerConfig{
 		HTTPAddr: "127.0.0.1:0",
 		WTAddr:   "127.0.0.1:0",
+		OnSwitchURL: func(rawURL string) (string, error) {
+			switchedTo = rawURL
+			return rawURL, nil
+		},
+		ActiveURL: func() string { return switchedTo },
+		OnBitrateUpdate: func(bps uint32) {
+			updatedBps = bps
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -71,6 +81,35 @@ func TestServerStartsAndServesEmbeddedViewer(t *testing.T) {
 	_ = resp.Body.Close()
 	if !strings.Contains(string(body), "q72-viewer.mjs") {
 		t.Fatal("embedded index.html missing q72-viewer.mjs import")
+	}
+
+	// 4. Live Companion Dashboard & runtime /api/switch-url + /api/bitrate
+	resp, err = http.Get(base + "/dashboard")
+	if err != nil {
+		t.Fatalf("GET /dashboard: %v", err)
+	}
+	dashBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(dashBody), "Companion Dashboard") {
+		t.Fatalf("unexpected /dashboard response: status=%d", resp.StatusCode)
+	}
+
+	resp, err = http.Post(base+"/api/switch-url", "application/json", strings.NewReader(`{"url":"https://fractalvr.org/"}`))
+	if err != nil {
+		t.Fatalf("POST /api/switch-url: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || switchedTo != "https://fractalvr.org/" {
+		t.Fatalf("switch-url failed: status=%d switchedTo=%q", resp.StatusCode, switchedTo)
+	}
+
+	resp, err = http.Post(base+"/api/bitrate", "application/json", strings.NewReader(`{"mbps":32}`))
+	if err != nil {
+		t.Fatalf("POST /api/bitrate: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || updatedBps != 32_000_000 {
+		t.Fatalf("bitrate failed: status=%d updatedBps=%d", resp.StatusCode, updatedBps)
 	}
 }
 

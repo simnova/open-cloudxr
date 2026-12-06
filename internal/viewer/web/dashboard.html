@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>opencloudxr — Live Companion Dashboard</title>
+<style>
+  :root { color-scheme: dark; --bg: #0b0e14; --card: #131924; --border: #232d3f; --text: #e6edf3; --muted: #8b9bb4; --accent: #388bfd; --green: #3fb950; --amber: #d29922; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); padding: 20px; max-width: 1120px; margin-inline: auto; }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; border-bottom: 1px solid var(--border); padding-bottom: 14px; }
+  h1 { margin: 0; font-size: 1.35rem; display: flex; align-items: center; gap: 10px; }
+  .pill { font-size: 0.78rem; padding: 3px 10px; border-radius: 99px; font-weight: 600; background: #1e2636; color: var(--muted); }
+  .pill.live { background: rgba(63, 185, 80, 0.16); color: var(--green); border: 1px solid rgba(63, 185, 80, 0.4); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+  .k { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 6px; }
+  .v { font-size: 1.35rem; font-weight: 700; font-family: ui-monospace, monospace; }
+  .sub { font-size: 0.78rem; color: var(--muted); margin-top: 4px; font-family: ui-monospace, monospace; }
+  section.panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+  section.panel h2 { margin: 0 0 10px; font-size: 1rem; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input[type="text"], input[type="url"] { flex: 1; min-width: 240px; padding: 9px 12px; border-radius: 6px; border: 1px solid var(--border); background: #0d121b; color: var(--text); font-family: ui-monospace, monospace; font-size: 0.88rem; }
+  button { padding: 9px 14px; border-radius: 6px; border: 1px solid var(--border); background: #1d2637; color: var(--text); font-weight: 600; cursor: pointer; font-size: 0.85rem; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .presets { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; margin-top: 12px; }
+  .preset { text-align: left; padding: 10px 12px; display: flex; flex-direction: column; gap: 3px; }
+  .preset small { color: var(--muted); font-weight: 400; font-size: 0.76rem; }
+  canvas.spark { width: 100%; height: 84px; background: #090c12; border: 1px solid var(--border); border-radius: 6px; display: block; margin-top: 8px; }
+  .msg { font-size: 0.82rem; font-family: ui-monospace, monospace; color: var(--green); margin-top: 8px; min-height: 1.1em; }
+  .pairing { font-family: ui-monospace, monospace; font-size: 0.8rem; color: #79c0ff; word-break: break-all; margin: 4px 0; }
+  a { color: #79c0ff; text-decoration: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>
+    <span>opencloudxr</span>
+    <span id="connPill" class="pill">Waiting for Headset</span>
+    <span id="ctrlPill" class="pill">WARMUP</span>
+  </h1>
+  <div class="row">
+    <a href="/" style="font-size:0.86rem;">&larr; WebXR Viewer</a>
+  </div>
+</header>
+
+<div class="grid">
+  <div class="card"><div class="k">Stereo Send Rate</div><div class="v" id="fpsVal">0.0 FPS</div><div class="sub" id="framesSub">L: 0 · R: 0</div></div>
+  <div class="card"><div class="k">Target Bitrate / Eye</div><div class="v" id="bpsVal">—</div><div class="sub" id="dropSub">Drops L: 0 · R: 0</div></div>
+  <div class="card"><div class="k">Headset Poses / Inputs</div><div class="v" id="poseVal">0</div><div class="sub" id="inputSub">Inputs: 0 · Haptics: 0</div></div>
+  <div class="card"><div class="k">48 kHz Audio Q72A / Q72M</div><div class="v" id="audioVal">0 / 0</div><div class="sub">Speaker / Mic pkts</div></div>
+  <div class="card"><div class="k">Möbius Foveation</div><div class="v" id="fovVal">Tier 0</div><div class="sub" id="fovSub">k = 0.00</div></div>
+</div>
+
+<section class="panel">
+  <h2>Live Stereo FPS &amp; Drops Sparkline (60 s)</h2>
+  <canvas id="spark" class="spark" width="960" height="84"></canvas>
+</section>
+
+<section class="panel" id="switcherPanel">
+  <h2>Live External WebXR World Switcher (Zero Reconnect)</h2>
+  <div class="sub" id="activeUrlText" style="margin-bottom:10px;">Active URL: —</div>
+  <div class="row">
+    <input id="customUrl" type="url" placeholder="Paste any WebXR URL or superspl.at/scene/... link">
+    <button id="switchBtn" class="primary" type="button">Switch Live</button>
+  </div>
+  <div class="presets">
+    <button class="preset" data-url="https://superspl.at/scene/86dd66c1">
+      <strong>Castle Reichenstein Museum</strong>
+      <small>7.4M 3D Gaussian Splats (91 MB · Auto WebGL VR)</small>
+    </button>
+    <button class="preset" data-url="https://fractalvr.org/">
+      <strong>FractalVR Mandelbulb</strong>
+      <small>Live 3D raymarched shaders (75–79 FPS on M1 Max)</small>
+    </button>
+    <button class="preset" data-url="https://sparkjs.dev/examples/webxr/">
+      <strong>SparkJS Alpine Valley</strong>
+      <small>World Labs 3D Gaussian Splats (87 FPS stereo)</small>
+    </button>
+    <button class="preset" data-url="https://threejs.org/examples/webxr_xr_ballshooter.html">
+      <strong>Three.js XR Ball Shooter</strong>
+      <small>Interactive 6-DoF Touch v3 controllers + triggers</small>
+    </button>
+    <button class="preset" data-url="https://threejs.org/examples/webxr_vr_rollercoaster.html">
+      <strong>Three.js VR Rollercoaster</strong>
+      <small>Procedural 87 FPS VR ride</small>
+    </button>
+    <button class="preset" data-url="https://threejs.org/examples/webxr_vr_sandbox.html">
+      <strong>Three.js HDR Mirror Sandbox</strong>
+      <small>Live 6-face dynamic HDR cubemap reflections</small>
+    </button>
+  </div>
+  <div id="switchMsg" class="msg"></div>
+</section>
+
+<section class="panel">
+  <h2>Live Bitrate Control (per eye)</h2>
+  <div class="row">
+    <input id="bpsSlider" type="range" min="8" max="60" value="24" style="flex:1; min-width:200px;">
+    <strong id="bpsLabel" style="font-family:ui-monospace,monospace; min-width:84px;">24 Mbps</strong>
+    <button id="applyBpsBtn" type="button">Apply</button>
+  </div>
+  <div id="bpsMsg" class="msg"></div>
+</section>
+
+<section class="panel">
+  <h2>Meta Quest Browser Pairing URLs</h2>
+  <div id="pairingList"></div>
+</section>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let prevFrames = 0;
+let prevTime = performance.now();
+const fpsHist = [];
+
+function drawSpark() {
+  const c = $('spark');
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, c.width, c.height);
+  if (fpsHist.length < 2) return;
+  ctx.strokeStyle = '#3fb950';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let i = 0; i < fpsHist.length; i++) {
+    const x = (i / Math.max(1, fpsHist.length - 1)) * c.width;
+    const y = c.height - Math.min(1, fpsHist[i] / 95) * (c.height - 12) - 6;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+}
+
+async function poll() {
+  try {
+    const s = await (await fetch('/api/status')).json();
+    const now = performance.now();
+    const dt = Math.max(0.1, (now - prevTime) / 1000);
+    const curFrames = s.framesSent?.[0] || 0;
+    const fps = prevFrames > 0 && curFrames >= prevFrames ? (curFrames - prevFrames) / dt : 0;
+    prevFrames = curFrames;
+    prevTime = now;
+    fpsHist.push(fps);
+    if (fpsHist.length > 120) fpsHist.shift();
+    drawSpark();
+
+    const pill = $('connPill');
+    pill.textContent = s.connected ? 'Headset Connected' : 'Waiting for Headset';
+    pill.className = s.connected ? 'pill live' : 'pill';
+    $('ctrlPill').textContent = s.controllerState || 'WARMUP';
+
+    $('fpsVal').textContent = fps.toFixed(1) + ' FPS';
+    $('framesSub').textContent = `L: ${s.framesSent?.[0] || 0} · R: ${s.framesSent?.[1] || 0}`;
+    const mbps = ((s.targetBitrateBps || 0) / 1e6).toFixed(1);
+    $('bpsVal').textContent = mbps + ' Mbps';
+    $('dropSub').textContent = `Drops L: ${s.framesDropped?.[0] || 0} · R: ${s.framesDropped?.[1] || 0}`;
+    $('poseVal').textContent = String(s.posesReceived || 0);
+    $('inputSub').textContent = `Inputs: ${s.inputsReceived || 0} · Haptics: ${s.hapticsSent || 0}`;
+    $('audioVal').textContent = `${s.audioDownPackets || 0} / ${s.audioMicPackets || 0}`;
+    $('fovVal').textContent = `Tier ${s.foveationTier || 0}`;
+    $('fovSub').textContent = `k = ${(s.foveationK || 0).toFixed(2)}`;
+
+    $('switcherPanel').style.display = s.canSwitchURL ? '' : 'none';
+    if (s.activeURL) $('activeUrlText').textContent = 'Active URL: ' + s.activeURL;
+
+    if (Array.isArray(s.pairingURLs)) {
+      $('pairingList').innerHTML = s.pairingURLs
+        .map((u) => `<div class="pairing"><a href="${u}" target="_blank" rel="noopener">${u}</a></div>`)
+        .join('');
+    }
+  } catch { /* retry next tick */ }
+}
+
+async function switchTo(url) {
+  if (!url) return;
+  $('switchMsg').textContent = 'Switching to ' + url + ' ...';
+  try {
+    const r = await fetch('/api/switch-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    const j = await r.json();
+    $('switchMsg').textContent = 'Switched live -> ' + j.url;
+  } catch (e) {
+    $('switchMsg').textContent = 'Switch failed: ' + e.message;
+  }
+}
+
+$('switchBtn').onclick = () => switchTo($('customUrl').value.trim());
+for (const btn of document.querySelectorAll('.preset')) {
+  btn.onclick = () => {
+    $('customUrl').value = btn.dataset.url;
+    switchTo(btn.dataset.url);
+  };
+}
+
+$('bpsSlider').oninput = () => { $('bpsLabel').textContent = $('bpsSlider').value + ' Mbps'; };
+$('applyBpsBtn').onclick = async () => {
+  const mbps = Number($('bpsSlider').value);
+  try {
+    const r = await fetch('/api/bitrate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mbps }),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    $('bpsMsg').textContent = `Applied ${mbps} Mbps/eye live.`;
+  } catch (e) {
+    $('bpsMsg').textContent = 'Bitrate update failed: ' + e.message;
+  }
+};
+
+poll();
+setInterval(poll, 500);
+</script>
+</body>
+</html>

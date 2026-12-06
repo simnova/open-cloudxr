@@ -70,6 +70,8 @@ typedef struct {
     simd_float4   sunDir;
     simd_float4   torchPos[6];
     simd_float4   teleMeta;
+    simd_float4   selPos[2];
+    simd_float4   selMisc[2];
 } pbr_frame_u_t;
 
 typedef struct {
@@ -723,6 +725,52 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
             simd_make_float4( 3.4f, 2.2f,  3.5f, 3.5f + 0.50f * sinf(tSec * 7.1f + 5.1f)),
         };
 
+        // CPU ray-AABB hover/grab selection for interactive 6-DoF hands/controllers (once per pair)
+        simd_float4 selPos[2]  = { simd_make_float4(0, 0, 0, 0), simd_make_float4(0, 0, 0, 0) };
+        simd_float4 selMisc[2] = { simd_make_float4(0, 0, 0, 0), simd_make_float4(0, 0, 0, 0) };
+        if (scene) {
+            for (int h = 0; h < 2; h++) {
+                const cloudxr_hand_state_t *hs = &scene->hands[h];
+                if (hs->mode <= 0) continue;
+                simd_float3 ro = simd_make_float3(hs->grip[0], hs->grip[1], hs->grip[2]);
+                simd_float3 rd = simd_make_float3(hs->aim[0], hs->aim[1], hs->aim[2]);
+                float rl = simd_length(rd);
+                if (rl < 1e-4f) continue;
+                rd /= rl;
+                float bestT = 6.0f;
+                int bestDraw = -1;
+                for (uint32_t d = 0; d < sc->numDraws; d++) {
+                    const cxr_draw_t *dr = &sc->draws[d];
+                    // Only pick graspable props/chess pieces (compact AABB radius < 0.75m)
+                    simd_float3 bmin = simd_make_float3(dr->aabbMin[0], dr->aabbMin[1], dr->aabbMin[2]);
+                    simd_float3 bmax = simd_make_float3(dr->aabbMax[0], dr->aabbMax[1], dr->aabbMax[2]);
+                    simd_float3 ext = (bmax - bmin) * 0.5f;
+                    float rad = simd_length(ext);
+                    if (rad < 0.01f || rad > 0.75f) continue;
+                    simd_float3 ctr = (bmin + bmax) * 0.5f;
+                    simd_float3 oc = ctr - ro;
+                    float proj = simd_dot(oc, rd);
+                    if (proj < 0.05f || proj > bestT) continue;
+                    simd_float3 closest = ro + rd * proj;
+                    if (simd_length(closest - ctr) <= rad * 1.15f) {
+                        bestT = proj;
+                        bestDraw = (int)d;
+                    }
+                }
+                if (bestDraw >= 0) {
+                    const cxr_draw_t *dr = &sc->draws[bestDraw];
+                    simd_float3 bmin = simd_make_float3(dr->aabbMin[0], dr->aabbMin[1], dr->aabbMin[2]);
+                    simd_float3 bmax = simd_make_float3(dr->aabbMax[0], dr->aabbMax[1], dr->aabbMax[2]);
+                    simd_float3 ctr = (bmin + bmax) * 0.5f;
+                    float rad = simd_length((bmax - bmin) * 0.5f) * 1.15f;
+                    float grabK = fmaxf(hs->trigger, hs->squeeze);
+                    grabK = fminf(1.0f, fmaxf(0.0f, (grabK - 0.30f) / 0.55f));
+                    selPos[h] = simd_make_float4(ctr.x, ctr.y, ctr.z, rad);
+                    selMisc[h] = simd_make_float4(1.0f, grabK, 0.0f, 0.0f);
+                }
+            }
+        }
+
         // Pass 2: Left & Right 4x MSAA HDR Stereo Render
         const float *c2ws[2]  = { left_c2w, right_c2w };
         const float *projs[2] = { left_proj, right_proj };
@@ -766,7 +814,9 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
             for (int i = 0; i < 6; i++) fu.torchPos[i] = torches[i];
             fu.teleMeta = simd_make_float4(scene ? scene->tele_x : 0.0f,
                                            scene ? scene->tele_z : 0.0f,
-                                           (scene && scene->tele_active) ? 1.0f : 0.0f, 0.0f);
+                                           (scene && scene->tele_active) ? 1.0f : 0.0f, 0.85f);
+            fu.selPos[0] = selPos[0];   fu.selPos[1] = selPos[1];
+            fu.selMisc[0] = selMisc[0]; fu.selMisc[1] = selMisc[1];
 
             [re setRenderPipelineState:sc->pbrPSO];
             [re setDepthStencilState:sc->depthWriteState];

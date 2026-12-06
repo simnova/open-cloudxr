@@ -24,7 +24,9 @@ struct FrameUniforms {
     float4   camPos;      // xyz = eye world pos, w = timeSec
     float4   sunDir;      // xyz = unit dir to sun, w = sun intensity
     float4   torchPos[6]; // xyz = world pos, w = intensity
-    float4   teleMeta;    // x = teleX, y = teleZ, z = teleActive, w = heroGlow
+    float4   teleMeta;    // x = teleX, y = teleZ, z = teleActive, w = aoStrength
+    float4   selPos[2];   // xyz = hovered/grabbed submesh center, w = radius
+    float4   selMisc[2];  // x = active (0/1), y = grabK (0..1)
 };
 
 struct MatUniforms {
@@ -140,6 +142,14 @@ vertex PbrOut pbr_vert(const device CxrVertex *verts [[buffer(0)]],
     float3 p = float3(verts[vid].pos);
     float3 n = float3(verts[vid].norm);
     float4 t = float4(verts[vid].tangent);
+    for (int h = 0; h < 2; h++) {
+        if (u.selMisc[h].x > 0.5f && u.selMisc[h].y > 0.01f) {
+            float d = distance(p, u.selPos[h].xyz);
+            if (d < u.selPos[h].w) {
+                p.y += u.selMisc[h].y * 0.22f;
+            }
+        }
+    }
     o.pos       = u.viewProj * float4(p, 1.0f);
     o.worldPos  = p;
     o.worldNrm  = n;
@@ -330,10 +340,43 @@ fragment float4 pbr_frag(PbrOut in [[stage_in]],
     float3 kD = (1.0f - F) * (1.0f - metallic);
     float3 ambient = kD * albedo * ambDiffuse + F * envSpec * (1.0f - roughness * 0.70f);
 
+    // 3b. Fast analytical contact AO (shadow gradient + fwidth crevice + floor/chessboard graze)
+    float aoStrength = clamp(u.teleMeta.w, 0.0f, 1.0f);
+    if (aoStrength > 0.01f) {
+        float contact = 1.0f;
+        if (in.worldPos.y < 2.5f && shadow < 0.98f) {
+            float3 sc = in.shadowPos.xyz / max(in.shadowPos.w, 1e-5f);
+            float2 suv = sc.xy * float2(0.5f, -0.5f) + 0.5f;
+            float off = 0.0018f + 0.0012f * fwidth(in.worldPos.y);
+            float s2 = shadowMap.sample_compare(shSmp, suv + float2(off, off), sc.z - 0.0007f);
+            contact = clamp(0.58f + 0.42f * min(shadow + s2, 1.5f), 0.0f, 1.0f);
+        }
+        float curv = clamp(length(fwidth(N)) * 1.8f, 0.0f, 1.0f);
+        float crev = 1.0f - curv * 0.30f * step(0.35f, fwidth(in.worldPos.y) * 8.0f);
+        float hBand = smoothstep(0.45f, 0.0f, abs(in.worldPos.y)) * 0.5f
+                    + smoothstep(1.10f, 0.65f, abs(in.worldPos.y - 0.8f)) * 0.5f;
+        float graze = 1.0f - hBand * 0.24f * (1.0f - abs(N.y));
+        float ao = mix(1.0f, contact * crev * graze, aoStrength);
+        ambient *= ao;
+        Lo *= mix(1.0f, ao, 0.55f);
+    }
+
     // 4. Shadow-mapped volumetric Mediterranean sun shafts & golden atmospheric depth
     float3 volSun = evalVolumetricSun(shadowMap, shSmp, u, u.camPos.xyz, in.worldPos, Lsun, uint2(in.pos.xy));
 
     float3 color = ambient + Lo + albedo * m.pbrParams.w + volSun + torchGlow;
+
+    // 5. Interactive 6-DoF hand/controller hover rim & grab glow (zero extra draw calls)
+    for (int h = 0; h < 2; h++) {
+        if (u.selMisc[h].x > 0.5f) {
+            float d = distance(in.worldPos, u.selPos[h].xyz);
+            float rim = (1.0f - smoothstep(0.0f, u.selPos[h].w * 1.6f, d));
+            if (rim > 0.001f) {
+                float pulse = 0.78f + 0.22f * sin(u.camPos.w * 6.0f);
+                color += float3(0.14f, 0.72f, 1.0f) * (rim * rim) * pulse * (0.45f + 1.4f * u.selMisc[h].y);
+            }
+        }
+    }
 
     // IWSDK Teleport landing ring projected crisply onto courtyard floor (y ~ 0)
     if (u.teleMeta.z > 0.5f && abs(in.worldPos.y) < 0.25f) {

@@ -32,11 +32,13 @@ type ServerConfig struct {
 	BitrateMbpsPerEye int    // initial per-eye target bitrate (default 15)
 	FoveationMode     string // "auto", "off", "fixed", "eye"
 	Logger            *slog.Logger
-	OnIDRRequest      func()                    // invoked when a viewer requests an immediate paired keyframe
-	OnEyeIDR          func(eye int)             // optional single-eye IDR recovery hook (falls back to OnIDRRequest)
-	OnBitrateUpdate   func(bpsPerEye uint32)    // optional 10 Hz AIMD bitrate update hook
-	OnMicAudio        func(AudioHeader, []byte) // invoked on incoming Q72M Quest microphone datagrams
-	URLBridgeHandler  http.Handler              // optional /api/url-bridge WebSocket handler for --url mode
+	OnIDRRequest      func()                              // invoked when a viewer requests an immediate paired keyframe
+	OnEyeIDR          func(eye int)                       // optional single-eye IDR recovery hook (falls back to OnIDRRequest)
+	OnBitrateUpdate   func(bpsPerEye uint32)              // optional 10 Hz AIMD bitrate update hook
+	OnMicAudio        func(AudioHeader, []byte)           // invoked on incoming Q72M Quest microphone datagrams
+	OnSwitchURL       func(rawURL string) (string, error) // optional live --url hot-switch hook for /api/switch-url
+	ActiveURL         func() string                       // optional active external URL reporter for /api/status
+	URLBridgeHandler  http.Handler                        // optional /api/url-bridge WebSocket handler for --url mode
 }
 
 // StatusSnapshot is served at GET /api/status for the WebXR viewer and tooling.
@@ -45,6 +47,8 @@ type StatusSnapshot struct {
 	CertHash         string    `json:"certHash"`
 	WebTransportURL  string    `json:"webtransportURL"`
 	PairingURLs      []string  `json:"pairingURLs"`
+	ActiveURL        string    `json:"activeURL,omitempty"`
+	CanSwitchURL     bool      `json:"canSwitchURL"`
 	Connected        bool      `json:"connected"`
 	PosesReceived    uint64    `json:"posesReceived"`
 	InputsReceived   uint64    `json:"inputsReceived"`
@@ -265,6 +269,11 @@ func (s *Server) Start(parent context.Context) error {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	httpMux.HandleFunc("/api/status", s.handleStatus)
+	httpMux.HandleFunc("/api/switch-url", s.handleSwitchURL)
+	httpMux.HandleFunc("/api/bitrate", s.handleBitrate)
+	httpMux.HandleFunc("/dashboard", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/dashboard.html", http.StatusFound)
+	})
 	if s.cfg.URLBridgeHandler != nil {
 		httpMux.Handle("/api/url-bridge", s.cfg.URLBridgeHandler)
 	}
@@ -351,11 +360,18 @@ func (s *Server) Status() StatusSnapshot {
 		urls = s.PairingURLs()
 	}
 
+	activeURL := ""
+	if s.cfg.ActiveURL != nil {
+		activeURL = s.cfg.ActiveURL()
+	}
+
 	return StatusSnapshot{
 		Version:          "0.1.0",
 		CertHash:         s.cert.FingerprintHex,
 		WebTransportURL:  fmt.Sprintf("https://%s:%d/q72b", host, wtPort),
 		PairingURLs:      urls,
+		ActiveURL:        activeURL,
+		CanSwitchURL:     s.cfg.OnSwitchURL != nil,
 		Connected:        connected,
 		PosesReceived:    s.posesReceived.Load(),
 		InputsReceived:   s.inputsReceived.Load(),
@@ -814,6 +830,56 @@ func (s *Server) Shutdown(ctx context.Context) error {
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(s.Status())
+}
+
+func (s *Server) handleSwitchURL(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.cfg.OnSwitchURL == nil {
+		http.Error(w, "server not running in --url mode", http.StatusBadRequest)
+		return
+	}
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	switched, err := s.cfg.OnSwitchURL(req.URL)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "url": switched})
+}
+
+func (s *Server) handleBitrate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Mbps int `json:"mbps"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if req.Mbps < 8 || req.Mbps > 80 {
+		http.Error(w, "mbps must be in 8..80", http.StatusBadRequest)
+		return
+	}
+	bps := uint32(req.Mbps) * 1_000_000
+	s.targetBitrateBps.Store(bps)
+	if s.cfg.OnBitrateUpdate != nil {
+		s.cfg.OnBitrateUpdate(bps)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "bitrateBps": bps})
 }
 
 func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {

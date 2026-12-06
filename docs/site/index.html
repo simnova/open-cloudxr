@@ -205,14 +205,16 @@ xattr -d com.apple.quarantine ./opencloudxr
           <span>shell · ready-to-test external WebXR stress scenes</span>
           <button class="copy-btn" type="button">Copy</button>
         </div>
-        <pre><code># 7.4M 3D Gaussian Splats (91 MB Castle Reichenstein Museum — exceeds standalone Quest 3 memory/fillrate)
-./opencloudxr serve --url "https://superspl.at/s?id=86dd66c1&amp;webgl=" --raster 1792 --bitrate 24
+        <pre><code># 7.4M 3D Gaussian Splats (91 MB Castle Reichenstein Museum — share URLs auto-rewrite to WebGL VR!)
+./opencloudxr serve --url https://superspl.at/scene/86dd66c1 --raster 1792 --bitrate 24
 
 # Live 3D raymarched Mandelbulb fractals (74.8 FPS live stereo / 87.7 Hz Quest XR vs. 34.1 FPS mono on Quest 3)
 ./opencloudxr serve --url https://fractalvr.org/ --raster 1792 --bitrate 35
 
 # World Labs SparkJS 3D Gaussian Splatting Alpine Valley (87.1 FPS stereo on Quest 3)
-./opencloudxr serve --url https://sparkjs.dev/examples/webxr/ --raster 1792 --bitrate 35</code></pre>
+./opencloudxr serve --url https://sparkjs.dev/examples/webxr/ --raster 1792 --bitrate 35
+
+# Open http://&lt;mac-ip&gt;:8080/dashboard on desktop to hot-switch WebXR worlds &amp; adjust bitrate live!</code></pre>
       </div>
 
       <div class="table-wrap">
@@ -356,6 +358,23 @@ xattr -d com.apple.quarantine ./opencloudxr
             MIT-licensed, portable across M1–M5+ today via live hardware probing — with an OS-agnostic
             controller, WebTransport server, and WebXR viewer ready for future <strong>Windows</strong> and
             <strong>Linux</strong> GPU encoder backends.
+          </p>
+        </div>
+        <div class="card">
+          <h3>48 kHz Bidirectional Audio &amp; Haptics</h3>
+          <p>
+            Zero-alloc <code>Q72A</code> speaker + <code>Q72M</code> mic audio over WebTransport datagrams
+            (<code>99.4%</code> delivery, <code>15.3 ms</code> AudioWorklet buffer, <code>0</code> underruns),
+            pure-Go binaural spatial audio for native scenes, automatic <code>--url</code> page audio +
+            <code>getUserMedia</code> mic injection, and 20B <code>Q72H</code> controller haptics.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Live Companion Dashboard &amp; Hot Switching</h3>
+          <p>
+            Browse <code>/dashboard</code> on your Mac or phone to monitor live FPS, AIMD bitrate, audio,
+            and haptics — and hot-switch between external WebXR worlds (<code>/api/switch-url</code>)
+            with zero Quest 3 reconnects.
           </p>
         </div>
       </div>
