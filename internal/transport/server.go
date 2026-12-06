@@ -240,8 +240,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		initFovK:      initFovK,
 		lastFovK:      initFovK,
 		sendCh: [2]chan encoder.EncodedFrame{
-			make(chan encoder.EncodedFrame, 12),
-			make(chan encoder.EncodedFrame, 12),
+			make(chan encoder.EncodedFrame, 16),
+			make(chan encoder.EncodedFrame, 16),
 		},
 	}
 	srv.targetBitrateBps.Store(uint32(cfg.BitrateMbpsPerEye) * 1_000_000)
@@ -594,6 +594,7 @@ func (s *Server) aimdLoop() {
 	floorBps := max(uint32(12_000_000), initBps/2)
 	var prevDrops uint64
 	var cleanTicks int
+	var minRttMs float64
 	gHat := math.Max(200e6, float64(s.cfg.BitrateMbpsPerEye)*3.5e6)
 	for {
 		select {
@@ -605,6 +606,11 @@ func (s *Server) aimdLoop() {
 		curDrops := s.netDrops[0].Load() + s.netDrops[1].Load()
 		netDrop := curDrops > prevDrops
 		prevDrops = curDrops
+		if netDrop {
+			cleanTicks = 0
+		} else {
+			cleanTicks++
+		}
 
 		s.mu.Lock()
 		connected := s.sess != nil
@@ -613,14 +619,25 @@ func (s *Server) aimdLoop() {
 		var nextBps uint32
 		if connected {
 			if hasFeedback {
-				// Separate transient Wi-Fi latency spikes from real packet/decoder loss:
-				// only flag loss on actual QUIC write drops, decoder errors, or incomplete AUs,
-				// and only glide bitrate down on sustained extreme delay (>60 ms excess).
+				// Separate baseline Wi-Fi RTT from real queuing inflation (Copa/BBR style):
+				// track session minRttMs so healthy 40-75 ms Wi-Fi never pins AIMD at 8 Mbps,
+				// and only glide bitrate down on actual loss or severe >65 ms queuing inflation.
 				rttMs := fb.RttMs()
 				if rttMs <= 0 {
 					rttMs = 10.0
 				}
-				congestionAgeMs := math.Max(0, rttMs-45.0)
+				if minRttMs <= 0 || rttMs < minRttMs {
+					minRttMs = rttMs
+				} else {
+					minRttMs += 0.005 // gentle 0.05 ms/s upward relaxation
+				}
+				congestionAgeMs := 0.0
+				if cleanTicks < 30 {
+					// Only apply delay-based glide when drops also occurred recently (<3 s).
+					congestionAgeMs = math.Max(0, (rttMs-minRttMs)-55.0)
+				} else if rttMs-minRttMs > 95.0 {
+					congestionAgeMs = (rttMs - minRttMs) - 75.0
+				}
 				loss := fb.LossFlags&(controller.LossDecoderError|controller.LossIncompleteAU) != 0 ||
 					netDrop
 				s.ctrl.Tick10Hz(nowMs, gHat, congestionAgeMs, 0, loss)
@@ -630,11 +647,9 @@ func (s *Server) aimdLoop() {
 				// Without 48B feedback datagrams, pace cleanly from live QUIC stream drops:
 				// multiplicative 0.85x backoff on loss, gentle +5%/s recovery after 2s drop-free.
 				if netDrop {
-					cleanTicks = 0
 					curBps = max(floorBps, uint32(float64(curBps)*0.85))
 					s.lastCtrlState = "RECOVERY"
 				} else {
-					cleanTicks++
 					if cleanTicks >= 20 && curBps < initBps {
 						curBps = min(initBps, uint32(float64(curBps)*1.005))
 					}
@@ -642,6 +657,8 @@ func (s *Server) aimdLoop() {
 				}
 				nextBps = curBps
 			}
+		} else {
+			minRttMs = 0
 		}
 		s.mu.Unlock()
 		if !connected || nextBps == 0 {
@@ -741,7 +758,12 @@ func (s *Server) markEyeNeedsIDR(eye int) {
 		need = true
 		pairedBump = s.cfg.OnEyeIDR == nil
 		if pairedBump {
-			// Paired epoch bump invalidates queued old-epoch frames on both eyes.
+			// Paired epoch bump invalidates queued old-epoch frames on BOTH eyes so
+			// neither eye can leak a stale-epoch P-frame while the paired IDR encodes.
+			s.eyeNeedsIDR[0] = true
+			s.eyeNeedsIDR[1] = true
+			s.lossGen[0]++
+			s.lossGen[1]++
 			s.drainSendChLocked(0)
 			s.drainSendChLocked(1)
 		}
@@ -779,16 +801,18 @@ func (s *Server) sendLoop(eye int) {
 		case <-s.ctx.Done():
 			return
 		case f := <-s.sendCh[eye]:
-			// Coalesce backlog if QUIC slowed down: drain to newest frame.
-			// If a newer keyframe is waiting, jump straight to it; if deltas were
-			// skipped, never transmit a broken delta — request a clean IDR instead.
+			// Only drop backlog on genuine severe congestion (channel nearly full >= 14 frames
+			// = >155 ms stale). Normal 30-105 ms Wi-Fi TXOP/DTIM bursts queue 3-10 frames and
+			// drain smoothly over persistent Q72S without breaking the HEVC DPB chain!
 			skipped := 0
-			for len(s.sendCh[eye]) > 2 {
-				select {
-				case newer := <-s.sendCh[eye]:
-					f = newer
-					skipped++
-				default:
+			if len(s.sendCh[eye]) >= 14 {
+				for len(s.sendCh[eye]) > 0 {
+					select {
+					case newer := <-s.sendCh[eye]:
+						f = newer
+						skipped++
+					default:
+					}
 				}
 			}
 			if skipped > 0 && !f.IsKey {
@@ -884,9 +908,9 @@ func (s *Server) writeEyeFramePersistent(f encoder.EncodedFrame, curSess **webtr
 		return
 	}
 
-	timeout := 90 * time.Millisecond
+	timeout := 350 * time.Millisecond
 	if f.IsKey {
-		timeout = 400 * time.Millisecond
+		timeout = 800 * time.Millisecond
 	}
 
 	// On recovery IDR after a drop/stall, gracefully close the old stream at the
@@ -1436,16 +1460,25 @@ func (s *Server) handlePose(pose PoseDatagram) {
 	s.latestPose = pose
 	s.hasPose = true
 	s.ctrl.NoteAlive(float64(now.Sub(s.start).Microseconds()) / 1000.0)
-	// Trigger an immediate IDR on the first live XR pose of a new session so
-	// Quest 3 gets a pose-locked stereo keyframe in < 40 ms instead of waiting.
-	if !s.sessFirstPose && s.cfg.OnIDRRequest != nil {
+	// Trigger an immediate IDR on the first live XR pose only if the connect-time
+	// IDR was > 500 ms ago (avoids double-bumping CodecEpoch 37 ms after connect
+	// while the initial IDR pair is still in flight across Wi-Fi).
+	if !s.sessFirstPose {
 		s.sessFirstPose = true
-		s.lastIDRTime = now
-		s.drainSendChLocked(0)
-		s.drainSendChLocked(1)
-		needIDR = true
+		if s.cfg.OnIDRRequest != nil && now.Sub(s.lastIDRTime) >= 500*time.Millisecond {
+			s.lastIDRTime = now
+			s.eyeNeedsIDR = [2]bool{true, true}
+			s.lossGen[0]++
+			s.lossGen[1]++
+			s.drainSendChLocked(0)
+			s.drainSendChLocked(1)
+			needIDR = true
+		}
 	} else if pose.Flags&PoseFlagIDRRequest != 0 && s.cfg.OnIDRRequest != nil && now.Sub(s.lastIDRTime) >= 1500*time.Millisecond {
 		s.lastIDRTime = now
+		s.eyeNeedsIDR = [2]bool{true, true}
+		s.lossGen[0]++
+		s.lossGen[1]++
 		s.drainSendChLocked(0)
 		s.drainSendChLocked(1)
 		needIDR = true

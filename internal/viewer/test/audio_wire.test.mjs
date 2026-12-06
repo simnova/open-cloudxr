@@ -135,14 +135,14 @@ test('PlayoutRing anti-bloat raised-cosine crossfade trims 120 ms Wi-Fi burst wi
   ring.pull(outL, outR);
   const prevTail = outL[127];
 
-  // Dump a sudden 120 ms Wi-Fi burst (12 packets at once) -> triggers raised-cosine trim
-  for (let p = 0; p < 12; p++) {
+  // Dump a sudden 200 ms Wi-Fi burst (20 packets at once) -> triggers raised-cosine trim
+  for (let p = 0; p < 20; p++) {
     const s = makeSine(480);
     ring.push(s, s);
   }
   assert.equal(ring.overruns, 0, 'anti-bloat trim should prevent ring overrun');
-  assert.ok(ring.trims >= 1, 'expected anti-bloat trim to trigger on 120 ms burst');
-  assert.ok((ring.avail / 48000) * 1000 <= 80, `expected latency bounded <= 80 ms after burst, got ${(ring.avail / 48000) * 1000} ms`);
+  assert.ok(ring.trims >= 1, 'expected anti-bloat trim to trigger on 200 ms burst');
+  assert.ok((ring.avail / 48000) * 1000 <= 180, `expected latency bounded <= 180 ms after burst, got ${(ring.avail / 48000) * 1000} ms`);
 
   // Verify no sharp click discontinuity across the crossfade boundary
   ring.pull(outL, outR);

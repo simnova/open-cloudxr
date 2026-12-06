@@ -387,7 +387,7 @@ export class Q72Viewer {
     this.rttSent = 0;       // writes submitted to the datagram writer
     this.rttRejected = 0;   // async write rejections (post-submit promise reject)
     this.rttEchoes = 0;     // valid echoes total (unbounded count; rtts vector is p95 window)
-    this.rttReady = new URLSearchParams(globalThis.location?.search).get('rttReady') === '1';
+    this.rttReady = new URLSearchParams(globalThis.location?.search).get('rttReady') !== '0';
     this.fastSubmitIndex = new URLSearchParams(globalThis.location?.search).get('fastSubmitIndex') === '1';
     // Opt-in diagnostic pair-stream: explicit wire-only query pairStream=1,
     // honored ONLY in noxr mode (this.mode === 'noxr'). Default absent: zero
@@ -938,11 +938,12 @@ export class Q72Viewer {
       if (!this.running || gen !== this.gen) return;
       try {
         this.feedbackSeq = (this.feedbackSeq % 0xffffffff) + 1;
-        // Trailing RTT p95 (do not fold pair interval into ageAtDrawMs or 17ms pairs look like congestion)
+        // Trailing RTT median of last 5 probes so one stale Wi-Fi beacon spike
+        // cannot hold AIMD pinned down for 10+ seconds.
         let rttMs = 10;
         if (this.rtts.length > 0) {
-          const tail = this.rtts.slice(-10).sort((a, b) => a - b);
-          rttMs = tail[Math.min(tail.length - 1, Math.floor(tail.length * 0.95))];
+          const tail = this.rtts.slice(-5).sort((a, b) => a - b);
+          rttMs = tail[Math.floor(tail.length / 2)];
         }
         const gapMs = this.laterEyeGaps.length > 0 ? this.laterEyeGaps[this.laterEyeGaps.length - 1] : 12;
         let lossFlags = 0;

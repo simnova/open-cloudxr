@@ -183,10 +183,10 @@ export class PlayoutRing {
     this.avail = 0;
     this.frac = 0;
     this.baseStep = AUDIO_SAMPLE_RATE / (outputSampleRate > 8000 ? outputSampleRate : AUDIO_SAMPLE_RATE);
-    this.minTarget = 1440;  // 30 ms
-    this.maxTarget = 2400;  // 50 ms
-    this.targetFill = 1680; // 35 ms initial target
-    this.maxLatency = 3840; // 80 ms anti-bloat trim threshold
+    this.minTarget = 1440;  // 30 ms (fast LAN floor)
+    this.maxTarget = 5280;  // 110 ms (absorbs 100 ms Android Wi-Fi DTIM power-save bursts)
+    this.targetFill = 1920; // 40 ms initial target
+    this.maxLatency = 8640; // 180 ms anti-bloat trim threshold (above Wi-Fi DTIM burst size)
     this.started = false;
     this.inUnderrun = false;
     this.lastL = 0;
@@ -224,10 +224,11 @@ export class PlayoutRing {
       this.wIdx = (this.wIdx + 1) % this.cap;
     }
     this.avail += n;
-    // Smooth anti-bloat crossfade trim: if Wi-Fi burst dumped >80 ms into the ring,
-    // crossfade smoothly forward to targetFill + 5 ms (zero clicks, zero ring overrun).
-    if (this.started && this.avail > this.maxLatency) {
-      const keep = this.targetFill + 240;
+    // Smooth anti-bloat crossfade trim: only trim when backlog genuinely exceeds
+    // max(140 ms, targetFill + 50 ms) so normal Wi-Fi bursts never oscillate trim<->underrun.
+    const trimThresh = Math.max(this.maxLatency, this.targetFill + 2400);
+    if (this.started && this.avail > trimThresh) {
+      const keep = this.targetFill + 480;
       const skip = this.avail - keep;
       if (skip > 64) {
         // Keep already-armed xfadeOld if multiple burst packets trim before the next pull().
@@ -258,7 +259,7 @@ export class PlayoutRing {
         this.inUnderrun = true;
         this.started = false;
         this.cleanTicks = 0;
-        this.targetFill = Math.min(this.maxTarget, this.targetFill + 240);
+        this.targetFill = Math.min(this.maxTarget, this.targetFill + 480);
       }
       for (let i = 0; i < n; i++) {
         this.lastL *= 0.92;
@@ -285,7 +286,7 @@ export class PlayoutRing {
           this.inUnderrun = true;
           this.started = false;
           this.cleanTicks = 0;
-          this.targetFill = Math.min(this.maxTarget, this.targetFill + 240);
+          this.targetFill = Math.min(this.maxTarget, this.targetFill + 480);
         }
         this.lastL *= 0.92;
         this.lastR *= 0.92;
@@ -340,9 +341,9 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
     this.frac = 0;
     this.baseStep = 48000 / (typeof sampleRate === 'number' && sampleRate > 8000 ? sampleRate : 48000);
     this.minTarget = 1440;  // 30 ms
-    this.maxTarget = 2400;  // 50 ms
-    this.targetFill = 1680; // 35 ms adaptive jitter target
-    this.maxLatency = 3840; // 80 ms anti-bloat crossfade trim cap
+    this.maxTarget = 5280;  // 110 ms (absorbs 100 ms Android Wi-Fi DTIM bursts)
+    this.targetFill = 1920; // 40 ms adaptive jitter target
+    this.maxLatency = 8640; // 180 ms anti-bloat crossfade trim cap
     this.started = false;
     this.inUnderrun = false;
     this.lastL = 0;
@@ -383,8 +384,9 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
         this.wIdx = (this.wIdx + 1) % this.cap;
       }
       this.avail += n;
-      if (this.started && this.avail > this.maxLatency) {
-        const keep = this.targetFill + 240;
+      const trimThresh = Math.max(this.maxLatency, this.targetFill + 2400);
+      if (this.started && this.avail > trimThresh) {
+        const keep = this.targetFill + 480;
         const skip = this.avail - keep;
         if (skip > 64) {
           if (this.xfadePos >= this.xfadeLen) {
@@ -419,7 +421,7 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
         this.inUnderrun = true;
         this.started = false;
         this.cleanTicks = 0;
-        this.targetFill = Math.min(this.maxTarget, this.targetFill + 240);
+        this.targetFill = Math.min(this.maxTarget, this.targetFill + 480);
       }
       for (let i = 0; i < n; i++) {
         this.lastL *= 0.92;
@@ -442,7 +444,7 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
           this.inUnderrun = true;
           this.started = false;
           this.cleanTicks = 0;
-          this.targetFill = Math.min(this.maxTarget, this.targetFill + 240);
+          this.targetFill = Math.min(this.maxTarget, this.targetFill + 480);
         }
         this.lastL *= 0.92;
         this.lastR *= 0.92;

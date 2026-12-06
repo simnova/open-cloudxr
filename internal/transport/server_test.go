@@ -158,7 +158,8 @@ func TestServerEyeNeedsIDRHaltsOrphanDeltas(t *testing.T) {
 	}
 	srv.mu.Unlock()
 
-	// Verify markEyeNeedsIDR sets the per-eye IDR gate and triggers OnIDRRequest cleanly.
+	// Verify markEyeNeedsIDR in paired-epoch mode (OnEyeIDR == nil) gates BOTH eyes
+	// so neither eye leaks a stale-epoch delta while the paired IDR encodes.
 	srv.mu.Lock()
 	srv.eyeNeedsIDR = [2]bool{false, false}
 	srv.lastIDRTime = time.Time{}
@@ -168,10 +169,30 @@ func TestServerEyeNeedsIDRHaltsOrphanDeltas(t *testing.T) {
 		t.Fatalf("idrCalls = %d, want 1", idrCalls)
 	}
 	srv.mu.Lock()
-	if !srv.eyeNeedsIDR[0] || srv.eyeNeedsIDR[1] {
-		t.Fatalf("eyeNeedsIDR = %v, want [true false]", srv.eyeNeedsIDR)
+	if !srv.eyeNeedsIDR[0] || !srv.eyeNeedsIDR[1] {
+		t.Fatalf("paired eyeNeedsIDR = %v, want [true true]", srv.eyeNeedsIDR)
 	}
 	srv.mu.Unlock()
+
+	// Verify per-eye IDR mode (OnEyeIDR != nil) gates ONLY the affected eye.
+	var eyeCalls []int
+	srv2, err := NewServer(ServerConfig{
+		HTTPAddr: "127.0.0.1:0",
+		WTAddr:   "127.0.0.1:0",
+		OnEyeIDR: func(eye int) { eyeCalls = append(eyeCalls, eye) },
+	})
+	if err != nil {
+		t.Fatalf("NewServer(OnEyeIDR): %v", err)
+	}
+	srv2.markEyeNeedsIDR(0)
+	if len(eyeCalls) != 1 || eyeCalls[0] != 0 {
+		t.Fatalf("eyeCalls = %v, want [0]", eyeCalls)
+	}
+	srv2.mu.Lock()
+	if !srv2.eyeNeedsIDR[0] || srv2.eyeNeedsIDR[1] {
+		t.Fatalf("per-eye eyeNeedsIDR = %v, want [true false]", srv2.eyeNeedsIDR)
+	}
+	srv2.mu.Unlock()
 }
 
 func makePoseAtX(seq uint32, x float32) PoseDatagram {
