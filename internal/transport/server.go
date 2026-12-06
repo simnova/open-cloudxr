@@ -293,6 +293,7 @@ func (s *Server) Start(parent context.Context) error {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	httpMux.HandleFunc("/api/status", s.handleStatus)
+	httpMux.HandleFunc("/api/metrics", s.handleMetrics)
 	httpMux.HandleFunc("/api/switch-url", s.handleSwitchURL)
 	httpMux.HandleFunc("/api/bitrate", s.handleBitrate)
 	httpMux.HandleFunc("/api/render-scale", s.handleRenderScale)
@@ -880,6 +881,49 @@ func (s *Server) Shutdown(ctx context.Context) error {
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(s.Status())
+}
+
+// handleMetrics exposes live server, controller, audio, and DRS telemetry in
+// standard Prometheus text exposition format (zero external dependencies).
+func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	st := s.Status()
+	conn := 0
+	if st.Connected {
+		conn = 1
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	_, _ = fmt.Fprintf(w,
+		"# HELP opencloudxr_connected Whether a WebXR headset is currently connected (0 or 1).\n"+
+			"# TYPE opencloudxr_connected gauge\nopencloudxr_connected %d\n"+
+			"# HELP opencloudxr_poses_received_total Total 90 Hz headset pose datagrams received.\n"+
+			"# TYPE opencloudxr_poses_received_total counter\nopencloudxr_poses_received_total %d\n"+
+			"# HELP opencloudxr_inputs_received_total Total 90 Hz Touch v3 / hand input datagrams received.\n"+
+			"# TYPE opencloudxr_inputs_received_total counter\nopencloudxr_inputs_received_total %d\n"+
+			"# HELP opencloudxr_feedback_packets_total Total 10 Hz OPENCLOUDXR-v1 feedback packets received.\n"+
+			"# TYPE opencloudxr_feedback_packets_total counter\nopencloudxr_feedback_packets_total %d\n"+
+			"# HELP opencloudxr_frames_sent_total Total HEVC eye frames transmitted over WebTransport.\n"+
+			"# TYPE opencloudxr_frames_sent_total counter\nopencloudxr_frames_sent_total{eye=\"0\"} %d\nopencloudxr_frames_sent_total{eye=\"1\"} %d\n"+
+			"# HELP opencloudxr_frames_dropped_total Total HEVC eye frames dropped.\n"+
+			"# TYPE opencloudxr_frames_dropped_total counter\nopencloudxr_frames_dropped_total{eye=\"0\"} %d\nopencloudxr_frames_dropped_total{eye=\"1\"} %d\n"+
+			"# HELP opencloudxr_audio_downlink_packets_total Total 48 kHz Q72A speaker datagrams sent.\n"+
+			"# TYPE opencloudxr_audio_downlink_packets_total counter\nopencloudxr_audio_downlink_packets_total %d\n"+
+			"# HELP opencloudxr_audio_mic_packets_total Total 48 kHz Q72M microphone datagrams received.\n"+
+			"# TYPE opencloudxr_audio_mic_packets_total counter\nopencloudxr_audio_mic_packets_total %d\n"+
+			"# HELP opencloudxr_haptics_sent_total Total Q72H controller haptic pulses sent.\n"+
+			"# TYPE opencloudxr_haptics_sent_total counter\nopencloudxr_haptics_sent_total %d\n"+
+			"# HELP opencloudxr_target_bitrate_bps Current AIMD target bitrate per eye in bits/sec.\n"+
+			"# TYPE opencloudxr_target_bitrate_bps gauge\nopencloudxr_target_bitrate_bps %d\n"+
+			"# HELP opencloudxr_render_scale_pct Current --url dynamic resolution scale percentage (50..125).\n"+
+			"# TYPE opencloudxr_render_scale_pct gauge\nopencloudxr_render_scale_pct %d\n"+
+			"# HELP opencloudxr_host_fps Sliding 1s host GPU render FPS in --url mode.\n"+
+			"# TYPE opencloudxr_host_fps gauge\nopencloudxr_host_fps %.2f\n"+
+			"# HELP opencloudxr_foveation_k Active analytical Mobius foveation strength k.\n"+
+			"# TYPE opencloudxr_foveation_k gauge\nopencloudxr_foveation_k %.3f\n",
+		conn, st.PosesReceived, st.InputsReceived, st.FeedbackPackets,
+		st.FramesSent[0], st.FramesSent[1], st.FramesDropped[0], st.FramesDropped[1],
+		st.AudioDownPackets, st.AudioMicPackets, st.HapticsSent,
+		st.TargetBitrateBps, st.RenderScalePct, st.HostFPS, st.FoveationK,
+	)
 }
 
 func (s *Server) handleSwitchURL(w http.ResponseWriter, r *http.Request) {

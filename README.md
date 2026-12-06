@@ -37,14 +37,17 @@ Now probe your Mac, verify live hardware encoding, and start streaming:
 
 ```sh
 opencloudxr probe
-opencloudxr encode-check
-opencloudxr serve --test-pattern
+opencloudxr bench --markdown
+opencloudxr serve --test-pattern --audio
+
+# Optional (macOS 14.2+): stream live Mac desktop stereo audio via CoreAudio Process Tap:
+opencloudxr serve --test-pattern --system-audio
 
 # Or stream ANY external WebXR URL rendered on your Mac GPU to Quest 3:
-opencloudxr serve --url https://fractalvr.org/ --raster 1792 --bitrate 35
+opencloudxr serve --url https://superspl.at/scene/86dd66c1 --raster 1792 --bitrate 24
 ```
 
-Open the printed LAN pairing URL in **Meta Quest Browser** — the WebTransport endpoint and SHA-256 certificate pin auto-fill automatically (zero ADB, zero sideloaded APK).
+Open `http://<mac-ip>:8080/dashboard` on your Mac or phone to scan the **QR code** (optionally tick **Include In-VR Telemetry HUD (`?hud=1`)**), or open the printed LAN pairing URL directly in **Meta Quest Browser** — the WebTransport endpoint and SHA-256 certificate pin auto-fill automatically (zero ADB, zero sideloaded APK).
 
 ---
 
@@ -73,9 +76,11 @@ Produces a single self-contained `arm64` Mach-O binary at `./bin/opencloudxr` wi
 NVIDIA CloudXR excels on Windows/Linux RTX servers, but Apple Silicon's hardware VideoToolbox stack behaves very differently from NVENC (no public cyclic intra-refresh, no per-CTU QP maps, no AV1 encode, and synchronous per-session blocking in low-latency mode). `opencloudxr` is engineered from empirical Apple Silicon measurements:
 
 - **Dual-Engine Low-Latency HEVC (`hevc.rtvc` + `BaseFrameQP`):** Solves persistent still-hold compression artifacts (`+10 to +15.5 dB` PSNR, `0.998–0.9998` SSIM across 4 scenes) via Apple's `EnableLowLatencyRateControl` encoder + alternating-eye 2-frame `BaseFrameQP` pulses, dispatched concurrently across independent per-eye queues (`|L-R| p50 = 0.08 ms`).
-- **48 kHz Bidirectional WebXR Audio (`Q72A` Speaker + `Q72M` Microphone):** Zero-dependency, zero-alloc (`950 ns/op`, `0 B/op`) 48 kHz stereo speaker downlink + mono Quest 3 mic uplink over WebTransport datagrams — featuring a pure-Go 6-torch binaural ITD/ILD spatial audio engine for native scenes (`99.4%` Wi-Fi delivery, `15.3 ms` AudioWorklet buffer, `0` underruns) AND automatic page speaker tap + `getUserMedia` Quest 3 mic injection for `--url` external WebXR sites.
-- **Full Touch v3 Controllers, Hand Tracking & `Q72H` Haptics:** Packs thumbsticks, A/B/X/Y/menu buttons, triggers, grip, and 5 articulated fingertips into the sealed 252B `Q72I` / 536B `Q72X` wire contract, with 20B `Q72H` haptic rumble pulses back to Quest 3 controllers.
-- **Live Companion Dashboard (`/dashboard`) & Zero-Reconnect World Switcher:** Open `http://<mac>:8080/dashboard` for live FPS/bitrate/audio telemetry, real-time bitrate slider (`/api/bitrate`), and 1-click hot-switching between external WebXR worlds (`/api/switch-url`) without restarting the server or disconnecting Quest 3.
+- **48 kHz Bidirectional WebXR Audio (`Q72A` Speaker + `Q72M` Microphone) & macOS System Audio Tap:** Zero-dependency, zero-alloc (`28 ns/op`, `0 B/op`) 48 kHz stereo speaker downlink + mono Quest 3 mic uplink over WebTransport datagrams — featuring a pure-Go 6-torch binaural ITD/ILD spatial audio engine (`50.0 µs` mean / `99.3%` real-time headroom, `99.48%` delivery over 10,015 packets, `0` underruns), optional macOS 14.2+ CoreAudio Process Tap (`--system-audio`) with zero virtual audio drivers, AND hardened `--url` page speaker tap + `getUserMedia` Quest 3 mic injection.
+- **Full Touch v3 Controllers, Hand Tracking & `Q72H` Haptics:** Packs thumbsticks, A/B/X/Y/menu buttons, triggers, grip, and 5 articulated fingertips into the sealed 252B `Q72I` / 536B `Q72X` wire contract, with 20B `Q72H` haptic rumble pulses back to Quest 3 controllers, plus Metal PBR analytical contact AO and 6-DoF interactive grab/lift.
+- **Live Companion Dashboard (`/dashboard`), ISO QR Pairing, Zero-Reconnect World Switcher & Closed-Loop Auto-DRS:** Open `http://<mac>:8080/dashboard` for scannable ISO/IEC 18004 QR pairing, live FPS/bitrate/audio/DRS telemetry, Prometheus `/api/metrics` + JSON diagnostics export, live bitrate slider (`/api/bitrate`), zero-IDR live Dynamic Resolution Scaling (`50%–125%` + oscillation-free Closed-Loop Auto-DRS via `/api/render-scale`), and 1-click hot-switching between external WebXR worlds (`/api/switch-url`) without disconnecting Quest 3.
+- **Zero-Overhead In-VR Stereo Telemetry HUD (`?hud=1`):** Opt-in `<0.05 ms` WebGL2 premultiplied overlay converged at 2.5 m optical depth showing live FPS, RTT, Mbps, audio buffer, and Möbius foveation `k` directly inside Quest 3.
+- **`opencloudxr bench` Hardware Scorecard:** One-command 4-second benchmark measuring real Apple Silicon Metal PBR + dual VideoToolbox `hevc.rtvc` stereo FPS/latency, 48 kHz binaural audio headroom, and Q72 wire codec speed in table, `--json`, or `--markdown` format.
 - **Dynamic Projective Overscan + Yaw-Keystone Coupling:** Exact projective trig feedforward (`oX ∈ [1.12, 1.45]`, `oY >= 1 + 0.55*(oX - 1)`) eliminates wide-FOV vertical corner keystoning (`coverageBorderFrames -67.2%`, `outOfRange -65.1%`, zero WebCodecs reconfigures).
 - **Adaptive 3-Tier Foveated Encoding (`OPENCLOUDXR-FOV-v1`):** Single-pass fused Metal Möbius warp → `1792 × 1792` NV12 (`1.03–1.14 ms` on M1 Max) paired with zero-extra-pass WebGL2 unwarp inside the Quest reprojection shader:
   - **Tier 0:** Uniform (`k = 0`)
@@ -146,11 +151,22 @@ Point `opencloudxr serve --url <https://...>` at **any unmodified public WebXR U
 | Workload / Scene | Fresh Stereo Hz | XR Display Hz | Pose→Submit p50 / p95 | Gaps >50 ms | Decode Lag p95 | Bitrate / eye |
 |---|---:|---:|---|---:|---:|---:|
 | Standalone Quest 3 (`Native A`, `1680×1760`) | ~48.2 Hz | ~48.2 Hz | — (local) | 0–1 | — | — |
+| Native Metal PBR + 6-Torch Spatial Audio (`100 s`, `8,588` pairs, `10,015` audio pkts) | **85.59 Hz** | 90 Hz | `18.4 ms` eye gap p95 (`0` expired, `0` audio underruns) | 0 | — | 15 Mbps |
+| 3-World Live Hot-Switch Tour (`7.4M Splats → FractalVR → SparkJS`, `6,503` pairs) | **86.3–87.9 Hz** (host) | 90 Hz | `15.3 ms` Wi-Fi RTT p95 (`0` drawErrors, `0` reconnects) | 0 | — | 24 Mbps |
 | 4-actor clinical scene (`120 s`, `hevc.rtvc`) | **85.25 Hz** | 89.43 Hz | 59.8 / 72.1 ms | 1 | 12.0 ms | 14.96 Mbps |
 | `text_ui` — 1px grids + ECG (`32 s`) | **88.81 Hz** | 89.80 Hz | **46.6 / 59.0 ms** | **0** | **8.6 ms** | **2.77 Mbps** |
 | `particles` — 8,000 3D points (`32 s`) | **88.00 Hz** | 89.47 Hz | **48.4 / 61.6 ms** | **0** | **10.7 ms** | **14.60 Mbps** |
 | `dark_still` — dark gradients (`32 s`) | **85.33 Hz** | 89.84 Hz | 58.5 / 64.4 ms | **0** | **10.7 ms** | **0.20 Mbps** |
 | **8-minute endurance soak (`480 s`, `1.62 GB`)** | **83.12 Hz** | 88.97 Hz | 60.3 / 73.4 ms | 12 | 11.4 ms | 13.50 Mbps |
+
+### 4. Multi-Raster Apple M1 Max Hardware Scorecard (`opencloudxr bench --bitrate 24`)
+
+| Per-Eye Raster (`opencloudxr bench`) | Pixels / Stereo Pair | Pipelined Stereo FPS | Pipeline Latency (p50 / p95) | Spatial Audio (10 ms budget) | Q72 Wire Codecs (`0 B/op`) |
+|---|---:|---:|---|---|---|
+| **`1680×1760`** (Quest 3 native) | `5.91 MP` | **`89.3 FPS`** | `16.77 / 18.35 ms` | `50.0 µs` mean / `68.8 µs` p99 (`99.3%` headroom) | `Q72F 24 ns` · `Q72A 28 ns` · `Q72I 27 ns` · `Q72H 7 ns` |
+| **`1792×1792`** (Balanced default) | `6.42 MP` | **`89.6 FPS`** | `16.66 / 19.17 ms` | `50.0 µs` mean / `68.8 µs` p99 (`99.3%` headroom) | `Q72F 24 ns` · `Q72A 28 ns` · `Q72I 27 ns` · `Q72H 7 ns` |
+| **`2048×2048`** (OpenXR parity) | `8.39 MP` | **`85.3 FPS`** | `23.09 / 23.31 ms` | `50.0 µs` mean / `68.8 µs` p99 (`99.3%` headroom) | `Q72F 24 ns` · `Q72A 28 ns` · `Q72I 27 ns` · `Q72H 7 ns` |
+| **`2176×2176`** (Supersampled) | `9.47 MP` | **`72.3 FPS`** | `25.85 / 30.50 ms` | `50.0 µs` mean / `68.8 µs` p99 (`99.3%` headroom) | `Q72F 24 ns` · `Q72A 28 ns` · `Q72I 27 ns` · `Q72H 7 ns` |
 
 *(8-minute soak held Minute-1 `86.83` → Minute-8 `84.03 pairs/s`, `-2.80` drift, `0` draw errors, `0` orphan outputs, Quest 3 battery `100%` / `44.0°C`.)*
 
@@ -160,14 +176,14 @@ Point `opencloudxr serve --url <https://...>` at **any unmodified public WebXR U
 
 ```text
 opencloudxr/
-├── cmd/opencloudxr/      # Single executable CLI (serve, probe, encode-check, version)
+├── cmd/opencloudxr/      # Single executable CLI (serve, probe, encode-check, bench, version)
 ├── internal/
-│   ├── audio/            # Zero-alloc 48 kHz binaural ITD/ILD spatial audio engine + mic loopback monitor
+│   ├── audio/            # Zero-alloc 48 kHz binaural ITD/ILD spatial audio + macOS 14.2+ CoreAudio Process Tap
 │   ├── controller/       # 90 Hz AIMD, projective trig + keystone overscan, 48B feedback/gaze, 3-tier foveation
 │   ├── encoder/          # CGO bridge to Apple Silicon dual-engine VideoToolbox + Metal PBR (Contact AO + 6-DoF grab)
-│   ├── transport/        # HTTP/3 WebTransport server, Q72F/P/I/X/A/M/H codecs, /dashboard & /api/switch-url
-│   ├── urlbridge/        # External --url WebXR host Chromium bridge (stdlib WS, CDP, Touch v3/Hands, Audio/Mic, AIMD 0x05)
-│   └── viewer/           # Embedded WebXR/WebCodecs viewer, AudioWorklet engine, Companion Dashboard + 30 Node tests
+│   ├── transport/        # HTTP/3 WebTransport server, Q72F/P/I/X/A/M/H codecs, /dashboard, /api/metrics & /api/render-scale
+│   ├── urlbridge/        # External --url WebXR host Chromium bridge (stdlib WS, CDP, Touch v3/Hands, Audio/Mic, AIMD/DRS 0x05/0x07)
+│   └── viewer/           # Embedded WebXR/WebCodecs viewer, ?hud=1 stereo HUD, AudioWorklet, ISO QR Dashboard + 36 Node tests
 ├── examples/             # Standalone WebGL2 stereo stress scenes + custom scene template
 ├── bench/                # No-headset-required real Metal + hevc.rtvc optical foveation benchmark
 ├── docs/
@@ -181,7 +197,8 @@ opencloudxr/
 ## Testing & Benchmarks
 
 ```sh
-make test          # Go vet + race tests (including 10,800-frame pose replay) + 19 Node wire/bijection tests
+make test          # Go vet + race tests (including 10,800-frame pose replay) + 36 Node wire/QR/HUD/bijection tests
+./bin/opencloudxr bench --markdown  # Real Apple Silicon Metal + VideoToolbox + Audio + Q72 wire hardware scorecard
 make bench         # Real Apple Silicon Metal + hevc.rtvc 4-arm optical foveation benchmark (no headset needed)
 node examples/scenes-server.mjs --port=8090   # Serve standalone stereo WebGL2 stress scenes
 ```

@@ -500,6 +500,22 @@
               <td class="num">10.7 ms</td>
             </tr>
             <tr>
+              <td>Native Metal PBR + 6-Torch Spatial Audio (100 s, 8,588 pairs, 10,015 audio pkts)</td>
+              <td class="num"><strong>85.59 Hz</strong></td>
+              <td class="num">90.0 Hz</td>
+              <td class="num">18.4 ms gap p95 (0 expired, 0 audio underruns)</td>
+              <td class="num">0</td>
+              <td class="num">—</td>
+            </tr>
+            <tr>
+              <td>3-World Live Hot-Switch Tour (7.4M Splats &rarr; FractalVR &rarr; SparkJS, 6,503 pairs)</td>
+              <td class="num"><strong>86.3–87.9 Hz</strong></td>
+              <td class="num">90.0 Hz</td>
+              <td class="num">15.3 ms RTT p95 (0 drawErrors, 0 reconnects)</td>
+              <td class="num">0</td>
+              <td class="num">—</td>
+            </tr>
+            <tr>
               <td><strong>8-minute endurance soak</strong> (480 s, 1.62 GB)</td>
               <td class="num"><strong>83.12 Hz</strong></td>
               <td class="num">88.97 Hz</td>
@@ -511,8 +527,58 @@
         </table>
       </div>
 
+      <h3>6.3 Multi-Raster Apple M1 Max Hardware Scorecard (<code>opencloudxr bench --bitrate 24</code>)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Per-Eye Raster</th>
+              <th class="num">Pixels / Pair</th>
+              <th class="num">Pipelined Stereo FPS</th>
+              <th class="num">Pipeline Latency (p50 / p95)</th>
+              <th class="num">Spatial Audio (10 ms)</th>
+              <th class="num">Q72 Wire (0 B/op)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>1680&times;1760</code> (Quest 3 native)</td>
+              <td class="num">5.91 MP</td>
+              <td class="num"><strong>89.3 FPS</strong></td>
+              <td class="num">16.77 / 18.35 ms</td>
+              <td class="num">50.0 &mu;s mean / 68.8 &mu;s p99</td>
+              <td class="num">7–28 ns/op</td>
+            </tr>
+            <tr>
+              <td><code>1792&times;1792</code> (Balanced default)</td>
+              <td class="num">6.42 MP</td>
+              <td class="num"><strong>89.6 FPS</strong></td>
+              <td class="num">16.66 / 19.17 ms</td>
+              <td class="num">50.0 &mu;s mean / 68.8 &mu;s p99</td>
+              <td class="num">7–28 ns/op</td>
+            </tr>
+            <tr>
+              <td><code>2048&times;2048</code> (OpenXR parity)</td>
+              <td class="num">8.39 MP</td>
+              <td class="num"><strong>85.3 FPS</strong></td>
+              <td class="num">23.09 / 23.31 ms</td>
+              <td class="num">50.0 &mu;s mean / 68.8 &mu;s p99</td>
+              <td class="num">7–28 ns/op</td>
+            </tr>
+            <tr>
+              <td><code>2176&times;2176</code> (Supersampled)</td>
+              <td class="num">9.47 MP</td>
+              <td class="num"><strong>72.3 FPS</strong></td>
+              <td class="num">25.85 / 30.50 ms</td>
+              <td class="num">50.0 &mu;s mean / 68.8 &mu;s p99</td>
+              <td class="num">7–28 ns/op</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
       <footer class="footer">
-        <span>Next: <a href="./cloudxr-js.html">CloudXR.js Inspiration &amp; Clean-Room Differences &rarr;</a></span>
+        <span>opencloudxr by Simnova · Next: <a href="./cloudxr-js.html">CloudXR.js Inspiration &amp; Clean-Room Differences &rarr;</a></span>
         <span><a href="./quickstart.html">&larr; Back to Quickstart</a></span>
       </footer>
     </main>

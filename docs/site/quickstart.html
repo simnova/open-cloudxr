@@ -181,9 +181,12 @@ make build
               </div>
             </li>
             <li>
-              <strong>Open the URL in Meta Quest Browser</strong>
+              <strong>Open the URL or scan the QR code at <code>/dashboard</code></strong>
               <p style="color: var(--text-muted); font-size: 0.9rem;">
-                Both the WebTransport endpoint and the SHA-256 certificate pin auto-populate automatically.
+                Open <code>http://&lt;mac-ip&gt;:8080/dashboard</code> to scan the ISO QR code (optionally tick
+                <strong>Include In-VR Telemetry HUD (<code>?hud=1</code>)</strong>), or open the printed LAN URL
+                directly in Meta Quest Browser — endpoint and SHA-256 cert pin auto-fill automatically.
+                Use <code>?audio=0</code> or <code>?mic=1</code> to override speaker/mic defaults.
               </p>
             </li>
             <li>
@@ -269,8 +272,13 @@ make build
           <tbody>
             <tr>
               <td><code>opencloudxr serve</code></td>
-              <td><code>--url https://...</code>, <code>--scene world.cxrscene</code>, <code>--raster 1792|2048</code>, <code>--bitrate 24</code>, <code>--audio</code>, <code>--audio-loopback</code>, <code>--foveation auto|fixed|eye|off</code>, <code>--test-pattern</code>, <code>--visible</code></td>
-              <td>Runs HTTP/3 WebTransport server + embedded WebXR viewer + <code>/dashboard</code> hot world switcher + 48 kHz bidirectional audio + <code>Q72H</code> haptics + 10 Hz AIMD controller.</td>
+              <td><code>--url https://...</code>, <code>--scene world.cxrscene</code>, <code>--raster 1680|1792|2048|2176</code>, <code>--bitrate 8..60</code>, <code>--audio</code>, <code>--system-audio</code>, <code>--audio-loopback</code>, <code>--foveation auto|fixed|eye|off</code>, <code>--test-pattern</code>, <code>--visible</code></td>
+              <td>Runs HTTP/3 WebTransport server + embedded WebXR viewer (<code>?hud=1</code>, <code>?mic=1</code>) + <code>/dashboard</code> (ISO QR, <code>/api/switch-url</code>, Closed-Loop Auto-DRS <code>/api/render-scale</code>, Prometheus <code>/api/metrics</code>) + 48 kHz bidirectional audio &amp; <code>Q72H</code> haptics.</td>
+            </tr>
+            <tr>
+              <td><code>opencloudxr bench</code></td>
+              <td><code>--raster 1680|1792|2048|2176</code>, <code>--bitrate 24</code>, <code>--frames 180</code>, <code>--json</code>, <code>--markdown</code></td>
+              <td>Runs a 4-second Apple Silicon hardware scorecard measuring Metal PBR + dual VideoToolbox <code>hevc.rtvc</code> 90 Hz throughput/latency, 48 kHz binaural audio headroom, and zero-alloc Q72 wire codecs.</td>
             </tr>
             <tr>
               <td><code>opencloudxr probe</code></td>
@@ -315,6 +323,15 @@ make build
           </p>
         </div>
         <div class="card">
+          <h3>macOS 14.2+ System Audio Tap (<code>--system-audio</code>)</h3>
+          <p>
+            Capturing desktop stereo audio via CoreAudio Process Tap requires macOS 14.2+ and
+            <strong>System Settings &rarr; Privacy &amp; Security &rarr; Screen &amp; System Audio Recording</strong>
+            permission. If unavailable or unattended, <code>opencloudxr</code> fails open cleanly to native
+            spatial audio within 2 seconds without blocking startup.
+          </p>
+        </div>
+        <div class="card">
           <h3>Optional Local Lint Tools</h3>
           <p>
             <code>make test</code> requires zero extra installs. For full local parity with GitHub Actions CI,
@@ -324,7 +341,7 @@ make build
       </div>
 
       <footer class="footer">
-        <span>Next: <a href="./architecture.html">Interactive Architecture &amp; Diagrams &rarr;</a></span>
+        <span>opencloudxr by Simnova · Next: <a href="./architecture.html">Interactive Architecture &amp; Diagrams &rarr;</a></span>
         <span><a href="./cloudxr-js.html">Compare with CloudXR.js</a></span>
       </footer>
     </main>

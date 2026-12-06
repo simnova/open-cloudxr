@@ -111,6 +111,17 @@ func TestServerStartsAndServesEmbeddedViewer(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || updatedBps != 32_000_000 {
 		t.Fatalf("bitrate failed: status=%d updatedBps=%d", resp.StatusCode, updatedBps)
 	}
+
+	// 5. Prometheus /api/metrics exposition endpoint
+	resp, err = http.Get(base + "/api/metrics")
+	if err != nil {
+		t.Fatalf("GET /api/metrics: %v", err)
+	}
+	metricsBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(metricsBody), "opencloudxr_target_bitrate_bps 32000000") || !strings.Contains(string(metricsBody), "opencloudxr_render_scale_pct 100") {
+		t.Fatalf("unexpected /api/metrics response: status=%d body=%s", resp.StatusCode, string(metricsBody))
+	}
 }
 
 func TestServerEyeNeedsIDRHaltsOrphanDeltas(t *testing.T) {

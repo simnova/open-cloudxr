@@ -184,11 +184,12 @@ xattr -d com.apple.quarantine ./opencloudxr
       </div>
 
       <div class="callout green">
-        <strong>Zero-ADB Quest Browser pairing</strong>
+        <strong>Zero-ADB Quest Browser pairing &amp; QR Code Dashboard</strong>
         <p>
-          Running <code>opencloudxr serve</code> automatically mints an in-memory 7-day ECDSA P-256 certificate,
-          discovers your Mac's LAN IP, and prints a ready-to-open Quest Browser URL with both the WebTransport
-          endpoint and SHA-256 certificate pin pre-filled.
+          Running <code>opencloudxr serve</code> mints an in-memory 7-day ECDSA P-256 certificate, discovers your
+          Mac's LAN IP, and serves a scannable <strong>ISO QR code</strong> at <code>http://&lt;mac-ip&gt;:8080/dashboard</code>
+          (with a 1-click toggle to enable the opt-in <code>?hud=1</code> in-VR stereo telemetry HUD) — zero ADB,
+          zero sideloaded APKs.
         </p>
       </div>
 
@@ -214,7 +215,9 @@ xattr -d com.apple.quarantine ./opencloudxr
 # World Labs SparkJS 3D Gaussian Splatting Alpine Valley (87.1 FPS stereo on Quest 3)
 ./opencloudxr serve --url https://sparkjs.dev/examples/webxr/ --raster 1792 --bitrate 35
 
-# Open http://&lt;mac-ip&gt;:8080/dashboard on desktop to hot-switch WebXR worlds &amp; adjust bitrate live!</code></pre>
+# Open http://&lt;mac-ip&gt;:8080/dashboard on desktop to scan QR, hot-switch WebXR worlds, toggle Auto-DRS &amp; adjust bitrate live!
+# Run a 4-second Apple Silicon hardware scorecard (Metal + VideoToolbox + Audio + Q72 wire):
+./opencloudxr bench --markdown</code></pre>
       </div>
 
       <div class="table-wrap">
@@ -361,26 +364,36 @@ xattr -d com.apple.quarantine ./opencloudxr
           </p>
         </div>
         <div class="card">
-          <h3>48 kHz Bidirectional Audio &amp; Haptics</h3>
+          <h3>48 kHz Bidirectional Audio, CoreAudio Tap &amp; Haptics</h3>
           <p>
             Zero-alloc <code>Q72A</code> speaker + <code>Q72M</code> mic audio over WebTransport datagrams
-            (<code>99.4%</code> delivery, <code>15.3 ms</code> AudioWorklet buffer, <code>0</code> underruns),
-            pure-Go binaural spatial audio for native scenes, automatic <code>--url</code> page audio +
-            <code>getUserMedia</code> mic injection, and 20B <code>Q72H</code> controller haptics.
+            (<code>99.48%</code> delivery across 10,015 packets, <code>0</code> underruns), pure-Go 6-torch
+            binaural spatial audio (<code>50.0 &mu;s</code>/10 ms block), optional macOS 14.2+ CoreAudio Process
+            Tap (<code>--system-audio</code>), hardened <code>--url</code> Web Audio + <code>getUserMedia</code>
+            mic injection, and 20B <code>Q72H</code> controller haptics.
           </p>
         </div>
         <div class="card">
-          <h3>Live Companion Dashboard &amp; Hot Switching</h3>
+          <h3>Live Companion Dashboard, ISO QR &amp; Auto-DRS</h3>
           <p>
-            Browse <code>/dashboard</code> on your Mac or phone to monitor live FPS, AIMD bitrate, audio,
-            and haptics — and hot-switch between external WebXR worlds (<code>/api/switch-url</code>)
-            with zero Quest 3 reconnects.
+            Browse <code>/dashboard</code> on your Mac or phone for scannable QR pairing, live FPS/RTT/audio
+            telemetry, Prometheus <code>/api/metrics</code> + JSON export, zero-reconnect world hot-switching
+            (<code>/api/switch-url</code>), and zero-IDR Closed-Loop Auto-DRS (<code>50–125%</code> scale) plus
+            an opt-in <code>?hud=1</code> 2.5 m converged in-VR stereo HUD.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Metal Contact AO, 6-DoF Grab &amp; Hardware Bench</h3>
+          <p>
+            Zero-extra-pass analytical contact AO and interactive 6-DoF controller/hand grab-and-lift in Metal
+            PBR shaders, paired with <code>opencloudxr bench</code> (<code>89.6 stereo FPS</code> @
+            <code>1792&times;1792/eye</code> on Apple M1 Max, <code>--json</code> / <code>--markdown</code>).
           </p>
         </div>
       </div>
 
       <footer class="footer">
-        <span>opencloudxr · MIT License · Built for Apple Silicon &amp; Open WebXR</span>
+        <span>opencloudxr by Simnova · MIT License · Built for Apple Silicon &amp; Open WebXR</span>
         <span>
           <a href="./quickstart.html">Quickstart</a> &middot;
           <a href="./architecture.html">Architecture</a> &middot;

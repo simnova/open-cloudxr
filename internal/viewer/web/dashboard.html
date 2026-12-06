@@ -41,6 +41,8 @@
     <span id="ctrlPill" class="pill">WARMUP</span>
   </h1>
   <div class="row">
+    <button id="exportBtn" type="button">Export JSON</button>
+    <a href="/api/metrics" target="_blank" rel="noopener" style="font-size:0.86rem;">/api/metrics</a>
     <a href="/" style="font-size:0.86rem;">&larr; WebXR Viewer</a>
   </div>
 </header>
@@ -137,6 +139,7 @@ let prevFrames = 0;
 let prevTime = performance.now();
 let lastQRUrl = '';
 let latestPairingURLs = [];
+let lastStatusSnap = null;
 const fpsHist = [];
 
 function drawSpark() {
@@ -159,6 +162,7 @@ function drawSpark() {
 async function poll() {
   try {
     const s = await (await fetch('/api/status')).json();
+    lastStatusSnap = s;
     const now = performance.now();
     const dt = Math.max(0.1, (now - prevTime) / 1000);
     const curFrames = s.framesSent?.[0] || 0;
@@ -338,6 +342,20 @@ $('autoDrs').onchange = async () => {
     $('autoDrs').checked = !on;
     $('bpsMsg').textContent = 'Auto-DRS update failed: ' + e.message;
   }
+};
+
+$('exportBtn').onclick = () => {
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    status: lastStatusSnap,
+    fpsHistory60s: fpsHist.map((v) => +v.toFixed(2)),
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `opencloudxr-diagnostics-${Date.now()}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 };
 
 poll();
