@@ -156,7 +156,7 @@ async function poll() {
     $('bpsVal').textContent = mbps + ' Mbps';
     $('dropSub').textContent = `Drops L: ${s.framesDropped?.[0] || 0} · R: ${s.framesDropped?.[1] || 0}`;
     $('poseVal').textContent = String(s.posesReceived || 0);
-    $('inputSub').textContent = `Inputs: ${s.inputsReceived || 0} · Haptics: ${s.hapticsSent || 0}`;
+    $('inputSub').textContent = `Inputs: ${s.inputsReceived || 0} · FB: ${s.feedbackPackets || 0} · Haptics: ${s.hapticsSent || 0}`;
     $('audioVal').textContent = `${s.audioDownPackets || 0} / ${s.audioMicPackets || 0}`;
     $('fovVal').textContent = `Tier ${s.foveationTier || 0}`;
     $('fovSub').textContent = `k = ${(s.foveationK || 0).toFixed(2)}`;

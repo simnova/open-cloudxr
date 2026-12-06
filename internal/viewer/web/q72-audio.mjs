@@ -242,7 +242,11 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
 
     for (let i = 0; i < n; i++) {
       if (this.avail < 2) {
-        this.underruns++;
+        if (!this.inUnderrun) {
+          this.underruns++;
+          this.inUnderrun = true;
+          this.started = false;
+        }
         this.lastL *= 0.92;
         this.lastR *= 0.92;
         outL[i] = this.lastL;

@@ -81,3 +81,27 @@ Separable per-axis rational bijection around gaze center $c \in [0.15, 0.85]$ wi
 | `46..47` | `u16` | `reserved` | Must be `0` on encode |
 
 Legacy v1 senders that zero-fill bytes `36..47` decode cleanly as `(0.5, 0.5)`, confidence `0`, Tier `0`.
+
+---
+
+## 6. Bidirectional Audio (`Q72A` / `Q72M`), Touch v3 Input & Haptics (`Q72H`)
+
+All real-time audio, input, and haptic packets ride over the existing HTTP/3 WebTransport datagram channel with zero heap allocations (`0 B/op`, `0 allocs/op`) and strict MTU bounds (`<= 1172 B`):
+
+- **`Q72A` (Mac → Quest Speaker Downlink, 16B header + payload ≤ 1156B):**
+  - `0..3` `'Q72A'`, `4..7` `seq u32`, `8..11` `rtpTs u32` (@ 48 kHz), `12` `codec u8` (`0=PCM16`, `1=MULAW`, `2=ADPCM`, `3=OPUS`), `13` `flags u8` (`bit0=stereo`, `bit1=PLC_OK`, `bit2=chimeMix`), `14..15` `samplesPerCh u16` (`240|480|960`).
+  - Native scenes stream 10 ms stereo G.711 μ-law (`976 B` @ 100 Hz) from `internal/audio/spatial.go` (6 flickering colonnade torch ITD/ILD voices + denormal-flushed comb reverb + spatialized chimes). `--url` mode streams WebCodecs Opus (with automatic μ-law fallback) tapped from the external page's Web Audio graph.
+- **`Q72M` (Quest → Mac Microphone Uplink, 16B header + mono payload ≤ 1156B):**
+  - Identical 16B header with `'Q72M'` magic and `bit0=0` (mono assert), `bit1=VAD`. Forwarded into `--url` Chrome's hooked `navigator.mediaDevices.getUserMedia` or into native spatial audio loopback (`--audio-loopback`).
+- **`Q72I` Touch v3 Extension (sealed 252B / 536B `Q72X`):**
+  - Reuses the 3 alignment bytes after each hand `mode` (`base+1` = `i8` stickX, `base+2` = `i8` stickY, `base+3` = `u8` Touch v3 button bitmask for thumbstick/X-A/Y-B/menu/thumbrest). Legacy zero-filled packets decode identically as centered sticks with no buttons.
+- **`Q72H` (Mac → Quest Controller Haptics, 20B):**
+  - `0..3` `'Q72H'`, `4` `ver=1`, `5` `hand (0/1)`, `6` `intensity (0..255)`, `7` `flags`, `8..11` `durationMs u32`, `12..15` `seq u32`, `16..19` `0`.
+- **Localhost `/api/url-bridge` Binary Pipe (`internal/urlbridge/`):**
+  - `0x01` (Go → Chrome, `536 B`): stereo pose matrices + Touch v3 sticks/buttons + 5 articulated hand fingertips.
+  - `0x02` (Chrome → Go): hardware WebCodecs HEVC eye AU + optional `hvcC`.
+  - `0x03` (Chrome → Go): tapped page speaker audio (Opus/μ-law) → `Q72A`.
+  - `0x04` (Go → Chrome): Quest 3 mic audio (`Q72M`) → `getUserMedia` injection.
+  - `0x05` (Go → Chrome, `24 B`): per-eye independent IDR (`eyeMask`) + 10 Hz AIMD bitrate updates (with one-shot `configureForcesKey` VideoToolbox probe).
+  - `0x06` (Chrome → Go, `12 B`): page `hapticActuators`/`vibrationActuator` pulses → `Q72H`.
+  - Runtime companion dashboard at `/dashboard` drives live world hot-switching (`POST /api/switch-url`) and live bitrate updates (`POST /api/bitrate`) without dropping the Quest 3 WebTransport session.

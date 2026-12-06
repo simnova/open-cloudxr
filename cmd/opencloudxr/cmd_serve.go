@@ -64,6 +64,8 @@ func runServe(args []string) error {
 	var enc *encoder.Session
 	var spatialAudio *audio.SpatialEngine
 	var urlAudioSeq atomic.Uint32
+	var lastNativeBps atomic.Uint32
+	lastNativeBps.Store(uint32(*bitrate) * 1_000_000)
 
 	if *enableAudio && *targetURL == "" {
 		spatialAudio = audio.NewSpatialEngine(*audioLoopback)
@@ -163,6 +165,18 @@ func runServe(args []string) error {
 		OnBitrateUpdate: func(bpsPerEye uint32) {
 			if bridge != nil {
 				bridge.UpdateBitrate(bpsPerEye)
+				return
+			}
+			// Native hevc.rtvc: only update VideoToolbox on significant (>= 20%) bitrate steps
+			// to avoid unnecessary rate-control stalls during gentle AIMD tracking.
+			if enc != nil {
+				prev := lastNativeBps.Load()
+				if prev == 0 || int64(bpsPerEye) < int64(prev)*80/100 || int64(bpsPerEye) > int64(prev)*120/100 {
+					lastNativeBps.Store(bpsPerEye)
+					drlBytes := max(150_000, int(float64(bpsPerEye)*0.033/8.0*2.0))
+					_ = enc.SetBitrateDRL(0, int(bpsPerEye), drlBytes, 0.033)
+					_ = enc.SetBitrateDRL(1, int(bpsPerEye), drlBytes, 0.033)
+				}
 			}
 		},
 		OnMicAudio: func(hdr transport.AudioHeader, payload []byte) {

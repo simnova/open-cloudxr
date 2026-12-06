@@ -18,6 +18,18 @@ import {
   decodeQ72H,
 } from './iwsdk-input-locomotion.mjs';
 import { Q72AudioEngine, isQ72A } from './q72-audio.mjs';
+import {
+  encodeFeedback,
+  FEEDBACK_VERSION,
+  LOSS_DECODER_ERROR,
+  LOSS_GAP50,
+  LOSS_BORDER_CLAMP,
+} from './feedback.mjs';
+import {
+  encodeGazeTrailer,
+  FOV_TIER_OFF,
+  FOV_TIER_ADAPTIVE_FIXED,
+} from './feedback_gaze.mjs';
 
 export const POSE_HZ = 90;
 const IDR_HOLD_MS = 1500;   // bounded repeat of IDR-request flag since needKey arose
@@ -325,6 +337,11 @@ export class Q72Viewer {
     this.xrRefSpace = null;
     this.lastHapticSeq = [0, 0];
     this.hapticsPlayed = 0;
+    this.feedbackSeq = 0;
+    this.feedbackSent = 0;
+    this._fbPrevStalls = 0;
+    this._fbPrevOutOfRange = 0;
+    this._fbPrevDrawErr = 0;
     this.gl = null; this.xrBinding = null; this.projLayer = null;
     this.xrFBO = null;         // private reusable FBO for texture-type layers
     this.latestPair = null;   // retained source frames (closed on replacement), consumed ONLY in XR RAF
@@ -390,6 +407,7 @@ export class Q72Viewer {
     this.recvDatagrams(gen);
     this.acceptStreams(gen);
     this.rttLoop(gen);
+    this.feedbackLoop(gen);
     if (this.enableAudio || this.enableMic) {
       this.audio.start({ enableSpeaker: this.enableAudio, enableMic: this.enableMic })
         .catch((e) => this.log(`audio start warn: ${e?.message || e}`));
@@ -758,6 +776,54 @@ export class Q72Viewer {
         this.pingAt.set(nonce, { sendMs: nowMs, sentNowMs: nowMs, gen: genAtSend });
         this.rttSent++;
       } catch { /* low-rate check never gates poses */ }
+    }
+  }
+
+  async feedbackLoop(gen) {
+    while (this.running && gen === this.gen) {
+      await new Promise((r) => setTimeout(r, 100));
+      if (!this.running || gen !== this.gen) return;
+      try {
+        this.feedbackSeq = (this.feedbackSeq % 0xffffffff) + 1;
+        const rttMs = this.rtts.length > 0 ? this.rtts[this.rtts.length - 1] : 10;
+        const gapMs = this.laterEyeGaps.length > 0 ? this.laterEyeGaps[this.laterEyeGaps.length - 1] : 12;
+        let lossFlags = 0;
+        if (this.drawErrors > this._fbPrevDrawErr) lossFlags |= LOSS_DECODER_ERROR;
+        if (this.ingressStalls > this._fbPrevStalls) lossFlags |= LOSS_GAP50;
+        if (this.outOfRange > this._fbPrevOutOfRange) lossFlags |= LOSS_BORDER_CLAMP;
+        this._fbPrevDrawErr = this.drawErrors;
+        this._fbPrevStalls = this.ingressStalls;
+        this._fbPrevOutOfRange = this.outOfRange;
+
+        const clampU16 = (v) => Math.max(0, Math.min(65535, Math.round(v)));
+        const pkt = encodeFeedback({
+          seq: this.feedbackSeq,
+          captureEpochPresented: this.cachedPair?.epoch || 1,
+          rttMsX10: clampU16(rttMs * 10),
+          ageAtDrawMsX10: clampU16(Math.max(rttMs, gapMs) * 10),
+          decodeLagMsX10: clampU16(Math.min(gapMs, 30) * 10),
+          poseToSubmitMsX10: clampU16((rttMs + 16) * 10),
+          yawRateDpsX10: 0,
+          pitchRateDpsX10: 0,
+          auBytesL: 0,
+          auBytesR: 0,
+          ltrAckToken: 0,
+          lossFlags,
+          eyesPresented: this.pairedCount > 0 ? 3 : 0,
+          stillArtifactVote: 0,
+          version: FEEDBACK_VERSION,
+        });
+        const fov = (typeof window !== 'undefined' && window.__q72Fov) || { cx: 0.5, cy: 0.5, kx: 0 };
+        encodeGazeTrailer(pkt, {
+          gazeU: fov.cx ?? 0.5,
+          gazeV: fov.cy ?? 0.5,
+          gazeConfidence: 1.0,
+          foveationK: fov.kx ?? 0,
+          tier: (fov.kx ?? 0) > 0.01 ? FOV_TIER_ADAPTIVE_FIXED : FOV_TIER_OFF,
+          flags: 0,
+        });
+        if (this.sendLatest(pkt)) this.feedbackSent++;
+      } catch { /* never gates media path */ }
     }
   }
 
@@ -1433,6 +1499,7 @@ export class Q72Viewer {
       } : null,
       audio: this.audio ? this.audio.summary() : null,
       hapticsPlayed: this.hapticsPlayed,
+      feedbackSent: this.feedbackSent,
     };
   }
 
