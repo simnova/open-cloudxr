@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -37,6 +38,7 @@ func runServe(args []string) error {
 	audioLoopback := fs.Bool("audio-loopback", false, "Mix incoming Quest 3 microphone audio into spatial speaker output for roundtrip testing")
 	systemAudio := fs.Bool("system-audio", false, "Capture macOS 14.2+ system desktop stereo audio via CoreAudio Process Tap (Q72A)")
 	recordTrace := fs.String("record-trace", "", "Continuously record 90 Hz 6-DoF headset motion telemetry (.jsonl or .jsonl.gz) for offline replay")
+	replayTrace := fs.String("replay-trace", "", "Loop a recorded 90 Hz 6-DoF motion trace live into CaptureLaw & rendering (auto-normalized across scenes)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -303,6 +305,23 @@ func runServe(args []string) error {
 	if sysAudioTap != nil {
 		go runSystemAudioLoop(ctx, srv, sysAudioTap)
 	}
+	if *replayTrace != "" {
+		meta, samples, loadErr := transport.LoadTrace(*replayTrace)
+		if loadErr != nil {
+			_ = srv.Shutdown(context.Background())
+			return fmt.Errorf("load --replay-trace: %w", loadErr)
+		}
+		if len(samples) < 2 {
+			_ = srv.Shutdown(context.Background())
+			return fmt.Errorf("--replay-trace has only %d poses", len(samples))
+		}
+		crossScene := meta.Scene != "" && sceneLabel != "" && filepath.Base(meta.Scene) != filepath.Base(sceneLabel)
+		if crossScene {
+			samples = normalizeTraceForScene(samples, [3]float64{0, 1.6, 0}, 0, 2.4)
+		}
+		go runLiveTraceReplayLoop(ctx, srv, samples)
+		fmt.Printf("  Live Replay Trace: %s (%d poses, crossSceneNormalized=%v)\n", *replayTrace, len(samples), crossScene)
+	}
 
 	fmt.Printf("opencloudxr %s listening\n", version)
 	fmt.Printf("  Viewer HTTP:       http://%s\n", srv.HTTPAddr())
@@ -494,5 +513,47 @@ func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder
 			log.Warn("render/submit failed", "pair", pairID, "err", err)
 		}
 		nextTick = now.Add(targetPeriod)
+	}
+}
+
+func runLiveTraceReplayLoop(ctx context.Context, srv *transport.Server, samples []transport.TraceSample) {
+	const period = time.Second / 90
+	var seq uint32
+	idx := 0
+	nextTick := time.Now()
+	for {
+		if wait := time.Until(nextTick); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		} else if ctx.Err() != nil {
+			return
+		}
+		s := samples[idx]
+		idx = (idx + 1) % len(samples)
+		seq++
+		if seq == 0 {
+			seq = 1
+		}
+		pL, pR := s.ProjL, s.ProjR
+		if pL[0] == 0 {
+			pL = defaultSymProj()
+			pR = pL
+		}
+		var mats [64]float32
+		copy(mats[0:16], s.C2WL[:])
+		copy(mats[16:32], pL[:])
+		copy(mats[32:48], s.C2WR[:])
+		copy(mats[48:64], pR[:])
+		srv.InjectPose(transport.PoseDatagram{
+			Seq:      seq,
+			SampleMs: float64(seq) * (1000.0 / 90.0),
+			Mats:     mats,
+		})
+		nextTick = nextTick.Add(period)
 	}
 }

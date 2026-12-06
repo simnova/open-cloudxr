@@ -11,15 +11,16 @@
   const EYE_W = Number(cfg.eyeW) || 1792;
   const EYE_H = Number(cfg.eyeH) || 1792;
   const BITRATE_BPS = Number(cfg.bitrateBps) || 35_000_000;
-  const GOP_FRAMES = 270;
+  // Long 60 s safety GOP (matches dualvt_darwin.m) so steady-state WebXR scenes
+  // never suffer a rhythmic 3-second metronome IDR spike; recovery IDRs remain instant.
+  const GOP_FRAMES = 5400;
 
-  // ---- 1. Hook WebGL context creation so stereo canvas stays GPU-readable & XR-compatible ----
+  // ---- 1. Hook WebGL context creation so stereo canvas stays high-performance & XR-compatible ----
   const origGetContext = HTMLCanvasElement.prototype.getContext;
   HTMLCanvasElement.prototype.getContext = function hookedGetContext(type, attrs) {
     let nextAttrs = attrs;
     if (type === 'webgl2' || type === 'webgl' || type === 'experimental-webgl') {
       nextAttrs = Object.assign({}, attrs || {}, {
-        preserveDrawingBuffer: true,
         powerPreference: 'high-performance',
       });
     }

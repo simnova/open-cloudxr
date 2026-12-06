@@ -108,6 +108,7 @@ type Server struct {
 	sess             *webtransport.Session
 	latestPose       PoseDatagram
 	hasPose          bool
+	replayPoseActive atomic.Bool
 	latestInput      InputDatagram
 	hasInput         bool
 	sessFirstPose    bool
@@ -1365,6 +1366,36 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// InjectPose feeds a recorded 90 Hz 6-DoF trace pose directly into CaptureLaw
+// and live rendering (--replay-trace mode) so real human stress movements can be
+// streamed live over Wi-Fi to Quest 3 across any scene.
+func (s *Server) InjectPose(pose PoseDatagram) {
+	s.replayPoseActive.Store(true)
+	s.handlePose(pose)
+}
+
+func (s *Server) handleClientIDRFlag(flags uint32) {
+	if flags&PoseFlagIDRRequest == 0 || s.cfg.OnIDRRequest == nil {
+		return
+	}
+	now := time.Now()
+	need := false
+	s.mu.Lock()
+	if now.Sub(s.lastIDRTime) >= 1500*time.Millisecond {
+		s.lastIDRTime = now
+		s.eyeNeedsIDR = [2]bool{true, true}
+		s.lossGen[0]++
+		s.lossGen[1]++
+		s.drainSendChLocked(0)
+		s.drainSendChLocked(1)
+		need = true
+	}
+	s.mu.Unlock()
+	if need {
+		s.cfg.OnIDRRequest()
+	}
+}
+
 func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
 	switch {
 	case IsRTTPing(dg):
@@ -1390,14 +1421,22 @@ func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
 		s.latestInput = in
 		s.hasInput = true
 		s.mu.Unlock()
-		s.handlePose(pose)
+		if s.replayPoseActive.Load() {
+			s.handleClientIDRFlag(pose.Flags)
+		} else {
+			s.handlePose(pose)
+		}
 
 	case len(dg) == PoseLen:
 		pose, err := DecodePose(dg)
 		if err != nil {
 			return
 		}
-		s.handlePose(pose)
+		if s.replayPoseActive.Load() {
+			s.handleClientIDRFlag(pose.Flags)
+		} else {
+			s.handlePose(pose)
+		}
 
 	case len(dg) == InputLen:
 		in, err := DecodeInput(dg)

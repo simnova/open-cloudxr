@@ -1076,7 +1076,8 @@ export class Q72Viewer {
     const onSpaceReset = (reason) => {
       if (!this.running || gen !== this.gen) return;
       this.log(`XR space/visibility reset (${reason}); requesting fresh IDR`);
-      this.cachedPair = null;
+      // Keep cachedPair alive for zero-flash continuity across sitting<->standing
+      // Guardian shifts while the post-reset IDR is in flight; only discard queued latestPair.
       if (this.latestPair) {
         try { this.latestPair.L.close(); } catch { /* noop */ }
         try { this.latestPair.R.close(); } catch { /* noop */ }
