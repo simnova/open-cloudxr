@@ -455,6 +455,11 @@ export class Q72Viewer {
     this._fbPrevDrawErr = 0;
     this.enableHud = opts.enableHud ?? (new URLSearchParams(globalThis.location?.search).get('hud') === '1');
     this.hudAuBytes = 0;
+    this.lastAuBytes = [0, 0];
+    this.xrYawRateDps = 0;
+    this.xrPitchRateDps = 0;
+    this._prevXrFwd = null;
+    this._prevXrSampleMs = 0;
     this.hudBitrateMbps = 0;
     this.hudLastPaintMs = 0;
     this.hudDirty = false;
@@ -688,7 +693,9 @@ export class Q72Viewer {
     }
     hL._recvMs = now; hR._recvMs = now;
     hL._au = auL; hR._au = auR;
-    this.hudAuBytes += (auL?.byteLength || 0) + (auR?.byteLength || 0);
+    this.lastAuBytes[0] = auL?.byteLength || 0;
+    this.lastAuBytes[1] = auR?.byteLength || 0;
+    this.hudAuBytes += this.lastAuBytes[0] + this.lastAuBytes[1];
     if (hL.isKey && hvccL) {
       const km = this.keyHvcc[0];
       if (km.size >= PENDING_CAP) km.delete(km.keys().next().value);
@@ -717,7 +724,8 @@ export class Q72Viewer {
     this.lastReceiptMs = now;
     h._recvMs = now; // complete AU on browser clock
     h._au = au;
-    this.hudAuBytes += (au?.byteLength || 0);
+    this.lastAuBytes[h.eye] = au?.byteLength || 0;
+    this.hudAuBytes += this.lastAuBytes[h.eye];
     // Cache key hvcC by identity for paired-config (both eyes before submit).
     if (h.isKey && hvcc) {
       const km = this.keyHvcc[h.eye];
@@ -950,6 +958,7 @@ export class Q72Viewer {
           ? Math.max(0, Math.min(250, nowFb - this.cachedPair.sampleMs))
           : rttMs;
         const clampU16 = (v) => Math.max(0, Math.min(65535, Math.round(v)));
+        const clampI16 = (v) => Math.max(-32768, Math.min(32767, Math.round(v)));
         const pkt = encodeFeedback({
           seq: this.feedbackSeq,
           captureEpochPresented: this.cachedPair?.epoch || 1,
@@ -957,10 +966,10 @@ export class Q72Viewer {
           ageAtDrawMsX10: clampU16(ageDrawMs * 10),
           decodeLagMsX10: clampU16(Math.min(gapMs, 30) * 10),
           poseToSubmitMsX10: clampU16((rttMs + 16) * 10),
-          yawRateDpsX10: 0,
-          pitchRateDpsX10: 0,
-          auBytesL: 0,
-          auBytesR: 0,
+          yawRateDpsX10: clampI16(this.xrYawRateDps * 10),
+          pitchRateDpsX10: clampI16(this.xrPitchRateDps * 10),
+          auBytesL: (this.lastAuBytes[0] || 0) >>> 0,
+          auBytesR: (this.lastAuBytes[1] || 0) >>> 0,
           ltrAckToken: 0,
           lossFlags,
           eyesPresented: this.pairedCount > 0 ? 3 : 0,
@@ -1277,6 +1286,11 @@ export class Q72Viewer {
     this.hudLastPaintMs = now;
     this.hudBitrateMbps = (this.hudAuBytes * 8) / dtSec / 1e6;
     this.hudAuBytes = 0;
+    this.lastAuBytes = [0, 0];
+    this.xrYawRateDps = 0;
+    this.xrPitchRateDps = 0;
+    this._prevXrFwd = null;
+    this._prevXrSampleMs = 0;
 
     const fps = this.xrRafHz() || this.noxrHz || 0;
     const rtt = this.rtts.length > 0 ? this.rtts[this.rtts.length - 1] : 0;
@@ -1353,6 +1367,28 @@ export class Q72Viewer {
       const inputDg = this.locomotor.updateFromXRFrame(frame, this.xrRefSpace, views[0].transform.matrix, sampleMs);
       const wL = this.locomotor.worldMatrix(views[0].transform.matrix, this.worldViewMats[0]);
       const wR = this.locomotor.worldMatrix(views[1].transform.matrix, this.worldViewMats[1]);
+      // Track honest signed head angular rates (deg/s) for 10 Hz feedback telemetry.
+      const fx = -wL[8], fy = -wL[9], fz = -wL[10];
+      if (this._prevXrFwd && sampleMs > this._prevXrSampleMs) {
+        const dtS = (sampleMs - this._prevXrSampleMs) / 1000;
+        if (dtS > 0.002 && dtS < 0.25) {
+          const dot = Math.max(-1, Math.min(1, fx * this._prevXrFwd[0] + fy * this._prevXrFwd[1] + fz * this._prevXrFwd[2]));
+          const angDeg = Math.acos(dot) * (180 / Math.PI);
+          if (angDeg > 12.0) {
+            this.xrYawRateDps = 0;
+            this.xrPitchRateDps = 0;
+          } else {
+            const dfx = fx - this._prevXrFwd[0], dfy = fy - this._prevXrFwd[1], dfz = fz - this._prevXrFwd[2];
+            const yDps = Math.asin(Math.max(-1, Math.min(1, dfx * wL[0] + dfy * wL[1] + dfz * wL[2]))) * (180 / Math.PI) / dtS;
+            const pDps = Math.asin(Math.max(-1, Math.min(1, dfx * wL[4] + dfy * wL[5] + dfz * wL[6]))) * (180 / Math.PI) / dtS;
+            this.xrYawRateDps = 0.5 * yDps + 0.5 * this.xrYawRateDps;
+            this.xrPitchRateDps = 0.5 * pDps + 0.5 * this.xrPitchRateDps;
+          }
+        }
+      }
+      if (!this._prevXrFwd) this._prevXrFwd = new Float32Array(3);
+      this._prevXrFwd[0] = fx; this._prevXrFwd[1] = fy; this._prevXrFwd[2] = fz;
+      this._prevXrSampleMs = sampleMs;
       const m = this.poseBuf;
       // WIRE order: L c2w, L proj, R c2w, R proj (column-major, world rig space).
       m.set(wL, 0); m.set(views[0].projectionMatrix, 16);

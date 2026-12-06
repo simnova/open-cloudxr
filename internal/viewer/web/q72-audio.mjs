@@ -170,6 +170,152 @@ export function decodeQ72M(u8) {
   return pkt;
 }
 
+// Pure-JS adaptive playout ring matching Q72PlayoutProcessor (exported for Node tests).
+// Features: device sampleRate compensation, proportional PLL drift tracking, adaptive
+// jitter target (30..50 ms), and 64-sample raised-cosine anti-bloat trim (zero clicks/overruns).
+export class PlayoutRing {
+  constructor(outputSampleRate = AUDIO_SAMPLE_RATE) {
+    this.cap = 16384; // ~341 ms @ 48 kHz
+    this.ringL = new Float32Array(this.cap);
+    this.ringR = new Float32Array(this.cap);
+    this.rIdx = 0;
+    this.wIdx = 0;
+    this.avail = 0;
+    this.frac = 0;
+    this.baseStep = AUDIO_SAMPLE_RATE / (outputSampleRate > 8000 ? outputSampleRate : AUDIO_SAMPLE_RATE);
+    this.minTarget = 1440;  // 30 ms
+    this.maxTarget = 2400;  // 50 ms
+    this.targetFill = 1680; // 35 ms initial target
+    this.maxLatency = 3840; // 80 ms anti-bloat trim threshold
+    this.started = false;
+    this.inUnderrun = false;
+    this.lastL = 0;
+    this.lastR = 0;
+    this.underruns = 0;
+    this.overruns = 0;
+    this.trims = 0;
+    this.cleanTicks = 0;
+    this.xfadeLen = 0;
+    this.xfadePos = 0;
+    this.xfadeOldL = new Float32Array(64);
+    this.xfadeOldR = new Float32Array(64);
+  }
+  push(l, r) {
+    const n = l.length;
+    if (this.avail + n > this.cap - 256) {
+      const drop = (this.avail + n) - (this.cap - 256);
+      this.rIdx = (this.rIdx + drop) % this.cap;
+      this.avail = Math.max(0, this.avail - drop);
+      this.overruns++;
+    }
+    for (let i = 0; i < n; i++) {
+      this.ringL[this.wIdx] = l[i];
+      this.ringR[this.wIdx] = r[i];
+      this.wIdx = (this.wIdx + 1) % this.cap;
+    }
+    this.avail += n;
+    // Smooth anti-bloat crossfade trim: if Wi-Fi burst dumped >80 ms into the ring,
+    // crossfade smoothly forward to targetFill + 5 ms (zero clicks, zero ring overrun).
+    if (this.started && this.avail > this.maxLatency) {
+      const keep = this.targetFill + 240;
+      const skip = this.avail - keep;
+      if (skip > 64) {
+        // Keep already-armed xfadeOld if multiple burst packets trim before the next pull().
+        if (this.xfadePos >= this.xfadeLen) {
+          for (let i = 0; i < 64; i++) {
+            const idx = (this.rIdx + i) % this.cap;
+            this.xfadeOldL[i] = this.ringL[idx];
+            this.xfadeOldR[i] = this.ringR[idx];
+          }
+          this.xfadeLen = 64;
+          this.xfadePos = 0;
+        }
+        this.rIdx = (this.rIdx + skip) % this.cap;
+        this.avail -= skip;
+        this.trims++;
+      }
+    }
+    if (!this.started && this.avail >= this.targetFill) {
+      this.started = true;
+      this.inUnderrun = false;
+    }
+  }
+  pull(outL, outR) {
+    const n = outL.length;
+    if (!this.started || this.avail < 2) {
+      if (this.started && !this.inUnderrun) {
+        this.underruns++;
+        this.inUnderrun = true;
+        this.started = false;
+        this.cleanTicks = 0;
+        this.targetFill = Math.min(this.maxTarget, this.targetFill + 240);
+      }
+      for (let i = 0; i < n; i++) {
+        this.lastL *= 0.92;
+        this.lastR *= 0.92;
+        outL[i] = this.lastL;
+        if (outR) outR[i] = this.lastR;
+      }
+      return;
+    }
+    // Proportional PLL rate control around targetFill (+-5 ms deadband, +-2.5% max pull).
+    const err = this.avail - this.targetFill;
+    let adj = 0;
+    if (err > 240) {
+      adj = Math.min(0.025, (err - 240) / 48000);
+    } else if (err < -240) {
+      adj = Math.max(-0.015, (err + 240) / 48000);
+    }
+    const step = this.baseStep * (1.0 + adj);
+
+    for (let i = 0; i < n; i++) {
+      if (this.avail < 2) {
+        if (!this.inUnderrun) {
+          this.underruns++;
+          this.inUnderrun = true;
+          this.started = false;
+          this.cleanTicks = 0;
+          this.targetFill = Math.min(this.maxTarget, this.targetFill + 240);
+        }
+        this.lastL *= 0.92;
+        this.lastR *= 0.92;
+        outL[i] = this.lastL;
+        if (outR) outR[i] = this.lastR;
+        continue;
+      }
+      const p0 = this.rIdx;
+      const p1 = (p0 + 1) % this.cap;
+      const f = this.frac;
+      let sL = this.ringL[p0] * (1 - f) + this.ringL[p1] * f;
+      let sR = this.ringR[p0] * (1 - f) + this.ringR[p1] * f;
+      if (this.xfadePos < this.xfadeLen) {
+        const w = 0.5 - 0.5 * Math.cos((Math.PI * (this.xfadePos + 1)) / this.xfadeLen);
+        sL = this.xfadeOldL[this.xfadePos] * (1 - w) + sL * w;
+        sR = this.xfadeOldR[this.xfadePos] * (1 - w) + sR * w;
+        this.xfadePos++;
+      }
+      outL[i] = sL;
+      if (outR) outR[i] = sR;
+      this.lastL = sL;
+      this.lastR = sR;
+      this.frac += step;
+      while (this.frac >= 1.0 && this.avail > 1) {
+        this.frac -= 1.0;
+        this.rIdx = (this.rIdx + 1) % this.cap;
+        this.avail--;
+      }
+    }
+    this.cleanTicks++;
+    // After ~10 s (3750 blocks of 128 samples @ 48 kHz) without underruns, relax targetFill toward 30 ms.
+    if (this.cleanTicks >= 3750) {
+      this.cleanTicks = 0;
+      if (this.targetFill > this.minTarget) {
+        this.targetFill = Math.max(this.minTarget, this.targetFill - 120);
+      }
+    }
+  }
+}
+
 // ---- Inline AudioWorklet Processors (zero external file fetches, zero GC in process()) ----
 const WORKLET_SRC = `
 class Q72PlayoutProcessor extends AudioWorkletProcessor {
@@ -182,14 +328,24 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
     this.wIdx = 0;
     this.avail = 0;
     this.frac = 0;
-    this.targetFill = 1920; // 40 ms adaptive jitter target (absorbs Wi-Fi micro-bursts)
+    this.baseStep = 48000 / (typeof sampleRate === 'number' && sampleRate > 8000 ? sampleRate : 48000);
+    this.minTarget = 1440;  // 30 ms
+    this.maxTarget = 2400;  // 50 ms
+    this.targetFill = 1680; // 35 ms adaptive jitter target
+    this.maxLatency = 3840; // 80 ms anti-bloat crossfade trim cap
     this.started = false;
     this.inUnderrun = false;
     this.lastL = 0;
     this.lastR = 0;
     this.underruns = 0;
     this.overruns = 0;
+    this.trims = 0;
+    this.cleanTicks = 0;
     this.ticks = 0;
+    this.xfadeLen = 0;
+    this.xfadePos = 0;
+    this.xfadeOldL = new Float32Array(64);
+    this.xfadeOldR = new Float32Array(64);
     this.port.onmessage = (ev) => {
       const d = ev.data;
       if (!d || !d.l) return;
@@ -208,6 +364,24 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
         this.wIdx = (this.wIdx + 1) % this.cap;
       }
       this.avail += n;
+      if (this.started && this.avail > this.maxLatency) {
+        const keep = this.targetFill + 240;
+        const skip = this.avail - keep;
+        if (skip > 64) {
+          if (this.xfadePos >= this.xfadeLen) {
+            for (let i = 0; i < 64; i++) {
+              const idx = (this.rIdx + i) % this.cap;
+              this.xfadeOldL[i] = this.ringL[idx];
+              this.xfadeOldR[i] = this.ringR[idx];
+            }
+            this.xfadeLen = 64;
+            this.xfadePos = 0;
+          }
+          this.rIdx = (this.rIdx + skip) % this.cap;
+          this.avail -= skip;
+          this.trims++;
+        }
+      }
       if (!this.started && this.avail >= this.targetFill) {
         this.started = true;
         this.inUnderrun = false;
@@ -224,7 +398,9 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
       if (this.started && !this.inUnderrun) {
         this.underruns++;
         this.inUnderrun = true;
-        this.started = false; // smoothly re-buffer to targetFill before resuming
+        this.started = false;
+        this.cleanTicks = 0;
+        this.targetFill = Math.min(this.maxTarget, this.targetFill + 240);
       }
       for (let i = 0; i < n; i++) {
         this.lastL *= 0.92;
@@ -234,11 +410,11 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
       }
       return true;
     }
-    // Gentle +-0.5% linear rate resampling to absorb Mac/Quest clock drift without clicks
-    let step = 1.0;
     const err = this.avail - this.targetFill;
-    if (err > 720) step = 1.005;
-    else if (err < -720) step = 0.995;
+    let adj = 0;
+    if (err > 240) adj = Math.min(0.025, (err - 240) / 48000);
+    else if (err < -240) adj = Math.max(-0.015, (err + 240) / 48000);
+    const step = this.baseStep * (1.0 + adj);
 
     for (let i = 0; i < n; i++) {
       if (this.avail < 2) {
@@ -246,6 +422,8 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
           this.underruns++;
           this.inUnderrun = true;
           this.started = false;
+          this.cleanTicks = 0;
+          this.targetFill = Math.min(this.maxTarget, this.targetFill + 240);
         }
         this.lastL *= 0.92;
         this.lastR *= 0.92;
@@ -256,8 +434,14 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
       const p0 = this.rIdx;
       const p1 = (p0 + 1) % this.cap;
       const f = this.frac;
-      const sL = this.ringL[p0] * (1 - f) + this.ringL[p1] * f;
-      const sR = this.ringR[p0] * (1 - f) + this.ringR[p1] * f;
+      let sL = this.ringL[p0] * (1 - f) + this.ringL[p1] * f;
+      let sR = this.ringR[p0] * (1 - f) + this.ringR[p1] * f;
+      if (this.xfadePos < this.xfadeLen) {
+        const w = 0.5 - 0.5 * Math.cos((Math.PI * (this.xfadePos + 1)) / this.xfadeLen);
+        sL = this.xfadeOldL[this.xfadePos] * (1 - w) + sL * w;
+        sR = this.xfadeOldR[this.xfadePos] * (1 - w) + sR * w;
+        this.xfadePos++;
+      }
       outL[i] = sL;
       if (outR) outR[i] = sR;
       this.lastL = sL;
@@ -269,9 +453,14 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
         this.avail--;
       }
     }
+    this.cleanTicks++;
+    if (this.cleanTicks >= 3750) {
+      this.cleanTicks = 0;
+      if (this.targetFill > this.minTarget) this.targetFill = Math.max(this.minTarget, this.targetFill - 120);
+    }
     this.ticks++;
     if ((this.ticks & 63) === 0) {
-      this.port.postMessage({ avail: this.avail, underruns: this.underruns, overruns: this.overruns });
+      this.port.postMessage({ avail: this.avail, underruns: this.underruns, overruns: this.overruns, trims: this.trims });
     }
     return true;
   }
@@ -325,10 +514,12 @@ export class Q72AudioEngine {
     this.txMicPackets = 0;
     this.underruns = 0;
     this.overruns = 0;
+    this.trims = 0;
     this.bufferMs = 0;
     this.micLevel = 0;
     this.lastDownlinkCodec = -1;
     this.workletUrl = null;
+    this._lastResumeTryMs = 0;
   }
 
   // Call synchronously inside user click gesture so Quest Browser unlocks AudioContext.
@@ -366,6 +557,7 @@ export class Q72AudioEngine {
         this.bufferMs = +((d.avail / AUDIO_SAMPLE_RATE) * 1000).toFixed(1);
         this.underruns = d.underruns || 0;
         this.overruns = d.overruns || 0;
+        this.trims = d.trims || 0;
       };
       this.playNode.connect(this.ctx.destination);
       this.initOpusDecoder();
@@ -419,6 +611,16 @@ export class Q72AudioEngine {
 
   onDownlinkDatagram(u8) {
     if (!this.running || !this.playNode || this.muted) return;
+    // Never flood AudioWorklet port while AudioContext is suspended (e.g. pre-XR or Quest OS overlay):
+    // doing so fills the 341 ms ring and causes stale backlog + overruns.
+    if (this.ctx && this.ctx.state !== 'running') {
+      const now = performance.now();
+      if (now - this._lastResumeTryMs > 1000) {
+        this._lastResumeTryMs = now;
+        this.ctx.resume().catch(() => {});
+      }
+      return;
+    }
     let pkt;
     try {
       pkt = decodeQ72A(u8);
@@ -619,6 +821,7 @@ export class Q72AudioEngine {
       bufferMs: this.bufferMs,
       underruns: this.underruns,
       overruns: this.overruns,
+      trims: this.trims,
       codec: this.lastDownlinkCodec,
     };
   }

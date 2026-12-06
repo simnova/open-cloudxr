@@ -13,6 +13,7 @@ import {
   isQ72M,
   linearToMuLaw,
   muLawToLinear,
+  PlayoutRing,
 } from '../web/q72-audio.mjs';
 
 test('Q72A stereo u-law roundtrip matches Go wire layout and MTU bound', () => {
@@ -82,4 +83,73 @@ test('Q72M mono Opus uplink rejects stereo flag and roundtrips cleanly', () => {
   assert.ok(Math.abs(muLawToLinear(linearToMuLaw(0))) <= 4);
   assert.ok(muLawToLinear(linearToMuLaw(16000)) > 15400);
   assert.ok(muLawToLinear(linearToMuLaw(-16000)) < -15400);
+});
+
+test('PlayoutRing absorbs 44.1 kHz hardware sample rate mismatch with zero overruns or underruns', () => {
+  const ring = new PlayoutRing(44100);
+  const inL = new Float32Array(480);
+  const inR = new Float32Array(480);
+  const outL = new Float32Array(128);
+  const outR = new Float32Array(128);
+  // Pre-fill 40 ms so playout starts cleanly
+  for (let p = 0; p < 4; p++) ring.push(inL, inR);
+  // Simulate 5 seconds of 48 kHz host packets vs 44.1 kHz Quest playout callbacks
+  let txAcc = 0;
+  let rxAcc = 0;
+  for (let ms = 0; ms < 5000; ms++) {
+    txAcc += 48;
+    while (txAcc >= 480) {
+      ring.push(inL, inR);
+      txAcc -= 480;
+    }
+    rxAcc += 44.1;
+    while (rxAcc >= 128) {
+      ring.pull(outL, outR);
+      rxAcc -= 128;
+    }
+  }
+  const bufMs = (ring.avail / 48000) * 1000;
+  assert.equal(ring.overruns, 0, 'expected 0 overruns under 44.1 kHz hardware clock');
+  assert.equal(ring.underruns, 0, 'expected 0 underruns under 44.1 kHz hardware clock');
+  assert.ok(bufMs >= 25 && bufMs <= 50, `expected steady buffer 25..50 ms, got ${bufMs.toFixed(1)} ms`);
+});
+
+test('PlayoutRing anti-bloat raised-cosine crossfade trims 120 ms Wi-Fi burst without clicks or overruns', () => {
+  const ring = new PlayoutRing(48000);
+  let phase = 0;
+  const makeSine = (n) => {
+    const a = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      a[i] = Math.sin(phase) * 0.4;
+      phase += (2 * Math.PI * 220) / 48000;
+    }
+    return a;
+  };
+  // Normal warmup
+  for (let p = 0; p < 4; p++) {
+    const s = makeSine(480);
+    ring.push(s, s);
+  }
+  const outL = new Float32Array(128);
+  const outR = new Float32Array(128);
+  ring.pull(outL, outR);
+  const prevTail = outL[127];
+
+  // Dump a sudden 120 ms Wi-Fi burst (12 packets at once) -> triggers raised-cosine trim
+  for (let p = 0; p < 12; p++) {
+    const s = makeSine(480);
+    ring.push(s, s);
+  }
+  assert.equal(ring.overruns, 0, 'anti-bloat trim should prevent ring overrun');
+  assert.ok(ring.trims >= 1, 'expected anti-bloat trim to trigger on 120 ms burst');
+  assert.ok((ring.avail / 48000) * 1000 <= 80, `expected latency bounded <= 80 ms after burst, got ${(ring.avail / 48000) * 1000} ms`);
+
+  // Verify no sharp click discontinuity across the crossfade boundary
+  ring.pull(outL, outR);
+  let maxJump = Math.abs(outL[0] - prevTail);
+  for (let i = 1; i < outL.length; i++) {
+    const d = Math.abs(outL[i] - outL[i - 1]);
+    if (d > maxJump) maxJump = d;
+  }
+  assert.ok(maxJump < 0.08, `expected smooth crossfade without click (maxJump=${maxJump.toFixed(4)})`);
 });

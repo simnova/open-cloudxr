@@ -219,9 +219,10 @@ func runServe(args []string) error {
 				prev := lastNativeBps.Load()
 				if prev == 0 || int64(bpsPerEye) < int64(prev)*80/100 || int64(bpsPerEye) > int64(prev)*120/100 {
 					lastNativeBps.Store(bpsPerEye)
-					drlBytes := max(150_000, int(float64(bpsPerEye)*0.033/8.0*2.0))
-					_ = enc.SetBitrateDRL(0, int(bpsPerEye), drlBytes, 0.033)
-					_ = enc.SetBitrateDRL(1, int(bpsPerEye), drlBytes, 0.033)
+					// 66 ms (6-frame) DRL window absorbs whip-pan overscan detail bursts without QP pumping.
+					drlBytes := max(180_000, int(float64(bpsPerEye)*0.066/8.0*2.2))
+					_ = enc.SetBitrateDRL(0, int(bpsPerEye), drlBytes, 0.066)
+					_ = enc.SetBitrateDRL(1, int(bpsPerEye), drlBytes, 0.066)
 				}
 			}
 		},
