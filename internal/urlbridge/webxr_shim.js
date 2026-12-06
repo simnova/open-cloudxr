@@ -487,12 +487,15 @@
     dv.setUint32(24, codecEpoch, true);
     if (hvccLen > 0) u8.set(hvcc, 28);
     chunk.copyTo(u8.subarray(28 + hvccLen));
-    if (ws.bufferedAmount > 4 * 1024 * 1024) return; // cap WS backpressure (~4 MB)
+    if (ws.bufferedAmount > 4 * 1024 * 1024) {
+      // Never drop an encoded frame silently and advance DPB without forcing a clean IDR.
+      pendingKey[eye] = true;
+      return;
+    }
     ws.send(buf);
     encodedFrames[eye]++;
-    if (activeSession && pendingPairID !== 0n && !pumpScheduled) {
-      pumpScheduled = true;
-      setTimeout(pumpNextFrame, 0);
+    if (activeSession && pendingPairID !== 0n) {
+      schedulePump();
     }
   }
 
@@ -525,7 +528,7 @@
       drsCtx = drsCanvas.getContext('2d', { alpha: false });
       if (drsCtx) {
         drsCtx.imageSmoothingEnabled = true;
-        drsCtx.imageSmoothingQuality = 'medium';
+        drsCtx.imageSmoothingQuality = 'low';
       }
     }
     return drsCanvas;
@@ -876,6 +879,20 @@
   // VideoEncoder output callbacks are never starved if a heavy scene takes >11 ms.
   let pendingPairID = 0n;
   let pumpScheduled = false;
+  let pumpChannel = null;
+  function schedulePump() {
+    if (pumpScheduled) return;
+    pumpScheduled = true;
+    if (!pumpChannel && typeof MessageChannel === 'function') {
+      pumpChannel = new MessageChannel();
+      pumpChannel.port1.onmessage = () => pumpNextFrame();
+    }
+    if (pumpChannel) {
+      pumpChannel.port2.postMessage(null);
+    } else {
+      setTimeout(pumpNextFrame, 0);
+    }
+  }
 
   function pumpNextFrame() {
     pumpScheduled = false;
@@ -927,7 +944,8 @@
     // starve Chromium's GPU process from draining hardware VideoToolbox frames!
     // Encoder backpressure is NOT a GPU-fill signal — clear the window
     // so Auto-DRS does not downscale a VideoToolbox stall.
-    if (encoders[0] && encoders[1] && (encoders[0].encodeQueueSize >= 2 || encoders[1].encodeQueueSize >= 2)) {
+    if ((encoders[0] && encoders[1] && (encoders[0].encodeQueueSize >= 2 || encoders[1].encodeQueueSize >= 2)) ||
+        (ws && ws.bufferedAmount > 4 * 1024 * 1024)) {
       skippedQueue++;
       clearDRSWindow();
       return;
@@ -1043,9 +1061,8 @@
     }
 
     pendingPairID = pairID;
-    if (activeSession && !pumpScheduled) {
-      pumpScheduled = true;
-      setTimeout(pumpNextFrame, 0);
+    if (activeSession) {
+      schedulePump();
     }
   }
 

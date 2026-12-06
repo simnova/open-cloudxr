@@ -17,6 +17,7 @@ type CaptureLaw struct {
 	prevPoseTime     time.Time
 	prevSampleMs     float64
 	prevFwd          [3]float64
+	prevRight        [3]float64
 	prevUp           [3]float64
 	prevPos          [3]float64
 	smoothedRateDps  float64
@@ -28,6 +29,7 @@ type CaptureLaw struct {
 	smoothedVel      [3]float64
 	smoothedLatMps   float64
 	rttEmaS          float64 // smoothed measured RTT in seconds
+	photonAgeS       float64 // fast-attack measured capture-to-draw age in seconds
 	heldOx           float64 // instant-rise / smooth-decay overscan X
 	heldOy           float64 // instant-rise / smooth-decay overscan Y
 }
@@ -50,7 +52,9 @@ func (l *CaptureLaw) Reset() {
 	*l = CaptureLaw{}
 }
 
-// ObserveRTT updates the smoothed RTT estimate from measured feedback (ms).
+// ObserveRTT updates the smoothed RTT estimate from measured feedback (ms)
+// with asymmetric fast-attack (0.45 rising) / slow-release (0.12 falling) so
+// CaptureLaw expands overscan immediately at Wi-Fi burst onset.
 func (l *CaptureLaw) ObserveRTT(rttMs float64) {
 	if rttMs <= 0 || rttMs >= 500 {
 		return
@@ -58,8 +62,25 @@ func (l *CaptureLaw) ObserveRTT(rttMs float64) {
 	rttS := rttMs / 1000.0
 	if l.rttEmaS <= 0 {
 		l.rttEmaS = rttS
+	} else if rttS > l.rttEmaS {
+		l.rttEmaS += 0.45 * (rttS - l.rttEmaS)
 	} else {
-		l.rttEmaS += 0.15 * (rttS - l.rttEmaS)
+		l.rttEmaS += 0.12 * (rttS - l.rttEmaS)
+	}
+}
+
+// ObservePhotonAge incorporates Quest's real measured age-at-draw (ms) so
+// QUIC stream queuing or Wi-Fi stalls immediately widen CaptureLaw's horizon
+// even when lightweight UDP RTT probes stay low.
+func (l *CaptureLaw) ObservePhotonAge(ageMs float64) {
+	if ageMs <= 0 || ageMs >= 500 {
+		return
+	}
+	ageS := ageMs / 1000.0
+	if l.photonAgeS <= 0 || ageS > l.photonAgeS {
+		l.photonAgeS = 0.60*ageS + 0.40*l.photonAgeS
+	} else {
+		l.photonAgeS = 0.10*ageS + 0.90*l.photonAgeS
 	}
 }
 
@@ -86,13 +107,18 @@ func (l *CaptureLaw) ObservePose(c2wL [16]float32, sampleMs float64, now time.Ti
 			angDeg := math.Acos(dot) * (180.0 / math.Pi)
 			angDps := angDeg / dt
 
-			dfx, dfy, dfz := fwd[0]-l.prevFwd[0], fwd[1]-l.prevFwd[1], fwd[2]-l.prevFwd[2]
-			yawDps := math.Asin(clampFloat64(dfx*right[0]+dfy*right[1]+dfz*right[2], -1, 1)) * (180.0 / math.Pi) / dt
-			pitchDps := math.Asin(clampFloat64(dfx*up[0]+dfy*up[1]+dfz*up[2], -1, 1)) * (180.0 / math.Pi) / dt
-			var rollDps float64
-			if l.prevUp[0] != 0 || l.prevUp[1] != 0 || l.prevUp[2] != 0 {
-				dux, duy, duz := up[0]-l.prevUp[0], up[1]-l.prevUp[1], up[2]-l.prevUp[2]
-				rollDps = math.Abs(math.Asin(clampFloat64(dux*right[0]+duy*right[1]+duz*right[2], -1, 1))) * (180.0 / math.Pi) / dt
+			// Extract signed yaw/pitch via atan2 against previous basis so long Wi-Fi
+			// pose gaps (e.g. 140 ms @ 551 deg/s) never saturate asin().
+			var yawDps, pitchDps, rollDps float64
+			if l.prevRight[0] != 0 || l.prevRight[1] != 0 || l.prevRight[2] != 0 {
+				fFwd := fwd[0]*l.prevFwd[0] + fwd[1]*l.prevFwd[1] + fwd[2]*l.prevFwd[2]
+				fRight := fwd[0]*l.prevRight[0] + fwd[1]*l.prevRight[1] + fwd[2]*l.prevRight[2]
+				fUp := fwd[0]*l.prevUp[0] + fwd[1]*l.prevUp[1] + fwd[2]*l.prevUp[2]
+				yawDps = math.Atan2(fRight, math.Max(1e-4, fFwd)) * (180.0 / math.Pi) / dt
+				pitchDps = math.Atan2(fUp, math.Max(1e-4, fFwd)) * (180.0 / math.Pi) / dt
+				uUp := up[0]*l.prevUp[0] + up[1]*l.prevUp[1] + up[2]*l.prevUp[2]
+				uRight := up[0]*l.prevRight[0] + up[1]*l.prevRight[1] + up[2]*l.prevRight[2]
+				rollDps = math.Abs(math.Atan2(uRight, math.Max(1e-4, uUp))) * (180.0 / math.Pi) / dt
 			}
 
 			if angDps > l.smoothedRateDps {
@@ -105,7 +131,10 @@ func (l *CaptureLaw) ObservePose(c2wL [16]float32, sampleMs float64, now time.Ti
 			dy := pos[1] - l.prevPos[1]
 			dz := pos[2] - l.prevPos[2]
 			stepDist := math.Sqrt(dx*dx + dy*dy + dz*dz)
-			if stepDist > 0.12 || angDeg > 12.0 {
+			stepMps := stepDist / dt
+			// Rate-normalized discontinuity guard: only zero derivatives on true teleports,
+			// snap-turns, or tracking resets — never on continuous whip-pans across a Wi-Fi pose gap.
+			if stepDist > 0.50 || angDeg > 45.0 || angDps > 850.0 || stepMps > 6.5 {
 				// Discrete snap-turn, teleport, or sitting<->standing jump: zero derivatives immediately.
 				l.smoothedVel = [3]float64{}
 				l.smoothedLatMps = 0
@@ -192,6 +221,7 @@ func (l *CaptureLaw) ObservePose(c2wL [16]float32, sampleMs float64, now time.Ti
 	}
 
 	l.prevFwd = fwd
+	l.prevRight = right
 	l.prevUp = up
 	l.prevPos = pos
 	l.prevSampleMs = sampleMs
@@ -250,16 +280,15 @@ func (l *CaptureLaw) Apply(leftC2W, leftProj, rightC2W, rightProj [16]float32, p
 		projBaseY = controller.ProjBase5Default
 	}
 
-	// Full motion-to-photon horizon: uplink (0.5 RTT) + render/encode (~22 ms) +
-	// downlink (0.5 RTT) + decode/vsync (~18 ms) = RTT + 42 ms, bounded to [60, 145] ms.
-	latS := clampFloat64(0.042+rttS, 0.060, 0.145)
+	// Full motion-to-photon horizon: max(RTT + 42 ms, measured Quest age-at-draw), bounded to [60, 145] ms.
+	latS := clampFloat64(math.Max(0.042+rttS, l.photonAgeS), 0.060, 0.145)
 	yawAbs := math.Max(math.Abs(l.smoothedYawDps), l.smoothedRateDps)
 	vHoriz := math.Hypot(l.smoothedVel[0], l.smoothedVel[2])
 	vVert := math.Abs(l.smoothedVel[1])
 	parallaxX := math.Atan2(math.Min(0.18, math.Max(vHoriz, l.smoothedLatMps)*latS+0.015), 2.2)
 	parallaxY := math.Atan2(math.Min(0.18, vVert*latS+0.015), 2.2)
 	rollRad := math.Min(0.32, l.smoothedRollDps*(math.Pi/180.0)*latS)
-	rollScale := math.Cos(rollRad) + math.Sin(rollRad)
+	rollScale := 1.0 + 0.75*(math.Cos(rollRad)+math.Sin(rollRad)-1.0)
 
 	needX := controller.OverscanNeedXRad(yawAbs, l.smoothedYawAcc*0.50, l.smoothedLatMps*0.55, latS) + parallaxX
 	needX += 0.30 * math.Atan2(l.smoothedLatMps*latS, 0.85) * math.Min(1.0, yawAbs/120.0)
@@ -276,15 +305,16 @@ func (l *CaptureLaw) Apply(leftC2W, leftProj, rightC2W, rightProj [16]float32, p
 	oxPitchCoupled := math.Max(controller.OXFloor, math.Min(1.78, 1.0+0.78*(ffOy-1.0)))
 	ffOx = math.Min(1.80, math.Max(ffOx, oxPitchCoupled))
 
-	// Instant rise, smooth 0.25/s fall so overscan never drops prematurely during whip-pan tails.
+	// Instant rise, smooth 0.27/s fall so overscan never drops prematurely during whip-pan tails.
+	// Freeze decay while poseAgeSec > 30 ms so a Wi-Fi pose stall never shrinks margin prematurely.
 	if ffOx >= l.heldOx || l.heldOx < controller.OXFloor {
 		l.heldOx = ffOx
-	} else {
+	} else if poseAgeSec <= 0.030 {
 		l.heldOx = math.Max(ffOx, l.heldOx-0.003)
 	}
 	if ffOy >= l.heldOy || l.heldOy < controller.OYFloor {
 		l.heldOy = ffOy
-	} else {
+	} else if poseAgeSec <= 0.030 {
 		l.heldOy = math.Max(ffOy, l.heldOy-0.003)
 	}
 

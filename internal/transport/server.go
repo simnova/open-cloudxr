@@ -119,9 +119,11 @@ type Server struct {
 	pairMeta         [256]pairSnapshot
 	prevSeq          [2]uint32
 	eyeNeedsIDR      [2]bool
+	lossGen          [2]uint64
 	sendCh           [2]chan encoder.EncodedFrame
 	lastCtrlState    string
 	lastFovTier      uint8
+	initFovK         float64
 	lastFovK         float64
 	lastFb           controller.Feedback
 	hasLastFb        bool
@@ -235,6 +237,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		start:         time.Now(),
 		lastCtrlState: ctrl.State().String(),
 		lastFovTier:   initFovTier,
+		initFovK:      initFovK,
 		lastFovK:      initFovK,
 		sendCh: [2]chan encoder.EncodedFrame{
 			make(chan encoder.EncodedFrame, 12),
@@ -725,6 +728,7 @@ func (s *Server) markEyeNeedsIDR(eye int) {
 	s.mu.Lock()
 	wasNeeded := s.eyeNeedsIDR[eye]
 	s.eyeNeedsIDR[eye] = true
+	s.lossGen[eye]++
 	cooldown := 350 * time.Millisecond
 	if wasNeeded {
 		// Already waiting for an IDR on this eye: wait >= 1500 ms before re-bumping
@@ -775,6 +779,23 @@ func (s *Server) sendLoop(eye int) {
 		case <-s.ctx.Done():
 			return
 		case f := <-s.sendCh[eye]:
+			// Coalesce backlog if QUIC slowed down: drain to newest frame.
+			// If a newer keyframe is waiting, jump straight to it; if deltas were
+			// skipped, never transmit a broken delta — request a clean IDR instead.
+			skipped := 0
+			for len(s.sendCh[eye]) > 2 {
+				select {
+				case newer := <-s.sendCh[eye]:
+					f = newer
+					skipped++
+				default:
+				}
+			}
+			if skipped > 0 && !f.IsKey {
+				s.framesDropped[eye].Add(uint64(skipped + 1))
+				s.markEyeNeedsIDR(eye)
+				continue
+			}
 			s.writeEyeFramePersistent(f, &curSess, &curStream, &pktBuf)
 		}
 	}
@@ -802,6 +823,7 @@ func (s *Server) writeEyeFramePersistent(f encoder.EncodedFrame, curSess **webtr
 	// Never transmit a P-frame after any drop on this eye: wait for a clean IDR
 	// so Quest 3's hardware HEVC decoder never reconstructs against a missing ref.
 	wasDirty := s.eyeNeedsIDR[f.Eye]
+	genBefore := s.lossGen[f.Eye]
 	if !f.IsKey && wasDirty {
 		s.mu.Unlock()
 		s.framesDropped[f.Eye].Add(1)
@@ -817,6 +839,12 @@ func (s *Server) writeEyeFramePersistent(f encoder.EncodedFrame, curSess **webtr
 		sampleMs = snap.sampleMs
 		c2w = snap.c2w[f.Eye]
 		proj = snap.proj[f.Eye]
+	} else if s.hasPose {
+		// Never stamp synthetic standing matrices onto a real headset frame if pairMeta lapped.
+		s.mu.Unlock()
+		s.framesDropped[f.Eye].Add(1)
+		s.markEyeNeedsIDR(f.Eye)
+		return
 	} else {
 		s.nextPoseSeq++
 		poseSeq = s.nextPoseSeq
@@ -856,15 +884,16 @@ func (s *Server) writeEyeFramePersistent(f encoder.EncodedFrame, curSess **webtr
 		return
 	}
 
-	timeout := 450 * time.Millisecond
+	timeout := 90 * time.Millisecond
 	if f.IsKey {
-		timeout = 1200 * time.Millisecond
+		timeout = 400 * time.Millisecond
 	}
 
-	// On recovery IDR after a drop/stall, rotate the persistent stream so the new
-	// keyframe bypasses any stale packets still retransmitting on the old stream.
+	// On recovery IDR after a drop/stall, gracefully close the old stream at the
+	// record boundary (clean EOF in consumeEyeStream, zero false needKey storm!)
+	// and open a fresh Q72S stream so the new IDR bypasses any stale retransmits.
 	if f.IsKey && wasDirty && *curStream != nil {
-		(*curStream).CancelWrite(1)
+		_ = (*curStream).Close()
 		*curStream = nil
 	}
 
@@ -914,11 +943,12 @@ func (s *Server) writeEyeFramePersistent(f encoder.EncodedFrame, curSess **webtr
 		return
 	}
 
-	// Advance prevSeq ONLY after the entire Q72F record was committed to the persistent stream.
+	// Advance prevSeq ONLY after the entire Q72F record was committed to the persistent stream,
+	// and clear eyeNeedsIDR ONLY if no newer lossGen fired while Write was in flight.
 	s.mu.Lock()
 	if s.sess == sess {
 		s.prevSeq[f.Eye] = poseSeq
-		if f.IsKey {
+		if f.IsKey && s.lossGen[f.Eye] == genBefore {
 			s.eyeNeedsIDR[f.Eye] = false
 		}
 	}
@@ -1369,6 +1399,7 @@ func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
 		s.lastFb = fb
 		s.hasLastFb = true
 		s.captureLaw.ObserveRTT(fb.RttMs())
+		s.captureLaw.ObservePhotonAge(fb.AgeAtDrawMs())
 		s.ctrl.OnFeedback(fb, nowMs)
 		fovDec := s.fovPol.Step(controller.FovInput{
 			NowMs:        nowMs,
@@ -1379,7 +1410,10 @@ func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
 		})
 		s.lastCtrlState = s.ctrl.State().String()
 		s.lastFovTier = fovDec.Tier
-		s.lastFovK = fovDec.K
+		// Keep encode k locked to the negotiated session constant (0.40 or 0.0) so
+		// Quest's GLSL Möbius unwarp shader matches Metal encode with 0.000 px swim
+		// across still, sway, and rapid head turns (Q72F v1 carries no per-frame k).
+		s.lastFovK = s.initFovK
 		s.mu.Unlock()
 	}
 }

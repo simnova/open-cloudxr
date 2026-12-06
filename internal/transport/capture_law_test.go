@@ -109,13 +109,37 @@ func TestCaptureLawDiscreteJumpZeroesDerivatives(t *testing.T) {
 		p := makePoseMatrix(float64(i)*0.015, 1.1, 0, 0, 0, 0)
 		law.ObservePose(p, ts, t0.Add(time.Duration(ts*float64(time.Millisecond))))
 	}
-	// Sudden sitting->standing / teleport jump of +0.45 m in one frame (> 0.12 m guard).
+	// Sudden sitting->standing / teleport jump of +0.55 m in one frame (> 0.50 m guard).
 	tsJump := 6.0 * (1000.0 / 90.0)
-	pJump := makePoseMatrix(0.09, 1.55, 0, 0, 0, 0)
+	pJump := makePoseMatrix(0.09, 1.65, 0, 0, 0, 0)
 	law.ObservePose(pJump, tsJump, t0.Add(time.Duration(tsJump*float64(time.Millisecond))))
 	vel := law.SmoothedVel()
 	if vel != [3]float64{} {
 		t.Fatalf("expected discrete jump to zero velocity, got %+v", vel)
+	}
+}
+
+func TestCaptureLawSurvives140msGapDuringWhipPan(t *testing.T) {
+	var law CaptureLaw
+	proj := questAsymProj()
+	t0 := time.Unix(1000, 0)
+	// Steady 220 deg/s yaw right for 6 frames @ 90 Hz (~2.44 deg/frame).
+	const yawRate = 220.0
+	for i := 0; i < 6; i++ {
+		ts := float64(i) * (1000.0 / 90.0)
+		yawRad := -(yawRate * (ts / 1000.0)) * (math.Pi / 180.0)
+		p := makePoseMatrix(0, 1.6, 0, yawRad, 0, 0)
+		law.ObservePose(p, ts, t0.Add(time.Duration(ts*float64(time.Millisecond))))
+	}
+	// Inject a 140 ms Wi-Fi pose gap while continuing at 220 deg/s (~30.8 deg total turn):
+	// old 12-deg gate would wipe derivatives to 0; rate-normalized gate must preserve them!
+	tsAfter := 5.0*(1000.0/90.0) + 140.0
+	yawAfter := -(yawRate * (tsAfter / 1000.0)) * (math.Pi / 180.0)
+	pAfter := makePoseMatrix(0, 1.6, 0, yawAfter, 0, 0)
+	law.ObservePose(pAfter, tsAfter, t0.Add(time.Duration(tsAfter*float64(time.Millisecond))))
+	dec := law.Apply(pAfter, proj, pAfter, proj, 0)
+	if dec.ShiftNDC[0] <= 0.02 || dec.Overscan[0] < 1.25 {
+		t.Fatalf("expected whip-pan derivatives & shift preserved across 140ms Wi-Fi gap, got ox=%.3f shiftX=%.4f", dec.Overscan[0], dec.ShiftNDC[0])
 	}
 }
 

@@ -52,10 +52,10 @@
 
 #define Q72E_POOL 4
 #define Q72E_FPS 90
-// Bounded 3 s safety GOP (270 frames @ 90 Hz) in addition to instant drop-triggered
-// IDR so a decoder reference buffer can never stay corrupted indefinitely.
-#define Q72E_GOP_FAR 270
-#define Q72E_GOP_DURATION_S 3.0
+// Long 60 s safety GOP (5400 frames @ 90 Hz) so steady-state motion never suffers
+// a rhythmic 3-second metronome IDR spike; connect/loss/recovery IDRs remain instant & explicit.
+#define Q72E_GOP_FAR 5400
+#define Q72E_GOP_DURATION_S 60.0
 #define Q72E_W0 1680
 #define Q72E_H0 1760
 #define Q72E_W1 1792
@@ -793,13 +793,13 @@ int q72e_create_verbose(const q72e_cfg_t *cfg, q72e_frame_cb cb, void *ctx, q72e
         snprintf(e->createErr, sizeof(e->createErr), "eye%d strict YCbCrMatrix mismatch (see report)", eye);
         good = NO;
       }
-      /* Peak DataRateLimits scaled cleanly with configured bitrate_mbps_per_eye
-         (15 Mbps -> 250 KB/33ms; 45 Mbps -> 750 KB/33ms) so high-bitrate links
-         aren't artificially choked by the 15 Mbps ceiling. */
+      /* Peak DataRateLimits matched to the live 66 ms (6-frame) AIMD DRL window
+         (2.5x burst headroom, >= 360 KB / 66 ms) so initial & recovery IDRs and
+         rapid whip-pan overscan detail bursts never suffer QP crushing or pacing stalls. */
       if (1) {
-        long long b15b = (long long)((double)e->bitrateMbps * (250000.0 / 15.0));
-        if (b15b < 250000) b15b = 250000;
-        double b15w = (double)0.033;
+        long long b15b = (long long)((double)e->bitrateMbps * 1000000.0 * 0.066 / 8.0 * 2.5);
+        if (b15b < 360000) b15b = 360000;
+        double b15w = (double)0.066;
         CFNumberRef b15bn = CFNumberCreate(NULL, kCFNumberLongLongType, &b15b);
         CFNumberRef b15wn = CFNumberCreate(NULL, kCFNumberDoubleType, &b15w);
         CFTypeRef b15vals[2] = {(CFTypeRef)b15bn, (CFTypeRef)b15wn};

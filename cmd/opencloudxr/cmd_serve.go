@@ -219,8 +219,8 @@ func runServe(args []string) error {
 				prev := lastNativeBps.Load()
 				if prev == 0 || int64(bpsPerEye) < int64(prev)*80/100 || int64(bpsPerEye) > int64(prev)*120/100 {
 					lastNativeBps.Store(bpsPerEye)
-					// 66 ms (6-frame) DRL window absorbs whip-pan overscan detail bursts without QP pumping.
-					drlBytes := max(180_000, int(float64(bpsPerEye)*0.066/8.0*2.2))
+					// Exact same 66 ms / 2.5x DRL contract as dualvt_darwin.m create-time init.
+					drlBytes := max(360_000, int(float64(bpsPerEye)*0.066/8.0*2.5))
 					_ = enc.SetBitrateDRL(0, int(bpsPerEye), drlBytes, 0.066)
 					_ = enc.SetBitrateDRL(1, int(bpsPerEye), drlBytes, 0.066)
 				}

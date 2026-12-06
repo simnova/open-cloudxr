@@ -926,8 +926,10 @@ func replayThroughURL(samples []transport.TraceSample, rawURL string, w, h, bitr
 	const period = time.Second / 90
 	nextTick := t0
 	for i := 0; i < count; i++ {
-		if wait := time.Until(nextTick); wait > 0 {
-			time.Sleep(wait)
+		if wait := time.Until(nextTick); wait > 2*time.Millisecond {
+			time.Sleep(wait - 1500*time.Microsecond)
+		}
+		for time.Now().Before(nextTick) {
 		}
 		s := samples[i]
 		pL, pR := s.ProjL, s.ProjR
@@ -947,11 +949,25 @@ func replayThroughURL(samples []transport.TraceSample, rawURL string, w, h, bitr
 		bridge.PushPose(pid, uint32(2000+i), dec.LeftC2W, dec.LeftProj, dec.RightC2W, dec.RightProj, &zeroHands)
 		nextTick = nextTick.Add(period)
 	}
-	time.Sleep(150 * time.Millisecond)
-	elapsed := time.Since(t0).Seconds()
+	// Wait up to 150 ms for the final in-flight stereo pair, then compute FPS
+	// strictly up to lastPairDone (not counting trailing idle drain sleep).
+	drainDeadline := time.Now().Add(150 * time.Millisecond)
+	for time.Now().Before(drainDeadline) {
+		mu.Lock()
+		done := completedPairs >= count
+		mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
+	elapsed := time.Since(t0).Seconds()
+	if !lastPairDone.IsZero() && lastPairDone.After(t0) {
+		elapsed = lastPairDone.Sub(t0).Seconds()
+	}
 	return finalizeVisualStats(rawURL, w, h, bitrateMbps, completedPairs, elapsed, totalBytes, maxIDRBytes, deltaBytes, pacingMs, pairLatMs), nil
 }
 

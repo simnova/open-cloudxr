@@ -203,6 +203,16 @@ export class PlayoutRing {
   push(l, r) {
     const n = l.length;
     if (this.avail + n > this.cap - 256) {
+      // Smoothly arm crossfade on overrun too so even >336 ms stalls never click.
+      if (this.xfadePos >= this.xfadeLen) {
+        for (let i = 0; i < 64; i++) {
+          const idx = (this.rIdx + i) % this.cap;
+          this.xfadeOldL[i] = this.ringL[idx];
+          this.xfadeOldR[i] = this.ringR[idx];
+        }
+        this.xfadeLen = 64;
+        this.xfadePos = 0;
+      }
       const drop = (this.avail + n) - (this.cap - 256);
       this.rIdx = (this.rIdx + drop) % this.cap;
       this.avail = Math.max(0, this.avail - drop);
@@ -353,6 +363,15 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
       const r = d.r || d.l;
       const n = l.length;
       if (this.avail + n > this.cap - 256) {
+        if (this.xfadePos >= this.xfadeLen) {
+          for (let i = 0; i < 64; i++) {
+            const idx = (this.rIdx + i) % this.cap;
+            this.xfadeOldL[i] = this.ringL[idx];
+            this.xfadeOldR[i] = this.ringR[idx];
+          }
+          this.xfadeLen = 64;
+          this.xfadePos = 0;
+        }
         const drop = (this.avail + n) - (this.cap - 256);
         this.rIdx = (this.rIdx + drop) % this.cap;
         this.avail = Math.max(0, this.avail - drop);
@@ -511,6 +530,11 @@ export class Q72AudioEngine {
     this.micSeq = 0;
     this.micRtpTs = 0;
     this.rxPackets = 0;
+    this.rxReordered = 0;
+    this.rxPlcInserted = 0;
+    this.lastRxSeq = 0;
+    this.lastTailL = 0;
+    this.lastTailR = 0;
     this.txMicPackets = 0;
     this.underruns = 0;
     this.overruns = 0;
@@ -627,6 +651,32 @@ export class Q72AudioEngine {
     } catch {
       return;
     }
+    // Sequence guard: drop late/reordered datagrams and synthesize a smooth 10 ms
+    // decaying PLC fade on single-packet loss so audio never clicks or jumps backward.
+    if (this.lastRxSeq > 0) {
+      const diff = (pkt.seq - this.lastRxSeq) | 0;
+      if (diff <= 0 && diff > -1000) {
+        this.rxReordered++;
+        return;
+      }
+      if (diff === 2 && pkt.samplesPerCh <= 480) {
+        const plcL = new Float32Array(pkt.samplesPerCh);
+        const plcR = new Float32Array(pkt.samplesPerCh);
+        let vL = this.lastTailL;
+        let vR = this.lastTailR;
+        for (let i = 0; i < pkt.samplesPerCh; i++) {
+          vL *= 0.985;
+          vR *= 0.985;
+          plcL[i] = vL;
+          plcR[i] = vR;
+        }
+        this.lastTailL = vL;
+        this.lastTailR = vR;
+        this.rxPlcInserted++;
+        this.playNode.port.postMessage({ l: plcL, r: plcR }, [plcL.buffer, plcR.buffer]);
+      }
+    }
+    this.lastRxSeq = pkt.seq;
     this.rxPackets++;
     this.lastDownlinkCodec = pkt.codec;
     const stereo = (pkt.flags & AUDIO_FLAG.STEREO) !== 0;
@@ -643,6 +693,10 @@ export class Q72AudioEngine {
           l[i] = v;
           r[i] = v;
         }
+      }
+      if (frames > 0) {
+        this.lastTailL = l[frames - 1];
+        this.lastTailR = r[frames - 1];
       }
       this.playNode.port.postMessage({ l, r }, [l.buffer, r.buffer]);
       return;
@@ -662,6 +716,10 @@ export class Q72AudioEngine {
           l[i] = v;
           r[i] = v;
         }
+      }
+      if (frames > 0) {
+        this.lastTailL = l[frames - 1];
+        this.lastTailR = r[frames - 1];
       }
       this.playNode.port.postMessage({ l, r }, [l.buffer, r.buffer]);
       return;
