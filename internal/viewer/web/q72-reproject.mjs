@@ -132,10 +132,51 @@ export const DEFAULT_PARALLAX_DEPTH_M = 2.2;
 const MAX_PARALLAX_SHIFT_M = 0.18;
 const MAX_PARALLAX_JUMP_M = 0.75;
 
-function relativeTransform4(capC2W, curC2W, refDepthM = DEFAULT_PARALLAX_DEPTH_M) {
+// Zero-GC hot-path caches for 90 Hz XR RAF (avoids ~720 Float32Array allocs/s).
+const _invCache = [
+  { key: new Float32Array(16), inv: null, valid: false },
+  { key: new Float32Array(16), inv: null, valid: false },
+];
+let _invCacheNext = 0;
+const _scratchR = new Float32Array(16);
+const _scratchTmp = new Float32Array(16);
+const _scratchM = new Float32Array(16);
+
+function mat4Eq16(a, b) {
+  for (let i = 0; i < 16; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function cachedInverse(proj) {
+  for (let i = 0; i < _invCache.length; i++) {
+    const e = _invCache[i];
+    if (e.valid && mat4Eq16(e.key, proj)) return e.inv;
+  }
+  const inv = mat4InverseGJ(proj);
+  if (!inv) return null;
+  const slot = _invCache[_invCacheNext];
+  _invCacheNext = (_invCacheNext + 1) % _invCache.length;
+  slot.key.set(proj);
+  slot.inv = inv;
+  slot.valid = true;
+  return inv;
+}
+
+function mat4MultiplyInto(a, b, o) {
+  for (let c = 0; c < 4; c++) {
+    const c4 = c * 4;
+    const b0 = b[c4], b1 = b[c4 + 1], b2 = b[c4 + 2], b3 = b[c4 + 3];
+    for (let r = 0; r < 4; r++) {
+      o[c4 + r] = a[r] * b0 + a[4 + r] * b1 + a[8 + r] * b2 + a[12 + r] * b3;
+    }
+  }
+  return o;
+}
+
+function relativeTransform4Into(capC2W, curC2W, refDepthM, R) {
   const A = rotOf(capC2W); // columns [a0, a1, a2] of Rcap
   const B = rotOf(curC2W); // columns [b0, b1, b2] of Rcur
-  const R = new Float32Array(16);
+  R.fill(0);
   R[15] = 1;
   // (transpose(Rcap) * Rcur)[r, c] = dot(col_r(Rcap), col_c(Rcur))
   for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
@@ -171,11 +212,11 @@ function relativeTransform4(capC2W, curC2W, refDepthM = DEFAULT_PARALLAX_DEPTH_M
 }
 
 export function computeReprojectHomography(capC2W, capProj, curC2W, curProj, refDepthM = DEFAULT_PARALLAX_DEPTH_M) {
-  const invCur = mat4InverseGJ(curProj);
+  const invCur = cachedInverse(curProj);
   if (!invCur) return null;
-  const R = relativeTransform4(capC2W, curC2W, refDepthM);
-  const tmp = mat4Multiply(R, invCur);
-  const M = mat4Multiply(capProj, tmp);
+  const R = relativeTransform4Into(capC2W, curC2W, refDepthM, _scratchR);
+  const tmp = mat4MultiplyInto(R, invCur, _scratchTmp);
+  const M = mat4MultiplyInto(capProj, tmp, _scratchM);
   const H = new Float32Array(9);
   H[0] = M[0]; H[1] = M[1]; H[2] = M[3];
   H[3] = M[4]; H[4] = M[5]; H[5] = M[7];

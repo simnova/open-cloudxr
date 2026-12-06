@@ -868,12 +868,16 @@ export class Q72Viewer {
         this._fbPrevStalls = this.ingressStalls;
         this._fbPrevOutOfRange = this.outOfRange;
 
+        const nowFb = performance.now();
+        const ageDrawMs = (this.cachedPair && this.cachedPair.sampleMs > 0)
+          ? Math.max(0, Math.min(250, nowFb - this.cachedPair.sampleMs))
+          : rttMs;
         const clampU16 = (v) => Math.max(0, Math.min(65535, Math.round(v)));
         const pkt = encodeFeedback({
           seq: this.feedbackSeq,
           captureEpochPresented: this.cachedPair?.epoch || 1,
           rttMsX10: clampU16(rttMs * 10),
-          ageAtDrawMsX10: clampU16(rttMs * 10),
+          ageAtDrawMsX10: clampU16(ageDrawMs * 10),
           decodeLagMsX10: clampU16(Math.min(gapMs, 30) * 10),
           poseToSubmitMsX10: clampU16((rttMs + 16) * 10),
           yawRateDpsX10: 0,
@@ -1332,7 +1336,7 @@ export class Q72Viewer {
         this.submitRing.push([fresh.poseSeq, fresh.epoch, fresh.L._sampleMs, fresh.L._recvMs, now, now]);
         this.drawTimes.push(now);
         this.cachedPair = {
-          poseSeq: fresh.poseSeq, epoch: fresh.epoch,
+          poseSeq: fresh.poseSeq, epoch: fresh.epoch, sampleMs: fresh.L._sampleMs || 0,
           capC2W_L: fresh.L._capC2W.slice(), capProj_L: fresh.L._capProj.slice(),
           capC2W_R: fresh.R._capC2W.slice(), capProj_R: fresh.R._capProj.slice(),
         };

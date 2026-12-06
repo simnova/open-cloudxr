@@ -63,4 +63,48 @@ func TestAnalyzeTraceValidatesSwayReductionAndVORLock(t *testing.T) {
 	if rep.Comfort.Current.ViewportCoveredPct < 99.0 {
 		t.Fatalf("viewport coverage = %.2f%%, want >= 99%%", rep.Comfort.Current.ViewportCoveredPct)
 	}
+	if len(rep.Comfort.DepthSweep) != 4 {
+		t.Fatalf("expected 4-depth retinal sweep, got %d", len(rep.Comfort.DepthSweep))
+	}
+}
+
+func TestNormalizeTraceForScenePreservesIPDHeightAndClampsRadius(t *testing.T) {
+	proj := defaultSymProj()
+	mkSample := func(tMs float64, x, y, z float32) transport.TraceSample {
+		l := transport.IdentityMat4()
+		l[12], l[13], l[14] = x-0.032, y, z
+		r := transport.IdentityMat4()
+		r[12], r[13], r[14] = x+0.032, y, z
+		return transport.TraceSample{TMs: tMs, SampleMs: tMs, C2WL: l, ProjL: proj, C2WR: r, ProjR: proj}
+	}
+	// Trace recorded far away at (-5, 1.2, -9) with a +0.4m stand-up and 8m walk.
+	raw := []transport.TraceSample{
+		mkSample(0, -5.0, 1.2, -9.0),
+		mkSample(11, -5.0, 1.6, -9.0),
+		mkSample(22, 3.0, 1.6, -9.0),
+	}
+	norm := normalizeTraceForScene(raw, [3]float64{0, 1.6, 0}, math.Pi/2, 2.0)
+	if len(norm) != 3 {
+		t.Fatalf("len = %d, want 3", len(norm))
+	}
+	// Frame 0 midpoint must land exactly on anchor (0, 1.6, 0) with exact 64mm IPD preserved.
+	m0x := 0.5 * float64(norm[0].C2WL[12]+norm[0].C2WR[12])
+	m0y := 0.5 * float64(norm[0].C2WL[13]+norm[0].C2WR[13])
+	m0z := 0.5 * float64(norm[0].C2WL[14]+norm[0].C2WR[14])
+	if math.Abs(m0x) > 1e-4 || math.Abs(m0y-1.6) > 1e-4 || math.Abs(m0z) > 1e-4 {
+		t.Fatalf("frame 0 anchor mismatch: got (%.4f, %.4f, %.4f)", m0x, m0y, m0z)
+	}
+	ipd := math.Hypot(float64(norm[0].C2WR[12]-norm[0].C2WL[12]), float64(norm[0].C2WR[14]-norm[0].C2WL[14]))
+	if math.Abs(ipd-0.064) > 1e-4 {
+		t.Fatalf("IPD = %.5f m, want 0.064 m", ipd)
+	}
+	// Frame 1 preserves +0.4m sit->stand delta (1.6 -> 2.0 m).
+	if diff := math.Abs(float64(norm[1].C2WL[13]) - 2.0); diff > 1e-4 {
+		t.Fatalf("sit->stand height delta not preserved: got %.4f want 2.0", norm[1].C2WL[13])
+	}
+	// Frame 2 (8m excursion) must stay cleanly inside navigable radius 2.0m.
+	m2r := math.Hypot(0.5*float64(norm[2].C2WL[12]+norm[2].C2WR[12]), 0.5*float64(norm[2].C2WL[14]+norm[2].C2WR[14]))
+	if m2r > 2.01 {
+		t.Fatalf("excursion radius = %.3f m, want <= 2.0 m", m2r)
+	}
 }

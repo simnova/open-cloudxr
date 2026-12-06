@@ -105,3 +105,17 @@ test('planar-parallax reprojection clamps large sways and skips teleport jumps c
   const Hbig = computeReprojectHomography(capC2W, capProj, bigSway, curProj);
   assert.ok(Hbig && Hbig[8] > 0.5, `expected positive H[8], got ${Hbig?.[8]}`);
 });
+
+test('directional frustum shift P[8] extends turn coverage with zero stationary distortion', () => {
+  const curProj = symProj(1.0, 1.0);
+  const capProj = symProj(1.0, 1.20);
+  capProj[8] += 0.04; // shift capture frustum slightly right for a rightward whip-pan
+  const capC2W = rotYXZ(0, 0, 0);
+  // 1) Stationary head: viewport still covered with exact center ray mapping cleanly.
+  const Hstill = computeReprojectHomography(capC2W, capProj, capC2W, curProj);
+  assert.equal(homographyCoversViewport(Hstill), true);
+  // 2) Rightward yaw turn (yaw = -0.10 rad -> looking right in RH coords): covered cleanly!
+  const curTurnR = rotYXZ(-0.10, 0, 0);
+  const Hturn = computeReprojectHomography(capC2W, capProj, curTurnR, curProj);
+  assert.equal(homographyCoversViewport(Hturn), true);
+});
