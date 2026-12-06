@@ -31,15 +31,19 @@ type ServerConfig struct {
 	Height            uint16 // encoded eye height (default 1792)
 	BitrateMbpsPerEye int    // initial per-eye target bitrate (default 15)
 	FoveationMode     string // "auto", "off", "fixed", "eye"
+	AudioSource       string // "spatial", "system-tap", "url-bridge", "off"
 	Logger            *slog.Logger
 	OnIDRRequest      func()                              // invoked when a viewer requests an immediate paired keyframe
 	OnEyeIDR          func(eye int)                       // optional single-eye IDR recovery hook (falls back to OnIDRRequest)
 	OnBitrateUpdate   func(bpsPerEye uint32)              // optional 10 Hz AIMD bitrate update hook
 	OnMicAudio        func(AudioHeader, []byte)           // invoked on incoming Q72M Quest microphone datagrams
 	OnSwitchURL       func(rawURL string) (string, error) // optional live --url hot-switch hook for /api/switch-url
-	OnRenderScale     func(scalePct uint16) bool          // optional live --url DRS scale hook (50..125%)
-	ActiveURL         func() string                       // optional active external URL reporter for /api/status
-	URLBridgeHandler  http.Handler                        // optional /api/url-bridge WebSocket handler for --url mode
+	// OnRenderScale pushes a --url DRS command. setScale applies scalePct
+	// (50..125). autoMode < 0 leaves Auto-DRS unchanged; 0=off, 1=on,
+	// 2=paused (manual latch). Nil unless --url mode is active.
+	OnRenderScale    func(scalePct uint16, setScale bool, autoMode int) bool
+	ActiveURL        func() string // optional active external URL reporter for /api/status
+	URLBridgeHandler http.Handler  // optional /api/url-bridge WebSocket handler for --url mode
 }
 
 // StatusSnapshot is served at GET /api/status for the WebXR viewer and tooling.
@@ -51,6 +55,10 @@ type StatusSnapshot struct {
 	ActiveURL        string    `json:"activeURL,omitempty"`
 	CanSwitchURL     bool      `json:"canSwitchURL"`
 	RenderScalePct   uint16    `json:"renderScalePct"`
+	AutoDRS          string    `json:"autoDRS,omitempty"` // off | on | paused (--url only)
+	HostFPS          float64   `json:"hostFPS,omitempty"` // shim 1s sliding window, not lifetime
+	HostGpuMsP50     float64   `json:"hostGpuMsP50,omitempty"`
+	HostGpuMsP90     float64   `json:"hostGpuMsP90,omitempty"`
 	Connected        bool      `json:"connected"`
 	PosesReceived    uint64    `json:"posesReceived"`
 	InputsReceived   uint64    `json:"inputsReceived"`
@@ -59,6 +67,7 @@ type StatusSnapshot struct {
 	FramesDropped    [2]uint64 `json:"framesDropped"`
 	AudioDownPackets uint64    `json:"audioDownPackets"`
 	AudioMicPackets  uint64    `json:"audioMicPackets"`
+	AudioSource      string    `json:"audioSource,omitempty"`
 	HapticsSent      uint64    `json:"hapticsSent"`
 	TargetBitrateBps uint32    `json:"targetBitrateBps"`
 	ControllerState  string    `json:"controllerState"`
@@ -121,6 +130,13 @@ type Server struct {
 	hapticsSent      atomic.Uint64
 	targetBitrateBps atomic.Uint32
 	renderScalePct   atomic.Uint32
+	autoDRS          atomic.Uint32 // 0 off, 1 on, 2 paused
+	hostFPSX10       atomic.Uint32
+	hostP50X10       atomic.Uint32
+	hostP90X10       atomic.Uint32
+	autoDRSHold      time.Time // ignore stale 0x07 mode echo until this
+	scaleHold        time.Time
+	scaleWant        uint16
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -382,6 +398,10 @@ func (s *Server) Status() StatusSnapshot {
 		ActiveURL:        activeURL,
 		CanSwitchURL:     s.cfg.OnSwitchURL != nil,
 		RenderScalePct:   uint16(s.renderScalePct.Load()),
+		AutoDRS:          s.autoDRSStatus(),
+		HostFPS:          float64(s.hostFPSX10.Load()) / 10,
+		HostGpuMsP50:     float64(s.hostP50X10.Load()) / 10,
+		HostGpuMsP90:     float64(s.hostP90X10.Load()) / 10,
 		Connected:        connected,
 		PosesReceived:    s.posesReceived.Load(),
 		InputsReceived:   s.inputsReceived.Load(),
@@ -390,6 +410,7 @@ func (s *Server) Status() StatusSnapshot {
 		FramesDropped:    [2]uint64{s.framesDropped[0].Load(), s.framesDropped[1].Load()},
 		AudioDownPackets: s.audioDownPackets.Load(),
 		AudioMicPackets:  s.audioMicPackets.Load(),
+		AudioSource:      s.cfg.AudioSource,
 		HapticsSent:      s.hapticsSent.Load(),
 		TargetBitrateBps: s.targetBitrateBps.Load(),
 		ControllerState:  ctrlState,
@@ -914,6 +935,46 @@ func (s *Server) handleBitrate(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "bitrateBps": bps})
 }
 
+func autoDRSName(mode uint32) string {
+	switch mode {
+	case 1:
+		return "on"
+	case 2:
+		return "paused"
+	default:
+		return "off"
+	}
+}
+
+func (s *Server) autoDRSStatus() string {
+	if s.cfg.OnRenderScale == nil {
+		return ""
+	}
+	return autoDRSName(s.autoDRS.Load())
+}
+
+// NoteHostDRS records the shim's 0x07 echo. The shim is authoritative for the
+// applied scale; a command in flight (1.5s) is not clobbered by a stale echo.
+func (s *Server) NoteHostDRS(scalePct, autoMode uint8, fpsX10, p50X10, p90X10 uint16) {
+	s.hostFPSX10.Store(uint32(fpsX10))
+	s.hostP50X10.Store(uint32(p50X10))
+	s.hostP90X10.Store(uint32(p90X10))
+	now := time.Now()
+	s.mu.Lock()
+	holdScale := scalePct >= 50 && now.Before(s.scaleHold) && uint16(scalePct) != s.scaleWant
+	if uint16(scalePct) == s.scaleWant {
+		s.scaleHold = time.Time{}
+	}
+	holdAuto := now.Before(s.autoDRSHold)
+	s.mu.Unlock()
+	if !holdScale && scalePct >= 50 && scalePct <= 125 {
+		s.renderScalePct.Store(uint32(scalePct))
+	}
+	if !holdAuto && autoMode <= 2 {
+		s.autoDRS.Store(uint32(autoMode))
+	}
+}
+
 func (s *Server) handleRenderScale(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -924,20 +985,69 @@ func (s *Server) handleRenderScale(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ScalePct int `json:"scalePct"`
+		ScalePct *int  `json:"scalePct"`
+		Auto     *bool `json:"auto"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
-	if req.ScalePct < 50 || req.ScalePct > 125 {
-		http.Error(w, "scalePct must be in 50..125", http.StatusBadRequest)
+	setScale := req.ScalePct != nil
+	var scale uint16
+	if setScale {
+		if *req.ScalePct < 50 || *req.ScalePct > 125 {
+			http.Error(w, "scalePct must be in 50..125", http.StatusBadRequest)
+			return
+		}
+		scale = uint16(*req.ScalePct)
+	}
+	if !setScale && req.Auto == nil {
+		http.Error(w, "scalePct or auto is required", http.StatusBadRequest)
 		return
 	}
-	s.renderScalePct.Store(uint32(req.ScalePct))
-	s.cfg.OnRenderScale(uint16(req.ScalePct))
+	// Scale with no auto field is an operator grab: pause a running loop.
+	// {auto:false} disables cleanly. {auto:true} resumes. Off stays off.
+	autoMode := -1
+	switch {
+	case req.Auto != nil && *req.Auto:
+		autoMode = 1
+	case req.Auto != nil && !*req.Auto:
+		autoMode = 0
+	case setScale && s.autoDRS.Load() == 1:
+		autoMode = 2
+	}
+	if !s.cfg.OnRenderScale(scale, setScale, autoMode) {
+		http.Error(w, "render scale update failed", http.StatusBadGateway)
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	if setScale {
+		s.scaleWant = scale
+		s.scaleHold = now.Add(1500 * time.Millisecond)
+	}
+	if autoMode >= 0 {
+		s.autoDRSHold = now.Add(1500 * time.Millisecond)
+	}
+	if autoMode == 1 {
+		s.scaleHold = time.Time{} // shim owns the rung; don't freeze the slider
+	}
+	s.mu.Unlock()
+	if setScale {
+		s.renderScalePct.Store(uint32(scale))
+	}
+	if autoMode >= 0 {
+		s.autoDRS.Store(uint32(autoMode))
+	}
+	name := autoDRSName(s.autoDRS.Load())
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "scalePct": req.ScalePct})
+	resp := map[string]any{
+		"ok":       true,
+		"auto":     name == "on",
+		"autoDRS":  name,
+		"scalePct": uint16(s.renderScalePct.Load()),
+	}
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {

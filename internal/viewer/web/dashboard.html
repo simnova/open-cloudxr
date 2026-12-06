@@ -49,7 +49,7 @@
   <div class="card"><div class="k">Stereo Send Rate</div><div class="v" id="fpsVal">0.0 FPS</div><div class="sub" id="framesSub">L: 0 · R: 0</div></div>
   <div class="card"><div class="k">Target Bitrate / Eye</div><div class="v" id="bpsVal">—</div><div class="sub" id="dropSub">Drops L: 0 · R: 0</div></div>
   <div class="card"><div class="k">Headset Poses / Inputs</div><div class="v" id="poseVal">0</div><div class="sub" id="inputSub">Inputs: 0 · Haptics: 0</div></div>
-  <div class="card"><div class="k">48 kHz Audio Q72A / Q72M</div><div class="v" id="audioVal">0 / 0</div><div class="sub">Speaker / Mic pkts</div></div>
+  <div class="card"><div class="k">48 kHz Audio Q72A / Q72M</div><div class="v" id="audioVal">0 / 0</div><div class="sub" id="audioSub">Speaker / Mic pkts</div></div>
   <div class="card"><div class="k">Möbius Foveation</div><div class="v" id="fovVal">Tier 0</div><div class="sub" id="fovSub">k = 0.00</div></div>
 </div>
 
@@ -107,6 +107,12 @@
     <input id="scaleSlider" type="range" min="50" max="125" step="5" value="100" style="flex:1; min-width:180px;">
     <strong id="scaleLabel" style="font-family:ui-monospace,monospace; min-width:84px;">100%</strong>
     <button id="applyScaleBtn" type="button">Apply</button>
+  </div>
+  <div class="row" id="drsAutoRow" style="display:none; margin-top:8px;">
+    <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.85rem; color:var(--muted); cursor:pointer; min-width:110px;">
+      <input id="autoDrs" type="checkbox" style="width:auto; margin:0;"> Auto-DRS
+    </label>
+    <span id="autoDrsState" style="font-family:ui-monospace,monospace; font-size:0.78rem; color:var(--muted);">off · 60–100, one rung, no encoder touch</span>
   </div>
   <div id="bpsMsg" class="msg"></div>
 </section>
@@ -176,11 +182,25 @@ async function poll() {
     $('poseVal').textContent = String(s.posesReceived || 0);
     $('inputSub').textContent = `Inputs: ${s.inputsReceived || 0} · FB: ${s.feedbackPackets || 0} · Haptics: ${s.hapticsSent || 0}`;
     $('audioVal').textContent = `${s.audioDownPackets || 0} / ${s.audioMicPackets || 0}`;
+    if (s.audioSource) $('audioSub').textContent = `Source: ${s.audioSource}`;
     $('fovVal').textContent = `Tier ${s.foveationTier || 0}`;
     $('fovSub').textContent = `k = ${(s.foveationK || 0).toFixed(2)}`;
 
     $('switcherPanel').style.display = s.canSwitchURL ? '' : 'none';
     $('drsRow').style.display = s.canSwitchURL ? '' : 'none';
+    $('drsAutoRow').style.display = s.canSwitchURL ? '' : 'none';
+    if (s.canSwitchURL && s.autoDRS && Date.now() > autoHoldUntil) {
+      $('autoDrs').checked = s.autoDRS === 'on';
+      const host = Number(s.hostFPS || 0);
+      const p50 = Number(s.hostGpuMsP50 || 0);
+      $('autoDrsState').textContent = s.autoDRS === 'on'
+        ? `on · host ${host.toFixed(1)} FPS · gpu p50 ${p50.toFixed(1)} ms`
+        : `${s.autoDRS} · host ${host.toFixed(1)} FPS`;
+    }
+    if (s.canSwitchURL && s.autoDRS === 'on' && !scaleInteracting && Date.now() > scaleHoldUntil && s.renderScalePct) {
+      $('scaleSlider').value = String(s.renderScalePct);
+      $('scaleLabel').textContent = s.renderScalePct + '%';
+    }
     if (s.activeURL) $('activeUrlText').textContent = 'Active URL: ' + s.activeURL;
 
     if (Array.isArray(s.pairingURLs)) {
@@ -247,28 +267,77 @@ $('applyBpsBtn').onclick = async () => {
 };
 
 let scaleDebounce = null;
+let scaleInteracting = false;
+let scaleHoldUntil = 0;
+let autoHoldUntil = 0;
+let manualPauseSent = false;
+
+async function postRenderScale(body) {
+  const r = await fetch('/api/render-scale', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
 async function applyScale(scalePct) {
+  scaleHoldUntil = Date.now() + 1600;
   try {
-    const r = await fetch('/api/render-scale', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ scalePct }),
-    });
-    if (!r.ok) throw new Error(await r.text());
+    await postRenderScale({ scalePct });
     $('bpsMsg').textContent = `Applied live DRS render scale ${scalePct}% (zero reconnect / zero IDR).`;
   } catch (e) {
     $('bpsMsg').textContent = 'Render scale update failed: ' + e.message;
   }
 }
+
+// First drag event disables Auto-DRS immediately (no resize). The debounced
+// scale POST is the only canvas change, so the loop cannot fight the slider.
+function pauseAutoOnce() {
+  if (manualPauseSent || !$('autoDrs').checked) return;
+  manualPauseSent = true;
+  $('autoDrs').checked = false;
+  autoHoldUntil = Date.now() + 2000;
+  postRenderScale({ auto: false }).catch(() => {});
+}
+
 $('scaleSlider').oninput = () => {
   const pct = Number($('scaleSlider').value);
   $('scaleLabel').textContent = pct + '%';
+  scaleInteracting = true;
+  scaleHoldUntil = Date.now() + 2000;
+  pauseAutoOnce();
   clearTimeout(scaleDebounce);
-  scaleDebounce = setTimeout(() => applyScale(pct), 300);
+  scaleDebounce = setTimeout(() => {
+    scaleInteracting = false;
+    manualPauseSent = false;
+    applyScale(pct);
+  }, 300);
 };
 $('applyScaleBtn').onclick = () => {
   clearTimeout(scaleDebounce);
+  scaleInteracting = false;
+  manualPauseSent = false;
+  if ($('autoDrs').checked) {
+    $('autoDrs').checked = false;
+    autoHoldUntil = Date.now() + 2000;
+    postRenderScale({ auto: false }).catch(() => {});
+  }
   applyScale(Number($('scaleSlider').value));
+};
+$('autoDrs').onchange = async () => {
+  const on = $('autoDrs').checked;
+  autoHoldUntil = Date.now() + 1600;
+  try {
+    await postRenderScale({ auto: on });
+    $('bpsMsg').textContent = on
+      ? 'Auto-DRS on (60–100, one rung, hysteresis). Manual drag disables it.'
+      : 'Auto-DRS off. Scale held.';
+  } catch (e) {
+    $('autoDrs').checked = !on;
+    $('bpsMsg').textContent = 'Auto-DRS update failed: ' + e.message;
+  }
 };
 
 poll();

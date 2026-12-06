@@ -24,8 +24,8 @@ func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	httpAddr := fs.String("http", ":8080", "TCP address for embedded WebXR viewer and /api/status")
 	wtAddr := fs.String("wt", ":4433", "UDP address for HTTP/3 WebTransport /q72b endpoint")
-	bitrate := fs.Int("bitrate", 15, "Target HEVC bitrate in Mbps per eye (8..100)")
-	rasterFlag := fs.Int("raster", 2048, "Per-eye encode raster size: 1792, 2048, or 2176")
+	bitrate := fs.Int("bitrate", 15, "Target HEVC bitrate in Mbps per eye (8..60)")
+	rasterFlag := fs.Int("raster", 2048, "Per-eye encode raster size: 1680, 1792, 2048, or 2176")
 	foveation := fs.String("foveation", "auto", "Foveation policy: auto, fixed, eye, off")
 	testPattern := fs.Bool("test-pattern", false, "Encode and stream live 6-DoF 3D Metal stereo frames via VideoToolbox")
 	scenePath := fs.String("scene", "", "Path to a baked .cxrscene PBR world (e.g. Sponza + ABeautifulGame) rendered on Metal 4x MSAA HDR")
@@ -42,6 +42,8 @@ func runServe(args []string) error {
 
 	var encRaster encoder.Raster
 	switch *rasterFlag {
+	case 1680:
+		encRaster = encoder.Raster1680x1760
 	case 1792:
 		encRaster = encoder.Raster1792x1792
 	case 2048:
@@ -49,7 +51,7 @@ func runServe(args []string) error {
 	case 2176:
 		encRaster = encoder.Raster2176x2176
 	default:
-		return fmt.Errorf("unsupported --raster %d (use 1792, 2048, or 2176)", *rasterFlag)
+		return fmt.Errorf("unsupported --raster %d (use 1680, 1792, 2048, or 2176)", *rasterFlag)
 	}
 	encW, encH, err := encRaster.Dimensions()
 	if err != nil {
@@ -115,6 +117,11 @@ func runServe(args []string) error {
 					SamplesPerCh: samplesPerCh,
 				}, payload)
 			},
+			OnHostDRS: func(scalePct, autoMode uint8, fpsX10, p50X10, p90X10 uint16) {
+				if srv != nil {
+					srv.NoteHostDRS(scalePct, autoMode, fpsX10, p50X10, p90X10)
+				}
+			},
 			OnHaptic: func(hand, intensity, flags uint8, durationMs, seq uint32) {
 				if srv != nil {
 					srv.SendHaptic(transport.HapticDatagram{
@@ -138,13 +145,27 @@ func runServe(args []string) error {
 
 	var switchURLFn func(string) (string, error)
 	var activeURLFn func() string
-	var renderScaleFn func(uint16) bool
+	var renderScaleFn func(uint16, bool, int) bool
 	if bridge != nil {
 		switchURLFn = func(rawURL string) (string, error) {
 			return bridge.Navigate(ctx, rawURL)
 		}
 		activeURLFn = bridge.CurrentURL
-		renderScaleFn = bridge.UpdateRenderScale
+		renderScaleFn = bridge.PushRenderControl
+	}
+
+	audioSource := "off"
+	if *enableAudio {
+		switch {
+		case sysAudioTap != nil:
+			audioSource = "system-tap"
+		case *targetURL != "":
+			audioSource = "url-bridge"
+		case *systemAudio:
+			audioSource = "spatial (system-audio fallback)"
+		default:
+			audioSource = "spatial"
+		}
 	}
 
 	srv, err = transport.NewServer(transport.ServerConfig{
@@ -154,6 +175,7 @@ func runServe(args []string) error {
 		Height:            uint16(encH),
 		BitrateMbpsPerEye: *bitrate,
 		FoveationMode:     fovMode,
+		AudioSource:       audioSource,
 		Logger:            logger,
 		URLBridgeHandler:  bridgeHandler,
 		OnSwitchURL:       switchURLFn,

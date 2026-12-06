@@ -229,6 +229,218 @@
   let drsCanvas = null;
   let drsCtx = null;
   let lastCtrlSeq = 0;
+  // Closed-loop Auto-DRS (host GPU only). Sliding 1s window — never
+  // renderedFrames/totalTime. One ladder rung per step, applied only via
+  // pendingScalePct so VideoEncoder size/bitrate never changes.
+  // 0x05 flags bit2 (value 4) validates byte 14: 0=off, 1=on, 2=paused.
+  // Down: fps<72 AND gpu p50>11.1ms, OR gpu p90>15ms. Up only if fps>=86 and
+  // the next rung's fill growth (scale^2) still predicts p50<=9.5 and p90<=12.5
+  // — under the down gates, so a step cannot immediately reverse. Fast-down
+  // (p50>20ms) is still one rung / 1s.
+  const DRS_LADDER = [60, 70, 80, 90, 100];
+  const DRS_WIN_MS = 1000;
+  const DRS_FAST_WIN_MS = 400;
+  const DRS_MIN_N = 8;
+  const DRS_EVAL_MS = 500;
+  const DRS_SETTLE_MS = 400;
+  const DRS_DOWN_FPS = 72;
+  const DRS_DOWN_P50_MS = 11.1;
+  const DRS_DOWN_P90_MS = 15;
+  const DRS_UP_FPS = 86;
+  const DRS_UP_PRED_P50_MS = 9.5; // must stay under DRS_DOWN_P50_MS (11.1)
+  const DRS_UP_PRED_P90_MS = 12.5; // must stay under DRS_DOWN_P90_MS (15)
+  const DRS_FAST_P50_MS = 20;
+  const DRS_COOLDOWN_DOWN_MS = 2500;
+  const DRS_COOLDOWN_FAST_MS = 1000;
+  const DRS_COOLDOWN_UP_MS = 5000;
+  const DRS_OSC_WIN_MS = 15000;
+  const DRS_OSC_FLIPS = 3;
+  const DRS_OSC_LOCK_MS = 10000;
+  const DRS_MASK = 255;
+  const drsTs = new Float64Array(256);
+  const drsGpu = new Float32Array(256);
+  const drsScratch = new Float32Array(256);
+  let drsHead = 0;
+  let drsCount = 0;
+  let drsLastEnd = 0;
+  let drsGapInvalid = false;
+  let drsSettleUntil = 0;
+  let drsLastEval = 0;
+  let drsLastStep = 0;
+  let drsLastDown = 0;
+  let drsOscLockUntil = 0;
+  let drsLastDir = 0;
+  const drsFlipTimes = [];
+  let autoDRS = 0; // 0 off, 1 on, 2 paused
+  let drsLastFPS = 0;
+  let drsLastP50 = 0;
+  let drsLastP90 = 0;
+  let drsTelAt = 0;
+
+  function clearDRSWindow() {
+    drsCount = 0;
+    drsLastEnd = 0;
+    drsGapInvalid = true;
+    drsLastFPS = 0;
+    drsLastP50 = 0;
+    drsLastP90 = 0;
+  }
+
+  function armDRSSettle(now) {
+    clearDRSWindow();
+    drsSettleUntil = now + DRS_SETTLE_MS;
+  }
+
+  function noteDRSFrame(t0, t1) {
+    const gapOk = !drsGapInvalid && t1 >= drsSettleUntil && drsLastEnd > 0;
+    drsGapInvalid = false;
+    drsLastEnd = t1;
+    if (!gapOk) return;
+    drsTs[drsHead] = t1;
+    drsGpu[drsHead] = t1 - t0;
+    drsHead = (drsHead + 1) & DRS_MASK;
+    if (drsCount < 256) drsCount++;
+  }
+
+  // Exact inter-arrival rate of samples still inside the window.
+  // fps = (n-1)*1000/(newest-oldest). Old samples fall out; no lifetime average.
+  function windowStats(now, winMs) {
+    let n = 0;
+    let oldest = 0;
+    let newest = 0;
+    for (let i = 1; i <= drsCount; i++) {
+      const t = drsTs[(drsHead - i) & DRS_MASK];
+      if (now - t > winMs) break;
+      if (n === 0) newest = t;
+      oldest = t;
+      drsScratch[n++] = drsGpu[(drsHead - i) & DRS_MASK];
+    }
+    if (n < 2 || newest <= oldest) return null;
+    for (let i = 1; i < n; i++) {
+      const v = drsScratch[i];
+      let j = i - 1;
+      while (j >= 0 && drsScratch[j] > v) {
+        drsScratch[j + 1] = drsScratch[j];
+        j--;
+      }
+      drsScratch[j + 1] = v;
+    }
+    return {
+      n,
+      span: newest - oldest,
+      fps: (n - 1) * 1000 / (newest - oldest),
+      p50: drsScratch[Math.floor((n - 1) * 0.5)],
+      p90: drsScratch[Math.min(n - 1, Math.ceil(n * 0.9) - 1)],
+    };
+  }
+
+  function nextRung(pct, dir) {
+    if (dir < 0) {
+      for (let i = DRS_LADDER.length - 1; i >= 0; i--) {
+        if (DRS_LADDER[i] < pct) return DRS_LADDER[i];
+      }
+      return 0;
+    }
+    for (let i = 0; i < DRS_LADDER.length; i++) {
+      if (DRS_LADDER[i] > pct) return DRS_LADDER[i];
+    }
+    return 0;
+  }
+
+  function noteDRSDir(now, dir) {
+    if (drsLastDir !== 0 && dir !== drsLastDir) drsFlipTimes.push(now);
+    drsLastDir = dir;
+    let w = 0;
+    for (let i = 0; i < drsFlipTimes.length; i++) {
+      if (now - drsFlipTimes[i] <= DRS_OSC_WIN_MS) drsFlipTimes[w++] = drsFlipTimes[i];
+    }
+    drsFlipTimes.length = w;
+    if (drsFlipTimes.length >= DRS_OSC_FLIPS) {
+      drsOscLockUntil = now + DRS_OSC_LOCK_MS;
+      drsFlipTimes.length = 0;
+      drsLastDir = 0;
+    }
+  }
+
+  // Predicted GPU time after one up-rung must stay inside the down dead-zone.
+  // 60→70 is the worst step (×1.36 fill); 90→100 is ×1.23.
+  function upAffordable(pct, p50, p90) {
+    const next = nextRung(pct, 1);
+    if (!next) return false;
+    const grow = (next / pct) * (next / pct);
+    return p50 * grow <= DRS_UP_PRED_P50_MS && p90 * grow <= DRS_UP_PRED_P90_MS;
+  }
+
+  function requestAutoScale(pct, now, dir) {
+    if (!(pct >= 60 && pct <= 100) || pct === renderScalePct || pct === pendingScalePct) return false;
+    pendingScalePct = pct;
+    drsLastStep = now;
+    if (dir < 0) drsLastDown = now;
+    noteDRSDir(now, dir);
+    return true;
+  }
+
+  function evalAutoDRS(now) {
+    if (now < drsSettleUntil || now - drsLastEval < DRS_EVAL_MS) return;
+    drsLastEval = now;
+    const full = windowStats(now, DRS_WIN_MS);
+    if (full && full.span >= DRS_WIN_MS - 80 && full.n >= DRS_MIN_N) {
+      drsLastFPS = full.fps;
+      drsLastP50 = full.p50;
+      drsLastP90 = full.p90;
+    }
+    if (autoDRS !== 1 || pendingScalePct > 0 || now < drsOscLockUntil) return;
+    const fast = windowStats(now, DRS_FAST_WIN_MS);
+    // WebGL2 GPU work is asynchronous: JS submit p50 can stay <1 ms even when the
+    // GPU process is fill-bound at 10-40 FPS, so gate on both sliding FPS and JS p50.
+    const severe = fast && fast.n >= 3 && fast.span >= 200 &&
+      (fast.p50 > DRS_FAST_P50_MS || fast.fps < 45);
+    if (severe && now - drsLastStep >= DRS_COOLDOWN_FAST_MS) {
+      const pct = nextRung(renderScalePct, -1);
+      if (pct && requestAutoScale(pct, now, -1)) return;
+    }
+    if (!full || full.span < DRS_WIN_MS - 80 || full.n < Math.min(DRS_MIN_N, 5)) return;
+    const wantDown = full.fps < DRS_DOWN_FPS || full.p90 > DRS_DOWN_P90_MS;
+    if (wantDown && now - drsLastStep >= DRS_COOLDOWN_DOWN_MS) {
+      const pct = nextRung(renderScalePct, -1);
+      if (pct && requestAutoScale(pct, now, -1)) return;
+    }
+    const wantUp = full.fps >= DRS_UP_FPS && upAffordable(renderScalePct, full.p50, full.p90);
+    if (wantUp && now - drsLastStep >= DRS_COOLDOWN_UP_MS && now - drsLastDown >= DRS_COOLDOWN_UP_MS) {
+      const pct = nextRung(renderScalePct, 1);
+      if (pct) requestAutoScale(pct, now, 1);
+    }
+  }
+
+  function sendDRSTelemetry(now, force) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!force && now - drsTelAt < 500) return;
+    drsTelAt = now;
+    const buf = new ArrayBuffer(12);
+    const dv = new DataView(buf);
+    dv.setUint8(0, 0x07);
+    dv.setUint8(1, 1);
+    dv.setUint8(2, renderScalePct & 0xff);
+    dv.setUint8(3, autoDRS & 0xff);
+    dv.setUint16(4, Math.max(0, Math.min(0xffff, Math.round(drsLastFPS * 10))), true);
+    dv.setUint16(6, Math.max(0, Math.min(0xffff, Math.round(drsLastP50 * 10))), true);
+    dv.setUint16(8, Math.max(0, Math.min(0xffff, Math.round(drsLastP90 * 10))), true);
+    dv.setUint16(10, 0, true);
+    ws.send(buf);
+  }
+
+  function snapshotWindowFPS(now) {
+    const w = windowStats(now, DRS_WIN_MS);
+    if (w && w.span >= DRS_WIN_MS - 80 && w.n >= DRS_MIN_N) {
+      drsLastFPS = w.fps;
+      drsLastP50 = w.p50;
+      drsLastP90 = w.p90;
+    } else if (drsLastEnd > 0 && now - drsLastEnd > DRS_WIN_MS) {
+      drsLastFPS = 0;
+    }
+    return drsLastFPS;
+  }
+
   let probeBitrateReconfig = false;
   let configureForcesKey = false;
   let hapticSeq = 0;
@@ -667,10 +879,16 @@
       const nextPct = pendingScalePct;
       pendingScalePct = 0;
       if (nextPct !== renderScalePct) {
+        const nextW = Math.max(256, Math.round((EYE_W * nextPct) / 100) & ~1);
+        const nextH = Math.max(256, Math.round((EYE_H * nextPct) / 100) & ~1);
         renderScalePct = nextPct;
-        renderW = Math.max(256, Math.round((EYE_W * renderScalePct) / 100) & ~1);
-        renderH = Math.max(256, Math.round((EYE_H * renderScalePct) / 100) & ~1);
-        skipEncodeAfterResize = true;
+        if (nextW !== renderW || nextH !== renderH) {
+          renderW = nextW;
+          renderH = nextH;
+          skipEncodeAfterResize = true;
+          armDRSSettle(performance.now());
+        }
+        sendDRSTelemetry(performance.now(), true);
       }
     }
     // Apply pending AIMD bitrate reconfigure cleanly between frames (never inside output cb
@@ -692,18 +910,27 @@
           pumpScheduled = true;
           setTimeout(pumpNextFrame, 4);
         }
+        drsGapInvalid = true;
         return;
       }
     }
     // Gate WebGL rendering on VideoEncoder queue depth so heavy scenes never
     // starve Chromium's GPU process from draining hardware VideoToolbox frames!
+    // Encoder backpressure is NOT a GPU-fill signal — invalidate the interval
+    // so Auto-DRS does not downscale a VideoToolbox stall.
     if (encoders[0] && (encoders[0].encodeQueueSize >= 2 || encoders[1].encodeQueueSize >= 2)) {
       skippedQueue++;
+      drsGapInvalid = true;
       return;
     }
     const pid = pendingPairID;
     pendingPairID = 0n;
+    const t0 = performance.now();
     activeSession._stepFrame(pid);
+    const t1 = performance.now();
+    noteDRSFrame(t0, t1);
+    evalAutoDRS(t1);
+    sendDRSTelemetry(t1, false);
   }
 
   function handleControlMessage(buf) {
@@ -720,10 +947,36 @@
     if ((flags & 1) && bps >= 4_000_000 && bps <= 100_000_000) {
       pendingBitrateBps = bps;
     }
+    // flags bit2 (value 4): byte 14 is a valid Auto-DRS mode. Absent bit leaves
+    // mode unchanged so legacy scale/bitrate packets cannot disable the loop.
+    let mode = -1;
+    if ((flags & 4) && buf.byteLength >= 15) {
+      const raw = dv.getUint8(14);
+      if (raw <= 2) mode = raw;
+    }
+    if (mode >= 0 && mode !== autoDRS) {
+      autoDRS = mode;
+      drsLastEval = 0;
+      clearDRSWindow();
+      if (mode === 1) {
+        drsLastDown = performance.now(); // block up only; down may run once the window fills
+      } else if ((flags & 2) === 0) {
+        pendingScalePct = 0; // drop an uncommitted auto step; no canvas touch
+      }
+      sendDRSTelemetry(performance.now(), true);
+    } else if ((mode === 0 || mode === 2) && (flags & 2) === 0) {
+      pendingScalePct = 0;
+    }
     if ((flags & 2) && buf.byteLength >= 14) {
       const rawPct = dv.getUint16(12, true);
       const clamped = Math.max(50, Math.min(125, rawPct));
       if (clamped !== renderScalePct) pendingScalePct = clamped;
+      // Scale without explicit auto=on is an operator grab: pause, don't disable.
+      if (autoDRS === 1 && mode !== 1) {
+        autoDRS = 2;
+        drsLastEval = 0;
+        sendDRSTelemetry(performance.now(), true);
+      }
     }
   }
 
@@ -1211,12 +1464,17 @@
       srcSize: [activeLayer?._gl?.canvas?.width ?? 0, activeLayer?._gl?.canvas?.height ?? 0],
       encodedL: encodedFrames[0],
       encodedR: encodedFrames[1],
-      achievedFPS: +(renderedFrames / dt).toFixed(1),
+      achievedFPS: +snapshotWindowFPS(performance.now()).toFixed(1),
+      windowFPS: +drsLastFPS.toFixed(1),
+      lifetimeFPS: +(renderedFrames / dt).toFixed(1),
       encodedFPS: +(encodedFrames[0] / dt).toFixed(1),
       audioTxPackets,
       audioMicRxPackets,
       currentBitrateMbps: +(currentBitrateBps / 1e6).toFixed(1),
       renderScalePct,
+      autoDRS: autoDRS === 1 ? 'on' : autoDRS === 2 ? 'paused' : 'off',
+      gpuMsP50: +drsLastP50.toFixed(2),
+      gpuMsP90: +drsLastP90.toFixed(2),
       renderW,
       renderH,
       configureForcesKey,

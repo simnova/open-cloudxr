@@ -40,6 +40,10 @@ type Config struct {
 	OnFrame           func(encoder.EncodedFrame)
 	OnAudioDown       func(rtpTs uint32, codec, flags uint8, samplesPerCh uint16, payload []byte)
 	OnHaptic          func(hand, intensity, flags uint8, durationMs, seq uint32)
+	// OnHostDRS is the shim's 2 Hz 0x07 echo: applied scale, auto mode
+	// (0=off, 1=on, 2=paused), and the 1s sliding-window FPS / GPU percentiles
+	// (×10). Nil-safe. Not a control input — the loop lives in the shim.
+	OnHostDRS func(scalePct, autoMode uint8, fpsX10, p50X10, p90X10 uint16)
 }
 
 // Bridge manages the host Chromium process, CDP injection, and binary pose/HEVC
@@ -59,6 +63,7 @@ type Bridge struct {
 	targetURL  string
 	forceIDR   atomic.Bool
 	ctrlSeq    atomic.Uint32
+	renderCtrl renderCtrlState
 	poseBuf    [536]byte // 352B base + 24B Touch v3 stick/buttons + 160B articulated hand tips
 	closed     atomic.Bool
 	cancelLoop context.CancelFunc
@@ -165,32 +170,131 @@ func (b *Bridge) UpdateBitrate(bpsPerEye uint32) bool {
 	return b.sendControl(0, 1, bpsPerEye, 0)
 }
 
-// UpdateRenderScale pushes a live Dynamic Resolution Scale percentage (50..125%)
-// over binary control msg 0x05 (flags bit 1, u16le @ offset 12, bitrate=0) so
-// heavy WebXR scenes adapt GPU fill-rate without touching VideoEncoder.
+// 0x05 flags (byte 3). Bit 2 gates byte 14 so a legacy packet (byte 14 left 0)
+// cannot disable Auto-DRS.
+const (
+	ctrlFlagBitrate = 1 << 0
+	ctrlFlagScale   = 1 << 1
+	ctrlFlagAuto    = 1 << 2
+
+	// Byte 14 Auto-DRS mode.
+	AutoDRSOff    uint8 = 0
+	AutoDRSOn     uint8 = 1
+	AutoDRSPaused uint8 = 2
+)
+
+// renderCtrlState is the last scale/auto command, replayed when the shim
+// reconnects so a tab reload cannot silently drop a running loop.
+type renderCtrlState struct {
+	valid    bool
+	setScale bool
+	scale    uint16
+	setAuto  bool
+	autoMode uint8
+}
+
+// UpdateRenderScale pushes a manual Dynamic Resolution Scale percentage
+// (50..125%) over 0x05 and pauses Auto-DRS (operator override). The HEVC
+// VideoEncoder is not reconfigured.
 func (b *Bridge) UpdateRenderScale(scalePct uint16) bool {
-	if scalePct < 50 || scalePct > 125 {
+	return b.PushRenderControl(scalePct, true, int(AutoDRSPaused))
+}
+
+// PushRenderControl sends one 0x05. setScale writes scalePct (flags bit 1,
+// u16le @ 12). autoMode < 0 leaves Auto-DRS unchanged; 0=off, 1=on, 2=paused
+// (flags bit 2, u8 @ 14).
+func (b *Bridge) PushRenderControl(scalePct uint16, setScale bool, autoMode int) bool {
+	if setScale && (scalePct < 50 || scalePct > 125) {
 		return false
 	}
-	return b.sendControl(0, 2, 0, scalePct)
+	if autoMode > 2 {
+		return false
+	}
+	var flags uint8
+	var mode uint8
+	if setScale {
+		flags |= ctrlFlagScale
+	}
+	if autoMode >= 0 {
+		flags |= ctrlFlagAuto
+		mode = uint8(autoMode)
+	}
+	if flags == 0 {
+		return false
+	}
+	return b.sendControlMode(0, flags, 0, scalePct, mode)
 }
 
 func (b *Bridge) sendControl(eyeMask, flags uint8, bpsPerEye uint32, scalePct uint16) bool {
+	return b.sendControlMode(eyeMask, flags, bpsPerEye, scalePct, 0)
+}
+
+func (b *Bridge) sendControlMode(eyeMask, flags uint8, bpsPerEye uint32, scalePct uint16, autoMode uint8) bool {
 	b.mu.Lock()
 	ws := b.bridgeWS
 	b.mu.Unlock()
 	if ws == nil {
 		return false
 	}
+	pkt := encodeControlPacket(b.ctrlSeq.Add(1), eyeMask, flags, bpsPerEye, scalePct, autoMode)
+	if ws.WriteBinary(pkt[:]) != nil {
+		return false
+	}
+	if flags&ctrlFlagScale != 0 || flags&ctrlFlagAuto != 0 {
+		b.mu.Lock()
+		rc := b.renderCtrl
+		rc.valid = true
+		if flags&ctrlFlagScale != 0 {
+			rc.setScale = true
+			rc.scale = scalePct
+		}
+		if flags&ctrlFlagAuto != 0 {
+			rc.setAuto = true
+			rc.autoMode = autoMode
+		}
+		b.renderCtrl = rc
+		b.mu.Unlock()
+	}
+	return true
+}
+
+func encodeControlPacket(seq uint32, eyeMask, flags uint8, bpsPerEye uint32, scalePct uint16, autoMode uint8) [24]byte {
 	var pkt [24]byte
 	pkt[0] = 0x05
 	pkt[1] = 1 // ver
 	pkt[2] = eyeMask
 	pkt[3] = flags
-	binary.LittleEndian.PutUint32(pkt[4:8], b.ctrlSeq.Add(1))
+	binary.LittleEndian.PutUint32(pkt[4:8], seq)
 	binary.LittleEndian.PutUint32(pkt[8:12], bpsPerEye)
 	binary.LittleEndian.PutUint16(pkt[12:14], scalePct)
-	return ws.WriteBinary(pkt[:]) == nil
+	pkt[14] = autoMode
+	return pkt
+}
+
+func (b *Bridge) replayRenderControl() {
+	b.mu.Lock()
+	rc := b.renderCtrl
+	ws := b.bridgeWS
+	b.mu.Unlock()
+	if ws == nil || !rc.valid {
+		return
+	}
+	var flags uint8
+	var scale uint16
+	var mode uint8
+	if rc.setScale {
+		flags |= ctrlFlagScale
+		scale = rc.scale
+	}
+	if rc.setAuto {
+		flags |= ctrlFlagAuto
+		mode = rc.autoMode
+	}
+	if flags == 0 {
+		return
+	}
+	pkt := encodeControlPacket(b.ctrlSeq.Add(1), 0, flags, 0, scale, mode)
+	_ = ws.WriteBinary(pkt[:])
 }
 
 // Handler returns the HTTP handler for /api/url-bridge WebSocket connections.
@@ -209,6 +313,7 @@ func (b *Bridge) Handler() http.Handler {
 			_ = prev.Close()
 		}
 		b.forceIDR.Store(true)
+		b.replayRenderControl()
 		b.log.Info("urlbridge host Chromium WebXR shim connected")
 
 		defer func() {
@@ -249,6 +354,18 @@ func (b *Bridge) Handler() http.Handler {
 				seq := binary.LittleEndian.Uint32(msg[8:12])
 				if hand <= 1 && b.cfg.OnHaptic != nil {
 					b.cfg.OnHaptic(hand, intensity, flags, durMs, seq)
+				}
+				continue
+			}
+			// 0x07: host Auto-DRS telemetry (scale, mode, 1s sliding-window FPS).
+			if msg[0] == 0x07 && len(msg) >= 12 && msg[1] == 1 {
+				if b.cfg.OnHostDRS != nil {
+					b.cfg.OnHostDRS(
+						msg[2], msg[3],
+						binary.LittleEndian.Uint16(msg[4:6]),
+						binary.LittleEndian.Uint16(msg[6:8]),
+						binary.LittleEndian.Uint16(msg[8:10]),
+					)
 				}
 				continue
 			}
