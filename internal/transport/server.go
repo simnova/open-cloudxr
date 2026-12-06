@@ -859,18 +859,19 @@ func (s *Server) writeEyeFramePersistent(f encoder.EncodedFrame, curSess **webtr
 	var poseSeq uint32
 	var sampleMs float64
 	var c2w, proj [16]float32
-	if snap.pairID == f.PairID && snap.poseSeq > 0 {
+	switch {
+	case snap.pairID == f.PairID && snap.poseSeq > 0:
 		poseSeq = snap.poseSeq
 		sampleMs = snap.sampleMs
 		c2w = snap.c2w[f.Eye]
 		proj = snap.proj[f.Eye]
-	} else if s.hasPose {
+	case s.hasPose:
 		// Never stamp synthetic standing matrices onto a real headset frame if pairMeta lapped.
 		s.mu.Unlock()
 		s.framesDropped[f.Eye].Add(1)
 		s.markEyeNeedsIDR(f.Eye)
 		return
-	} else {
+	default:
 		s.nextPoseSeq++
 		poseSeq = s.nextPoseSeq
 		sampleMs = float64(f.PTSMicros) / 1000.0
