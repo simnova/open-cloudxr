@@ -32,6 +32,8 @@ func main() {
 		err = runDoctor(os.Args[2:])
 	case "bench":
 		err = runBench(os.Args[2:])
+	case "replay":
+		err = runReplay(os.Args[2:])
 	case "version", "-v", "--version":
 		fmt.Printf("opencloudxr %s (%s, %s/%s, %s)\n",
 			version, commit, runtime.GOOS, runtime.GOARCH, runtime.Version())
@@ -63,6 +65,7 @@ Commands:
   encode-check  Run a live hardware hevc.rtvc dual-eye encode sanity check
   doctor        Preflight checklist: hardware, LAN, ports, Chrome, macOS, ADB
   bench         Run an end-to-end Metal, VideoToolbox, Audio & Q72 wire benchmark
+  replay        Replay a recorded 90 Hz 6-DoF trace to validate motion comfort & GPU/HEVC quality
   version       Print version and platform metadata
 
 Run "opencloudxr <command> -h" for command-specific flags.

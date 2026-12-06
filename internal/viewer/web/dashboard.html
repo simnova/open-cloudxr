@@ -43,6 +43,7 @@
   <div class="row">
     <button id="rumbleL" type="button" title="Pulse Quest 3 left controller (Q72H)">Rumble L</button>
     <button id="rumbleR" type="button" title="Pulse Quest 3 right controller (Q72H)">Rumble R</button>
+    <button id="saveTraceBtn" type="button" title="Save rolling 3-min 90 Hz 6-DoF motion trace (.jsonl.gz) for offline replay">Save Trace</button>
     <button id="exportBtn" type="button">Export JSON</button>
     <a href="/api/metrics" target="_blank" rel="noopener" style="font-size:0.86rem;">/api/metrics</a>
     <a href="/" style="font-size:0.86rem;">&larr; WebXR Viewer</a>
@@ -361,6 +362,18 @@ async function testHaptic(hand) {
 }
 $('rumbleL').onclick = () => testHaptic(0);
 $('rumbleR').onclick = () => testHaptic(1);
+
+$('saveTraceBtn').onclick = async () => {
+  try {
+    const r = await fetch('/api/trace/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const j = await r.json();
+    $('bpsMsg').textContent = j.ok
+      ? `Saved ${j.samples} poses (${j.durationSec.toFixed(1)}s) -> ${j.path} (validate via: opencloudxr replay ${j.path})`
+      : 'Save trace failed.';
+  } catch (e) {
+    $('bpsMsg').textContent = 'Save trace failed: ' + e.message;
+  }
+};
 
 $('exportBtn').onclick = () => {
   const payload = {

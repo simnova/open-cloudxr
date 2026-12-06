@@ -36,6 +36,7 @@ func runServe(args []string) error {
 	enableAudio := fs.Bool("audio", true, "Enable 48 kHz bidirectional WebXR audio (Q72A speaker + Q72M mic)")
 	audioLoopback := fs.Bool("audio-loopback", false, "Mix incoming Quest 3 microphone audio into spatial speaker output for roundtrip testing")
 	systemAudio := fs.Bool("system-audio", false, "Capture macOS 14.2+ system desktop stereo audio via CoreAudio Process Tap (Q72A)")
+	recordTrace := fs.String("record-trace", "", "Continuously record 90 Hz 6-DoF headset motion telemetry (.jsonl or .jsonl.gz) for offline replay")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -168,6 +169,14 @@ func runServe(args []string) error {
 		}
 	}
 
+	sceneLabel := *scenePath
+	if sceneLabel == "" {
+		sceneLabel = *targetURL
+	}
+	if sceneLabel == "" && *testPattern {
+		sceneLabel = "demo-room"
+	}
+
 	srv, err = transport.NewServer(transport.ServerConfig{
 		HTTPAddr:          *httpAddr,
 		WTAddr:            *wtAddr,
@@ -176,6 +185,8 @@ func runServe(args []string) error {
 		BitrateMbpsPerEye: *bitrate,
 		FoveationMode:     fovMode,
 		AudioSource:       audioSource,
+		SceneLabel:        sceneLabel,
+		RecordTracePath:   *recordTrace,
 		Logger:            logger,
 		URLBridgeHandler:  bridgeHandler,
 		OnSwitchURL:       switchURLFn,
@@ -299,6 +310,11 @@ func runServe(args []string) error {
 	fmt.Printf("  WebTransport UDP:  https://%s/q72b\n", srv.WTAddr())
 	fmt.Printf("  Cert SHA-256 pin:  %s\n", srv.CertFingerprint())
 	fmt.Printf("  Foveation mode:    %s\n", fovMode)
+	if *recordTrace != "" {
+		fmt.Printf("  Motion Trace:      recording 90 Hz 6-DoF poses -> %s\n", *recordTrace)
+	} else {
+		fmt.Printf("  Motion Trace:      3-min rolling flight recorder active (POST /api/trace/save)\n")
+	}
 	if *enableAudio {
 		if sysAudioTap != nil {
 			fmt.Printf("  System Audio:      48 kHz macOS CoreAudio Process Tap -> Q72A\n")

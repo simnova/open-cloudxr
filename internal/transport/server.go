@@ -10,6 +10,8 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,6 +34,9 @@ type ServerConfig struct {
 	BitrateMbpsPerEye int    // initial per-eye target bitrate (default 15)
 	FoveationMode     string // "auto", "off", "fixed", "eye"
 	AudioSource       string // "spatial", "system-tap", "url-bridge", "off"
+	SceneLabel        string // optional scene/URL label stamped into trace metadata
+	RecordTracePath   string // optional continuous 90 Hz 6-DoF trace output (.jsonl or .jsonl.gz)
+	TraceSnapshotDir  string // default directory for POST /api/trace/save snapshots
 	Logger            *slog.Logger
 	OnIDRRequest      func()                              // invoked when a viewer requests an immediate paired keyframe
 	OnEyeIDR          func(eye int)                       // optional single-eye IDR recovery hook (falls back to OnIDRRequest)
@@ -96,6 +101,7 @@ type Server struct {
 
 	ctrl   *controller.Controller
 	fovPol *controller.FovController
+	trace  *TraceRecorder
 	start  time.Time
 
 	mu               sync.RWMutex
@@ -111,6 +117,8 @@ type Server struct {
 	smoothedRateDps  float64
 	smoothedVel      [3]float64
 	smoothedLatMps   float64
+	lastPredShift    [3]float32
+	lastOverscan     [2]float32
 	lastIDRTime      time.Time
 	nextPoseSeq      uint32
 	pairMeta         [256]pairSnapshot
@@ -211,12 +219,24 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		initFovK = 0.40
 	}
 
+	traceRec, err := NewTraceRecorder(DefaultTraceRingCapacity, TraceMeta{
+		Version: "0.1.0",
+		Width:   cfg.Width,
+		Height:  cfg.Height,
+		Bitrate: cfg.BitrateMbpsPerEye,
+		Scene:   cfg.SceneLabel,
+	}, cfg.RecordTracePath)
+	if err != nil {
+		return nil, err
+	}
+
 	srv := &Server{
 		cfg:           cfg,
 		log:           cfg.Logger,
 		cert:          cert,
 		ctrl:          ctrl,
 		fovPol:        fovPol,
+		trace:         traceRec,
 		start:         time.Now(),
 		lastCtrlState: ctrl.State().String(),
 		lastFovTier:   initFovTier,
@@ -301,6 +321,8 @@ func (s *Server) Start(parent context.Context) error {
 	httpMux.HandleFunc("/api/bitrate", s.handleBitrate)
 	httpMux.HandleFunc("/api/render-scale", s.handleRenderScale)
 	httpMux.HandleFunc("/api/test-haptic", s.handleTestHaptic)
+	httpMux.HandleFunc("/api/trace/status", s.handleTraceStatus)
+	httpMux.HandleFunc("/api/trace/save", s.handleTraceSave)
 	httpMux.HandleFunc("/dashboard", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/dashboard.html", http.StatusFound)
 	})
@@ -481,6 +503,7 @@ func (s *Server) PrepareStereoPair(pairID uint64) (leftC2W, leftProj, rightC2W, 
 		// 6 cm, faded to 0 if pose stream ages past 25-50 ms). Because the predicted
 		// c2w is stamped into pairMeta/Q72F headers, Quest 3's 90 Hz planar-parallax
 		// homography seamlessly cancels any residual error without double-warping.
+		var predShift [3]float32
 		if !s.prevPoseTime.IsZero() {
 			ageSec := time.Since(s.prevPoseTime).Seconds()
 			if ageSec >= 0 && ageSec < 0.050 {
@@ -501,15 +524,17 @@ func (s *Server) PrepareStereoPair(pairID uint64) (leftC2W, leftProj, rightC2W, 
 					pz *= sc
 				}
 				if pLen > 1e-5 {
-					leftC2W[12] += float32(px)
-					leftC2W[13] += float32(py)
-					leftC2W[14] += float32(pz)
-					rightC2W[12] += float32(px)
-					rightC2W[13] += float32(py)
-					rightC2W[14] += float32(pz)
+					predShift = [3]float32{float32(px), float32(py), float32(pz)}
+					leftC2W[12] += predShift[0]
+					leftC2W[13] += predShift[1]
+					leftC2W[14] += predShift[2]
+					rightC2W[12] += predShift[0]
+					rightC2W[13] += predShift[1]
+					rightC2W[14] += predShift[2]
 				}
 			}
 		}
+		s.lastPredShift = predShift
 
 		// Dynamic projective overscan driven by live head angular rate + lateral sway
 		// velocity (oX in [1.08, 1.45], coupled yaw-keystone oY >= 1 + 0.55*(oX - 1)):
@@ -523,6 +548,7 @@ func (s *Server) PrepareStereoPair(pairID uint64) (leftC2W, leftProj, rightC2W, 
 		oy := math.Max(1.08, math.Min(controller.OYCap, 1.0+0.55*(ox-1.0)))
 		osX = float32(ox)
 		osY = float32(oy)
+		s.lastOverscan = [2]float32{osX, osY}
 	} else {
 		leftC2W, leftProj = defaultEyeMatrices(0)
 		rightC2W, rightProj = defaultEyeMatrices(1)
@@ -919,6 +945,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		_ = s.udpConn.Close()
 	}
 	s.wg.Wait()
+	if s.trace != nil {
+		s.trace.Close()
+	}
 	return nil
 }
 
@@ -1057,6 +1086,52 @@ func (s *Server) handleTestHaptic(w http.ResponseWriter, r *http.Request) {
 	})
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "sent": sent, "hand": req.Hand})
+}
+
+func (s *Server) handleTraceStatus(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if s.trace == nil {
+		_ = json.NewEncoder(w).Encode(TraceStatus{})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(s.trace.Status())
+}
+
+func (s *Server) handleTraceSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.trace == nil {
+		http.Error(w, "trace recorder unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
+	}
+	outPath := req.Path
+	if outPath == "" {
+		dir := s.cfg.TraceSnapshotDir
+		if dir == "" {
+			dir = filepath.Join(os.TempDir(), "opencloudxr-traces")
+		}
+		outPath = filepath.Join(dir, fmt.Sprintf("motion-trace-%s.jsonl.gz", time.Now().Format("20060102-150405")))
+	}
+	n, dur, err := s.trace.SaveSnapshot(outPath)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":          true,
+		"path":        outPath,
+		"samples":     n,
+		"durationSec": dur,
+	})
 }
 
 func autoDRSName(mode uint32) string {
@@ -1406,7 +1481,33 @@ func (s *Server) handlePose(pose PoseDatagram) {
 		s.lastIDRTime = now
 		needIDR = true
 	}
+	var traceSample TraceSample
+	recordTrace := s.trace != nil
+	if recordTrace {
+		traceSample = TraceSample{
+			TMs:        float64(now.Sub(s.start).Microseconds()) / 1000.0,
+			Seq:        pose.Seq,
+			SampleMs:   pose.SampleMs,
+			Flags:      pose.Flags,
+			Vel:        [3]float32{float32(s.smoothedVel[0]), float32(s.smoothedVel[1]), float32(s.smoothedVel[2])},
+			AngDps:     float32(s.smoothedRateDps),
+			PredShift:  s.lastPredShift,
+			Overscan:   s.lastOverscan,
+			BitrateBps: s.targetBitrateBps.Load(),
+			FovK:       float32(s.lastFovK),
+		}
+		if s.hasLastFb {
+			traceSample.RttMs = float32(s.lastFb.RttMs())
+		}
+		copy(traceSample.C2WL[:], pose.Mats[0:16])
+		copy(traceSample.ProjL[:], pose.Mats[16:32])
+		copy(traceSample.C2WR[:], pose.Mats[32:48])
+		copy(traceSample.ProjR[:], pose.Mats[48:64])
+	}
 	s.mu.Unlock()
+	if recordTrace {
+		s.trace.Record(traceSample)
+	}
 	if needIDR {
 		s.cfg.OnIDRRequest()
 	}
