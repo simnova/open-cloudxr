@@ -236,3 +236,40 @@ func TestServerLinearPosePredictionAndClamps(t *testing.T) {
 		t.Fatalf("stale pose should not extrapolate, got diff=%.6f m", diff)
 	}
 }
+
+func TestServerKeyframesFlushStaleDeltasAndPreventEpochChurn(t *testing.T) {
+	var idrCalls int
+	srv, err := NewServer(ServerConfig{
+		HTTPAddr:     "127.0.0.1:0",
+		WTAddr:       "127.0.0.1:0",
+		OnIDRRequest: func() { idrCalls++ },
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// Fill eye 0 channel with 4 stale deltas, then enqueue a keyframe.
+	for i := uint64(1); i <= 4; i++ {
+		srv.SendEyeFrame(encoder.EncodedFrame{Eye: 0, PairID: i, IsKey: false, CodecEpoch: 1, AU: []byte{1, 2}})
+	}
+	srv.SendEyeFrame(encoder.EncodedFrame{Eye: 0, PairID: 5, IsKey: true, CodecEpoch: 2, AU: []byte{9, 9}})
+
+	if got := len(srv.sendCh[0]); got != 1 {
+		t.Fatalf("sendCh[0] len = %d after keyframe flush, want 1", got)
+	}
+	f := <-srv.sendCh[0]
+	if !f.IsKey || f.PairID != 5 || f.CodecEpoch != 2 {
+		t.Fatalf("expected keyframe PairID=5 epoch=2 at front of queue, got %+v", f)
+	}
+
+	// Repeated IDR flag bursts within 1500 ms must NOT re-bump CodecEpoch mid-flight.
+	p1 := makePoseAtX(1, 0)
+	p1.Flags = PoseFlagIDRRequest
+	srv.handlePose(p1) // first live pose triggers 1 IDR
+	p2 := makePoseAtX(2, 0)
+	p2.Flags = PoseFlagIDRRequest
+	srv.handlePose(p2) // immediate follow-up must be suppressed by 1500 ms cooldown
+	if idrCalls != 1 {
+		t.Fatalf("idrCalls = %d, want 1 (cooldown must prevent mid-flight epoch churn)", idrCalls)
+	}
+}

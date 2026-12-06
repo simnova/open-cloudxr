@@ -177,6 +177,13 @@ func runServe(args []string) error {
 		sceneLabel = "demo-room"
 	}
 
+	var eyeIDRFn func(int)
+	if bridge != nil {
+		eyeIDRFn = func(eye int) {
+			bridge.RequestEyeIDR(eye)
+		}
+	}
+
 	srv, err = transport.NewServer(transport.ServerConfig{
 		HTTPAddr:          *httpAddr,
 		WTAddr:            *wtAddr,
@@ -200,15 +207,7 @@ func runServe(args []string) error {
 				bridge.RequestIDR()
 			}
 		},
-		OnEyeIDR: func(eye int) {
-			if bridge != nil {
-				bridge.RequestEyeIDR(eye)
-				return
-			}
-			if enc != nil {
-				enc.RequestKeyframe()
-			}
-		},
+		OnEyeIDR: eyeIDRFn,
 		OnBitrateUpdate: func(bpsPerEye uint32) {
 			if bridge != nil {
 				bridge.UpdateBitrate(bpsPerEye)

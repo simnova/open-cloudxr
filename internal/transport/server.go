@@ -734,28 +734,38 @@ func (s *Server) SendAudioDownlink(hdr AudioHeader, payload []byte) bool {
 	return true
 }
 
+func (s *Server) drainSendChLocked(eye int) {
+	for {
+		select {
+		case <-s.sendCh[eye]:
+		default:
+			return
+		}
+	}
+}
+
 // SendEyeFrame enqueues a completed encoded eye frame for asynchronous
 // WebTransport delivery so VideoToolbox callback threads never block on QUIC.
+// Keyframes drain stale queued deltas first so new-epoch IDRs hit the QUIC wire
+// immediately with zero head-of-line queuing behind superseded frames.
 // Any dropped delta frame immediately marks that eye dirty and requests a fresh
 // IDR so VideoToolbox's DPB reference chain can never corrupt on the decoder.
 func (s *Server) SendEyeFrame(f encoder.EncodedFrame) {
 	if f.Status != 0 || f.Eye < 0 || f.Eye > 1 || len(f.AU) == 0 {
 		return
 	}
+	if f.IsKey {
+		// Always prioritize keyframes ahead of any stale queued deltas.
+		s.drainSendChLocked(f.Eye)
+		select {
+		case s.sendCh[f.Eye] <- f:
+			return
+		default:
+		}
+	}
 	select {
 	case s.sendCh[f.Eye] <- f:
 	default:
-		if f.IsKey {
-			select {
-			case <-s.sendCh[f.Eye]:
-			default:
-			}
-			select {
-			case s.sendCh[f.Eye] <- f:
-				return
-			default:
-			}
-		}
 		s.framesDropped[f.Eye].Add(1)
 		s.netDrops[f.Eye].Add(1)
 		s.markEyeNeedsIDR(f.Eye)
@@ -765,18 +775,26 @@ func (s *Server) SendEyeFrame(f encoder.EncodedFrame) {
 func (s *Server) markEyeNeedsIDR(eye int) {
 	now := time.Now()
 	need := false
+	pairedBump := false
 	s.mu.Lock()
 	wasNeeded := s.eyeNeedsIDR[eye]
 	s.eyeNeedsIDR[eye] = true
-	cooldown := 250 * time.Millisecond
+	cooldown := 350 * time.Millisecond
 	if wasNeeded {
-		// Already waiting for an IDR on this eye: wait >= 600 ms before re-bumping epoch
-		// so both eyes cleanly transmit the same-epoch paired keyframe over Wi-Fi.
-		cooldown = 600 * time.Millisecond
+		// Already waiting for an IDR on this eye: wait >= 1500 ms before re-bumping
+		// CodecEpoch so both eyes' keyframes cleanly cross high-jitter Wi-Fi bursts
+		// without being invalidated mid-flight by a newer epoch.
+		cooldown = 1500 * time.Millisecond
 	}
 	if (s.cfg.OnEyeIDR != nil || s.cfg.OnIDRRequest != nil) && now.Sub(s.lastIDRTime) >= cooldown {
 		s.lastIDRTime = now
 		need = true
+		pairedBump = s.cfg.OnEyeIDR == nil
+		if pairedBump {
+			// Paired epoch bump invalidates queued old-epoch frames on both eyes.
+			s.drainSendChLocked(0)
+			s.drainSendChLocked(1)
+		}
 	}
 	s.mu.Unlock()
 	if need {
@@ -862,12 +880,12 @@ func (s *Server) writeEyeFrame(f encoder.EncodedFrame) {
 		return
 	}
 
-	timeout := 220 * time.Millisecond
+	timeout := 350 * time.Millisecond
 	if f.IsKey {
-		// Large PBR scenes (e.g. 4.76M-tri Sponza) emit 150-300 KB IDRs that can take
-		// 3-5 RTTs over Wi-Fi QUIC slow-start; never cancel keyframes prematurely into a
-		// RESET_STREAM loop.
-		timeout = 800 * time.Millisecond
+		// Large PBR scenes (e.g. 4.76M-tri Sponza) emit 60-300 KB IDRs that can take
+		// several RTTs during a 90+ ms Wi-Fi burst; never cancel keyframes prematurely
+		// into a RESET_STREAM / epoch-churn death spiral.
+		timeout = 1200 * time.Millisecond
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, timeout)
 	defer cancel()
@@ -1477,9 +1495,13 @@ func (s *Server) handlePose(pose PoseDatagram) {
 	if !s.sessFirstPose && s.cfg.OnIDRRequest != nil {
 		s.sessFirstPose = true
 		s.lastIDRTime = now
+		s.drainSendChLocked(0)
+		s.drainSendChLocked(1)
 		needIDR = true
-	} else if pose.Flags&PoseFlagIDRRequest != 0 && s.cfg.OnIDRRequest != nil && now.Sub(s.lastIDRTime) >= 600*time.Millisecond {
+	} else if pose.Flags&PoseFlagIDRRequest != 0 && s.cfg.OnIDRRequest != nil && now.Sub(s.lastIDRTime) >= 1500*time.Millisecond {
 		s.lastIDRTime = now
+		s.drainSendChLocked(0)
+		s.drainSendChLocked(1)
 		needIDR = true
 	}
 	var traceSample TraceSample

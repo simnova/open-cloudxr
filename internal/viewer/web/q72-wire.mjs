@@ -243,7 +243,8 @@ export class StereoAssembler {
         if (nowMs - v.at > this.encodeHoldMs) { m.delete(k); expired = true; this.expiredDrops++; }
       }
     }
-    if (this.keyBuf.epoch !== 0 && nowMs - this.keyBuf.at > this.encodeHoldMs * 4) {
+    const keyHoldMs = Math.max(1200, this.encodeHoldMs * 4);
+    if (this.keyBuf.epoch !== 0 && nowMs - this.keyBuf.at > keyHoldMs) {
       this.keyBuf = { epoch: 0, L: null, R: null, at: 0 };
       expired = true;
     }

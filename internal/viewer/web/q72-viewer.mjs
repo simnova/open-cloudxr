@@ -54,7 +54,7 @@ class TimeRing {
 }
 
 export const POSE_HZ = 90;
-const IDR_HOLD_MS = 1500;   // bounded repeat of IDR-request flag since needKey arose
+const IDR_HOLD_MS = 220;    // short 220 ms (~20 pkt) burst per IDR request to avoid epoch churn
 const HUD_DEPTH_M = 2.5;    // comfortable 2.5 m optical convergence for stereo HUD
 
 /**
@@ -295,7 +295,7 @@ export class Q72Viewer {
     this.layerScaleFactor = 1.0;
     this.onLog = opts.onLog ?? (() => {});
     this.xrSessionPromise = opts.xrSessionPromise ?? null; // pre-requested (activation-safe)
-    this.asm = new StereoAssembler({ holdMs: 55, encodeHoldMs: 120 });
+    this.asm = new StereoAssembler({ holdMs: 140, encodeHoldMs: 300 });
     this.ring = new FixedRing(RING_CAP);
     this.submitRing = new FixedSubmitRing(SUBMIT_CAP); // one row per paired submit (120 s)
     this.keyHvcc = [new Map(), new Map()]; // poseSeq -> hvcc for paired-key config
@@ -714,11 +714,11 @@ export class Q72Viewer {
 
   currentFlags() {
     let f = this.mode === 'noxr' ? 2 : 0; // bit1 bench/fixture
-    // Bounded IDR request: assert during initial hold, then re-pulse briefly
-    // every 2s if still stranded in needKey after a Wi-Fi burst drop.
+    // Bounded IDR request: short 220 ms burst on entry, then re-pulse briefly
+    // every 2.5s if still stranded in needKey so Mac never churns CodecEpoch mid-flight.
     if (this.asm.needKey) {
       const elapsed = performance.now() - (this.asm.needKeySince || performance.now());
-      if (elapsed < IDR_HOLD_MS || (elapsed % 2000) < 350) f |= 1;
+      if (elapsed < IDR_HOLD_MS || (elapsed % 2500) < 220) f |= 1;
     }
     return f;
   }
