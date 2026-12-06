@@ -43,6 +43,7 @@ type StatusSnapshot struct {
 	PairingURLs     []string  `json:"pairingURLs"`
 	Connected       bool      `json:"connected"`
 	PosesReceived   uint64    `json:"posesReceived"`
+	InputsReceived  uint64    `json:"inputsReceived"`
 	FeedbackPackets uint64    `json:"feedbackPackets"`
 	FramesSent      [2]uint64 `json:"framesSent"`
 	FramesDropped   [2]uint64 `json:"framesDropped"`
@@ -78,6 +79,8 @@ type Server struct {
 	sess            *webtransport.Session
 	latestPose      PoseDatagram
 	hasPose         bool
+	latestInput     InputDatagram
+	hasInput        bool
 	prevPoseTime    time.Time
 	prevFwd         [3]float64
 	smoothedRateDps float64
@@ -90,6 +93,7 @@ type Server struct {
 	lastFovTier     uint8
 	lastFovK        float64
 	posesReceived   atomic.Uint64
+	inputsReceived  atomic.Uint64
 	feedbackPackets atomic.Uint64
 	framesSent      [2]atomic.Uint64
 	framesDropped   [2]atomic.Uint64
@@ -151,6 +155,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		fovCfg.AllowEyeTracked = true
 	}
 	fovPol := controller.NewFovController(fovCfg)
+	initFovTier := uint8(0)
+	initFovK := 0.0
+	if cfg.FoveationMode != "off" {
+		// Analytical Möbius ray-gen (Tier 1 fixed k=0.35): +1.82x foveal pixel area
+		// with zero extra GPU pass and exact analytical WebGL2 unwarp on Quest 3.
+		initFovTier = controller.FovTierAdaptiveFixed
+		initFovK = 0.35
+	}
 
 	return &Server{
 		cfg:           cfg,
@@ -160,6 +172,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		fovPol:        fovPol,
 		start:         time.Now(),
 		lastCtrlState: ctrl.State().String(),
+		lastFovTier:   initFovTier,
+		lastFovK:      initFovK,
 		sendCh: [2]chan encoder.EncodedFrame{
 			make(chan encoder.EncodedFrame, 4),
 			make(chan encoder.EncodedFrame, 4),
@@ -318,6 +332,7 @@ func (s *Server) Status() StatusSnapshot {
 		PairingURLs:     urls,
 		Connected:       connected,
 		PosesReceived:   s.posesReceived.Load(),
+		InputsReceived:  s.inputsReceived.Load(),
 		FeedbackPackets: s.feedbackPackets.Load(),
 		FramesSent:      [2]uint64{s.framesSent[0].Load(), s.framesSent[1].Load()},
 		FramesDropped:   [2]uint64{s.framesDropped[0].Load(), s.framesDropped[1].Load()},
@@ -407,6 +422,39 @@ func (s *Server) PrepareStereoPair(pairID uint64) (leftC2W, leftProj, rightC2W, 
 	}
 	s.mu.Unlock()
 	return leftC2W, leftProj, rightC2W, rightProj
+}
+
+// DemoSceneParams snapshots the current analytical foveation factor and live
+// 6-DoF hands/controllers + teleport ring state for the Metal 3D demo shader.
+func (s *Server) DemoSceneParams(timeSec float32) encoder.DemoSceneParams {
+	s.mu.RLock()
+	fovK := float32(s.lastFovK)
+	in := s.latestInput
+	hasIn := s.hasInput
+	s.mu.RUnlock()
+
+	p := encoder.DemoSceneParams{
+		TimeSec: timeSec,
+		FovK:    fovK,
+		FovCx:   0.5,
+		FovCy:   0.5,
+	}
+	if hasIn {
+		p.TeleX = in.TeleX
+		p.TeleZ = in.TeleZ
+		p.TeleActive = in.TeleActive
+		for i := 0; i < 2; i++ {
+			p.Hands[i] = encoder.HandState{
+				Mode:    int(in.Hands[i].Mode),
+				Grip:    in.Hands[i].Grip,
+				Aim:     in.Hands[i].Aim,
+				Trigger: in.Hands[i].Trigger,
+				Squeeze: in.Hands[i].Squeeze,
+				Tips:    in.Hands[i].Tips,
+			}
+		}
+	}
+	return p
 }
 
 // SendEyeFrame enqueues a completed encoded eye frame for asynchronous
@@ -665,6 +713,17 @@ func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
 		if needIDR {
 			s.cfg.OnIDRRequest()
 		}
+
+	case len(dg) == InputLen:
+		in, err := DecodeInput(dg)
+		if err != nil {
+			return
+		}
+		s.inputsReceived.Add(1)
+		s.mu.Lock()
+		s.latestInput = in
+		s.hasInput = true
+		s.mu.Unlock()
 
 	case len(dg) == controller.FeedbackSize:
 		fb, err := controller.UnmarshalFeedbackAlloc(dg)

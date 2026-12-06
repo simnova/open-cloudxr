@@ -59,3 +59,36 @@ func TestPoseAndRTTDecode(t *testing.T) {
 		t.Fatalf("unexpected pose: %+v", p)
 	}
 }
+
+func TestDecodeInputMatchesJSContract(t *testing.T) {
+	raw := make([]byte, InputLen)
+	copy(raw[0:4], "Q72I")
+	binary.LittleEndian.PutUint32(raw[4:8], 77)
+	binary.LittleEndian.PutUint32(raw[8:12], math.Float32bits(-1.5))
+	binary.LittleEndian.PutUint32(raw[12:16], math.Float32bits(2.25))
+	binary.LittleEndian.PutUint32(raw[16:20], 1)
+
+	// Left controller (offset 20)
+	raw[20] = 1
+	binary.LittleEndian.PutUint32(raw[24:28], math.Float32bits(-0.3))
+	binary.LittleEndian.PutUint32(raw[48:52], math.Float32bits(0.75))
+
+	// Right articulated hand (offset 136)
+	raw[136] = 2
+	binary.LittleEndian.PutUint32(raw[136+36:136+40], math.Float32bits(0.25))
+	binary.LittleEndian.PutUint32(raw[136+48:136+52], math.Float32bits(1.0))
+
+	in, err := DecodeInput(raw)
+	if err != nil {
+		t.Fatalf("DecodeInput: %v", err)
+	}
+	if in.Seq != 77 || in.TeleX != -1.5 || in.TeleZ != 2.25 || !in.TeleActive {
+		t.Fatalf("unexpected header: %+v", in)
+	}
+	if in.Hands[0].Mode != 1 || in.Hands[0].Grip[0] != -0.3 || in.Hands[0].Trigger != 0.75 {
+		t.Fatalf("unexpected left hand: %+v", in.Hands[0])
+	}
+	if in.Hands[1].Mode != 2 || in.Hands[1].Tips[0][0] != 0.25 || in.Hands[1].Tips[0][3] != 1.0 {
+		t.Fatalf("unexpected right hand: %+v", in.Hands[1])
+	}
+}

@@ -9,6 +9,7 @@ import (
 // Wire packet sizes matching internal/viewer/web/q72-wire.mjs.
 const (
 	PoseLen     = 280
+	InputLen    = 252
 	RTTLen      = 16
 	FrameHdrLen = 176
 	HVCCCap     = 16384
@@ -17,6 +18,7 @@ const (
 
 var (
 	magicPose  = [4]byte{'Q', '7', '2', 'P'}
+	magicInput = [4]byte{'Q', '7', '2', 'I'}
 	magicRTT   = [4]byte{'Q', '7', '2', 'T'}
 	magicFrame = [4]byte{'Q', '7', '2', 'F'}
 	fourccHVC1 = [4]byte{'h', 'v', 'c', '1'}
@@ -54,6 +56,59 @@ func DecodePose(b []byte) (PoseDatagram, error) {
 		p.Mats[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[off : off+4]))
 	}
 	return p, nil
+}
+
+// HandInput is one controller or articulated hand decoded from a Q72I datagram.
+type HandInput struct {
+	Mode    uint8
+	Grip    [3]float32
+	Aim     [3]float32
+	Trigger float32
+	Squeeze float32
+	Tips    [5][4]float32
+}
+
+// InputDatagram is a 252-byte headset-to-host 90 Hz IWSDK hand/controller +
+// teleport target update (Q72I).
+type InputDatagram struct {
+	Seq        uint32
+	TeleX      float32
+	TeleZ      float32
+	TeleActive bool
+	Hands      [2]HandInput
+}
+
+// DecodeInput parses a 252-byte Q72I input datagram with zero heap allocations.
+func DecodeInput(b []byte) (InputDatagram, error) {
+	if len(b) != InputLen {
+		return InputDatagram{}, errors.New("wire: invalid input length")
+	}
+	if [4]byte(b[0:4]) != magicInput {
+		return InputDatagram{}, errors.New("wire: invalid input magic")
+	}
+	readF32 := func(off int) float32 {
+		return math.Float32frombits(binary.LittleEndian.Uint32(b[off : off+4]))
+	}
+	out := InputDatagram{
+		Seq:        binary.LittleEndian.Uint32(b[4:8]),
+		TeleX:      readF32(8),
+		TeleZ:      readF32(12),
+		TeleActive: binary.LittleEndian.Uint32(b[16:20])&1 != 0,
+	}
+	for i := 0; i < 2; i++ {
+		base := 20 + i*116
+		h := &out.Hands[i]
+		h.Mode = b[base]
+		h.Grip = [3]float32{readF32(base + 4), readF32(base + 8), readF32(base + 12)}
+		h.Aim = [3]float32{readF32(base + 16), readF32(base + 20), readF32(base + 24)}
+		h.Trigger = readF32(base + 28)
+		h.Squeeze = readF32(base + 32)
+		for f := 0; f < 5; f++ {
+			foff := base + 36 + f*16
+			h.Tips[f] = [4]float32{readF32(foff), readF32(foff + 4), readF32(foff + 8), readF32(foff + 12)}
+		}
+	}
+	return out, nil
 }
 
 // IsRTTPing reports whether b is a valid 16-byte Q72T RTT echo probe.

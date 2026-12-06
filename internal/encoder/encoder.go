@@ -89,6 +89,28 @@ type EncodedFrame struct {
 // Implementations must be safe for concurrent invocation across eye 0 and eye 1.
 type FrameHandler func(EncodedFrame)
 
+// HandState describes one live 6-DoF WebXR controller or articulated hand in world space.
+type HandState struct {
+	Mode    int           // 0 = inactive, 1 = controller, 2 = hand
+	Grip    [3]float32    // world palm/grip position
+	Aim     [3]float32    // world unit aim direction
+	Trigger float32       // 0..1 trigger or pinch strength
+	Squeeze float32       // 0..1 grip squeeze
+	Tips    [5][4]float32 // thumb, index, middle, ring, pinky -> (x, y, z, valid)
+}
+
+// DemoSceneParams drives the built-in 6-DoF Metal 3D stereo VR demo shader.
+type DemoSceneParams struct {
+	TimeSec    float32
+	FovK       float32 // 0 = uniform, 0.35 = Quest 3 Tier-1 analytical Möbius foveation
+	FovCx      float32 // default 0.5
+	FovCy      float32 // default 0.5
+	TeleX      float32
+	TeleZ      float32
+	TeleActive bool
+	Hands      [2]HandState // 0 = left, 1 = right
+}
+
 // Stats snapshots monotonic encoder counters.
 type Stats struct {
 	AdmittedPairs uint64

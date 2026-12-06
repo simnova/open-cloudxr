@@ -23,7 +23,7 @@ func (s *Session) StartupReport() string { return "" }
 func (s *Session) SubmitSyntheticPair(pairID uint64, ptsMicros int64) error {
 	return ErrUnsupportedPlatform
 }
-func (s *Session) SubmitDemoPair(pairID uint64, ptsMicros int64, timeSec float32,
+func (s *Session) SubmitDemoPair(pairID uint64, ptsMicros int64, scene DemoSceneParams,
 	leftC2W, leftProj, rightC2W, rightProj [16]float32) error {
 	return ErrUnsupportedPlatform
 }

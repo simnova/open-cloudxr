@@ -26,6 +26,7 @@ test-js:
 	$(NODE) --check internal/viewer/web/q72-viewer.mjs
 	$(NODE) --check internal/viewer/web/q72-reproject.mjs
 	$(NODE) --check internal/viewer/web/q72-wire.mjs
+	$(NODE) --check internal/viewer/web/iwsdk-input-locomotion.mjs
 	$(NODE) --check examples/scenes-server.mjs
 	@echo "PASS test-js"
 

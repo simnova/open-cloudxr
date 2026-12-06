@@ -1,0 +1,340 @@
+// iwsdk-input-locomotion.mjs — Meta IWSDK-aligned unified Hands/Controllers
+// input manager and comfort-first Locomotor (Slide + Snap/Smooth Turn +
+// Floor Teleport) for OpenCloudXR WebXR sessions.
+//
+// Modeled on Meta Immersive Web SDK (@iwsdk/xr-input + @iwsdk/locomotor)
+// architecture with zero external runtime dependencies so the single
+// opencloudxr binary works offline in Meta Quest Browser out of the box.
+// Also supports optional delegation when a host page attaches an @iwsdk/core
+// Locomotor via window.__iwsdkLocomotor.
+
+export const INPUT_LEN = 252;
+const M_INPUT = new TextEncoder().encode('Q72I');
+
+const HAND_TIPS = [
+  'thumb-tip',
+  'index-finger-tip',
+  'middle-finger-tip',
+  'ring-finger-tip',
+  'pinky-finger-tip',
+];
+
+function emptyHand() {
+  return {
+    mode: 0, // 0=inactive, 1=controller, 2=hand
+    grip: [0, 0, 0],
+    aim: [0, 0, -1],
+    trigger: 0,
+    squeeze: 0,
+    tips: [
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+    ],
+  };
+}
+
+// Multiply 4x4 column-major matrices: out = rig * local
+export function composeRigMat4(rigX, rigZ, rigYaw, localMat, out = new Float32Array(16)) {
+  const c = Math.cos(rigYaw);
+  const s = Math.sin(rigYaw);
+  // Rig transform R_y(rigYaw) with translation (rigX, 0, rigZ):
+  // col0=(c, 0, -s, 0), col1=(0, 1, 0, 0), col2=(s, 0, c, 0), col3=(rigX, 0, rigZ, 1)
+  for (let col = 0; col < 4; col++) {
+    const o = col * 4;
+    const lx = localMat[o];
+    const ly = localMat[o + 1];
+    const lz = localMat[o + 2];
+    const lw = localMat[o + 3];
+    out[o] = c * lx + s * lz + (col === 3 ? rigX * lw : 0);
+    out[o + 1] = ly;
+    out[o + 2] = -s * lx + c * lz + (col === 3 ? rigZ * lw : 0);
+    out[o + 3] = lw;
+  }
+  return out;
+}
+
+function transformPoint(rigX, rigZ, rigYaw, x, y, z) {
+  const c = Math.cos(rigYaw);
+  const s = Math.sin(rigYaw);
+  return [c * x + s * z + rigX, y, -s * x + c * z + rigZ];
+}
+
+function transformDir(rigYaw, x, y, z) {
+  const c = Math.cos(rigYaw);
+  const s = Math.sin(rigYaw);
+  const rx = c * x + s * z;
+  const rz = -s * x + c * z;
+  const l = Math.hypot(rx, y, rz) || 1;
+  return [rx / l, y / l, rz / l];
+}
+
+// Encode a 252-byte little-endian Q72I input datagram matching internal/transport/wire.go.
+export function encodeInputDatagram(state) {
+  const b = new Uint8Array(INPUT_LEN);
+  b.set(M_INPUT, 0);
+  const v = new DataView(b.buffer);
+  v.setUint32(4, (state.seq >>> 0) || 1, true);
+  v.setFloat32(8, state.teleX || 0, true);
+  v.setFloat32(12, state.teleZ || 0, true);
+  v.setUint32(16, state.teleActive ? 1 : 0, true);
+
+  for (let i = 0; i < 2; i++) {
+    const base = 20 + i * 116;
+    const h = state.hands?.[i] || emptyHand();
+    b[base] = h.mode & 0xff;
+    v.setFloat32(base + 4, h.grip[0] || 0, true);
+    v.setFloat32(base + 8, h.grip[1] || 0, true);
+    v.setFloat32(base + 12, h.grip[2] || 0, true);
+    v.setFloat32(base + 16, h.aim[0] || 0, true);
+    v.setFloat32(base + 20, h.aim[1] || 0, true);
+    v.setFloat32(base + 24, h.aim[2] || -1, true);
+    v.setFloat32(base + 28, h.trigger || 0, true);
+    v.setFloat32(base + 32, h.squeeze || 0, true);
+    for (let f = 0; f < 5; f++) {
+      const foff = base + 36 + f * 16;
+      const tip = h.tips?.[f] || [0, 0, 0, 0];
+      v.setFloat32(foff, tip[0] || 0, true);
+      v.setFloat32(foff + 4, tip[1] || 0, true);
+      v.setFloat32(foff + 8, tip[2] || 0, true);
+      v.setFloat32(foff + 12, tip[3] || 0, true);
+    }
+  }
+  return b;
+}
+
+// IWSDK-aligned comfort-first Locomotor + Unified Hand/Controller Input Manager.
+// - Left thumbstick: head-directed Slide locomotion (2.2 m/s, deadzone 0.16)
+// - Right thumbstick X: comfort Snap Turn (30 deg with hysteresis)
+// - Right thumbstick Y forward (push & release): floor Teleport with landing ring
+// - Supports both Quest Touch Plus controllers and WebXR articulated hand-tracking
+export class IWSDKInputLocomotor {
+  constructor({
+    slideSpeed = 2.2,
+    snapTurnDeg = 30,
+    deadzone = 0.16,
+    turnMode = 'snap', // 'snap' | 'smooth'
+    smoothTurnDps = 75,
+  } = {}) {
+    this.slideSpeed = slideSpeed;
+    this.snapTurnRad = (snapTurnDeg * Math.PI) / 180;
+    this.deadzone = deadzone;
+    this.turnMode = turnMode;
+    this.smoothTurnRad = (smoothTurnDps * Math.PI) / 180;
+
+    this.rigX = 0;
+    this.rigZ = 0;
+    this.rigYaw = 0;
+    this.snapArmed = true;
+    this.teleAiming = false;
+    this.teleX = 0;
+    this.teleZ = 0;
+    this.lastTimeMs = 0;
+    this.seq = 0;
+    this.hands = [emptyHand(), emptyHand()];
+  }
+
+  // Step locomotion directly from stick axes + head world forward (pure, unit-testable).
+  stepLocomotion({ dtSec, headForwardXZ, leftStickX = 0, leftStickY = 0, rightStickX = 0, rightStickY = 0, aimOrigin, aimDir }) {
+    const dt = Math.min(Math.max(dtSec || 0, 0), 0.1);
+
+    // 1. Slide locomotion (left stick, head-yaw directed on floor plane)
+    const lx = Math.abs(leftStickX) > this.deadzone ? leftStickX : 0;
+    const ly = Math.abs(leftStickY) > this.deadzone ? leftStickY : 0;
+    if ((lx !== 0 || ly !== 0) && headForwardXZ) {
+      const fl = Math.hypot(headForwardXZ[0], headForwardXZ[1]) || 1;
+      const fx = headForwardXZ[0] / fl;
+      const fz = headForwardXZ[1] / fl;
+      // Right vector on XZ plane: cross(forward, up(0,1,0)) = (-fz, fx)
+      const rx = -fz;
+      const rz = fx;
+      // WebXR gamepad Y axis is -1 when pushed forward
+      const forwardAmt = -ly;
+      const dx = (fx * forwardAmt + rx * lx) * this.slideSpeed * dt;
+      const dz = (fz * forwardAmt + rz * lx) * this.slideSpeed * dt;
+      this.rigX = Math.max(-18, Math.min(18, this.rigX + dx));
+      this.rigZ = Math.max(-18, Math.min(18, this.rigZ + dz));
+    }
+
+    // 2. Turn (right stick X: comfort snap turn or smooth turn)
+    if (this.turnMode === 'smooth') {
+      if (Math.abs(rightStickX) > this.deadzone) {
+        this.rigYaw -= rightStickX * this.smoothTurnRad * dt;
+      }
+    } else {
+      if (Math.abs(rightStickX) > 0.65 && this.snapArmed) {
+        this.rigYaw += rightStickX > 0 ? -this.snapTurnRad : this.snapTurnRad;
+        this.snapArmed = false;
+      } else if (Math.abs(rightStickX) < 0.25) {
+        this.snapArmed = true;
+      }
+    }
+
+    // 3. Floor Teleport (push right stick forward to aim landing ring, release to teleport)
+    const pushingTele = rightStickY < -0.65;
+    if (pushingTele && aimOrigin && aimDir && aimDir[1] < -0.05) {
+      const tFloor = -aimOrigin[1] / aimDir[1];
+      if (tFloor > 0.2 && tFloor < 16.0) {
+        this.teleX = Math.max(-18, Math.min(18, aimOrigin[0] + aimDir[0] * tFloor));
+        this.teleZ = Math.max(-18, Math.min(18, aimOrigin[2] + aimDir[2] * tFloor));
+        this.teleAiming = true;
+      } else {
+        this.teleAiming = false;
+      }
+    } else if (!pushingTele && this.teleAiming) {
+      // Commit teleport on release
+      this.rigX = this.teleX;
+      this.rigZ = this.teleZ;
+      this.teleAiming = false;
+    } else if (!pushingTele) {
+      this.teleAiming = false;
+    }
+  }
+
+  // Transform a local XR view matrix into world rig coordinates.
+  worldMatrix(localMat, out = new Float32Array(16)) {
+    return composeRigMat4(this.rigX, this.rigZ, this.rigYaw, localMat, out);
+  }
+
+  // Sample all WebXR controllers + articulated hands, update locomotion, and
+  // return the 252-byte Q72I datagram payload ready for WebTransport.
+  updateFromXRFrame(frame, refSpace, headLocalC2W, nowMs) {
+    const dtSec = this.lastTimeMs ? (nowMs - this.lastTimeMs) / 1000 : 1 / 90;
+    this.lastTimeMs = nowMs;
+
+    const localHands = [emptyHand(), emptyHand()];
+    let leftStickX = 0;
+    let leftStickY = 0;
+    let rightStickX = 0;
+    let rightStickY = 0;
+
+    const session = frame?.session;
+    if (session && refSpace) {
+      for (const src of session.inputSources || []) {
+        const idx = src.handedness === 'left' ? 0 : src.handedness === 'right' ? 1 : -1;
+        if (idx < 0) continue;
+
+        const out = localHands[idx];
+        // Aim ray (shared by both controllers & hand tracking via targetRaySpace)
+        let aimOriginLocal = null;
+        let aimDirLocal = [0, 0, -1];
+        if (src.targetRaySpace) {
+          const tp = frame.getPose(src.targetRaySpace, refSpace);
+          if (tp) {
+            const m = tp.transform.matrix;
+            aimOriginLocal = [m[12], m[13], m[14]];
+            aimDirLocal = [-m[8], -m[9], -m[10]];
+          }
+        }
+
+        if (src.hand && typeof frame.getJointPose === 'function') {
+          // Articulated WebXR Hand Tracking mode
+          out.mode = 2;
+          const wrist = src.hand.get('middle-finger-metacarpal') || src.hand.get('wrist');
+          const wp = wrist ? frame.getJointPose(wrist, refSpace) : null;
+          if (wp) {
+            const p = wp.transform.position;
+            out.grip = [p.x, p.y, p.z];
+          } else if (aimOriginLocal) {
+            out.grip = aimOriginLocal;
+          }
+          out.aim = aimDirLocal;
+
+          for (let f = 0; f < HAND_TIPS.length; f++) {
+            const j = src.hand.get(HAND_TIPS[f]);
+            const jp = j ? frame.getJointPose(j, refSpace) : null;
+            if (jp) {
+              const p = jp.transform.position;
+              out.tips[f] = [p.x, p.y, p.z, 1];
+            }
+          }
+          // Pinch strength from thumb-tip to index-finger-tip distance (< 4.5 cm)
+          if (out.tips[0][3] > 0.5 && out.tips[1][3] > 0.5) {
+            const d = Math.hypot(
+              out.tips[0][0] - out.tips[1][0],
+              out.tips[0][1] - out.tips[1][1],
+              out.tips[0][2] - out.tips[1][2],
+            );
+            out.trigger = Math.max(0, Math.min(1, (0.045 - d) / 0.03));
+          }
+        } else {
+          // 6-DoF Controller mode (Meta Quest Touch Plus)
+          const gp = src.gripSpace ? frame.getPose(src.gripSpace, refSpace) : null;
+          const posLocal = gp
+            ? [gp.transform.position.x, gp.transform.position.y, gp.transform.position.z]
+            : aimOriginLocal;
+          if (posLocal) {
+            out.mode = 1;
+            out.grip = posLocal;
+            out.aim = aimDirLocal;
+          }
+          const pad = src.gamepad;
+          if (pad) {
+            out.trigger = pad.buttons?.[0]?.value ?? 0;
+            out.squeeze = pad.buttons?.[1]?.value ?? 0;
+            const ax = pad.axes?.length >= 4 ? pad.axes[2] : (pad.axes?.[0] ?? 0);
+            const ay = pad.axes?.length >= 4 ? pad.axes[3] : (pad.axes?.[1] ?? 0);
+            if (idx === 0) {
+              leftStickX = ax;
+              leftStickY = ay;
+            } else {
+              rightStickX = ax;
+              rightStickY = ay;
+            }
+          }
+        }
+      }
+    }
+
+    // Compute world head forward & aim ray in current rig space, then step locomotion.
+    let headFwdXZ = [0, -1];
+    if (headLocalC2W) {
+      const worldHead = this.worldMatrix(headLocalC2W);
+      headFwdXZ = [-worldHead[8], -worldHead[10]];
+    }
+    const teleLocal = localHands[1].mode > 0 ? localHands[1] : localHands[0];
+    this.stepLocomotion({
+      dtSec,
+      headForwardXZ: headFwdXZ,
+      leftStickX,
+      leftStickY,
+      rightStickX,
+      rightStickY,
+      aimOrigin: teleLocal.mode > 0 ? transformPoint(this.rigX, this.rigZ, this.rigYaw, ...teleLocal.grip) : null,
+      aimDir: teleLocal.mode > 0 ? transformDir(this.rigYaw, ...teleLocal.aim) : null,
+    });
+
+    // Transform hands/controllers using the UPDATED rig so head & hands share
+    // the exact same world frame even on snap-turn or teleport frames.
+    const hands = [emptyHand(), emptyHand()];
+    for (let i = 0; i < 2; i++) {
+      const srcH = localHands[i];
+      const dstH = hands[i];
+      dstH.mode = srcH.mode;
+      dstH.trigger = srcH.trigger;
+      dstH.squeeze = srcH.squeeze;
+      if (srcH.mode > 0) {
+        dstH.grip = transformPoint(this.rigX, this.rigZ, this.rigYaw, ...srcH.grip);
+        dstH.aim = transformDir(this.rigYaw, ...srcH.aim);
+        for (let f = 0; f < 5; f++) {
+          if (srcH.tips[f][3] > 0.5) {
+            const w = transformPoint(this.rigX, this.rigZ, this.rigYaw, srcH.tips[f][0], srcH.tips[f][1], srcH.tips[f][2]);
+            dstH.tips[f] = [w[0], w[1], w[2], 1];
+          }
+        }
+      }
+    }
+
+    this.hands = hands;
+    this.seq++;
+    return encodeInputDatagram({
+      seq: this.seq,
+      teleX: this.teleX,
+      teleZ: this.teleZ,
+      teleActive: this.teleAiming,
+      hands,
+    });
+  }
+}

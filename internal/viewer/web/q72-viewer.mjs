@@ -10,6 +10,7 @@ import {
 } from './q72-wire.mjs';
 import { computeReprojectHomography, homographyCoversViewport } from './q72-reproject.mjs';
 import { WgpuLiveProbe } from './q72-wgpu-live-probe.mjs';
+import { IWSDKInputLocomotor } from './iwsdk-input-locomotion.mjs';
 
 export const POSE_HZ = 90;
 const IDR_HOLD_MS = 1500;   // bounded repeat of IDR-request flag since needKey arose
@@ -201,7 +202,7 @@ export function requestImmersiveSessionNow() {
   if (!navigator.xr) throw new Error('no navigator.xr');
   return navigator.xr.requestSession('immersive-vr', {
     requiredFeatures: ['layers'],
-    optionalFeatures: ['local-floor'],
+    optionalFeatures: ['local-floor', 'hand-tracking'],
   });
 }
 
@@ -211,6 +212,10 @@ export class Q72Viewer {
     this.certHashHex = opts.certHashHex;
     this.overscan = opts.overscan ?? 0.07;
     this.mode = opts.mode ?? 'xr'; // 'xr' | 'noxr'
+    this.turnMode = opts.turnMode ?? 'snap';
+    this.locomotor = new IWSDKInputLocomotor({ turnMode: this.turnMode });
+    this.worldViewMats = [new Float32Array(16), new Float32Array(16)];
+    this.poseBuf = new Float32Array(64);
     this.onLog = opts.onLog ?? (() => {});
     this.xrSessionPromise = opts.xrSessionPromise ?? null; // pre-requested (activation-safe)
     this.asm = new StereoAssembler({ holdMs: 25, encodeHoldMs: 100 });
@@ -307,6 +312,11 @@ export class Q72Viewer {
     this._lastLogAt = 0;
     this._lastDropLogAt = 0;  // throttle dependency-drop logs (no per-frame log)
   }
+  setTurnMode(mode) {
+    this.turnMode = mode === 'smooth' ? 'smooth' : 'snap';
+    if (this.locomotor) this.locomotor.turnMode = this.turnMode;
+  }
+
   log(...a) {
     const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     if (now - this._lastLogAt < 200 && String(a[0]).startsWith('eye')) return; // throttle hot path
@@ -729,7 +739,7 @@ export class Q72Viewer {
       const ok = await navigator.xr.isSessionSupported('immersive-vr');
       if (!ok) throw new Error('immersive-vr unsupported');
       session = await navigator.xr.requestSession('immersive-vr', {
-        requiredFeatures: ['layers'], optionalFeatures: ['local-floor'],
+        requiredFeatures: ['layers'], optionalFeatures: ['local-floor', 'hand-tracking'],
       });
     }
     if (!this.running || gen !== this.gen) { try { await session.end(); } catch { /* noop */ } return; }
@@ -802,6 +812,8 @@ export class Q72Viewer {
       t: gl.getUniformLocation(pr, 't'),
       H: gl.getUniformLocation(pr, 'H'),
       p: gl.getAttribLocation(pr, 'p'),
+      uFovCenter: gl.getUniformLocation(pr, 'uFovCenter'),
+      uFovK: gl.getUniformLocation(pr, 'uFovK'),
     };
     const quad = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, quad);
@@ -843,21 +855,27 @@ export class Q72Viewer {
     } catch (e) { this.noteDrawError(e); return; }
     // Never draw with stale XRView objects: only the current frame's views.
     if (views && views.length >= 2) {
-      const m = new Float32Array(64);
-      // WIRE order: L c2w, L proj, R c2w, R proj (column-major, as provided).
-      m.set(views[0].transform.matrix, 0); m.set(views[0].projectionMatrix, 16);
-      m.set(views[1].transform.matrix, 32); m.set(views[1].projectionMatrix, 48);
+      // Sample IWSDK hands/controllers + step Slide/SnapTurn/Teleport locomotor.
+      const inputDg = this.locomotor.updateFromXRFrame(frame, this.xrRefSpace, views[0].transform.matrix, sampleMs);
+      const wL = this.locomotor.worldMatrix(views[0].transform.matrix, this.worldViewMats[0]);
+      const wR = this.locomotor.worldMatrix(views[1].transform.matrix, this.worldViewMats[1]);
+      const m = this.poseBuf;
+      // WIRE order: L c2w, L proj, R c2w, R proj (column-major, world rig space).
+      m.set(wL, 0); m.set(views[0].projectionMatrix, 16);
+      m.set(wR, 32); m.set(views[1].projectionMatrix, 48);
       this.poseMats = m;
-      // XR RAF uplink: latest-only, never awaited per packet.
+      // XR RAF uplink: pose first (priority), then 252-byte Q72I input datagram.
       this.sampleAndSendPose(sampleMs, m);
-      // Reproject LAST successful stereo pair on EVERY tracked XR RAF.
-      this.drawTrackedPair(views);
+      if (inputDg) this.sendLatest(inputDg);
+      // Reproject LAST successful stereo pair using world rig matrices so
+      // snap turns & locomotion stay 100% consistent with rotational warp.
+      this.drawTrackedPair(views, this.worldViewMats);
     } else {
       // Tracked RAF with no views: no draw, no pose uplink beyond latest.
     }
   }
 
-  drawTrackedPair(views) {
+  drawTrackedPair(views, worldMats = null) {
     // Fresh upload once per new pair identity; otherwise reproject cached
     // GPU textures with the current views' homography. App draw/submit
     // timestamps (drawTimes) are distinct from RAF cadence (rafTimes).
@@ -871,7 +889,8 @@ export class Q72Viewer {
         for (let eye = 0; eye < 2; eye++) {
           const cap = eye === 0 ? fresh.L : fresh.R;
           const curProj = views[eye].projectionMatrix;
-          const H = computeReprojectHomography(cap._capC2W, cap._capProj, views[eye].transform.matrix, curProj);
+          const curC2W = worldMats ? worldMats[eye] : views[eye].transform.matrix;
+          const H = computeReprojectHomography(cap._capC2W, cap._capProj, curC2W, curProj);
           if (!H || !(H[8] > 1e-6)) {
             this.outOfRange++;
             fresh.L.close(); fresh.R.close();
@@ -915,7 +934,7 @@ export class Q72Viewer {
         const Hs = views.map((view, eye) => computeReprojectHomography(
           eye === 0 ? this.cachedPair.capC2W_L : this.cachedPair.capC2W_R,
           eye === 0 ? this.cachedPair.capProj_L : this.cachedPair.capProj_R,
-          view.transform.matrix, view.projectionMatrix,
+          worldMats ? worldMats[eye] : view.transform.matrix, view.projectionMatrix,
         ));
         if (!Hs.every((h) => h && h[8] > 1e-6)) { this.outOfRange++; return; }
         if (!Hs.every(homographyCoversViewport)) { this.outOfRange++; }
@@ -980,13 +999,9 @@ export class Q72Viewer {
     gl.bindTexture(gl.TEXTURE_2D, this.rtex[eye]); // cached upload, no VideoFrame here
     gl.uniform1i(this.rloc.t, 0);
     try {
-    const _fov = (typeof window !== 'undefined' && window.__q72Fov) || { cx: 0.5, cy: 0.5, kx: 0, ky: 0 };
-    if (this.rprog) {
-      const _lc = gl.getUniformLocation(this.rprog, 'uFovCenter');
-      const _lk = gl.getUniformLocation(this.rprog, 'uFovK');
-      if (_lc) gl.uniform2f(_lc, _fov.cx ?? 0.5, _fov.cy ?? 0.5);
-      if (_lk) gl.uniform2f(_lk, _fov.kx ?? 0, _fov.ky ?? 0);
-    }
+      const _fov = (typeof window !== 'undefined' && window.__q72Fov) || { cx: 0.5, cy: 0.5, kx: 0, ky: 0 };
+      if (this.rloc.uFovCenter) gl.uniform2f(this.rloc.uFovCenter, _fov.cx ?? 0.5, _fov.cy ?? 0.5);
+      if (this.rloc.uFovK) gl.uniform2f(this.rloc.uFovK, _fov.kx ?? 0, _fov.ky ?? 0);
       gl.uniformMatrix3fv(this.rloc.H, false, H);
     } catch (e) { throw new Error(`homography uniform eye${eye}: ${(e && e.message) || e}`); }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -1218,6 +1233,12 @@ export class Q72Viewer {
       wgpuUnsupportedReason: this.wgpuUnsupportedReason,
       ringRows: this.ring.n,
       submitRows: this.submitRing.n,
+      locomotor: this.locomotor ? {
+        x: Number(this.locomotor.rigX.toFixed(2)),
+        z: Number(this.locomotor.rigZ.toFixed(2)),
+        yawDeg: Math.round((this.locomotor.rigYaw * 180) / Math.PI),
+        turnMode: this.locomotor.turnMode,
+      } : null,
     };
   }
 

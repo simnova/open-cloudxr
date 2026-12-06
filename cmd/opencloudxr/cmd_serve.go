@@ -101,7 +101,8 @@ func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder
 			pairID++
 			elapsed := now.Sub(start)
 			lC2W, lProj, rC2W, rProj := srv.PrepareStereoPair(pairID)
-			if err := enc.SubmitDemoPair(pairID, elapsed.Microseconds(), float32(elapsed.Seconds()),
+			scene := srv.DemoSceneParams(float32(elapsed.Seconds()))
+			if err := enc.SubmitDemoPair(pairID, elapsed.Microseconds(), scene,
 				lC2W, lProj, rC2W, rProj); err != nil && err != encoder.ErrBusy {
 				log.Warn("demo render/submit failed", "pair", pairID, "err", err)
 			}

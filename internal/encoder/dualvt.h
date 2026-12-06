@@ -129,12 +129,34 @@ int cloudxr_encoder_create_cgo(const q72e_cfg_t *cfg, uintptr_t handle,
 
 // Built-in 6-DoF head-tracked Metal 3D stereo VR demo renderer (renders both
 // eyes directly into preallocated BT.709 NV12 IOSurfaces on GPU and submits
-// through q72e_submit_nv12_pair).
+// through q72e_submit_nv12_pair). Supports analytical Möbius foveation and
+// live 6-DoF hands/controllers + teleport ring.
 typedef struct cloudxr_demo *cloudxr_demo_t;
+typedef struct cloudxr_hand_state {
+  int   mode;          // 0=inactive, 1=controller, 2=hand
+  float grip[3];       // world palm/grip position
+  float aim[3];        // world unit aim direction
+  float trigger;       // 0..1 trigger or pinch
+  float squeeze;       // 0..1 grip squeeze
+  float tips[5][4];    // [thumb,index,middle,ring,pinky] -> x,y,z,valid
+} cloudxr_hand_state_t;
+
+typedef struct cloudxr_demo_scene_params {
+  float time_sec;
+  float fov_k;         // 0 = uniform, 0.35 = Quest 3 Tier-1 foveated ray-gen
+  float fov_cx;        // default 0.5
+  float fov_cy;        // default 0.5
+  float tele_x;
+  float tele_z;
+  int   tele_active;
+  cloudxr_hand_state_t hands[2]; // 0=left, 1=right
+} cloudxr_demo_scene_params_t;
+
 int cloudxr_demo_create(int raster, const char *metal_src, cloudxr_demo_t *out);
 void cloudxr_demo_destroy(cloudxr_demo_t d);
 int cloudxr_demo_render_submit(cloudxr_demo_t d, q72e_t e, uint64_t pair_id,
-                               int64_t pts_us, float time_sec,
+                               int64_t pts_us,
+                               const cloudxr_demo_scene_params_t *scene,
                                const float *left_c2w, const float *left_proj,
                                const float *right_c2w, const float *right_proj);
 

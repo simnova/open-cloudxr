@@ -29,6 +29,13 @@
   <option value="xr">xr (WebXR immersive stereo layers)</option>
   <option value="noxr">noxr (desktop / paced dual-decode preview)</option>
 </select></label>
+<label>Locomotion Turn Mode (IWSDK) <select id="turnMode">
+  <option value="snap">Snap Turn (30&deg;, comfort default)</option>
+  <option value="smooth">Smooth Turn (75&deg;/s)</option>
+</select></label>
+<p style="font-size:0.82rem;color:#8b949e;margin:6px 0 4px;">
+  Controls: Left stick = Move &bull; Right stick L/R = Turn &bull; Right stick Fwd+Release = Teleport &bull; Trigger / Hand Pinch = Highlight sphere
+</p>
 <button id="start">Enter XR / Connect</button>
 <button id="stop" disabled>Stop + export ring</button>
 <a id="dl" style="display:none; color:#58a6ff;">download ring</a>
@@ -48,16 +55,27 @@ const params = new URLSearchParams(location.search);
 if (params.get('wt')) $('url').value = params.get('wt');
 if (params.get('hash')) $('hash').value = params.get('hash');
 if (params.get('mode') === 'noxr' || params.get('mode') === 'xr') $('mode').value = params.get('mode');
-if (!params.get('hash')) {
-  fetch('/api/status').then((r) => r.ok ? r.json() : null).then((s) => {
-    if (!s) return;
-    if (!$('hash').value && s.certHash) $('hash').value = s.certHash;
-    if (!params.get('wt') && s.webtransportURL) $('url').value = s.webtransportURL;
-  }).catch(() => {});
+if (params.get('turn') === 'smooth' || params.get('turn') === 'snap') $('turnMode').value = params.get('turn');
+
+// Always sync analytical Möbius foveation factor from /api/status (unless ?fovK= overrides).
+const fovOverride = params.get('fovK');
+if (fovOverride !== null && Number.isFinite(parseFloat(fovOverride))) {
+  const k = Math.max(0, Math.min(0.8, parseFloat(fovOverride)));
+  window.__q72Fov = { cx: 0.5, cy: 0.5, kx: k, ky: k };
 }
+const syncStatus = () => fetch('/api/status').then((r) => r.ok ? r.json() : null).then((s) => {
+  if (!s) return;
+  if (!$('hash').value && s.certHash) $('hash').value = s.certHash;
+  if (!params.get('wt') && s.webtransportURL) $('url').value = s.webtransportURL;
+  if (fovOverride === null && typeof s.foveationK === 'number') {
+    window.__q72Fov = { cx: 0.5, cy: 0.5, kx: s.foveationK, ky: s.foveationK };
+  }
+}).catch(() => {});
+syncStatus();
 
 let v = null;
 const log = (s) => { $('log').textContent += s + '\n'; $('log').scrollTop = $('log').scrollHeight; };
+$('turnMode').onchange = () => { v?.setTurnMode($('turnMode').value); };
 
 // Request immersive XR synchronously inside user click so activation is preserved.
 $('start').onclick = () => {
@@ -69,15 +87,17 @@ $('start').onclick = () => {
   }
   $('start').disabled = true; $('stop').disabled = false;
   (async () => {
+    await syncStatus();
     v = new Q72Viewer({
       url: $('url').value,
       certHashHex: $('hash').value,
       overscan: parseFloat($('os').value),
       mode,
+      turnMode: $('turnMode').value,
       onLog: log,
       xrSessionPromise: sessionPromise,
     });
-    try { await v.start(); log('started ' + v.mode); }
+    try { await v.start(); log('started ' + v.mode + ' fovK=' + (window.__q72Fov?.kx ?? 0)); }
     catch (e) { log('start FAILED: ' + e.message); $('start').disabled = false; $('stop').disabled = true; }
   })();
   const iv = setInterval(() => {

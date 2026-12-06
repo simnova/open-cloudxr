@@ -147,9 +147,10 @@ func (s *Session) StartupReport() string {
 }
 
 // SubmitDemoPair renders the built-in 6-DoF head-tracked 3D Metal stereo room
-// directly into BT.709 NV12 on the Apple Silicon GPU and submits it to both
-// VideoToolbox sessions.
-func (s *Session) SubmitDemoPair(pairID uint64, ptsMicros int64, timeSec float32,
+// directly into BT.709 NV12 on the Apple Silicon GPU (with optional analytical
+// Möbius foveated ray generation + live 3D hands/controllers) and submits it to
+// both VideoToolbox sessions.
+func (s *Session) SubmitDemoPair(pairID uint64, ptsMicros int64, scene DemoSceneParams,
 	leftC2W, leftProj, rightC2W, rightProj [16]float32) error {
 	s.mu.Lock()
 	if s.closed || s.handle == nil {
@@ -171,9 +172,35 @@ func (s *Session) SubmitDemoPair(pairID uint64, ptsMicros int64, timeSec float32
 	d := s.demo
 	s.mu.Unlock()
 
+	var cscene C.cloudxr_demo_scene_params_t
+	cscene.time_sec = C.float(scene.TimeSec)
+	cscene.fov_k = C.float(scene.FovK)
+	cscene.fov_cx = C.float(scene.FovCx)
+	cscene.fov_cy = C.float(scene.FovCy)
+	cscene.tele_x = C.float(scene.TeleX)
+	cscene.tele_z = C.float(scene.TeleZ)
+	if scene.TeleActive {
+		cscene.tele_active = 1
+	}
+	for i := 0; i < 2; i++ {
+		hs := &scene.Hands[i]
+		cscene.hands[i].mode = C.int(hs.Mode)
+		for k := 0; k < 3; k++ {
+			cscene.hands[i].grip[k] = C.float(hs.Grip[k])
+			cscene.hands[i].aim[k] = C.float(hs.Aim[k])
+		}
+		cscene.hands[i].trigger = C.float(hs.Trigger)
+		cscene.hands[i].squeeze = C.float(hs.Squeeze)
+		for f := 0; f < 5; f++ {
+			for k := 0; k < 4; k++ {
+				cscene.hands[i].tips[f][k] = C.float(hs.Tips[f][k])
+			}
+		}
+	}
+
 	rc := C.cloudxr_demo_render_submit(
 		d, h,
-		C.uint64_t(pairID), C.int64_t(ptsMicros), C.float(timeSec),
+		C.uint64_t(pairID), C.int64_t(ptsMicros), &cscene,
 		(*C.float)(unsafe.Pointer(&leftC2W[0])),
 		(*C.float)(unsafe.Pointer(&leftProj[0])),
 		(*C.float)(unsafe.Pointer(&rightC2W[0])),

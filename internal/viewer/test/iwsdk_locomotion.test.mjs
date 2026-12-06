@@ -1,0 +1,196 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  INPUT_LEN,
+  composeRigMat4,
+  encodeInputDatagram,
+  IWSDKInputLocomotor,
+} from '../web/iwsdk-input-locomotion.mjs';
+import { computeReprojectHomography } from '../web/q72-reproject.mjs';
+
+function id4() {
+  return new Float32Array([
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 1, 0,
+    0, 0, 0, 1,
+  ]);
+}
+
+function questProj() {
+  return new Float32Array([
+    0.85, 0, 0, 0,
+    0, 0.85, 0, 0,
+    -0.24, -0.19, -1.001, -1,
+    0, 0, -0.1, 0,
+  ]);
+}
+
+describe('IWSDKInputLocomotor & Q72I wire encoding', () => {
+  it('encodes a 252-byte Q72I datagram with exact little-endian offsets', () => {
+    const dg = encodeInputDatagram({
+      seq: 77,
+      teleX: -1.5,
+      teleZ: 2.25,
+      teleActive: true,
+      hands: [
+        {
+          mode: 1,
+          grip: [-0.3, 1.1, -0.4],
+          aim: [0, 0, -1],
+          trigger: 0.75,
+          squeeze: 0.25,
+          tips: [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+        },
+        {
+          mode: 2,
+          grip: [0.3, 1.2, -0.5],
+          aim: [0.1, -0.2, -0.97],
+          trigger: 0.9,
+          squeeze: 0.0,
+          tips: [
+            [0.25, 1.25, -0.55, 1],
+            [0.27, 1.26, -0.56, 1],
+            [0.30, 1.27, -0.57, 1],
+            [0.33, 1.26, -0.56, 1],
+            [0.35, 1.24, -0.54, 1],
+          ],
+        },
+      ],
+    });
+    assert.equal(dg.length, INPUT_LEN);
+    assert.equal(new TextDecoder().decode(dg.subarray(0, 4)), 'Q72I');
+    const v = new DataView(dg.buffer);
+    assert.equal(v.getUint32(4, true), 77);
+    assert.equal(v.getFloat32(8, true), -1.5);
+    assert.equal(v.getFloat32(12, true), 2.25);
+    assert.equal(v.getUint32(16, true), 1);
+    // Left controller (offset 20)
+    assert.equal(dg[20], 1);
+    assert.ok(Math.abs(v.getFloat32(24, true) - (-0.3)) < 1e-6);
+    assert.ok(Math.abs(v.getFloat32(48, true) - 0.75) < 1e-6);
+    // Right articulated hand (offset 20 + 116 = 136)
+    assert.equal(dg[136], 2);
+    assert.ok(Math.abs(v.getFloat32(136 + 36, true) - 0.25) < 1e-6);
+    assert.equal(v.getFloat32(136 + 36 + 12, true), 1);
+  });
+
+  it('slides forward along head XZ direction and respects deadzone', () => {
+    const loc = new IWSDKInputLocomotor({ slideSpeed: 2.0, deadzone: 0.16 });
+    // Within deadzone -> zero motion
+    loc.stepLocomotion({ dtSec: 0.1, headForwardXZ: [0, -1], leftStickX: 0.1, leftStickY: -0.1 });
+    assert.equal(loc.rigX, 0);
+    assert.equal(loc.rigZ, 0);
+
+    // Push forward (WebXR gamepad Y = -1) -> move along (0, -1) by 0.2 m
+    loc.stepLocomotion({ dtSec: 0.1, headForwardXZ: [0, -1], leftStickY: -1.0 });
+    assert.ok(Math.abs(loc.rigX) < 1e-6);
+    assert.ok(Math.abs(loc.rigZ - (-0.2)) < 1e-6);
+
+    // Strafe right (X = +1) when facing -Z -> moves along +X
+    loc.stepLocomotion({ dtSec: 0.1, headForwardXZ: [0, -1], leftStickX: 1.0 });
+    assert.ok(Math.abs(loc.rigX - 0.2) < 1e-6);
+  });
+
+  it('performs comfort Snap Turn with hysteresis and Smooth Turn when configured', () => {
+    const loc = new IWSDKInputLocomotor({ snapTurnDeg: 30, turnMode: 'snap' });
+    // Push right -> -30 deg
+    loc.stepLocomotion({ dtSec: 0.011, headForwardXZ: [0, -1], rightStickX: 0.9 });
+    assert.ok(Math.abs(loc.rigYaw - (-Math.PI / 6)) < 1e-6);
+    // Holding right -> does NOT re-trigger until released below 0.25
+    loc.stepLocomotion({ dtSec: 0.011, headForwardXZ: [0, -1], rightStickX: 0.9 });
+    assert.ok(Math.abs(loc.rigYaw - (-Math.PI / 6)) < 1e-6);
+    // Release -> re-arms; push left -> back to 0
+    loc.stepLocomotion({ dtSec: 0.011, headForwardXZ: [0, -1], rightStickX: 0.0 });
+    loc.stepLocomotion({ dtSec: 0.011, headForwardXZ: [0, -1], rightStickX: -0.9 });
+    assert.ok(Math.abs(loc.rigYaw) < 1e-6);
+
+    // Smooth turn mode
+    loc.turnMode = 'smooth';
+    loc.stepLocomotion({ dtSec: 0.1, headForwardXZ: [0, -1], rightStickX: 1.0 });
+    assert.ok(loc.rigYaw < -0.1);
+  });
+
+  it('aims floor Teleport landing ring while held and commits rig position on release', () => {
+    const loc = new IWSDKInputLocomotor();
+    // Aim down-forward from y=1.2 along (0, -0.4, -0.9165) -> hits y=0 at t=3.0, z=-2.75
+    loc.stepLocomotion({
+      dtSec: 0.011,
+      headForwardXZ: [0, -1],
+      rightStickY: -0.9,
+      aimOrigin: [0, 1.2, 0],
+      aimDir: [0, -0.4, -0.9165151],
+    });
+    assert.equal(loc.teleAiming, true);
+    assert.equal(loc.rigZ, 0); // not teleported yet
+    assert.ok(Math.abs(loc.teleZ - (-2.749545)) < 1e-3);
+
+    // Release stick -> commits teleport
+    loc.stepLocomotion({ dtSec: 0.011, headForwardXZ: [0, -1], rightStickY: 0.0 });
+    assert.equal(loc.teleAiming, false);
+    assert.ok(Math.abs(loc.rigZ - (-2.749545)) < 1e-3);
+  });
+
+  it('composeRigMat4 preserves orthogonality and stays exact with rotational reprojection', () => {
+    const local = id4();
+    local[12] = 0.032; local[13] = 1.6; local[14] = -0.1;
+    const yaw = -Math.PI / 6; // -30 deg snap turn
+    const world = composeRigMat4(1.2, -2.4, yaw, local);
+    // Column 0 & Column 2 remain orthonormal
+    const len0 = Math.hypot(world[0], world[1], world[2]);
+    const len2 = Math.hypot(world[8], world[9], world[10]);
+    const dot02 = world[0] * world[8] + world[1] * world[9] + world[2] * world[10];
+    assert.ok(Math.abs(len0 - 1) < 1e-6);
+    assert.ok(Math.abs(len2 - 1) < 1e-6);
+    assert.ok(Math.abs(dot02) < 1e-6);
+
+    // Homography from identical world pose is exact identity even after snap turn + slide
+    const P = questProj();
+    const H = computeReprojectHomography(world, P, world, P);
+    assert.ok(Math.abs(H[0] - 1) < 1e-5 && Math.abs(H[4] - 1) < 1e-5 && Math.abs(H[8] - 1) < 1e-5);
+    assert.ok(Math.abs(H[6]) < 1e-5 && Math.abs(H[7]) < 1e-5);
+  });
+
+  it('samples WebXR articulated hand tracking and detects thumb-index pinch', () => {
+    const loc = new IWSDKInputLocomotor();
+    const joints = new Map([
+      ['middle-finger-metacarpal', { id: 'palm' }],
+      ['thumb-tip', { id: 'thumb' }],
+      ['index-finger-tip', { id: 'index' }],
+      ['middle-finger-tip', { id: 'middle' }],
+      ['ring-finger-tip', { id: 'ring' }],
+      ['pinky-finger-tip', { id: 'pinky' }],
+    ]);
+    const jointPos = {
+      palm: { x: 0.2, y: 1.2, z: -0.4 },
+      thumb: { x: 0.22, y: 1.25, z: -0.45 },
+      index: { x: 0.225, y: 1.255, z: -0.45 }, // ~7 mm apart -> strong pinch!
+      middle: { x: 0.24, y: 1.29, z: -0.46 },
+      ring: { x: 0.26, y: 1.28, z: -0.45 },
+      pinky: { x: 0.28, y: 1.26, z: -0.44 },
+    };
+    const fakeFrame = {
+      session: {
+        inputSources: [
+          {
+            handedness: 'right',
+            targetRaySpace: { id: 'ray' },
+            hand: joints,
+          },
+        ],
+      },
+      getPose() {
+        return { transform: { matrix: id4(), position: { x: 0.2, y: 1.2, z: -0.4 } } };
+      },
+      getJointPose(j) {
+        return { transform: { position: jointPos[j.id] } };
+      },
+    };
+    const dg = loc.updateFromXRFrame(fakeFrame, {}, id4(), 100);
+    assert.equal(dg.length, INPUT_LEN);
+    assert.equal(loc.hands[1].mode, 2);
+    assert.ok(loc.hands[1].trigger > 0.9, `expected pinch trigger > 0.9, got ${loc.hands[1].trigger}`);
+    assert.equal(loc.hands[1].tips[0][3], 1);
+    assert.equal(loc.hands[1].tips[4][3], 1);
+  });
+});

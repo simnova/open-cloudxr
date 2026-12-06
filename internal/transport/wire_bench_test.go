@@ -31,6 +31,15 @@ func samplePoseBytes() []byte {
 	return b
 }
 
+func sampleInputBytes() []byte {
+	b := make([]byte, InputLen)
+	copy(b[0:4], "Q72I")
+	binary.LittleEndian.PutUint32(b[4:8], 42)
+	b[20] = 1
+	b[136] = 2
+	return b
+}
+
 func BenchmarkFrameHeaderEncode(b *testing.B) {
 	hdr := sampleFrameHeader()
 	b.ReportAllocs()
@@ -53,6 +62,17 @@ func BenchmarkDecodePose(b *testing.B) {
 	}
 }
 
+func BenchmarkDecodeInput(b *testing.B) {
+	raw := sampleInputBytes()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := DecodeInput(raw); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestWireHotPathZeroAllocs(t *testing.T) {
 	hdr := sampleFrameHeader()
 	if allocs := testing.AllocsPerRun(1000, func() {
@@ -66,5 +86,12 @@ func TestWireHotPathZeroAllocs(t *testing.T) {
 		_, _ = DecodePose(raw)
 	}); allocs != 0 {
 		t.Fatalf("DecodePose allocated %.1f times/op, want 0", allocs)
+	}
+
+	rawIn := sampleInputBytes()
+	if allocs := testing.AllocsPerRun(1000, func() {
+		_, _ = DecodeInput(rawIn)
+	}); allocs != 0 {
+		t.Fatalf("DecodeInput allocated %.1f times/op, want 0", allocs)
 	}
 }
