@@ -76,12 +76,13 @@ Produces a single self-contained `arm64` Mach-O binary at `./bin/opencloudxr` wi
 NVIDIA CloudXR excels on Windows/Linux RTX servers, but Apple Silicon's hardware VideoToolbox stack behaves very differently from NVENC (no public cyclic intra-refresh, no per-CTU QP maps, no AV1 encode, and synchronous per-session blocking in low-latency mode). `opencloudxr` is engineered from empirical Apple Silicon measurements:
 
 - **Dual-Engine Low-Latency HEVC (`hevc.rtvc` + `BaseFrameQP`):** Solves persistent still-hold compression artifacts (`+10 to +15.5 dB` PSNR, `0.998–0.9998` SSIM across 4 scenes) via Apple's `EnableLowLatencyRateControl` encoder + alternating-eye 2-frame `BaseFrameQP` pulses, dispatched concurrently across independent per-eye queues (`|L-R| p50 = 0.08 ms`).
-- **48 kHz Bidirectional WebXR Audio (`Q72A` Speaker + `Q72M` Microphone) & macOS System Audio Tap:** Zero-dependency, zero-alloc (`28 ns/op`, `0 B/op`) 48 kHz stereo speaker downlink + mono Quest 3 mic uplink over WebTransport datagrams — featuring a pure-Go 6-torch binaural ITD/ILD spatial audio engine (`50.0 µs` mean / `99.3%` real-time headroom, `99.48%` delivery over 10,015 packets, `0` underruns), optional macOS 14.2+ CoreAudio Process Tap (`--system-audio`) with zero virtual audio drivers, AND hardened `--url` page speaker tap + `getUserMedia` Quest 3 mic injection.
+- **48 kHz Bidirectional WebXR Audio (`Q72A` Speaker + `Q72M` Microphone) & macOS System Audio Tap:** Zero-dependency, zero-alloc (`28 ns/op`, `0 B/op`) 48 kHz stereo speaker downlink + mono Quest 3 mic uplink over WebTransport datagrams — featuring a pure-Go 6-torch binaural ITD/ILD spatial audio engine (`50.0 µs` mean / `99.3%` real-time headroom, `99.78%` delivery over 18,550 packets, `0` overruns / `0` trims via proportional PLL + 64-sample raised-cosine anti-bloat trim + sequence PLC), optional macOS 14.2+ CoreAudio Process Tap (`--system-audio`) with zero virtual audio drivers, AND hardened `--url` page speaker tap + `getUserMedia` Quest 3 mic injection.
 - **Full Touch v3 Controllers, Hand Tracking & `Q72H` Haptics:** Packs thumbsticks, A/B/X/Y/menu buttons, triggers, grip, and 5 articulated fingertips into the sealed 252B `Q72I` / 536B `Q72X` wire contract, with 20B `Q72H` haptic rumble pulses back to Quest 3 controllers, plus Metal PBR analytical contact AO and 6-DoF interactive grab/lift.
 - **Live Companion Dashboard (`/dashboard`), ISO QR Pairing, Zero-Reconnect World Switcher & Closed-Loop Auto-DRS:** Open `http://<mac>:8080/dashboard` for scannable ISO/IEC 18004 QR pairing, live FPS/bitrate/audio/DRS telemetry, Prometheus `/api/metrics` + JSON diagnostics export, live bitrate slider (`/api/bitrate`), zero-IDR live Dynamic Resolution Scaling (`50%–125%` + oscillation-free Closed-Loop Auto-DRS via `/api/render-scale`), and 1-click hot-switching between external WebXR worlds (`/api/switch-url`) without disconnecting Quest 3.
 - **Zero-Overhead In-VR Stereo Telemetry HUD (`?hud=1`):** Opt-in `<0.05 ms` WebGL2 premultiplied overlay converged at 2.5 m optical depth showing live FPS, RTT, Mbps, audio buffer, and Möbius foveation `k` directly inside Quest 3.
 - **`opencloudxr bench` Hardware Scorecard:** One-command 4-second benchmark measuring real Apple Silicon Metal PBR + dual VideoToolbox `hevc.rtvc` stereo FPS/latency, 48 kHz binaural audio headroom, and Q72 wire codec speed in table, `--json`, or `--markdown` format.
-- **Dynamic Projective Overscan + Yaw-Keystone Coupling:** Exact projective trig feedforward (`oX ∈ [1.12, 1.45]`, `oY >= 1 + 0.55*(oX - 1)`) eliminates wide-FOV vertical corner keystoning (`coverageBorderFrames -67.2%`, `outOfRange -65.1%`, zero WebCodecs reconfigures).
+- **Unified 6-DoF `CaptureLaw`, Planar-Parallax Reprojection & Continuous `refSpace.reset` Absorption:** Single canonical motion engine shared by live streaming and `opencloudxr replay` — combines sensor-clock damped 6-DoF translational lead with hard sway/angular reversal brakes (`0.0–0.1 mm` p95 overshoot), roll + yaw/pitch keystone overscan (`1.12–1.80×`), directional `P[8]/P[9]` frustum shift, 90 Hz planar-parallax homography (`-100%` VOR error at `2.2 m`, `-60–83%` across `0.8–1.4 m`), and exact WebXR `XRReferenceSpaceEvent('reset')` transform absorption (`rig * absorb * local`) for zero-jump sitting↔standing transitions.
+- **Persistent `Q72S` Per-Eye QUIC Streams & Flight Recorder (`opencloudxr replay`):** Long-lived per-eye WebTransport uni-streams (`inflight == 2`) eliminate per-frame `OpenUniStreamSync` / `MAX_STREAMS` churn over Wi-Fi (`0` dependency breaks across 31,703 live HEVC frames). Built-in 3-minute 90 Hz 6-DoF flight recorder (`--record-trace`, `POST /api/trace/save`, `--replay-trace`, and `opencloudxr replay --recorded-rtt --scene/--demo/--url`) validates real human movement fluidity identically across native Metal and external WebXR worlds.
 - **Adaptive 3-Tier Foveated Encoding (`OPENCLOUDXR-FOV-v1`):** Single-pass fused Metal Möbius warp → `1792 × 1792` NV12 (`1.03–1.14 ms` on M1 Max) paired with zero-extra-pass WebGL2 unwarp inside the Quest reprojection shader:
   - **Tier 0:** Uniform (`k = 0`)
   - **Tier 1 (Quest 3 today):** Adaptive fixed supersampled (`2304 → 1792`, `k = 0.30–0.45`, `+1.43 dB` / `+0.093` SSIM / `+15.6%` foveal edge retention at identical `9.16 ms` encode time)
@@ -170,20 +171,33 @@ Point `opencloudxr serve --url <https://...>` at **any unmodified public WebXR U
 
 *(8-minute soak held Minute-1 `86.83` → Minute-8 `84.03 pairs/s`, `-2.80` drift, `0` draw errors, `0` orphan outputs, Quest 3 battery `100%` / `44.0°C`.)*
 
+### 5. Real-Human 6-DoF Motion Comfort & Cross-Scene Replay Scorecard (`opencloudxr replay`, 45,418 Real Quest 3 Poses)
+
+Validated against three real 90 Hz Meta Quest 3 recordings (up to `602 deg/s` yaw, `342 deg/s` pitch, `151 deg/s` roll, `70` sway reversals, sitting↔standing shifts, and `140 ms` Wi-Fi bursts) replayed across **7 scenes** (3 native Metal + 4 external WebXR `--url` engines) and streamed live over Wi-Fi via `--replay-trace`:
+
+| Real Quest 3 Trace / Live Soak | Motion / Scene | Before (Rot-Only) | After (`CaptureLaw` + 6-DoF + `Q72S`) | Result |
+|---|---|---:|---:|---|
+| `patrick-sway-standing` (`16,200` poses, `185 s`) | `602°/s`, `70` reversals, sit↔stand | `87.21%` border-free (`@55ms`) / `87.69%` (`@RTT`) | **`99.81%`** (`@55ms`) / **`99.84%`** (`@RTT`), `0.0 mm` overshoot | **`[PASS]`** (`-51.9%` 3D lag, `-100%` VOR @ 2.2m) |
+| `patrick-v2-issues` (`16,200` poses, `190 s`) | `450°/s`, `48` reversals, `140 ms` Wi-Fi burst | `90.77%` (`@55ms`) / `84.96%` (`@RTT`) | **`99.83%`** (`@55ms`) / **`99.63%`** (`@RTT`), `0.1 mm` overshoot | **`[PASS]`** (`-54.7%` 3D lag, `-100%` VOR @ 2.2m) |
+| `patrick-v4-stress` (`13,018` poses, `148 s`) | `551°/s` yaw, `342°/s` pitch, `151°/s` roll | `83.50%` (`@55ms`) / `77.87%` (`@RTT`) | **`99.30%`** (`@55ms`) / **`98.51%`** (`@RTT`), `0.1 mm` overshoot | **`[PASS]`** (`-55.2%` 3D lag, `-100%` VOR @ 2.2m) |
+| Cross-Scene GPU + HEVC Replay (`7` scenes, `v4-stress`) | Sponza 3×/1×, Demo, Rollercoaster, Ball Shooter, SparkJS, FractalVR | — | **`89.8–90.1 stereo FPS`** (`10.77–11.08 ms` p50, `17–20 ms` 2-stage) | **`[PASS]`** across all 7 engines |
+| **Live Quest 3 Wi-Fi Endurance (`186 s`, `16,200` poses)** | Sponza 3× PBR + 6-Torch Spatial Audio (`3× 60s` GOP) | — | **`15,820` pairs @ `85.44 Hz`** (`18 Mbps/eye` locked, `inflight=2`) | **`0` `droppedDep`, `0` `drawErrors`, `0` audio overruns/trims** |
+| **Live Quest 3 3-World Hot-Switch (`45 s`, `v4-stress`)** | Rollercoaster → SparkJS → FractalVR (`/api/switch-url`) | — | **`3,325/3,325` frames** (`18 Mbps/eye` locked, `inflight=2`) | **`0` `droppedDep`, `0` mismatches, `0` `drawErrors`** |
+
 ---
 
 ## Project Layout
 
 ```text
 opencloudxr/
-├── cmd/opencloudxr/      # Single executable CLI (serve, doctor, probe, encode-check, bench, version)
+├── cmd/opencloudxr/      # Single executable CLI (serve, replay, doctor, probe, encode-check, bench, version)
 ├── internal/
 │   ├── audio/            # Zero-alloc 48 kHz binaural ITD/ILD spatial audio + macOS 14.2+ CoreAudio Process Tap
 │   ├── controller/       # 90 Hz AIMD, projective trig + keystone overscan, 48B feedback/gaze, 3-tier foveation
 │   ├── encoder/          # CGO bridge to Apple Silicon dual-engine VideoToolbox + Metal PBR (Contact AO + 6-DoF grab)
-│   ├── transport/        # HTTP/3 WebTransport server, Q72F/P/I/X/A/M/H codecs, /dashboard, /api/metrics & /api/render-scale
+│   ├── transport/        # HTTP/3 WebTransport server, persistent Q72S streams, unified CaptureLaw, flight recorder, /dashboard
 │   ├── urlbridge/        # External --url WebXR host Chromium bridge (stdlib WS, CDP, Touch v3/Hands, Audio/Mic, AIMD/DRS 0x05/0x07)
-│   └── viewer/           # Embedded WebXR/WebCodecs viewer, ?hud=1 stereo HUD, AudioWorklet, ISO QR Dashboard + 36 Node tests
+│   └── viewer/           # Embedded WebXR/WebCodecs viewer, 6-DoF planar-parallax warp, AudioWorklet PLL, ISO QR Dashboard + 50 Node tests
 ├── examples/             # Standalone WebGL2 stereo stress scenes + custom scene template
 ├── bench/                # No-headset-required real Metal + hevc.rtvc optical foveation benchmark
 ├── docs/
@@ -197,8 +211,9 @@ opencloudxr/
 ## Testing & Benchmarks
 
 ```sh
-make test          # Go vet + race tests (including 10,800-frame pose replay) + 36 Node wire/QR/HUD/bijection tests
-./bin/opencloudxr bench --markdown  # Real Apple Silicon Metal + VideoToolbox + Audio + Q72 wire hardware scorecard
+make test          # Go vet + race tests (including Q72S WebTransport loopback & CaptureLaw) + 50 Node viewer/wire/reproject/audio tests
+./bin/opencloudxr bench --markdown            # Real Apple Silicon Metal + VideoToolbox + Audio + Q72 wire hardware scorecard
+./bin/opencloudxr replay trace.jsonl.gz --recorded-rtt --demo  # 6-DoF motion comfort + live GPU/HEVC cross-scene replay scorecard
 make bench         # Real Apple Silicon Metal + hevc.rtvc 4-arm optical foveation benchmark (no headset needed)
 node examples/scenes-server.mjs --port=8090   # Serve standalone stereo WebGL2 stress scenes
 ```

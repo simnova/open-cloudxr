@@ -272,8 +272,13 @@ make build
           <tbody>
             <tr>
               <td><code>opencloudxr serve</code></td>
-              <td><code>--url https://...</code>, <code>--scene world.cxrscene</code>, <code>--raster 1680|1792|2048|2176</code>, <code>--bitrate 8..60</code>, <code>--audio</code>, <code>--system-audio</code>, <code>--audio-loopback</code>, <code>--foveation auto|fixed|eye|off</code>, <code>--test-pattern</code>, <code>--visible</code></td>
-              <td>Runs HTTP/3 WebTransport server + embedded WebXR viewer (<code>?hud=1</code>, <code>?mic=1</code>) + <code>/dashboard</code> (ISO QR, <code>/api/switch-url</code>, Closed-Loop Auto-DRS <code>/api/render-scale</code>, Prometheus <code>/api/metrics</code>) + 48 kHz bidirectional audio &amp; <code>Q72H</code> haptics.</td>
+              <td><code>--url https://...</code>, <code>--scene world.cxrscene</code>, <code>--raster 1680|1792|2048|2176</code>, <code>--bitrate 8..60</code>, <code>--audio</code>, <code>--system-audio</code>, <code>--audio-loopback</code>, <code>--foveation auto|fixed|eye|off</code>, <code>--test-pattern</code>, <code>--record-trace file.jsonl.gz</code>, <code>--replay-trace file.jsonl.gz</code>, <code>--visible</code></td>
+              <td>Runs HTTP/3 WebTransport server with persistent <code>Q72S</code> per-eye streams + embedded WebXR viewer (<code>?hud=1</code>, <code>?mic=1</code>) + <code>/dashboard</code> (ISO QR, <code>/api/switch-url</code>, Auto-DRS <code>/api/render-scale</code>, <code>/api/trace/save</code>, Prometheus <code>/api/metrics</code>) + 48 kHz bidirectional audio &amp; <code>Q72H</code> haptics.</td>
+            </tr>
+            <tr>
+              <td><code>opencloudxr replay</code></td>
+              <td><code>--recorded-rtt</code>, <code>--latency-ms 55</code>, <code>--scene world.cxrscene</code>, <code>--demo</code>, <code>--url https://...</code>, <code>--normalize</code>, <code>--diagnose-clips</code>, <code>--json</code></td>
+              <td>Replays a recorded 90 Hz 6-DoF headset trace through the canonical <code>CaptureLaw</code> + 90 Hz planar-parallax homography (and optionally live Metal or external WebXR <code>--url</code> GPU/HEVC) to score VOR comfort, border-free viewport coverage, and 90 Hz frame pacing across scenes.</td>
             </tr>
             <tr>
               <td><code>opencloudxr bench</code></td>
