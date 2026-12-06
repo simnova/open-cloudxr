@@ -1800,6 +1800,9 @@ export class Q72Viewer {
       try { this.latestPair.R.close(); } catch { /* noop */ }
       this.latestPair = null;
     }
-    for (const sl of this.asm.slots) { const f = sl.take(); if (f) { try { f.close(); } catch { /* noop */ } } }
+    for (const sl of this.asm.slots) {
+      if (typeof sl.closeAll === 'function') sl.closeAll();
+      else { const f = sl.take(); if (f) { try { f.close(); } catch { /* noop */ } } }
+    }
   }
 }

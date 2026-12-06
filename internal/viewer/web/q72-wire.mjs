@@ -134,15 +134,71 @@ export function rttEchoValid(rec, echo) {
   return rec.sentNowMs === echo.nowMs;
 }
 
-// ---- Latest-frame-wins slot with closure accounting ----
-// Real VideoFrames have .close(); synthetic test frames use {closed:false}.
+// ---- Bounded matching pool per eye with closure accounting ----
+// Holds up to `cap` (default 4) decoded frames keyed by _poseSeq so minor
+// L/R Wi-Fi or hardware-decoder jitter (1-3 frames) never overwrites an
+// awaiting partner and drops a valid stereo pair. Real VideoFrames have
+// .close(); synthetic test frames use {closed:false}.
 function closeFrame(f) { if (!f) return; if (typeof f.close === 'function') f.close(); else f.closed = true; }
 export class FrameSlot {
-  constructor() { this.cur = null; this.superseded = 0; this.accepted = 0; }
-  // Returns true if a previous un-consumed frame was closed (drop-before-backlog).
-  set(f) { let dropped = false; if (this.cur) { closeFrame(this.cur); this.superseded++; dropped = true; } this.cur = f; this.accepted++; return dropped; }
-  take() { const f = this.cur; this.cur = null; return f; }
-  get open() { return this.cur ? 1 : 0; }
+  constructor(cap = 4) { this.cap = cap; this.buf = new Map(); this.cur = null; this.superseded = 0; this.accepted = 0; }
+  // Returns true if an older un-consumed frame was evicted & closed (drop-before-backlog).
+  set(f) {
+    let dropped = false;
+    const key = (f && Number.isInteger(f._poseSeq)) ? f._poseSeq : Symbol();
+    const prev = this.buf.get(key);
+    if (prev) { closeFrame(prev); this.superseded++; dropped = true; this.buf.delete(key); }
+    this.buf.set(key, f);
+    while (this.buf.size > this.cap) {
+      const oldestKey = this.buf.keys().next().value;
+      const old = this.buf.get(oldestKey);
+      this.buf.delete(oldestKey);
+      closeFrame(old);
+      this.superseded++;
+      dropped = true;
+    }
+    this.cur = f;
+    this.accepted++;
+    return dropped;
+  }
+  take() {
+    if (!this.cur) return null;
+    const f = this.cur;
+    for (const [k, v] of this.buf) { if (v === f) { this.buf.delete(k); break; } }
+    this.cur = this._latest();
+    return f;
+  }
+  takeSeq(seq) {
+    const f = this.buf.get(seq) || null;
+    if (f) {
+      this.buf.delete(seq);
+      if (this.cur === f) this.cur = this._latest();
+    }
+    return f;
+  }
+  drainOlderThan(seq) {
+    let closed = 0;
+    for (const [k, v] of this.buf) {
+      if (typeof k === 'number' && k < seq) {
+        this.buf.delete(k);
+        closeFrame(v);
+        closed++;
+      }
+    }
+    if (closed > 0) this.cur = this._latest();
+    return closed;
+  }
+  closeAll() {
+    for (const v of this.buf.values()) closeFrame(v);
+    this.buf.clear();
+    this.cur = null;
+  }
+  _latest() {
+    let last = null;
+    for (const v of this.buf.values()) last = v;
+    return last;
+  }
+  get open() { return this.buf.size; }
 }
 
 // ---- Dependency-aware stereo assembler ----
@@ -366,26 +422,43 @@ export class StereoAssembler {
     if (this.lastSubmitted[h.eye] === 0) this.lastSubmitted[h.eye] = h.poseSeq;
     this.pending[h.eye] = null;
   }
-  // Try to form an exact pair from decoded slots. Caller closes frames after submit.
-  // Returns {L,R,poseSeq,epoch} or null. Partner wait bounded by holdMs.
+  // Try to form an exact pair from the bounded decoded pools. Caller closes
+  // frames after submit. Picks the newest exact poseSeq+epoch match across both
+  // eyes, immediately closing any older frames so latency stays tightly bounded
+  // while tolerating 1-3 frame L/R Wi-Fi/decoder jitter without dropping pairs.
   pairReady(nowMs) {
-    const a = this.slots[0].cur, b = this.slots[1].cur;
-    if (!a || !b) {
-      // Expire a lone waiter past the hold deadline (close it: stale, keep latency bounded).
-      for (let e = 0; e < 2; e++) {
-        const s = this.slots[e].cur;
-        if (s && (nowMs - (s._recvMs ?? nowMs)) > this.holdMs) { closeFrame(this.slots[e].take()); this.mismatchRefused++; }
+    // 1. Expire any lone waiters past the hold deadline.
+    for (let e = 0; e < 2; e++) {
+      const sl = this.slots[e];
+      for (const [k, s] of sl.buf) {
+        if (s && (nowMs - (s._recvMs ?? nowMs)) > this.holdMs) {
+          sl.buf.delete(k);
+          closeFrame(s);
+          this.mismatchRefused++;
+        }
       }
-      return null;
+      sl.cur = sl._latest();
     }
-    if (a._poseSeq === b._poseSeq && a._epoch === b._epoch) {
+    const b0 = this.slots[0].buf, b1 = this.slots[1].buf;
+    if (b0.size === 0 || b1.size === 0) return null;
+
+    // 2. Find the newest exact poseSeq+epoch match present in both eyes.
+    let bestSeq = -1;
+    for (const [seq, f0] of b0) {
+      if (typeof seq !== 'number') continue;
+      const f1 = b1.get(seq);
+      if (f1 && f0._epoch === f1._epoch && seq > bestSeq) {
+        bestSeq = seq;
+      }
+    }
+    if (bestSeq >= 0) {
+      const L = this.slots[0].takeSeq(bestSeq);
+      const R = this.slots[1].takeSeq(bestSeq);
+      this.slots[0].drainOlderThan(bestSeq);
+      this.slots[1].drainOlderThan(bestSeq);
       this.paired++;
-      return { L: this.slots[0].take(), R: this.slots[1].take(), poseSeq: a._poseSeq, epoch: a._epoch };
+      return { L, R, poseSeq: L._poseSeq, epoch: L._epoch };
     }
-    // Mismatch: never pair across IDs. Drop the older side (bounded, no backlog).
-    const dropEye = a._poseSeq <= b._poseSeq ? 0 : 1;
-    closeFrame(this.slots[dropEye].take());
-    this.mismatchRefused++;
     return null;
   }
 }

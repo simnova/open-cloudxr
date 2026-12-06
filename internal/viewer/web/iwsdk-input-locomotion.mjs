@@ -180,7 +180,9 @@ export class IWSDKInputLocomotor {
   }
 
   // Step locomotion directly from stick axes + head world forward (pure, unit-testable).
-  stepLocomotion({ dtSec, headForwardXZ, leftStickX = 0, leftStickY = 0, rightStickX = 0, rightStickY = 0, aimOrigin, aimDir }) {
+  // Optional headLocalXZ pivots snap/smooth turns in-place around the user's standing head
+  // rather than swinging them sideways around the Guardian floor origin.
+  stepLocomotion({ dtSec, headForwardXZ, headLocalXZ = null, leftStickX = 0, leftStickY = 0, rightStickX = 0, rightStickY = 0, aimOrigin, aimDir }) {
     const dt = Math.min(Math.max(dtSec || 0, 0), 0.1);
 
     // 1. Slide locomotion (left stick, head-yaw directed on floor plane)
@@ -201,7 +203,8 @@ export class IWSDKInputLocomotor {
       this.rigZ = Math.max(-18, Math.min(18, this.rigZ + dz));
     }
 
-    // 2. Turn (right stick X: comfort snap turn or smooth turn)
+    // 2. Turn (right stick X: comfort snap turn or smooth turn, pivoted in-place around head XZ)
+    const oldYaw = this.rigYaw;
     if (this.turnMode === 'smooth') {
       if (Math.abs(rightStickX) > this.deadzone) {
         this.rigYaw -= rightStickX * this.smoothTurnRad * dt;
@@ -213,6 +216,16 @@ export class IWSDKInputLocomotor {
       } else if (Math.abs(rightStickX) < 0.25) {
         this.snapArmed = true;
       }
+    }
+    if (this.rigYaw !== oldYaw && headLocalXZ) {
+      const hx = headLocalXZ[0] || 0;
+      const hz = headLocalXZ[1] || 0;
+      const c0 = Math.cos(oldYaw), s0 = Math.sin(oldYaw);
+      const c1 = Math.cos(this.rigYaw), s1 = Math.sin(this.rigYaw);
+      const oldWx = c0 * hx + s0 * hz + this.rigX;
+      const oldWz = -s0 * hx + c0 * hz + this.rigZ;
+      this.rigX = Math.max(-18, Math.min(18, oldWx - (c1 * hx + s1 * hz)));
+      this.rigZ = Math.max(-18, Math.min(18, oldWz - (-s1 * hx + c1 * hz)));
     }
 
     // 3. Floor Teleport (push right stick forward to aim landing ring, release to teleport)
@@ -344,14 +357,17 @@ export class IWSDKInputLocomotor {
 
     // Compute world head forward & aim ray in current rig space, then step locomotion.
     let headFwdXZ = [0, -1];
+    let headLocalXZ = null;
     if (headLocalC2W) {
       const worldHead = this.worldMatrix(headLocalC2W);
       headFwdXZ = [-worldHead[8], -worldHead[10]];
+      headLocalXZ = [headLocalC2W[12] || 0, headLocalC2W[14] || 0];
     }
     const teleLocal = localHands[1].mode > 0 ? localHands[1] : localHands[0];
     this.stepLocomotion({
       dtSec,
       headForwardXZ: headFwdXZ,
+      headLocalXZ,
       leftStickX,
       leftStickY,
       rightStickX,

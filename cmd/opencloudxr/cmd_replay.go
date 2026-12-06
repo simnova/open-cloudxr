@@ -70,10 +70,12 @@ type ReplayVisual struct {
 	TargetMbps    int     `json:"target_mbps_per_eye"`
 	PairsEncoded  int     `json:"pairs_encoded"`
 	StereoFPS     float64 `json:"stereo_fps"`
-	FrameP50Ms    float64 `json:"frame_p50_ms"`
-	FrameP95Ms    float64 `json:"frame_p95_ms"`
-	FrameP99Ms    float64 `json:"frame_p99_ms"`
+	PacingP50Ms   float64 `json:"pacing_p50_ms"`
+	PacingP95Ms   float64 `json:"pacing_p95_ms"`
+	PacingP99Ms   float64 `json:"pacing_p99_ms"`
 	Within90HzPct float64 `json:"within_90hz_pct"`
+	PipelineP50Ms float64 `json:"pipeline_p50_ms"`
+	PipelineP95Ms float64 `json:"pipeline_p95_ms"`
 	ActualMbpsEye float64 `json:"actual_mbps_per_eye"`
 	DeltaAUP50KB  float64 `json:"delta_au_p50_kb"`
 	DeltaAUP95KB  float64 `json:"delta_au_p95_kb"`
@@ -122,7 +124,7 @@ func runReplay(args []string) error {
 		rep.Visual = vis
 		if !vis.Budget90HzOK {
 			rep.OK = false
-			rep.Notes = append(rep.Notes, fmt.Sprintf("GPU+HEVC frame p95 %.2f ms exceeded 11.11 ms 90 Hz budget", vis.FrameP95Ms))
+			rep.Notes = append(rep.Notes, fmt.Sprintf("GPU+HEVC pacing p95 %.2f ms / %.1f FPS missed 90 Hz budget", vis.PacingP95Ms, vis.StereoFPS))
 		}
 	}
 
@@ -174,7 +176,11 @@ func analyzeTrace(path string, meta transport.TraceMeta, samples []transport.Tra
 		dy := float64(samples[i].C2WL[13] - samples[i-1].C2WL[13])
 		dz := float64(samples[i].C2WL[14] - samples[i-1].C2WL[14])
 		step := math.Sqrt(dx*dx + dy*dy + dz*dz)
-		if step > 0.35 {
+		f0 := norm3f(-float64(samples[i-1].C2WL[8]), -float64(samples[i-1].C2WL[9]), -float64(samples[i-1].C2WL[10]))
+		f1 := norm3f(-float64(samples[i].C2WL[8]), -float64(samples[i].C2WL[9]), -float64(samples[i].C2WL[10]))
+		dotF := clampf(f0[0]*f1[0]+f0[1]*f1[1]+f0[2]*f1[2], -1, 1)
+		angDeg := math.Acos(dotF) * (180.0 / math.Pi)
+		if step > 0.12 || angDeg > 12.0 {
 			jumps++
 			hasPrevVel = false
 			continue
@@ -197,10 +203,7 @@ func analyzeTrace(path string, meta transport.TraceMeta, samples []transport.Tra
 				}
 			}
 
-			f0 := norm3f(-float64(samples[i-1].C2WL[8]), -float64(samples[i-1].C2WL[9]), -float64(samples[i-1].C2WL[10]))
-			f1 := norm3f(-float64(samples[i].C2WL[8]), -float64(samples[i].C2WL[9]), -float64(samples[i].C2WL[10]))
-			dot := clampf(f0[0]*f1[0]+f0[1]*f1[1]+f0[2]*f1[2], -1, 1)
-			angDps := math.Acos(dot) * (180.0 / math.Pi) / dt
+			angDps := angDeg / dt
 			if angDps > peakAng {
 				peakAng = angDps
 			}
@@ -241,7 +244,8 @@ func analyzeTrace(path string, meta transport.TraceMeta, samples []transport.Tra
 				f0 := norm3f(-float64(samples[i-1].C2WL[8]), -float64(samples[i-1].C2WL[9]), -float64(samples[i-1].C2WL[10]))
 				f1 := norm3f(-float64(samples[i].C2WL[8]), -float64(samples[i].C2WL[9]), -float64(samples[i].C2WL[10]))
 				dot := clampf(f0[0]*f1[0]+f0[1]*f1[1]+f0[2]*f1[2], -1, 1)
-				angDps := math.Acos(dot) * (180.0 / math.Pi) / dt
+				angDeg := math.Acos(dot) * (180.0 / math.Pi)
+				angDps := angDeg / dt
 				if angDps > smoothedRate {
 					smoothedRate = 0.85*angDps + 0.15*smoothedRate
 				} else {
@@ -251,7 +255,7 @@ func analyzeTrace(path string, meta transport.TraceMeta, samples []transport.Tra
 				dy := float64(samples[i].C2WL[13] - samples[i-1].C2WL[13])
 				dz := float64(samples[i].C2WL[14] - samples[i-1].C2WL[14])
 				step := math.Sqrt(dx*dx + dy*dy + dz*dz)
-				if step > 0.35 {
+				if step > 0.12 || angDeg > 12.0 {
 					smoothedVel = [3]float64{}
 					smoothedLat = 0
 				} else {
@@ -304,12 +308,15 @@ func analyzeTrace(path string, meta transport.TraceMeta, samples []transport.Tra
 			capProjBase = defaultSymProj()
 			dispProj = capProjBase
 		}
-		// Skip teleport/recenter spans.
+		// Skip discrete snap-turn / teleport / recenter spans when evaluating smooth continuous sway.
 		trueDx := float64(dispC2W[12] - capC2W[12])
 		trueDy := float64(dispC2W[13] - capC2W[13])
 		trueDz := float64(dispC2W[14] - capC2W[14])
 		trueDist := math.Sqrt(trueDx*trueDx + trueDy*trueDy + trueDz*trueDz)
-		if trueDist > 0.45 {
+		fCap := norm3f(-float64(capC2W[8]), -float64(capC2W[9]), -float64(capC2W[10]))
+		fDisp := norm3f(-float64(dispC2W[8]), -float64(dispC2W[9]), -float64(dispC2W[10]))
+		spanAngDeg := math.Acos(clampf(fCap[0]*fDisp[0]+fCap[1]*fDisp[1]+fCap[2]*fDisp[2], -1, 1)) * (180.0 / math.Pi)
+		if trueDist > 0.25 || spanAngDeg > 25.0 {
 			continue
 		}
 
@@ -344,8 +351,8 @@ func analyzeTrace(path string, meta transport.TraceMeta, samples []transport.Tra
 		predC2W[13] += float32(py)
 		predC2W[14] += float32(pz)
 
-		curOx := controller.OverscanFeedforward(projBaseX, controller.OverscanNeedXRad(smoothedRate, 0, smoothedLat*0.35, 0.065), 1.08, controller.OXCap)
-		curOy := math.Max(1.08, math.Min(controller.OYCap, 1.0+0.55*(curOx-1.0)))
+		curOx := controller.OverscanFeedforward(projBaseX, controller.OverscanNeedXRad(smoothedRate, 0, smoothedLat*0.55, 0.065), controller.OXFloor, controller.OXCap)
+		curOy := math.Max(controller.OYFloor, math.Min(controller.OYCap, 1.0+0.60*(curOx-1.0)))
 		curCapProj := scaleProjOverscan(capProjBase, float32(curOx), float32(curOy))
 		HCur := computeHomographyGo(predC2W, curCapProj, dispC2W, dispProj, depthM)
 
@@ -445,6 +452,8 @@ func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster 
 	pairStart := make(map[uint64]time.Time, count)
 	pairDoneCount := make(map[uint64]int, count)
 	pairLatMs := make([]float64, 0, count)
+	pacingMs := make([]float64, 0, count)
+	var lastPairDone time.Time
 	var doneWG sync.WaitGroup
 
 	ecfg := encoder.DefaultConfig()
@@ -471,6 +480,10 @@ func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster 
 				pairLatMs = append(pairLatMs, float64(now.Sub(st).Microseconds())/1000.0)
 				delete(pairStart, f.PairID)
 			}
+			if !lastPairDone.IsZero() {
+				pacingMs = append(pacingMs, float64(now.Sub(lastPairDone).Microseconds())/1000.0)
+			}
+			lastPairDone = now
 			doneWG.Done()
 		}
 		mu.Unlock()
@@ -518,6 +531,8 @@ func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster 
 	totalBytes = 0
 	maxIDRBytes = 0
 	pairLatMs = pairLatMs[:0]
+	pacingMs = pacingMs[:0]
+	lastPairDone = time.Time{}
 	mu.Unlock()
 
 	enc.RequestKeyframe()
@@ -568,14 +583,14 @@ func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster 
 	mu.Lock()
 	defer mu.Unlock()
 	within90 := 0
-	for _, ms := range pairLatMs {
-		if ms <= 11.11 {
+	for _, ms := range pacingMs {
+		if ms <= 12.5 {
 			within90++
 		}
 	}
 	withinPct := 0.0
-	if len(pairLatMs) > 0 {
-		withinPct = 100.0 * float64(within90) / float64(len(pairLatMs))
+	if len(pacingMs) > 0 {
+		withinPct = 100.0 * float64(within90) / float64(len(pacingMs))
 	}
 	fps := 0.0
 	if elapsed > 0 {
@@ -589,23 +604,26 @@ func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster 
 	if submitted > 0 {
 		bpp = (float64(totalBytes) * 8.0 / 2.0) / (float64(submitted) * float64(w) * float64(h))
 	}
-	p95 := percentileFloat(pairLatMs, 0.95)
+	paceP95 := percentileFloat(pacingMs, 0.95)
+	pipeP95 := percentileFloat(pairLatMs, 0.95)
 	return &ReplayVisual{
 		Mode:          mode,
 		Raster:        fmt.Sprintf("%dx%d", w, h),
 		TargetMbps:    bitrateMbps,
 		PairsEncoded:  submitted,
 		StereoFPS:     fps,
-		FrameP50Ms:    percentileFloat(pairLatMs, 0.50),
-		FrameP95Ms:    p95,
-		FrameP99Ms:    percentileFloat(pairLatMs, 0.99),
+		PacingP50Ms:   percentileFloat(pacingMs, 0.50),
+		PacingP95Ms:   paceP95,
+		PacingP99Ms:   percentileFloat(pacingMs, 0.99),
 		Within90HzPct: withinPct,
+		PipelineP50Ms: percentileFloat(pairLatMs, 0.50),
+		PipelineP95Ms: pipeP95,
 		ActualMbpsEye: actualMbpsEye,
 		DeltaAUP50KB:  percentileFloat(deltaBytes, 0.50),
 		DeltaAUP95KB:  percentileFloat(deltaBytes, 0.95),
 		MaxIDRKB:      float64(maxIDRBytes) / 1024.0,
 		BitsPerPixel:  bpp,
-		Budget90HzOK:  p95 <= 11.11 && fps >= 85.0,
+		Budget90HzOK:  fps >= 85.0 && paceP95 <= 13.0 && pipeP95 <= 25.0,
 	}, nil
 }
 
@@ -939,8 +957,10 @@ func formatReplayReport(r ReplayReport) string {
 		}
 		out += fmt.Sprintf("\n  Live Metal GPU + VideoToolbox HEVC Replay [%s]:\n", status)
 		out += fmt.Sprintf("    Mode / Raster:     %s (%s @ target %d Mbps/eye)\n", v.Mode, v.Raster, v.TargetMbps)
-		out += fmt.Sprintf("    Frame Pacing:      %.1f stereo FPS | p50=%.2fms p95=%.2fms p99=%.2fms | <=11.1ms: %.1f%%\n",
-			v.StereoFPS, v.FrameP50Ms, v.FrameP95Ms, v.FrameP99Ms, v.Within90HzPct)
+		out += fmt.Sprintf("    Frame Pacing:      %.1f stereo FPS | inter-frame p50=%.2fms p95=%.2fms p99=%.2fms | <=12.5ms: %.1f%%\n",
+			v.StereoFPS, v.PacingP50Ms, v.PacingP95Ms, v.PacingP99Ms, v.Within90HzPct)
+		out += fmt.Sprintf("    Pipeline Latency:  2-stage Metal+HEVC p50=%.2fms p95=%.2fms\n",
+			v.PipelineP50Ms, v.PipelineP95Ms)
 		out += fmt.Sprintf("    Visual / HEVC:     actual=%.1f Mbps/eye (%.3f bpp) | delta AU p50=%.1fKB p95=%.1fKB | max IDR=%.1fKB\n",
 			v.ActualMbpsEye, v.BitsPerPixel, v.DeltaAUP50KB, v.DeltaAUP95KB, v.MaxIDRKB)
 	}

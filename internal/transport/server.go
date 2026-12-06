@@ -486,8 +486,8 @@ func (s *Server) PrepareStereoPair(pairID uint64) (leftC2W, leftProj, rightC2W, 
 	s.nextPoseSeq++
 	seq := s.nextPoseSeq
 	sampleMs := float64(time.Since(s.start).Microseconds()) / 1000.0
-	osX := float32(1.08)
-	osY := float32(1.08)
+	osX := float32(controller.OXFloor)
+	osY := float32(controller.OYFloor)
 	if s.hasPose {
 		if s.latestPose.Seq > seq {
 			seq = s.latestPose.Seq
@@ -543,9 +543,9 @@ func (s *Server) PrepareStereoPair(pairID uint64) (leftC2W, leftProj, rightC2W, 
 		if projBaseX < 0.2 {
 			projBaseX = controller.ProjBase0Default
 		}
-		needRad := controller.OverscanNeedXRad(s.smoothedRateDps, 0, s.smoothedLatMps*0.35, 0.065)
-		ox := controller.OverscanFeedforward(projBaseX, needRad, 1.08, controller.OXCap)
-		oy := math.Max(1.08, math.Min(controller.OYCap, 1.0+0.55*(ox-1.0)))
+		needRad := controller.OverscanNeedXRad(s.smoothedRateDps, 0, s.smoothedLatMps*0.55, 0.065)
+		ox := controller.OverscanFeedforward(projBaseX, needRad, controller.OXFloor, controller.OXCap)
+		oy := math.Max(controller.OYFloor, math.Min(controller.OYCap, 1.0+0.60*(ox-1.0)))
 		osX = float32(ox)
 		osY = float32(oy)
 		s.lastOverscan = [2]float32{osX, osY}
@@ -1408,7 +1408,8 @@ func (s *Server) handlePose(pose PoseDatagram) {
 		if dt > 0.002 && dt < 0.25 {
 			dot := fwd[0]*s.prevFwd[0] + fwd[1]*s.prevFwd[1] + fwd[2]*s.prevFwd[2]
 			dot = math.Max(-1, math.Min(1, dot))
-			angDps := math.Acos(dot) * (180.0 / math.Pi) / dt
+			angDeg := math.Acos(dot) * (180.0 / math.Pi)
+			angDps := angDeg / dt
 			// Instant whip-pan attack, smooth decay so sudden turns widen overscan immediately.
 			if angDps > s.smoothedRateDps {
 				s.smoothedRateDps = 0.85*angDps + 0.15*s.smoothedRateDps
@@ -1416,13 +1417,13 @@ func (s *Server) handlePose(pose PoseDatagram) {
 				s.smoothedRateDps = 0.06*angDps + 0.94*s.smoothedRateDps
 			}
 
-			// Damped 3D head linear velocity with fast reversal braking and teleport guard.
+			// Damped 3D head linear velocity with fast reversal braking and snap-turn/teleport guard.
 			dx := pos[0] - s.prevPos[0]
 			dy := pos[1] - s.prevPos[1]
 			dz := pos[2] - s.prevPos[2]
 			stepDist := math.Sqrt(dx*dx + dy*dy + dz*dz)
-			if stepDist > 0.35 {
-				// Teleport or sitting<->standing reference-space jump: zero velocity immediately.
+			if stepDist > 0.12 || angDeg > 12.0 {
+				// Discrete snap-turn, teleport, or sitting<->standing jump: zero linear velocity immediately.
 				s.smoothedVel = [3]float64{}
 				s.smoothedLatMps = 0
 			} else {

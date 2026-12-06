@@ -238,4 +238,21 @@ describe('IWSDKInputLocomotor & Q72I wire encoding', () => {
     const dec = decodeQ72H(h);
     assert.deepEqual(dec, { hand: 1, intensity: 200, flags: 1, durationMs: 35, seq: 9 });
   });
+
+  it('pivots Snap Turn in-place around standing head XZ without sideways swing', () => {
+    const loc = new IWSDKInputLocomotor({ snapTurnDeg: 30, turnMode: 'snap' });
+    const headLocal = id4();
+    headLocal[12] = 0.65;
+    headLocal[14] = -0.45;
+    const before = loc.worldMatrix(headLocal);
+    loc.stepLocomotion({
+      dtSec: 1 / 90,
+      headForwardXZ: [0, -1],
+      headLocalXZ: [headLocal[12], headLocal[14]],
+      rightStickX: 0.9,
+    });
+    const after = loc.worldMatrix(headLocal);
+    assert.ok(Math.abs(after[12] - before[12]) < 1e-5, `head world X swung: ${before[12]} -> ${after[12]}`);
+    assert.ok(Math.abs(after[14] - before[14]) < 1e-5, `head world Z swung: ${before[14]} -> ${after[14]}`);
+  });
 });
