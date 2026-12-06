@@ -17,8 +17,8 @@ func TestWebSocketRoundTripTextAndLargeBinary(t *testing.T) {
 		}
 		defer func() { _ = ws.Close() }()
 		for {
-			op, msg, err := ws.ReadMessage()
-			if err != nil {
+			op, msg, readErr := ws.ReadMessage()
+			if readErr != nil {
 				return
 			}
 			if op == wsOpText {
@@ -37,7 +37,7 @@ func TestWebSocketRoundTripTextAndLargeBinary(t *testing.T) {
 	}
 	defer func() { _ = cli.Close() }()
 
-	if err := cli.WriteText([]byte(`{"hello":"opencloudxr"}`)); err != nil {
+	if err = cli.WriteText([]byte(`{"hello":"opencloudxr"}`)); err != nil {
 		t.Fatalf("WriteText: %v", err)
 	}
 	op, got, err := cli.ReadMessage()
@@ -47,7 +47,7 @@ func TestWebSocketRoundTripTextAndLargeBinary(t *testing.T) {
 
 	// Test >65 KiB payload (exercises 64-bit length framing)
 	big := bytes.Repeat([]byte{0xA5, 0x5A, 0x3C, 0xC3}, 25000)
-	if err := cli.WriteBinary(big); err != nil {
+	if err = cli.WriteBinary(big); err != nil {
 		t.Fatalf("WriteBinary: %v", err)
 	}
 	op, gotBig, err := cli.ReadMessage()
