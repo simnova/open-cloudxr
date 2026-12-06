@@ -297,6 +297,7 @@ func (s *Server) Start(parent context.Context) error {
 	httpMux.HandleFunc("/api/switch-url", s.handleSwitchURL)
 	httpMux.HandleFunc("/api/bitrate", s.handleBitrate)
 	httpMux.HandleFunc("/api/render-scale", s.handleRenderScale)
+	httpMux.HandleFunc("/api/test-haptic", s.handleTestHaptic)
 	httpMux.HandleFunc("/dashboard", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/dashboard.html", http.StatusFound)
 	})
@@ -977,6 +978,42 @@ func (s *Server) handleBitrate(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "bitrateBps": bps})
+}
+
+func (s *Server) handleTestHaptic(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Hand       uint8  `json:"hand"`
+		Intensity  uint8  `json:"intensity"`
+		DurationMs uint32 `json:"durationMs"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if req.Hand > 1 {
+		http.Error(w, "hand must be 0 or 1", http.StatusBadRequest)
+		return
+	}
+	if req.Intensity == 0 {
+		req.Intensity = 180
+	}
+	if req.DurationMs == 0 || req.DurationMs > 2000 {
+		req.DurationMs = 60
+	}
+	seq := uint32(s.hapticsSent.Load() + 1)
+	sent := s.SendHaptic(HapticDatagram{
+		Hand:       req.Hand,
+		Intensity:  req.Intensity,
+		Flags:      1,
+		DurationMs: req.DurationMs,
+		Seq:        seq,
+	})
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "sent": sent, "hand": req.Hand})
 }
 
 func autoDRSName(mode uint32) string {

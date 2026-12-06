@@ -487,6 +487,7 @@
     dv.setUint32(24, codecEpoch, true);
     if (hvccLen > 0) u8.set(hvcc, 28);
     chunk.copyTo(u8.subarray(28 + hvccLen));
+    if (ws.bufferedAmount > 4 * 1024 * 1024) return; // cap WS backpressure (~4 MB)
     ws.send(buf);
     encodedFrames[eye]++;
     if (activeSession && pendingPairID !== 0n && !pumpScheduled) {
@@ -496,11 +497,17 @@
   }
 
   function initEncoders() {
-    if (encoders[0] && encoders[1]) return;
+    if (encoders[0] && encoders[1] && encoders[0].state !== 'closed' && encoders[1].state !== 'closed') return;
     for (let eye = 0; eye < 2; eye++) {
+      if (encoders[eye] && encoders[eye].state !== 'closed') continue;
       const enc = new VideoEncoder({
         output: (chunk, meta) => sendEncodedChunk(eye, chunk, meta),
-        error: (err) => console.error('[opencloudxr-urlbridge] encoder error eye=' + eye, err),
+        error: (err) => {
+          console.error('[opencloudxr-urlbridge] encoder error eye=' + eye, err);
+          try { encoders[eye]?.close(); } catch { /* noop */ }
+          encoders[eye] = null;
+          pendingKey[eye] = true;
+        },
       });
       enc.configure({ ...baseEncCfg, bitrate: currentBitrateBps });
       encoders[eye] = enc;
@@ -904,23 +911,25 @@
         try {
           encoders[0].configure({ ...baseEncCfg, bitrate: nextBps });
           encoders[1].configure({ ...baseEncCfg, bitrate: nextBps });
+          pendingKey[0] = true;
+          pendingKey[1] = true;
         } catch { /* keep existing session */ }
         // Skip encoding this tick so VideoToolbox finishes parameter update cleanly
         if (!pumpScheduled) {
           pumpScheduled = true;
           setTimeout(pumpNextFrame, 4);
         }
-        drsGapInvalid = true;
+        clearDRSWindow();
         return;
       }
     }
     // Gate WebGL rendering on VideoEncoder queue depth so heavy scenes never
     // starve Chromium's GPU process from draining hardware VideoToolbox frames!
-    // Encoder backpressure is NOT a GPU-fill signal — invalidate the interval
+    // Encoder backpressure is NOT a GPU-fill signal — clear the window
     // so Auto-DRS does not downscale a VideoToolbox stall.
-    if (encoders[0] && (encoders[0].encodeQueueSize >= 2 || encoders[1].encodeQueueSize >= 2)) {
+    if (encoders[0] && encoders[1] && (encoders[0].encodeQueueSize >= 2 || encoders[1].encodeQueueSize >= 2)) {
       skippedQueue++;
-      drsGapInvalid = true;
+      clearDRSWindow();
       return;
     }
     const pid = pendingPairID;
@@ -1076,17 +1085,18 @@
     return ~(sign | linToUlaw[Math.min(mag >> 2, 8191)]) & 0xff;
   }
 
-  function sendPageAudio(codec, flags, samplesPerCh, payload) {
-    if (!ws || ws.readyState !== WebSocket.OPEN || !payload || payload.byteLength === 0) return;
+  function sendPageAudio(codec, flags, samplesPerCh, payload, explicitRtpTs) {
+    if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 4 * 1024 * 1024 || !payload || payload.byteLength === 0) return;
     const buf = new ArrayBuffer(12 + payload.byteLength);
     const dv = new DataView(buf);
+    const rtp = explicitRtpTs !== undefined ? (explicitRtpTs >>> 0) : (audioRtpTs >>> 0);
     dv.setUint8(0, 0x03);
     dv.setUint8(1, codec);
     dv.setUint8(2, flags);
     dv.setUint16(4, samplesPerCh, true);
-    dv.setUint32(8, audioRtpTs >>> 0, true);
+    dv.setUint32(8, rtp, true);
     new Uint8Array(buf, 12).set(payload);
-    audioRtpTs = (audioRtpTs + samplesPerCh) >>> 0;
+    if (explicitRtpTs === undefined) audioRtpTs = (audioRtpTs + samplesPerCh) >>> 0;
     audioTxPackets++;
     ws.send(buf);
   }
@@ -1104,7 +1114,8 @@
           output: (chunk) => {
             const p = new Uint8Array(chunk.byteLength);
             chunk.copyTo(p);
-            sendPageAudio(3, 3, 480, p); // codec=OPUS, flags=STEREO|PLC_OK
+            const rtp = Math.round((chunk.timestamp * 48000) / 1_000_000) >>> 0;
+            sendPageAudio(3, 3, 480, p, rtp); // codec=OPUS, flags=STEREO|PLC_OK
           },
           error: () => { audioUseOpus = false; },
         });
@@ -1119,7 +1130,14 @@
 
   const TAP_WORKLET_SRC = `
     class OcxrTap extends AudioWorkletProcessor {
-      constructor() { super(); this.l = new Float32Array(480); this.r = new Float32Array(480); this.p = 0; }
+      constructor(opts) {
+        super();
+        const sr = (opts && opts.processorOptions && opts.processorOptions.sampleRate) || sampleRate || 48000;
+        this.blk = Math.max(128, Math.round(sr * 0.01));
+        this.l = new Float32Array(this.blk);
+        this.r = new Float32Array(this.blk);
+        this.p = 0;
+      }
       process(inputs, outputs) {
         const out = outputs[0];
         if (out) { for (let c = 0; c < out.length; c++) out[c].fill(0); }
@@ -1128,7 +1146,7 @@
         const c0 = inp[0], c1 = inp[1] || inp[0];
         for (let i = 0; i < c0.length; i++) {
           this.l[this.p] = c0[i]; this.r[this.p] = c1[i]; this.p++;
-          if (this.p >= 480) {
+          if (this.p >= this.blk) {
             const l = this.l.slice(0), r = this.r.slice(0);
             this.port.postMessage({ l, r }, [l.buffer, r.buffer]);
             this.p = 0;
@@ -1158,21 +1176,27 @@
 
   function emitTappedBlock(lRaw, rRaw, srcRate) {
     if (!lRaw || !rRaw || !ws || ws.readyState !== WebSocket.OPEN) return;
-    const l = srcRate && srcRate !== 48000 ? resampleTo48k(lRaw, srcRate) : lRaw;
-    const r = srcRate && srcRate !== 48000 ? resampleTo48k(rRaw, srcRate) : rRaw;
+    const l = (srcRate && srcRate !== 48000) || lRaw.length !== 480 ? resampleTo48k(lRaw, srcRate || 48000) : lRaw;
+    const r = (srcRate && srcRate !== 48000) || rRaw.length !== 480 ? resampleTo48k(rRaw, srcRate || 48000) : rRaw;
     if (audioUseOpus && audioEnc && audioEnc.state === 'configured') {
+      const tsUs = Math.round((audioRtpTs * 1_000_000) / 48000);
+      audioRtpTs = (audioRtpTs + 480) >>> 0;
+      const planar = new Float32Array(960);
+      planar.set(l, 0); planar.set(r, 480);
+      let ad = null;
       try {
-        const planar = new Float32Array(960);
-        planar.set(l, 0); planar.set(r, 480);
-        const ad = new AudioData({
+        ad = new AudioData({
           format: 'f32-planar', sampleRate: 48000,
           numberOfFrames: 480, numberOfChannels: 2,
-          timestamp: Math.round((audioRtpTs * 1_000_000) / 48000), data: planar,
+          timestamp: tsUs, data: planar,
         });
         audioEnc.encode(ad);
-        ad.close();
         return;
-      } catch { audioUseOpus = false; }
+      } catch {
+        audioUseOpus = false;
+      } finally {
+        if (ad) try { ad.close(); } catch { /* noop */ }
+      }
     }
     const ulaw = new Uint8Array(960);
     for (let i = 0; i < 480; i++) {
@@ -1259,7 +1283,10 @@
       const url = URL.createObjectURL(new Blob([TAP_WORKLET_SRC], { type: 'application/javascript' }));
       ctx.audioWorklet.addModule(url).then(() => {
         URL.revokeObjectURL(url);
-        const node = new AudioWorkletNode(ctx, 'ocxr-audio-tap', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 2 });
+        const node = new AudioWorkletNode(ctx, 'ocxr-audio-tap', {
+          numberOfInputs: 1, numberOfOutputs: 1, channelCount: 2,
+          processorOptions: { sampleRate: sr },
+        });
         const z = ctx.createGain();
         z.gain.value = 0;
         node.port.onmessage = (ev) => {
@@ -1295,15 +1322,17 @@
     };
   }
 
-  // Parallel-tap any Web Audio node that connects to ctx.destination
+  // Parallel-tap any Web Audio node that connects to ctx.destination (once per node)
+  const tappedNodes = new WeakSet();
   if (origNodeConnect) {
     AudioNode.prototype.connect = function hookedConnect(dst, ...rest) {
       const res = origNodeConnect.call(this, dst, ...rest);
       try {
         const ctx = this.context;
-        if (ctx && !ctx.__ocxrInternal && dst === ctx.destination) {
+        if (ctx && !ctx.__ocxrInternal && dst === ctx.destination && !tappedNodes.has(this)) {
           const tap = ensureContextTap(ctx);
           if (tap && this !== tap.bus && this !== tap.sink && (!ctx.__ocxrKeep || this !== ctx.__ocxrKeep.z)) {
+            tappedNodes.add(this);
             origNodeConnect.call(this, tap.bus);
           }
         }
@@ -1382,6 +1411,7 @@
     const src = micCtx.createBufferSource();
     src.buffer = ab;
     src.connect(micDst);
+    src.onended = () => { try { src.disconnect(); } catch { /* noop */ } };
     const now = micCtx.currentTime;
     if (micSchedTime < now + 0.005 || micSchedTime > now + 0.12) micSchedTime = now + 0.02;
     src.start(micSchedTime);
@@ -1430,22 +1460,48 @@
     };
   }
 
+  let wsGen = 0;
+  let reconnectTimer = null;
+
+  function closeBridgeWS() {
+    wsGen++;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (ws) {
+      const old = ws;
+      ws = null;
+      old.onopen = old.onmessage = old.onclose = old.onerror = null;
+      try { old.close(); } catch { /* noop */ }
+    }
+  }
+
   function connectBridge() {
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
-    ws = new WebSocket(WS_URL);
-    ws.binaryType = 'arraybuffer';
-    ws.onopen = () => console.log('[opencloudxr-urlbridge] connected to Go bridge:', WS_URL);
-    ws.onmessage = (ev) => {
+    closeBridgeWS();
+    const gen = ++wsGen;
+    const sock = new WebSocket(WS_URL);
+    sock.binaryType = 'arraybuffer';
+    ws = sock;
+    sock.onopen = () => {
+      if (gen !== wsGen) return;
+      console.log('[opencloudxr-urlbridge] connected to Go bridge:', WS_URL);
+    };
+    sock.onmessage = (ev) => {
+      if (gen !== wsGen) return;
       if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < 1) return;
       const typ = new Uint8Array(ev.data, 0, 1)[0];
       if (typ === 0x01) handlePoseMessage(ev.data);
       else if (typ === 0x04) handleMicAudioMessage(ev.data);
       else if (typ === 0x05) handleControlMessage(ev.data);
     };
-    ws.onclose = () => {
-      if (activeSession) setTimeout(connectBridge, 500);
+    sock.onclose = () => {
+      if (gen !== wsGen) return;
+      sock.onopen = sock.onmessage = sock.onclose = sock.onerror = null;
+      if (ws === sock) ws = null;
+      if (activeSession && !reconnectTimer) {
+        reconnectTimer = setTimeout(() => { reconnectTimer = null; connectBridge(); }, 500);
+      }
     };
-    ws.onerror = () => { /* onclose retries */ };
+    sock.onerror = () => { /* onclose retries */ };
   }
 
   // Expose live diagnostics for benchmarking & CDP inspection

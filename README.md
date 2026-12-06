@@ -36,7 +36,7 @@ sudo mv ./opencloudxr /usr/local/bin/opencloudxr
 Now probe your Mac, verify live hardware encoding, and start streaming:
 
 ```sh
-opencloudxr probe
+opencloudxr doctor
 opencloudxr bench --markdown
 opencloudxr serve --test-pattern --audio
 
@@ -176,7 +176,7 @@ Point `opencloudxr serve --url <https://...>` at **any unmodified public WebXR U
 
 ```text
 opencloudxr/
-├── cmd/opencloudxr/      # Single executable CLI (serve, probe, encode-check, bench, version)
+├── cmd/opencloudxr/      # Single executable CLI (serve, doctor, probe, encode-check, bench, version)
 ├── internal/
 │   ├── audio/            # Zero-alloc 48 kHz binaural ITD/ILD spatial audio + macOS 14.2+ CoreAudio Process Tap
 │   ├── controller/       # 90 Hz AIMD, projective trig + keystone overscan, 48B feedback/gaze, 3-tier foveation

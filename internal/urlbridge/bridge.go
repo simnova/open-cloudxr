@@ -747,6 +747,11 @@ func findChromeBin(explicit string) (string, error) {
 	return "", errors.New("urlbridge: no Chrome/Chromium browser found (pass --chrome-bin)")
 }
 
+// FindChromeBin resolves the host Chromium binary for --url mode.
+// Explicit paths must exist; otherwise well-known macOS app bundles and
+// PATH entries are probed in order. Exported for `opencloudxr doctor`.
+func FindChromeBin(explicit string) (string, error) { return findChromeBin(explicit) }
+
 func pickFreePort() (int, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

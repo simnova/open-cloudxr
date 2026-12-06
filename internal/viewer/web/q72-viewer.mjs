@@ -31,6 +31,28 @@ import {
   FOV_TIER_ADAPTIVE_FIXED,
 } from './feedback_gaze.mjs';
 
+// O(1) bounded timestamp ring buffer (eliminates 16k-element Array.splice per frame after ~3 min).
+class TimeRing {
+  constructor(cap) {
+    this.buf = new Float64Array(cap);
+    this.cap = cap;
+    this.head = 0;
+    this.len = 0;
+  }
+  push(t) {
+    this.buf[this.head] = t;
+    this.head = (this.head + 1) % this.cap;
+    if (this.len < this.cap) this.len++;
+  }
+  hz() {
+    if (this.len < 10) return 0;
+    const newest = this.buf[(this.head - 1 + this.cap) % this.cap];
+    const oldest = this.len < this.cap ? this.buf[0] : this.buf[this.head];
+    const span = newest - oldest;
+    return span > 0 ? (1000 * (this.len - 1)) / span : 0;
+  }
+}
+
 export const POSE_HZ = 90;
 const IDR_HOLD_MS = 1500;   // bounded repeat of IDR-request flag since needKey arose
 const HUD_DEPTH_M = 2.5;    // comfortable 2.5 m optical convergence for stereo HUD
@@ -379,8 +401,8 @@ export class Q72Viewer {
     this.latestPair = null;   // retained source frames (closed on replacement), consumed ONLY in XR RAF
     this.cachedPair = null;   // uploaded GPU textures: {poseSeq,epoch,capC2W_L,capProj_L,capC2W_R,capProj_R,sampleMs,recvMs,decodeMs}
     this.poseMats = null;     // latest local pose matrices for uplink
-    this.rafTimes = [];       // XR RAF timestamps (exact-90 readback), bounded 16k
-    this.drawTimes = [];      // fresh app-draw timestamps (distinct from RAF), bounded 16k
+    this.rafTimes = new TimeRing(SUBMIT_CAP);  // XR RAF timestamps (O(1) ring, zero splice)
+    this.drawTimes = new TimeRing(SUBMIT_CAP); // fresh app-draw timestamps (O(1) ring)
     this.noxrHz = 0;          // explicit no-XR scorer window rate (NOT native timing)
     this._pairTimes = [];
     this._lastLogAt = 0;
@@ -664,13 +686,19 @@ export class Q72Viewer {
       this.keyHvcc[h.eye].delete(h.poseSeq);
     }
     if (!this.configured[h.eye]) return true; // await paired key; counted via needKey
+    const dec = this.decoders[h.eye];
+    if (dec && typeof dec.decodeQueueSize === 'number' && dec.decodeQueueSize >= PENDING_CAP) {
+      try { this.asm._setNeedKey(now); } catch { this.asm.needKey = true; }
+      this.dropLog(`decoder${h.eye} queue backpressure (${dec.decodeQueueSize}); requesting IDR`);
+      return false;
+    }
     const chunkType = h.isKey ? 'key' : 'delta';
     const ts = h.poseSeq;
     const map = this.pendingDecode[h.eye];
     if (map.size >= PENDING_CAP) map.delete(map.keys().next().value);
     map.set(ts, h);
     try {
-      this.decoders[h.eye].decode(new EncodedVideoChunk({ type: chunkType, timestamp: ts, duration: 11111, data: h._au }));
+      dec.decode(new EncodedVideoChunk({ type: chunkType, timestamp: ts, duration: 11111, data: h._au }));
     } catch (e) {
       map.delete(ts);
       this.dropLog(`decode submit failed eye=${h.eye}: ${e.message}`);
@@ -1170,9 +1198,12 @@ export class Q72Viewer {
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.hudTex);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.hudCanvas);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-    this.hudDirty = false;
+    try {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.hudCanvas);
+      this.hudDirty = false;
+    } finally {
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    }
   }
 
   drawHud(eye, views) {
@@ -1203,7 +1234,6 @@ export class Q72Viewer {
     // Same-clock sample: performance.now() at the moment getViewerPose runs.
     const sampleMs = performance.now();
     this.rafTimes.push(t);
-    if (this.rafTimes.length > SUBMIT_CAP) this.rafTimes.splice(0, this.rafTimes.length - SUBMIT_CAP);
     let views = null;
     try {
       const pose = frame.getViewerPose(this.xrRefSpace);
@@ -1277,7 +1307,6 @@ export class Q72Viewer {
         this.ring.markSubmit(fresh.poseSeq, 1, now, fresh.R._ringIdx);
         this.submitRing.push([fresh.poseSeq, fresh.epoch, fresh.L._sampleMs, fresh.L._recvMs, now, now]);
         this.drawTimes.push(now);
-        if (this.drawTimes.length > SUBMIT_CAP) this.drawTimes.splice(0, this.drawTimes.length - SUBMIT_CAP);
         this.cachedPair = {
           poseSeq: fresh.poseSeq, epoch: fresh.epoch,
           capC2W_L: fresh.L._capC2W.slice(), capProj_L: fresh.L._capProj.slice(),
@@ -1576,20 +1605,12 @@ export class Q72Viewer {
   }
 
   xrRafHz() {
-    if (this.rafTimes.length < 10) return 0;
-    const span = this.rafTimes[this.rafTimes.length - 1] - this.rafTimes[0];
-    if (!(span > 0)) return 0;
-    return (1000 * (this.rafTimes.length - 1)) / span;
+    return this.rafTimes.hz();
   }
 
   metricsSummary() {
     const q = (a, p) => { if (!a.length) return 0; const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
-    const drawHz = (() => {
-      if (this.drawTimes.length < 10) return 0;
-      const span = this.drawTimes[this.drawTimes.length - 1] - this.drawTimes[0];
-      if (!(span > 0)) return 0;
-      return (1000 * (this.drawTimes.length - 1)) / span;
-    })();
+    const drawHz = this.drawTimes.hz();
     return {
       paired: this.pairedCount,
       submitted: this.submittedPairs,
@@ -1696,9 +1717,15 @@ export class Q72Viewer {
     try { this.transport?.close(); } catch { /* noop */ }
     this.transport = null;
     try {
-      if (this.gl && this.xrFBO) { this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null); this.gl.deleteFramebuffer(this.xrFBO); }
+      if (this.gl) {
+        if (this.xrFBO) { this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null); this.gl.deleteFramebuffer(this.xrFBO); }
+        if (this.hudTex) this.gl.deleteTexture(this.hudTex);
+        if (this.hudQuad) this.gl.deleteBuffer(this.hudQuad);
+        if (this.hudProg) this.gl.deleteProgram(this.hudProg);
+      }
     } catch { /* noop */ }
     this.xrFBO = null;
+    this.hudTex = null; this.hudQuad = null; this.hudProg = null; this.hudLoc = null;
     // Upload-only arm cleanup (generation-guarded via stop's gen++ above):
     // delete the arm's GL resources so a later generation never draws with a
     // stale context, and never touches a real XR session. Default runs

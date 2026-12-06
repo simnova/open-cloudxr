@@ -28,6 +28,8 @@ func main() {
 		err = runProbe(os.Args[2:])
 	case "encode-check":
 		err = runEncodeCheck(os.Args[2:])
+	case "doctor":
+		err = runDoctor(os.Args[2:])
 	case "bench":
 		err = runBench(os.Args[2:])
 	case "version", "-v", "--version":
@@ -59,6 +61,7 @@ Commands:
   serve         Start the WebTransport (HTTP/3) server + embedded WebXR viewer
   probe         Probe Apple Silicon Metal, VideoToolbox, and dual-engine topology
   encode-check  Run a live hardware hevc.rtvc dual-eye encode sanity check
+  doctor        Preflight checklist: hardware, LAN, ports, Chrome, macOS, ADB
   bench         Run an end-to-end Metal, VideoToolbox, Audio & Q72 wire benchmark
   version       Print version and platform metadata
 

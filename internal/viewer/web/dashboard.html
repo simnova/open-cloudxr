@@ -41,6 +41,8 @@
     <span id="ctrlPill" class="pill">WARMUP</span>
   </h1>
   <div class="row">
+    <button id="rumbleL" type="button" title="Pulse Quest 3 left controller (Q72H)">Rumble L</button>
+    <button id="rumbleR" type="button" title="Pulse Quest 3 right controller (Q72H)">Rumble R</button>
     <button id="exportBtn" type="button">Export JSON</button>
     <a href="/api/metrics" target="_blank" rel="noopener" style="font-size:0.86rem;">/api/metrics</a>
     <a href="/" style="font-size:0.86rem;">&larr; WebXR Viewer</a>
@@ -343,6 +345,22 @@ $('autoDrs').onchange = async () => {
     $('bpsMsg').textContent = 'Auto-DRS update failed: ' + e.message;
   }
 };
+
+async function testHaptic(hand) {
+  try {
+    const r = await fetch('/api/test-haptic', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hand, intensity: 190, durationMs: 65 }),
+    });
+    const j = await r.json();
+    $('bpsMsg').textContent = j.sent ? `Sent Q72H rumble to ${hand === 0 ? 'Left' : 'Right'} Touch controller.` : 'Connect Quest 3 headset first to test haptics.';
+  } catch (e) {
+    $('bpsMsg').textContent = 'Haptic test failed: ' + e.message;
+  }
+}
+$('rumbleL').onclick = () => testHaptic(0);
+$('rumbleR').onclick = () => testHaptic(1);
 
 $('exportBtn').onclick = () => {
   const payload = {

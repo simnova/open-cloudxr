@@ -281,6 +281,11 @@ make build
               <td>Runs a 4-second Apple Silicon hardware scorecard measuring Metal PBR + dual VideoToolbox <code>hevc.rtvc</code> 90 Hz throughput/latency, 48 kHz binaural audio headroom, and zero-alloc Q72 wire codecs.</td>
             </tr>
             <tr>
+              <td><code>opencloudxr doctor</code></td>
+              <td><code>--json</code>, <code>--http :8080</code>, <code>--wt :4433</code>, <code>--chrome-bin</code></td>
+              <td>Runs a concurrent pre-flight check across Apple Silicon Metal/VideoToolbox, LAN IPs, TCP/UDP port availability, Chromium, macOS 14.2+ CoreAudio tap support, and optional ADB headset detection.</td>
+            </tr>
+            <tr>
               <td><code>opencloudxr probe</code></td>
               <td><code>--json</code>, <code>--out profile.json</code></td>
               <td>Probes Apple Silicon CPU/GPU cores, VideoToolbox <code>BaseFrameQP</code>/<code>LTR</code>, and dual Media Engine topology.</td>
