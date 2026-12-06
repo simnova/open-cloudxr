@@ -107,7 +107,10 @@ type Server struct {
 	sessFirstPose    bool
 	prevPoseTime     time.Time
 	prevFwd          [3]float64
+	prevPos          [3]float64
 	smoothedRateDps  float64
+	smoothedVel      [3]float64
+	smoothedLatMps   float64
 	lastIDRTime      time.Time
 	nextPoseSeq      uint32
 	pairMeta         [256]pairSnapshot
@@ -474,13 +477,48 @@ func (s *Server) PrepareStereoPair(pairID uint64) (leftC2W, leftProj, rightC2W, 
 		copy(rightC2W[:], s.latestPose.Mats[32:48])
 		copy(rightProj[:], s.latestPose.Mats[48:64])
 
-		// Dynamic projective overscan driven by live head angular rate (oX in [1.08, 1.45],
-		// coupled yaw-keystone oY >= 1 + 0.55*(oX - 1)): crisp when still, wide on whip-pans.
+		// Damped short-horizon 6-DoF translational prediction (28 ms lead, capped at
+		// 6 cm, faded to 0 if pose stream ages past 25-50 ms). Because the predicted
+		// c2w is stamped into pairMeta/Q72F headers, Quest 3's 90 Hz planar-parallax
+		// homography seamlessly cancels any residual error without double-warping.
+		if !s.prevPoseTime.IsZero() {
+			ageSec := time.Since(s.prevPoseTime).Seconds()
+			if ageSec >= 0 && ageSec < 0.050 {
+				fade := 1.0
+				if ageSec > 0.025 {
+					fade = (0.050 - ageSec) / 0.025
+				}
+				lead := 0.028 * fade
+				px := s.smoothedVel[0] * lead
+				py := s.smoothedVel[1] * lead
+				pz := s.smoothedVel[2] * lead
+				pLen := math.Sqrt(px*px + py*py + pz*pz)
+				const predMaxShiftM = 0.06
+				if pLen > predMaxShiftM {
+					sc := predMaxShiftM / pLen
+					px *= sc
+					py *= sc
+					pz *= sc
+				}
+				if pLen > 1e-5 {
+					leftC2W[12] += float32(px)
+					leftC2W[13] += float32(py)
+					leftC2W[14] += float32(pz)
+					rightC2W[12] += float32(px)
+					rightC2W[13] += float32(py)
+					rightC2W[14] += float32(pz)
+				}
+			}
+		}
+
+		// Dynamic projective overscan driven by live head angular rate + lateral sway
+		// velocity (oX in [1.08, 1.45], coupled yaw-keystone oY >= 1 + 0.55*(oX - 1)):
+		// crisp when still, wider on whip-pans and brisk side-to-side swaying.
 		projBaseX := math.Abs(float64(leftProj[0]))
 		if projBaseX < 0.2 {
 			projBaseX = controller.ProjBase0Default
 		}
-		needRad := controller.OverscanNeedXRad(s.smoothedRateDps, 0, 0, 0.065)
+		needRad := controller.OverscanNeedXRad(s.smoothedRateDps, 0, s.smoothedLatMps*0.35, 0.065)
 		ox := controller.OverscanFeedforward(projBaseX, needRad, 1.08, controller.OXCap)
 		oy := math.Max(1.08, math.Min(controller.OYCap, 1.0+0.55*(ox-1.0)))
 		osX = float32(ox)
@@ -599,16 +637,18 @@ func (s *Server) aimdLoop() {
 		var nextBps uint32
 		if connected {
 			if hasFeedback {
-				// Feed real measured Quest 3 RTT (not hardcoded 22 ms) and only flag
-				// real congestion/loss events (network write drops, decoder errors, or >50 ms stalls).
+				// Feed excess Wi-Fi queuing delay (above 14 ms nominal LAN RTT) so a healthy
+				// 15-26 ms Wi-Fi link holds full target bitrate while >30 ms congestion or
+				// any network/decoder loss triggers smooth AIMD backoff.
 				rttMs := fb.RttMs()
 				if rttMs <= 0 {
 					rttMs = 10.0
 				}
+				congestionAgeMs := math.Max(0, rttMs-14.0)
 				loss := fb.LossFlags&(controller.LossDecoderError|controller.LossIncompleteAU) != 0 ||
 					fb.AgeAtDrawMs() > 50.0 ||
 					netDrop
-				s.ctrl.Tick10Hz(nowMs, gHat, rttMs, 0, loss)
+				s.ctrl.Tick10Hz(nowMs, gHat, congestionAgeMs, 0, loss)
 				s.lastCtrlState = s.ctrl.State().String()
 				nextBps = uint32(s.ctrl.BEye())
 			} else {
@@ -1153,6 +1193,9 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	s.latestPose = PoseDatagram{}
 	s.latestInput = InputDatagram{}
 	s.smoothedRateDps = 0
+	s.smoothedVel = [3]float64{}
+	s.smoothedLatMps = 0
+	s.prevPos = [3]float64{}
 	s.prevPoseTime = time.Time{}
 	s.prevSeq = [2]uint32{}
 	s.eyeNeedsIDR = [2]bool{true, true}
@@ -1281,6 +1324,8 @@ func (s *Server) handlePose(pose PoseDatagram) {
 		fwd[2] /= fLen
 	}
 
+	pos := [3]float64{float64(pose.Mats[12]), float64(pose.Mats[13]), float64(pose.Mats[14])}
+
 	needIDR := false
 	s.mu.Lock()
 	if s.hasPose && !s.prevPoseTime.IsZero() {
@@ -1295,9 +1340,58 @@ func (s *Server) handlePose(pose PoseDatagram) {
 			} else {
 				s.smoothedRateDps = 0.06*angDps + 0.94*s.smoothedRateDps
 			}
+
+			// Damped 3D head linear velocity with fast reversal braking and teleport guard.
+			dx := pos[0] - s.prevPos[0]
+			dy := pos[1] - s.prevPos[1]
+			dz := pos[2] - s.prevPos[2]
+			stepDist := math.Sqrt(dx*dx + dy*dy + dz*dz)
+			if stepDist > 0.35 {
+				// Teleport or sitting<->standing reference-space jump: zero velocity immediately.
+				s.smoothedVel = [3]float64{}
+				s.smoothedLatMps = 0
+			} else {
+				vx, vy, vz := dx/dt, dy/dt, dz/dt
+				spd := math.Sqrt(vx*vx + vy*vy + vz*vz)
+				const maxVelMps = 2.5
+				if spd > maxVelMps {
+					sc := maxVelMps / spd
+					vx *= sc
+					vy *= sc
+					vz *= sc
+					spd = maxVelMps
+				}
+				prevSpd := math.Sqrt(s.smoothedVel[0]*s.smoothedVel[0] + s.smoothedVel[1]*s.smoothedVel[1] + s.smoothedVel[2]*s.smoothedVel[2])
+				dotV := vx*s.smoothedVel[0] + vy*s.smoothedVel[1] + vz*s.smoothedVel[2]
+				alpha := 0.35
+				if dotV < 0 {
+					// Sway direction reversal: brake hard to eliminate overshoot.
+					alpha = 0.65
+				} else if spd < prevSpd {
+					alpha = 0.55
+				}
+				s.smoothedVel[0] = alpha*vx + (1-alpha)*s.smoothedVel[0]
+				s.smoothedVel[1] = alpha*vy + (1-alpha)*s.smoothedVel[1]
+				s.smoothedVel[2] = alpha*vz + (1-alpha)*s.smoothedVel[2]
+				newSpd := math.Sqrt(s.smoothedVel[0]*s.smoothedVel[0] + s.smoothedVel[1]*s.smoothedVel[1] + s.smoothedVel[2]*s.smoothedVel[2])
+				if newSpd < 0.015 {
+					s.smoothedVel[0] *= 0.5
+					s.smoothedVel[1] *= 0.5
+					s.smoothedVel[2] *= 0.5
+				}
+				if spd > s.smoothedLatMps {
+					s.smoothedLatMps = 0.70*spd + 0.30*s.smoothedLatMps
+				} else {
+					s.smoothedLatMps = 0.08*spd + 0.92*s.smoothedLatMps
+				}
+			}
+		} else if dt >= 0.25 {
+			s.smoothedVel = [3]float64{}
+			s.smoothedLatMps = 0
 		}
 	}
 	s.prevFwd = fwd
+	s.prevPos = pos
 	s.prevPoseTime = now
 	s.latestPose = pose
 	s.hasPose = true

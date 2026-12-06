@@ -372,6 +372,7 @@ export class Q72Viewer {
     this.reconfigs = 0;
     this.drawErrors = 0;
     this.drawErrorFirst = null;
+    this._glCheckedDraws = 0;
     this.outOfRange = 0;
     this.laterEyeGaps = [];
     this.lastPairMs = 0;
@@ -1439,8 +1440,12 @@ export class Q72Viewer {
     try {
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sub.colorTexture, 0);
     } catch (e) { throw new Error(`FBO attach eye${eye}: ${(e && e.message) || e}`); }
-    const fbStatus = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-    if (fbStatus !== gl.FRAMEBUFFER_COMPLETE) throw new Error(`FBO incomplete: ${fbStatus}`);
+    const verifyGL = this._glCheckedDraws < 4 || (this._glCheckedDraws % 180) === 0;
+    this._glCheckedDraws++;
+    if (verifyGL) {
+      const fbStatus = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+      if (fbStatus !== gl.FRAMEBUFFER_COMPLETE) throw new Error(`FBO incomplete: ${fbStatus}`);
+    }
     const vp = sub.viewport;
     gl.viewport(vp.x, vp.y, vp.width, vp.height);
     try { gl.disable(gl.DEPTH_TEST); } catch { /* inactive depth */ }
@@ -1465,8 +1470,10 @@ export class Q72Viewer {
       this.drawHud(eye, views);
       gl.disable(gl.SCISSOR_TEST);
     }
-    const err = gl.getError();
-    if (err !== gl.NO_ERROR) throw new Error(`GL error eye${eye}: ${err}`);
+    if (verifyGL) {
+      const err = gl.getError();
+      if (err !== gl.NO_ERROR) throw new Error(`GL error eye${eye}: ${err}`);
+    }
   }
 
   // ---- Paced no-XR mode: same wire + dual decode, 2D canvas present ----

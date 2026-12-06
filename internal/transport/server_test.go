@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -171,4 +172,67 @@ func TestServerEyeNeedsIDRHaltsOrphanDeltas(t *testing.T) {
 		t.Fatalf("eyeNeedsIDR = %v, want [true false]", srv.eyeNeedsIDR)
 	}
 	srv.mu.Unlock()
+}
+
+func makePoseAtX(seq uint32, x float32) PoseDatagram {
+	lC2W, lProj := defaultEyeMatrices(0)
+	rC2W, rProj := defaultEyeMatrices(1)
+	lC2W[12] += x
+	rC2W[12] += x
+	var mats [64]float32
+	copy(mats[0:16], lC2W[:])
+	copy(mats[16:32], lProj[:])
+	copy(mats[32:48], rC2W[:])
+	copy(mats[48:64], rProj[:])
+	return PoseDatagram{Seq: seq, SampleMs: float64(seq) * 11.1, Mats: mats}
+}
+
+func TestServerLinearPosePredictionAndClamps(t *testing.T) {
+	srv, err := NewServer(ServerConfig{HTTPAddr: "127.0.0.1:0", WTAddr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// Simulate steady 1.0 m/s lateral sway to +X at ~90 Hz (11 ms per step = 0.011 m).
+	var lastX float32
+	for i := uint32(1); i <= 8; i++ {
+		lastX = float32(i-1) * 0.011
+		srv.handlePose(makePoseAtX(i, lastX))
+		time.Sleep(11 * time.Millisecond)
+	}
+	lC2W, _, rC2W, _ := srv.PrepareStereoPair(10)
+	baseLX := -0.032 + lastX
+	baseRX := 0.032 + lastX
+	shiftL := float64(lC2W[12] - baseLX)
+	shiftR := float64(rC2W[12] - baseRX)
+	if shiftL < 0.012 || shiftL > 0.0605 {
+		t.Fatalf("predicted lateral shift = %.4f m, want in [0.012, 0.06]", shiftL)
+	}
+	if math.Abs(shiftL-shiftR) > 1e-5 {
+		t.Fatalf("IPD shift mismatch: L=%.6f R=%.6f", shiftL, shiftR)
+	}
+	// pairMeta must carry the exact same predicted c2w so Quest 3 homography stays exact.
+	srv.mu.RLock()
+	snap := srv.pairMeta[10%256]
+	srv.mu.RUnlock()
+	if snap.c2w[0][12] != lC2W[12] || snap.c2w[1][12] != rC2W[12] {
+		t.Fatalf("pairMeta c2w mismatch with PrepareStereoPair return")
+	}
+
+	// Teleport / sitting-to-standing jump (>0.35 m) must zero velocity immediately.
+	srv.handlePose(makePoseAtX(20, lastX+1.50))
+	lTele, _, _, _ := srv.PrepareStereoPair(11)
+	if diff := math.Abs(float64(lTele[12] - (-0.032 + lastX + 1.50))); diff > 1e-5 {
+		t.Fatalf("teleport jump should not extrapolate, got diff=%.6f m", diff)
+	}
+
+	// Stale pose (>55 ms old) must fade prediction completely to zero.
+	srv.mu.Lock()
+	srv.smoothedVel = [3]float64{2.0, 0, 0}
+	srv.prevPoseTime = time.Now().Add(-60 * time.Millisecond)
+	srv.mu.Unlock()
+	lStale, _, _, _ := srv.PrepareStereoPair(12)
+	if diff := math.Abs(float64(lStale[12] - (-0.032 + lastX + 1.50))); diff > 1e-5 {
+		t.Fatalf("stale pose should not extrapolate, got diff=%.6f m", diff)
+	}
 }

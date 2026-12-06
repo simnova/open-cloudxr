@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { computeReprojectHomography, homographyCoversViewport } from '../web/q72-reproject.mjs';
+import {
+  applyHomography,
+  computeReprojectHomography,
+  DEFAULT_PARALLAX_DEPTH_M,
+  homographyCoversViewport,
+} from '../web/q72-reproject.mjs';
 
 function rotYXZ(yaw, pitch, roll) {
   const cy = Math.cos(yaw), sy = Math.sin(yaw);
@@ -34,4 +39,69 @@ test('computeReprojectHomography cancels identical non-zero 3D head orientation 
     assert.ok(Math.abs(H[4] - 1 / 1.20) < 1e-4, `H[4]=${H[4]}`);
     assert.ok(Math.abs(H[1]) < 1e-5 && Math.abs(H[2]) < 1e-5 && Math.abs(H[3]) < 1e-5 && Math.abs(H[5]) < 1e-5);
   }
+});
+
+function symProj(f = 1.0, os = 1.0) {
+  return new Float32Array([
+    f / os, 0, 0, 0,
+    0, f / os, 0, 0,
+    0, 0, -1.001, -1,
+    0, 0, -0.10005, 0,
+  ]);
+}
+
+test('planar-parallax reprojection compensates lateral sway in exact VOR direction', () => {
+  const curProj = symProj(1.0, 1.0);
+  const capProj = symProj(1.0, 1.15);
+  const capC2W = rotYXZ(0, 0, 0);
+  const curC2W = rotYXZ(0, 0, 0);
+  // Head sways RIGHT by +0.11 m. A stationary object directly ahead at z = -2.2 m
+  // now sits at current NDC x = -0.11 / 2.2 = -0.05 (to the user's left).
+  curC2W[12] += 0.11;
+
+  const H = computeReprojectHomography(capC2W, capProj, curC2W, curProj, DEFAULT_PARALLAX_DEPTH_M);
+  assert.equal(homographyCoversViewport(H), true);
+  // Sampling at current NDC x = -0.05 must land back on capture center (u = 0.5, v = 0.5).
+  const uvObj = applyHomography(H, -0.11 / DEFAULT_PARALLAX_DEPTH_M, 0);
+  assert.equal(uvObj.valid, true);
+  assert.ok(Math.abs(uvObj.u - 0.5) < 1e-4, `expected u=0.5, got ${uvObj.u}`);
+  assert.ok(Math.abs(uvObj.v - 0.5) < 1e-4, `expected v=0.5, got ${uvObj.v}`);
+  // Center of current viewport (nx = 0) samples to the RIGHT of capture center (u > 0.5),
+  // shifting the rendered world LEFT on screen.
+  const uvCenter = applyHomography(H, 0, 0);
+  assert.ok(uvCenter.u > 0.52, `expected u > 0.52, got ${uvCenter.u}`);
+});
+
+test('planar-parallax reprojection magnifies smoothly on forward sway', () => {
+  const curProj = symProj(1.0, 1.0);
+  const capProj = symProj(1.0, 1.15);
+  const capC2W = rotYXZ(0, 0, 0);
+  const curC2W = rotYXZ(0, 0, 0);
+  // Head leans FORWARD by 0.15 m along -Z.
+  curC2W[14] -= 0.15;
+
+  const H = computeReprojectHomography(capC2W, capProj, curC2W, curProj, DEFAULT_PARALLAX_DEPTH_M);
+  assert.equal(homographyCoversViewport(H), true);
+  // An off-center pixel (nx = +0.5) samples closer to capture center than pure identity (zoom-in / loom).
+  const uvPure = applyHomography(computeReprojectHomography(capC2W, capProj, capC2W, curProj), 0.5, 0);
+  const uvLoom = applyHomography(H, 0.5, 0);
+  assert.equal(uvLoom.valid, true);
+  assert.ok(uvLoom.u < uvPure.u, `expected forward loom uvLoom.u (${uvLoom.u}) < uvPure.u (${uvPure.u})`);
+});
+
+test('planar-parallax reprojection clamps large sways and skips teleport jumps cleanly', () => {
+  const curProj = symProj(1.0, 1.0);
+  const capProj = symProj(1.0, 1.15);
+  const capC2W = rotYXZ(0.8, 0, 0);
+  // 1) Teleport jump (3.0 m): skips parallax, stays exact rotational identity.
+  const teleC2W = rotYXZ(0.8, 0, 0);
+  teleC2W[12] += 3.0;
+  const Htele = computeReprojectHomography(capC2W, capProj, teleC2W, curProj);
+  const Hpure = computeReprojectHomography(capC2W, capProj, capC2W, curProj);
+  assert.deepEqual(Array.from(Htele), Array.from(Hpure));
+  // 2) Extreme single-frame sway (0.50 m): clamped to 0.18 m, keeps H[8] > 0.
+  const bigSway = rotYXZ(0.8, 0, 0);
+  bigSway[14] += 0.50;
+  const Hbig = computeReprojectHomography(capC2W, capProj, bigSway, curProj);
+  assert.ok(Hbig && Hbig[8] > 0.5, `expected positive H[8], got ${Hbig?.[8]}`);
 });

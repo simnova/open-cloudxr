@@ -1,10 +1,12 @@
-// Rotational reprojection helper (pure math, column-major Float32 4x4, WebXR order).
-// Scope: viewer rotates the recorded capture raster toward the CURRENT display
-// pose per eye. Translation/6DoF prediction belongs in the Mac host: the host
-// bakes its actual (possibly predicted) capture pose into the frame header, and
-// the viewer warps FROM that recorded pose. This module only computes a bounded
-// rotational UV correction + overscan guard; the GL shader in q72-viewer.mjs
-// applies it exactly once (no duplicate zoom). Approximation documented in README.
+// 6-DoF rotational + planar-parallax translational reprojection helper
+// (pure math, column-major Float32 4x4, WebXR order).
+// Scope: viewer warps the recorded capture raster toward the CURRENT display
+// pose per eye at 90 Hz inside the single 3x3 homography H. Rotational error is
+// exact at infinity; 3D translational residual (curPos - capPos) is compensated
+// on a reference parallax plane at z_cur = -refDepthM (default 2.2 m) so lateral
+// and fore-aft head swaying stays tightly locked to the vestibular system with
+// zero extra GPU passes. Reduces bit-for-bit to pure rotational warp when
+// translation delta is 0 or across teleport/recenter jumps (>0.75 m).
 export function forwardOf(c2w) {
   // camera looks down -Z: forward = -col2. c2w column-major: col2 = idx 8,9,10.
   const x = -c2w[8], y = -c2w[9], z = -c2w[10];
@@ -126,7 +128,11 @@ function rotOf(c2w) {
   return [c0, c1, c2];
 }
 
-function relativeRotation4(capC2W, curC2W) {
+export const DEFAULT_PARALLAX_DEPTH_M = 2.2;
+const MAX_PARALLAX_SHIFT_M = 0.18;
+const MAX_PARALLAX_JUMP_M = 0.75;
+
+function relativeTransform4(capC2W, curC2W, refDepthM = DEFAULT_PARALLAX_DEPTH_M) {
   const A = rotOf(capC2W); // columns [a0, a1, a2] of Rcap
   const B = rotOf(curC2W); // columns [b0, b1, b2] of Rcur
   const R = new Float32Array(16);
@@ -135,13 +141,39 @@ function relativeRotation4(capC2W, curC2W) {
   for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
     R[c * 4 + r] = A[r][0] * B[c][0] + A[r][1] * B[c][1] + A[r][2] * B[c][2];
   }
+  // Planar-parallax translational compensation at z_cur = -refDepthM:
+  // For every pixel ray d_cur = [x, y, -1]^T, X_cap / d = Rrel*d_cur + t_rel/d
+  // = (Rrel - (1/d) * t_rel * [0, 0, 1]) * d_cur, where t_rel = Rcap^T * (p_cur - p_cap).
+  // Skip on zero delta, disabled depth, or large teleport/recenter jumps (>0.75 m).
+  if (Number.isFinite(refDepthM) && refDepthM > 0.2) {
+    const dx = (curC2W[12] || 0) - (capC2W[12] || 0);
+    const dy = (curC2W[13] || 0) - (capC2W[13] || 0);
+    const dz = (curC2W[14] || 0) - (capC2W[14] || 0);
+    if (Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(dz)) {
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist > 1e-6 && dist < MAX_PARALLAX_JUMP_M) {
+        let tx = A[0][0] * dx + A[0][1] * dy + A[0][2] * dz;
+        let ty = A[1][0] * dx + A[1][1] * dy + A[1][2] * dz;
+        let tz = A[2][0] * dx + A[2][1] * dy + A[2][2] * dz;
+        const tLen = Math.hypot(tx, ty, tz);
+        if (tLen > MAX_PARALLAX_SHIFT_M) {
+          const s = MAX_PARALLAX_SHIFT_M / tLen;
+          tx *= s; ty *= s; tz *= s;
+        }
+        const invD = 1.0 / refDepthM;
+        R[8] -= tx * invD;
+        R[9] -= ty * invD;
+        R[10] -= tz * invD;
+      }
+    }
+  }
   return R;
 }
 
-export function computeReprojectHomography(capC2W, capProj, curC2W, curProj) {
+export function computeReprojectHomography(capC2W, capProj, curC2W, curProj, refDepthM = DEFAULT_PARALLAX_DEPTH_M) {
   const invCur = mat4InverseGJ(curProj);
   if (!invCur) return null;
-  const R = relativeRotation4(capC2W, curC2W);
+  const R = relativeTransform4(capC2W, curC2W, refDepthM);
   const tmp = mat4Multiply(R, invCur);
   const M = mat4Multiply(capProj, tmp);
   const H = new Float32Array(9);
