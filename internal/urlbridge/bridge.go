@@ -153,7 +153,7 @@ func (b *Bridge) RequestEyeIDR(eye int) bool {
 	if eye != 0 && eye != 1 {
 		return false
 	}
-	return b.sendControl(uint8(1<<eye), 0, 0)
+	return b.sendControl(uint8(1<<eye), 0, 0, 0)
 }
 
 // UpdateBitrate pushes a live AIMD per-eye bitrate target over binary control
@@ -162,10 +162,20 @@ func (b *Bridge) UpdateBitrate(bpsPerEye uint32) bool {
 	if bpsPerEye < 4_000_000 || bpsPerEye > 100_000_000 {
 		return false
 	}
-	return b.sendControl(0, 1, bpsPerEye)
+	return b.sendControl(0, 1, bpsPerEye, 0)
 }
 
-func (b *Bridge) sendControl(eyeMask, flags uint8, bpsPerEye uint32) bool {
+// UpdateRenderScale pushes a live Dynamic Resolution Scale percentage (50..125%)
+// over binary control msg 0x05 (flags bit 1, u16le @ offset 12, bitrate=0) so
+// heavy WebXR scenes adapt GPU fill-rate without touching VideoEncoder.
+func (b *Bridge) UpdateRenderScale(scalePct uint16) bool {
+	if scalePct < 50 || scalePct > 125 {
+		return false
+	}
+	return b.sendControl(0, 2, 0, scalePct)
+}
+
+func (b *Bridge) sendControl(eyeMask, flags uint8, bpsPerEye uint32, scalePct uint16) bool {
 	b.mu.Lock()
 	ws := b.bridgeWS
 	b.mu.Unlock()
@@ -179,6 +189,7 @@ func (b *Bridge) sendControl(eyeMask, flags uint8, bpsPerEye uint32) bool {
 	pkt[3] = flags
 	binary.LittleEndian.PutUint32(pkt[4:8], b.ctrlSeq.Add(1))
 	binary.LittleEndian.PutUint32(pkt[8:12], bpsPerEye)
+	binary.LittleEndian.PutUint16(pkt[12:14], scalePct)
 	return ws.WriteBinary(pkt[:]) == nil
 }
 

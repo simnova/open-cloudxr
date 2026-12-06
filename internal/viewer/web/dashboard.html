@@ -95,11 +95,18 @@
 </section>
 
 <section class="panel">
-  <h2>Live Bitrate Control (per eye)</h2>
-  <div class="row">
-    <input id="bpsSlider" type="range" min="8" max="60" value="24" style="flex:1; min-width:200px;">
+  <h2>Live Bitrate &amp; Dynamic Resolution Scale (DRS)</h2>
+  <div class="row" style="margin-bottom:10px;">
+    <span style="min-width:110px; font-size:0.85rem; color:var(--muted);">Bitrate / eye</span>
+    <input id="bpsSlider" type="range" min="8" max="60" value="24" style="flex:1; min-width:180px;">
     <strong id="bpsLabel" style="font-family:ui-monospace,monospace; min-width:84px;">24 Mbps</strong>
     <button id="applyBpsBtn" type="button">Apply</button>
+  </div>
+  <div class="row" id="drsRow" style="display:none;">
+    <span style="min-width:110px; font-size:0.85rem; color:var(--muted);">Render Scale</span>
+    <input id="scaleSlider" type="range" min="50" max="125" step="5" value="100" style="flex:1; min-width:180px;">
+    <strong id="scaleLabel" style="font-family:ui-monospace,monospace; min-width:84px;">100%</strong>
+    <button id="applyScaleBtn" type="button">Apply</button>
   </div>
   <div id="bpsMsg" class="msg"></div>
 </section>
@@ -173,6 +180,7 @@ async function poll() {
     $('fovSub').textContent = `k = ${(s.foveationK || 0).toFixed(2)}`;
 
     $('switcherPanel').style.display = s.canSwitchURL ? '' : 'none';
+    $('drsRow').style.display = s.canSwitchURL ? '' : 'none';
     if (s.activeURL) $('activeUrlText').textContent = 'Active URL: ' + s.activeURL;
 
     if (Array.isArray(s.pairingURLs)) {
@@ -236,6 +244,31 @@ $('applyBpsBtn').onclick = async () => {
   } catch (e) {
     $('bpsMsg').textContent = 'Bitrate update failed: ' + e.message;
   }
+};
+
+let scaleDebounce = null;
+async function applyScale(scalePct) {
+  try {
+    const r = await fetch('/api/render-scale', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scalePct }),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    $('bpsMsg').textContent = `Applied live DRS render scale ${scalePct}% (zero reconnect / zero IDR).`;
+  } catch (e) {
+    $('bpsMsg').textContent = 'Render scale update failed: ' + e.message;
+  }
+}
+$('scaleSlider').oninput = () => {
+  const pct = Number($('scaleSlider').value);
+  $('scaleLabel').textContent = pct + '%';
+  clearTimeout(scaleDebounce);
+  scaleDebounce = setTimeout(() => applyScale(pct), 300);
+};
+$('applyScaleBtn').onclick = () => {
+  clearTimeout(scaleDebounce);
+  applyScale(Number($('scaleSlider').value));
 };
 
 poll();

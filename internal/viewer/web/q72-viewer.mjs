@@ -819,11 +819,16 @@ export class Q72Viewer {
       if (!this.running || gen !== this.gen) return;
       try {
         this.feedbackSeq = (this.feedbackSeq % 0xffffffff) + 1;
-        const rttMs = this.rtts.length > 0 ? this.rtts[this.rtts.length - 1] : 10;
+        // Trailing RTT p95 (do not fold pair interval into ageAtDrawMs or 17ms pairs look like congestion)
+        let rttMs = 10;
+        if (this.rtts.length > 0) {
+          const tail = this.rtts.slice(-10).sort((a, b) => a - b);
+          rttMs = tail[Math.min(tail.length - 1, Math.floor(tail.length * 0.95))];
+        }
         const gapMs = this.laterEyeGaps.length > 0 ? this.laterEyeGaps[this.laterEyeGaps.length - 1] : 12;
         let lossFlags = 0;
         if (this.drawErrors > this._fbPrevDrawErr) lossFlags |= LOSS_DECODER_ERROR;
-        if (this.ingressStalls > this._fbPrevStalls) lossFlags |= LOSS_GAP50;
+        if (gapMs > 50 && this.ingressStalls > this._fbPrevStalls) lossFlags |= LOSS_GAP50;
         if (this.outOfRange > this._fbPrevOutOfRange) lossFlags |= LOSS_BORDER_CLAMP;
         this._fbPrevDrawErr = this.drawErrors;
         this._fbPrevStalls = this.ingressStalls;
@@ -834,7 +839,7 @@ export class Q72Viewer {
           seq: this.feedbackSeq,
           captureEpochPresented: this.cachedPair?.epoch || 1,
           rttMsX10: clampU16(rttMs * 10),
-          ageAtDrawMsX10: clampU16(Math.max(rttMs, gapMs) * 10),
+          ageAtDrawMsX10: clampU16(rttMs * 10),
           decodeLagMsX10: clampU16(Math.min(gapMs, 30) * 10),
           poseToSubmitMsX10: clampU16((rttMs + 16) * 10),
           yawRateDpsX10: 0,

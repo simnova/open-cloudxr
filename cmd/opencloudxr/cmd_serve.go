@@ -35,6 +35,7 @@ func runServe(args []string) error {
 	autoEnterVR := fs.Bool("auto-enter-vr", true, "Automatically click the external page's Enter VR button in --url mode")
 	enableAudio := fs.Bool("audio", true, "Enable 48 kHz bidirectional WebXR audio (Q72A speaker + Q72M mic)")
 	audioLoopback := fs.Bool("audio-loopback", false, "Mix incoming Quest 3 microphone audio into spatial speaker output for roundtrip testing")
+	systemAudio := fs.Bool("system-audio", false, "Capture macOS 14.2+ system desktop stereo audio via CoreAudio Process Tap (Q72A)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -63,11 +64,21 @@ func runServe(args []string) error {
 	var srv *transport.Server
 	var enc *encoder.Session
 	var spatialAudio *audio.SpatialEngine
+	var sysAudioTap *audio.SystemTap
 	var urlAudioSeq atomic.Uint32
 	var lastNativeBps atomic.Uint32
 	lastNativeBps.Store(uint32(*bitrate) * 1_000_000)
 
-	if *enableAudio && *targetURL == "" {
+	if *enableAudio && *systemAudio {
+		tap, tapErr := audio.OpenSystemTapTimeout(2 * time.Second)
+		if tapErr != nil {
+			logger.Warn("system-audio CoreAudio Process Tap unavailable; falling back cleanly", "err", tapErr)
+		} else {
+			sysAudioTap = tap
+			defer sysAudioTap.Close()
+		}
+	}
+	if *enableAudio && sysAudioTap == nil && *targetURL == "" {
 		spatialAudio = audio.NewSpatialEngine(*audioLoopback)
 	}
 
@@ -127,11 +138,13 @@ func runServe(args []string) error {
 
 	var switchURLFn func(string) (string, error)
 	var activeURLFn func() string
+	var renderScaleFn func(uint16) bool
 	if bridge != nil {
 		switchURLFn = func(rawURL string) (string, error) {
 			return bridge.Navigate(ctx, rawURL)
 		}
 		activeURLFn = bridge.CurrentURL
+		renderScaleFn = bridge.UpdateRenderScale
 	}
 
 	srv, err = transport.NewServer(transport.ServerConfig{
@@ -144,6 +157,7 @@ func runServe(args []string) error {
 		Logger:            logger,
 		URLBridgeHandler:  bridgeHandler,
 		OnSwitchURL:       switchURLFn,
+		OnRenderScale:     renderScaleFn,
 		ActiveURL:         activeURLFn,
 		OnIDRRequest: func() {
 			if enc != nil {
@@ -253,6 +267,9 @@ func runServe(args []string) error {
 			go runSpatialAudioLoop(ctx, srv, spatialAudio)
 		}
 	}
+	if sysAudioTap != nil {
+		go runSystemAudioLoop(ctx, srv, sysAudioTap)
+	}
 
 	fmt.Printf("opencloudxr %s listening\n", version)
 	fmt.Printf("  Viewer HTTP:       http://%s\n", srv.HTTPAddr())
@@ -261,7 +278,11 @@ func runServe(args []string) error {
 	fmt.Printf("  Cert SHA-256 pin:  %s\n", srv.CertFingerprint())
 	fmt.Printf("  Foveation mode:    %s\n", fovMode)
 	if *enableAudio {
-		fmt.Printf("  Spatial Audio:     48 kHz bidirectional Q72A/Q72M (loopback=%v)\n", *audioLoopback)
+		if sysAudioTap != nil {
+			fmt.Printf("  System Audio:      48 kHz macOS CoreAudio Process Tap -> Q72A\n")
+		} else {
+			fmt.Printf("  Spatial Audio:     48 kHz bidirectional Q72A/Q72M (loopback=%v)\n", *audioLoopback)
+		}
 	}
 	switch {
 	case bridge != nil:
@@ -309,6 +330,37 @@ func runURLBridgeLoop(ctx context.Context, srv *transport.Server, bridge *urlbri
 		scene := srv.DemoSceneParams(float32(elapsed.Seconds()))
 		bridge.PushPose(pairID, uint32(pairID), lC2W, lProj, rC2W, rProj, &scene.Hands)
 		nextTick = now.Add(targetPeriod)
+	}
+}
+
+func runSystemAudioLoop(ctx context.Context, srv *transport.Server, tap *audio.SystemTap) {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	var pcm [audio.FrameSamples10ms * 2]int16
+	var ulaw [audio.FrameSamples10ms * 2]byte
+	var seq, rtpTs uint32
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		tap.ReadStereo10ms(&pcm)
+		transport.EncodeMuLawStereo(ulaw[:], pcm[:])
+		seq++
+		if seq == 0 {
+			seq = 1
+		}
+		srv.SendAudioDownlink(transport.AudioHeader{
+			Seq:          seq,
+			RTPTs:        rtpTs,
+			Codec:        transport.AudioCodecMuLaw,
+			Flags:        transport.AudioFlagStereo | transport.AudioFlagPLCOK,
+			SamplesPerCh: audio.FrameSamples10ms,
+		}, ulaw[:])
+		rtpTs += audio.FrameSamples10ms
 	}
 }
 

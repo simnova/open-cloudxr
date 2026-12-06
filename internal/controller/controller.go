@@ -222,6 +222,7 @@ const (
 // CtrlConfig tunes the controller. Zero values select documented defaults.
 type CtrlConfig struct {
 	BFloor        float64 // default 8e6
+	BInit         float64 // initial/warmup B_eye bit/s/eye (0 -> legacy 15e6)
 	BCeilMax      float64 // default 25e6 (35e6 when DedicatedLink)
 	DedicatedLink bool    // dedicated 6 GHz link: ceiling up to 35e6
 	PaceBps       float64 // QUIC app-limited pace for deadline calc (default 100e6)
@@ -354,11 +355,17 @@ func NewController(cap Capability, cfg CtrlConfig) *Controller {
 	if cfg.ProjBase5 == 0 {
 		cfg.ProjBase5 = ProjBase5Default
 	}
+	bInit := cfg.BInit
+	if bInit <= 0 {
+		bInit = 15e6
+	}
+	bInit = clamp(bInit, cfg.BFloor, cfg.BCeilMax)
+	cfg.BInit = bInit
 	return &Controller{
 		cfg:             cfg,
 		cap:             cap,
 		state:           StateBootProbe,
-		bEye:            15e6,
+		bEye:            bInit,
 		gHat:            cfg.GhatInit,
 		lastTickMs:      -1,
 		lastDecreaseMs:  -1e18,
@@ -380,7 +387,7 @@ func NewController(cap Capability, cfg CtrlConfig) *Controller {
 		lastPulseMs:     -1e18,
 		shadowStride:    1,
 		msaa:            4,
-		savedB:          15e6,
+		savedB:          bInit,
 	}
 }
 
@@ -552,13 +559,33 @@ func (c *Controller) enterWarmup(nowMs float64) {
 	c.state = StateWarmup
 	c.stateMs = nowMs
 	c.warmupMs = nowMs
-	c.bEye = 15e6
+	c.bEye = clamp(c.cfg.BInit, c.cfg.BFloor, c.cfg.BCeilMax)
 	c.oX = OFixed
 	c.oY = OFixed
 	c.lastOMs = nowMs // hold WARMUP o=1.23: zero fall budget on the next sample
 	c.stillSince = -1
 	c.lowConsec = 0
 	c.endPulse()
+}
+
+// NoteAlive refreshes link liveness from 90 Hz headset poses without altering B or overscan,
+// preventing transient feedback gaps (e.g. URL hot-switch) from falsely entering LINK_DOWN.
+func (c *Controller) NoteAlive(nowMs float64) {
+	if c.hasFb {
+		c.lastFbMs = nowMs
+	}
+}
+
+// SetTargetBitrate updates the operator-configured per-eye bitrate ceiling and active target.
+func (c *Controller) SetTargetBitrate(bps float64) {
+	if bps < c.cfg.BFloor {
+		bps = c.cfg.BFloor
+	}
+	if bps > c.cfg.BCeilMax {
+		c.cfg.BCeilMax = bps
+	}
+	c.cfg.BInit = bps
+	c.bEye = clamp(bps, c.cfg.BFloor, c.cfg.BCeilMax)
 }
 
 func (c *Controller) enterState(s CtrlState, nowMs float64) {

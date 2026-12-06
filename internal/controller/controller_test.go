@@ -1173,6 +1173,44 @@ func TestReplay120s(t *testing.T) {
 	_ = postWindowB
 }
 
+func TestBInitHoldAndNoteAlive(t *testing.T) {
+	c := NewController(Capability{DualEngineParallel: true, BaseFrameQP: true, StillMaxQP: true}, CtrlConfig{
+		BInit:    24e6,
+		BCeilMax: 24e6,
+	})
+	c.ProbeComplete(0)
+	if got := c.BEye(); got != 24e6 {
+		t.Fatalf("after ProbeComplete BEye = %g, want 24e6", got)
+	}
+	// Clean 13 ms LAN feedback at 10 Hz for 3 seconds must hold 24 Mbps and reach TRACK.
+	for i := 1; i <= 30; i++ {
+		now := float64(i) * 100.0
+		c.OnFeedback(Feedback{Seq: uint32(i), RttMsX10: 130, AgeAtDrawMsX10: 130, EyesPresented: 3, Version: FeedbackVersion}, now)
+		c.Tick10Hz(now, 200e6, 13.0, 0, false)
+	}
+	if got := c.BEye(); got != 24e6 {
+		t.Fatalf("clean 13ms LAN stream BEye = %g, want 24e6", got)
+	}
+	if c.State() != StateTrack && c.State() != StateStill {
+		t.Fatalf("expected TRACK/STILL after 3s clean stream, got %s", c.State())
+	}
+	// Active 90 Hz poses calling NoteAlive prevent false LINK_DOWN during brief feedback pause (e.g. URL hot-switch).
+	for i := 31; i <= 40; i++ {
+		now := float64(i) * 100.0
+		c.NoteAlive(now)
+		c.Tick10Hz(now, 200e6, 13.0, 0, false)
+	}
+	if c.State() == StateLinkDown {
+		t.Fatalf("NoteAlive should prevent false LINK_DOWN while poses flow")
+	}
+	// Operator SetTargetBitrate sticks.
+	c.SetTargetBitrate(32e6)
+	c.Tick10Hz(4100.0, 200e6, 12.0, 0, false)
+	if got := c.BEye(); got != 32e6 {
+		t.Fatalf("after SetTargetBitrate(32e6) BEye = %g, want 32e6", got)
+	}
+}
+
 // ------------------------------------------------- 7. result emission ---
 
 func TestFinalEmitResult(t *testing.T) {

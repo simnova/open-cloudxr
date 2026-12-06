@@ -37,6 +37,7 @@ type ServerConfig struct {
 	OnBitrateUpdate   func(bpsPerEye uint32)              // optional 10 Hz AIMD bitrate update hook
 	OnMicAudio        func(AudioHeader, []byte)           // invoked on incoming Q72M Quest microphone datagrams
 	OnSwitchURL       func(rawURL string) (string, error) // optional live --url hot-switch hook for /api/switch-url
+	OnRenderScale     func(scalePct uint16) bool          // optional live --url DRS scale hook (50..125%)
 	ActiveURL         func() string                       // optional active external URL reporter for /api/status
 	URLBridgeHandler  http.Handler                        // optional /api/url-bridge WebSocket handler for --url mode
 }
@@ -49,6 +50,7 @@ type StatusSnapshot struct {
 	PairingURLs      []string  `json:"pairingURLs"`
 	ActiveURL        string    `json:"activeURL,omitempty"`
 	CanSwitchURL     bool      `json:"canSwitchURL"`
+	RenderScalePct   uint16    `json:"renderScalePct"`
 	Connected        bool      `json:"connected"`
 	PosesReceived    uint64    `json:"posesReceived"`
 	InputsReceived   uint64    `json:"inputsReceived"`
@@ -106,15 +108,19 @@ type Server struct {
 	lastCtrlState    string
 	lastFovTier      uint8
 	lastFovK         float64
+	lastFb           controller.Feedback
+	hasLastFb        bool
 	posesReceived    atomic.Uint64
 	inputsReceived   atomic.Uint64
 	feedbackPackets  atomic.Uint64
 	framesSent       [2]atomic.Uint64
 	framesDropped    [2]atomic.Uint64
+	netDrops         [2]atomic.Uint64 // actual QUIC open/write/close drops (excludes IDR-wait P discards)
 	audioDownPackets atomic.Uint64
 	audioMicPackets  atomic.Uint64
 	hapticsSent      atomic.Uint64
 	targetBitrateBps atomic.Uint32
+	renderScalePct   atomic.Uint32
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -154,6 +160,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	ctrlCfg := controller.CtrlConfig{
+		BInit:    float64(cfg.BitrateMbpsPerEye) * 1e6,
 		BCeilMax: float64(cfg.BitrateMbpsPerEye) * 1e6,
 	}
 	ctrl := controller.NewController(controller.Capability{
@@ -201,6 +208,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		},
 	}
 	srv.targetBitrateBps.Store(uint32(cfg.BitrateMbpsPerEye) * 1_000_000)
+	srv.renderScalePct.Store(100)
 	return srv, nil
 }
 
@@ -271,6 +279,7 @@ func (s *Server) Start(parent context.Context) error {
 	httpMux.HandleFunc("/api/status", s.handleStatus)
 	httpMux.HandleFunc("/api/switch-url", s.handleSwitchURL)
 	httpMux.HandleFunc("/api/bitrate", s.handleBitrate)
+	httpMux.HandleFunc("/api/render-scale", s.handleRenderScale)
 	httpMux.HandleFunc("/dashboard", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/dashboard.html", http.StatusFound)
 	})
@@ -372,6 +381,7 @@ func (s *Server) Status() StatusSnapshot {
 		PairingURLs:      urls,
 		ActiveURL:        activeURL,
 		CanSwitchURL:     s.cfg.OnSwitchURL != nil,
+		RenderScalePct:   uint16(s.renderScalePct.Load()),
 		Connected:        connected,
 		PosesReceived:    s.posesReceived.Load(),
 		InputsReceived:   s.inputsReceived.Load(),
@@ -555,27 +565,33 @@ func (s *Server) aimdLoop() {
 		case <-ticker.C:
 		}
 		nowMs := float64(time.Since(s.start).Microseconds()) / 1000.0
-		curDrops := s.framesDropped[0].Load() + s.framesDropped[1].Load()
-		lossEvent := curDrops > prevDrops
+		curDrops := s.netDrops[0].Load() + s.netDrops[1].Load()
+		netDrop := curDrops > prevDrops
 		prevDrops = curDrops
 
 		s.mu.Lock()
 		connected := s.sess != nil
-		hasFeedback := s.feedbackPackets.Load() > 0
+		hasFeedback := s.hasLastFb
+		fb := s.lastFb
 		var nextBps uint32
 		if connected {
 			if hasFeedback {
-				ageMs := 22.0
-				if lossEvent {
-					ageMs = 68.0
+				// Feed real measured Quest 3 RTT (not hardcoded 22 ms) and only flag
+				// real congestion/loss events (network write drops, decoder errors, or >50 ms stalls).
+				rttMs := fb.RttMs()
+				if rttMs <= 0 {
+					rttMs = 10.0
 				}
-				s.ctrl.Tick10Hz(nowMs, gHat, ageMs, 0, lossEvent)
+				loss := fb.LossFlags&(controller.LossDecoderError|controller.LossIncompleteAU) != 0 ||
+					fb.AgeAtDrawMs() > 50.0 ||
+					netDrop
+				s.ctrl.Tick10Hz(nowMs, gHat, rttMs, 0, loss)
 				s.lastCtrlState = s.ctrl.State().String()
 				nextBps = uint32(s.ctrl.BEye())
 			} else {
 				// Without 48B feedback datagrams, pace cleanly from live QUIC stream drops:
 				// multiplicative 0.85x backoff on loss, gentle +5%/s recovery after 2s drop-free.
-				if lossEvent {
+				if netDrop {
 					cleanTicks = 0
 					curBps = max(floorBps, uint32(float64(curBps)*0.85))
 					s.lastCtrlState = "RECOVERY"
@@ -652,6 +668,7 @@ func (s *Server) SendEyeFrame(f encoder.EncodedFrame) {
 			}
 		}
 		s.framesDropped[f.Eye].Add(1)
+		s.netDrops[f.Eye].Add(1)
 		s.markEyeNeedsIDR(f.Eye)
 	}
 }
@@ -660,8 +677,15 @@ func (s *Server) markEyeNeedsIDR(eye int) {
 	now := time.Now()
 	need := false
 	s.mu.Lock()
+	wasNeeded := s.eyeNeedsIDR[eye]
 	s.eyeNeedsIDR[eye] = true
-	if (s.cfg.OnEyeIDR != nil || s.cfg.OnIDRRequest != nil) && now.Sub(s.lastIDRTime) >= 120*time.Millisecond {
+	cooldown := 250 * time.Millisecond
+	if wasNeeded {
+		// Already waiting for an IDR on this eye: wait >= 600 ms before re-bumping epoch
+		// so both eyes cleanly transmit the same-epoch paired keyframe over Wi-Fi.
+		cooldown = 600 * time.Millisecond
+	}
+	if (s.cfg.OnEyeIDR != nil || s.cfg.OnIDRRequest != nil) && now.Sub(s.lastIDRTime) >= cooldown {
 		s.lastIDRTime = now
 		need = true
 	}
@@ -759,6 +783,7 @@ func (s *Server) writeEyeFrame(f encoder.EncodedFrame) {
 	str, err := sess.OpenUniStreamSync(ctx)
 	if err != nil {
 		s.framesDropped[f.Eye].Add(1)
+		s.netDrops[f.Eye].Add(1)
 		s.markEyeNeedsIDR(f.Eye)
 		return
 	}
@@ -767,6 +792,7 @@ func (s *Server) writeEyeFrame(f encoder.EncodedFrame) {
 	if _, err := str.Write(rawHdr[:]); err != nil {
 		str.CancelWrite(1)
 		s.framesDropped[f.Eye].Add(1)
+		s.netDrops[f.Eye].Add(1)
 		s.markEyeNeedsIDR(f.Eye)
 		return
 	}
@@ -774,6 +800,7 @@ func (s *Server) writeEyeFrame(f encoder.EncodedFrame) {
 		if _, err := str.Write(f.HVCC); err != nil {
 			str.CancelWrite(1)
 			s.framesDropped[f.Eye].Add(1)
+			s.netDrops[f.Eye].Add(1)
 			s.markEyeNeedsIDR(f.Eye)
 			return
 		}
@@ -781,11 +808,13 @@ func (s *Server) writeEyeFrame(f encoder.EncodedFrame) {
 	if _, err := str.Write(f.AU); err != nil {
 		str.CancelWrite(1)
 		s.framesDropped[f.Eye].Add(1)
+		s.netDrops[f.Eye].Add(1)
 		s.markEyeNeedsIDR(f.Eye)
 		return
 	}
 	if err := str.Close(); err != nil {
 		s.framesDropped[f.Eye].Add(1)
+		s.netDrops[f.Eye].Add(1)
 		s.markEyeNeedsIDR(f.Eye)
 		return
 	}
@@ -874,12 +903,41 @@ func (s *Server) handleBitrate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bps := uint32(req.Mbps) * 1_000_000
+	s.mu.Lock()
+	s.ctrl.SetTargetBitrate(float64(bps))
+	s.mu.Unlock()
 	s.targetBitrateBps.Store(bps)
 	if s.cfg.OnBitrateUpdate != nil {
 		s.cfg.OnBitrateUpdate(bps)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "bitrateBps": bps})
+}
+
+func (s *Server) handleRenderScale(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.cfg.OnRenderScale == nil {
+		http.Error(w, "render scale DRS is only available in --url mode", http.StatusBadRequest)
+		return
+	}
+	var req struct {
+		ScalePct int `json:"scalePct"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if req.ScalePct < 50 || req.ScalePct > 125 {
+		http.Error(w, "scalePct must be in 50..125", http.StatusBadRequest)
+		return
+	}
+	s.renderScalePct.Store(uint32(req.ScalePct))
+	s.cfg.OnRenderScale(uint16(req.ScalePct))
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "scalePct": req.ScalePct})
 }
 
 func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
@@ -979,6 +1037,8 @@ func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
 
 		nowMs := float64(time.Since(s.start).Microseconds()) / 1000.0
 		s.mu.Lock()
+		s.lastFb = fb
+		s.hasLastFb = true
 		s.ctrl.OnFeedback(fb, nowMs)
 		fovDec := s.fovPol.Step(controller.FovInput{
 			NowMs:        nowMs,
@@ -1031,13 +1091,14 @@ func (s *Server) handlePose(pose PoseDatagram) {
 	s.prevPoseTime = now
 	s.latestPose = pose
 	s.hasPose = true
+	s.ctrl.NoteAlive(float64(now.Sub(s.start).Microseconds()) / 1000.0)
 	// Trigger an immediate IDR on the first live XR pose of a new session so
 	// Quest 3 gets a pose-locked stereo keyframe in < 40 ms instead of waiting.
 	if !s.sessFirstPose && s.cfg.OnIDRRequest != nil {
 		s.sessFirstPose = true
 		s.lastIDRTime = now
 		needIDR = true
-	} else if pose.Flags&PoseFlagIDRRequest != 0 && s.cfg.OnIDRRequest != nil && now.Sub(s.lastIDRTime) >= 300*time.Millisecond {
+	} else if pose.Flags&PoseFlagIDRRequest != 0 && s.cfg.OnIDRRequest != nil && now.Sub(s.lastIDRTime) >= 600*time.Millisecond {
 		s.lastIDRTime = now
 		needIDR = true
 	}

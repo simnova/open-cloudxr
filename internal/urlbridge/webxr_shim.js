@@ -221,6 +221,13 @@
 
   let currentBitrateBps = BITRATE_BPS;
   let pendingBitrateBps = 0;
+  let renderScalePct = 100;
+  let pendingScalePct = 0;
+  let renderW = EYE_W;
+  let renderH = EYE_H;
+  let skipEncodeAfterResize = false;
+  let drsCanvas = null;
+  let drsCtx = null;
   let lastCtrlSeq = 0;
   let probeBitrateReconfig = false;
   let configureForcesKey = false;
@@ -291,17 +298,43 @@
     console.log('[opencloudxr-urlbridge] Dual hardware HEVC VideoEncoders ready:', EYE_W + 'x' + EYE_H, (BITRATE_BPS / 1e6).toFixed(0) + ' Mbps/eye');
   }
 
+  function ensureDRSCanvas() {
+    if (!drsCanvas) {
+      drsCanvas = document.createElement('canvas');
+      drsCanvas.width = EYE_W * 2;
+      drsCanvas.height = EYE_H;
+      drsCtx = drsCanvas.getContext('2d', { alpha: false });
+      if (drsCtx) {
+        drsCtx.imageSmoothingEnabled = true;
+        drsCtx.imageSmoothingQuality = 'medium';
+      }
+    }
+    return drsCanvas;
+  }
+
   function captureAndEncodeStereo(pairID) {
     if (!activeLayer || !activeLayer._gl) return;
+    if (skipEncodeAfterResize) {
+      skipEncodeAfterResize = false;
+      return;
+    }
     initEncoders();
     const srcCanvas = activeLayer._gl.canvas;
-    if (!srcCanvas || srcCanvas.width < EYE_W * 2 || srcCanvas.height < EYE_H) {
+    if (!srcCanvas || srcCanvas.width < renderW * 2 || srcCanvas.height < renderH) {
       skippedSize++;
       return;
     }
     if (encoders[0].encodeQueueSize >= 3 || encoders[1].encodeQueueSize >= 3) {
       skippedQueue++;
       return;
+    }
+
+    let encSource = srcCanvas;
+    if (renderScalePct !== 100 || srcCanvas.width !== EYE_W * 2 || srcCanvas.height !== EYE_H) {
+      const dst = ensureDRSCanvas();
+      if (!drsCtx) return;
+      drsCtx.drawImage(srcCanvas, 0, 0, renderW * 2, renderH, 0, 0, EYE_W * 2, EYE_H);
+      encSource = dst;
     }
 
     encodeCalls++;
@@ -312,9 +345,9 @@
       const isKey = pendingKey[eye] || (frameCounters[eye] % GOP_FRAMES === 0);
       pendingKey[eye] = false;
       frameCounters[eye]++;
-      // Zero-copy GPU VideoFrame directly from the side-by-side stereo WebGL2 canvas
-      // using visibleRect per eye (eliminates 2D OffscreenCanvas copy overhead).
-      const vf = new VideoFrame(srcCanvas, {
+      // Zero-copy GPU VideoFrame directly at 100% scale, or bilinear-blitted fixed
+      // EYE_W*2 x EYE_H canvas during live DRS (zero VideoEncoder reconfigure/IDR).
+      const vf = new VideoFrame(encSource, {
         timestamp: ts,
         duration: 11111,
         visibleRect: { x: eye * EYE_W, y: 0, width: EYE_W, height: EYE_H },
@@ -335,20 +368,20 @@
       this.antialias = opts.antialias ?? true;
       this.ignoreDepthValues = opts.ignoreDepthValues ?? false;
       this.framebuffer = null;
-      this.framebufferWidth = EYE_W * 2;
-      this.framebufferHeight = EYE_H;
       this.fixedFoveation = 0;
       if (gl && gl.canvas) {
-        gl.canvas.width = EYE_W * 2;
-        gl.canvas.height = EYE_H;
+        gl.canvas.width = renderW * 2;
+        gl.canvas.height = renderH;
         gl.canvas.style.width = '100vw';
         gl.canvas.style.height = '100vh';
       }
       activeLayer = this;
     }
+    get framebufferWidth() { return renderW * 2; }
+    get framebufferHeight() { return renderH; }
     getViewport(view) {
       const right = view && view.eye === 'right';
-      return { x: right ? EYE_W : 0, y: 0, width: EYE_W, height: EYE_H };
+      return { x: right ? renderW : 0, y: 0, width: renderW, height: renderH };
     }
     static getNativeFramebufferScaleFactor() { return 1.0; }
   }
@@ -503,9 +536,9 @@
       if (this._ended || this._rafQueue.size === 0) return;
       if (activeLayer && activeLayer._gl && activeLayer._gl.canvas) {
         const cvs = activeLayer._gl.canvas;
-        if (cvs.width !== EYE_W * 2 || cvs.height !== EYE_H) {
-          cvs.width = EYE_W * 2;
-          cvs.height = EYE_H;
+        if (cvs.width !== renderW * 2 || cvs.height !== renderH) {
+          cvs.width = renderW * 2;
+          cvs.height = renderH;
         }
       }
       // Build XRFrame with exact overscanned Quest 3 stereo views
@@ -628,6 +661,18 @@
   function pumpNextFrame() {
     pumpScheduled = false;
     if (!activeSession || pendingPairID === 0n) return;
+    // Apply pending live DRS render scale cleanly at the pump boundary without
+    // touching the HEVC VideoEncoder (skip 1 encode tick so cleared GL buffer isn't sent).
+    if (pendingScalePct > 0) {
+      const nextPct = pendingScalePct;
+      pendingScalePct = 0;
+      if (nextPct !== renderScalePct) {
+        renderScalePct = nextPct;
+        renderW = Math.max(256, Math.round((EYE_W * renderScalePct) / 100) & ~1);
+        renderH = Math.max(256, Math.round((EYE_H * renderScalePct) / 100) & ~1);
+        skipEncodeAfterResize = true;
+      }
+    }
     // Apply pending AIMD bitrate reconfigure cleanly between frames (never inside output cb
     // and never in the same tick as encode()).
     if (pendingBitrateBps > 0 && encoders[0] && encoders[1]) {
@@ -674,6 +719,11 @@
     if (eyeMask & 2) pendingKey[1] = true;
     if ((flags & 1) && bps >= 4_000_000 && bps <= 100_000_000) {
       pendingBitrateBps = bps;
+    }
+    if ((flags & 2) && buf.byteLength >= 14) {
+      const rawPct = dv.getUint16(12, true);
+      const clamped = Math.max(50, Math.min(125, rawPct));
+      if (clamped !== renderScalePct) pendingScalePct = clamped;
     }
   }
 
@@ -1166,6 +1216,9 @@
       audioTxPackets,
       audioMicRxPackets,
       currentBitrateMbps: +(currentBitrateBps / 1e6).toFixed(1),
+      renderScalePct,
+      renderW,
+      renderH,
       configureForcesKey,
       wsReady: ws ? ws.readyState === WebSocket.OPEN : false,
     };
