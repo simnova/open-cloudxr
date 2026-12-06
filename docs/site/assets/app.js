@@ -222,3 +222,65 @@ document.querySelectorAll('.tabs').forEach((tabs) => {
 
   render();
 })();
+
+// 6. Interactive Native Quest 3 OpenXR vs. OpenCloudXR Comparison Sliders
+(function initComparisonSliders() {
+  const cards = document.querySelectorAll('[data-compare-card]');
+  if (!cards.length) return;
+
+  cards.forEach((card) => {
+    const stage = card.querySelector('.compare-stage');
+    const range = card.querySelector('.compare-range');
+    const beforeImg = card.querySelector('.compare-img-before');
+    const afterImg = card.querySelector('.compare-img-after');
+    const captionEl = card.querySelector('[data-compare-caption]');
+    const viewBtns = card.querySelectorAll('.compare-view-btn');
+    if (!stage || !range || !beforeImg || !afterImg) return;
+
+    const setPos = (pct) => {
+      const clamped = Math.min(98, Math.max(2, pct));
+      stage.style.setProperty('--pos', `${clamped.toFixed(2)}%`);
+      range.value = String(Math.round(clamped));
+    };
+
+    range.addEventListener('input', () => {
+      setPos(Number(range.value));
+    });
+
+    const updateFromClientX = (clientX) => {
+      const rect = stage.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      setPos(((clientX - rect.left) / rect.width) * 100);
+    };
+
+    let dragging = false;
+    stage.addEventListener('pointerdown', (ev) => {
+      dragging = true;
+      updateFromClientX(ev.clientX);
+    });
+    window.addEventListener('pointermove', (ev) => {
+      if (dragging) updateFromClientX(ev.clientX);
+    });
+    window.addEventListener('pointerup', () => {
+      dragging = false;
+    });
+
+    viewBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        viewBtns.forEach((b) => {
+          b.classList.remove('active');
+          b.setAttribute('aria-pressed', 'false');
+        });
+        btn.classList.add('active');
+        btn.setAttribute('aria-pressed', 'true');
+        if (btn.dataset.before) beforeImg.src = btn.dataset.before;
+        if (btn.dataset.after) afterImg.src = btn.dataset.after;
+        if (captionEl && btn.dataset.caption) {
+          captionEl.textContent = btn.dataset.caption;
+        }
+      });
+    });
+
+    setPos(50);
+  });
+})();

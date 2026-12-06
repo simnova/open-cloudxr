@@ -29,6 +29,7 @@
       <div class="sidebar-group">
         <div class="sidebar-title">Getting Started</div>
         <a class="active" href="./index.html">Overview</a>
+        <a href="#visual-compare">Visual Comparison</a>
         <a href="./quickstart.html">Quickstart (3 min)</a>
         <a href="./quickstart.html#cli">CLI Reference</a>
       </div>
@@ -72,20 +73,96 @@
 
       <div class="stats-grid">
         <div class="stat-card">
-          <div class="stat-value">85–89 Hz</div>
-          <div class="stat-label">Fresh stereo pairs/s on Quest 3 (~1.8× standalone ~48 Hz)</div>
+          <div class="stat-value">4.6&times; FPS</div>
+          <div class="stat-label">84.3 FPS live Wi-Fi vs 18.3 FPS native Quest 3 (4.76M PBR tris)</div>
         </div>
         <div class="stat-card">
-          <div class="stat-value">1792&times;1792</div>
-          <div class="stat-label">Native per-eye HEVC raster (+15.6% foveal detail w/ Tier 1)</div>
+          <div class="stat-value">2048&times;2048</div>
+          <div class="stat-label">Per-eye HDR HEVC raster (+42% pixels over Quest 3 1680&times;1760)</div>
         </div>
         <div class="stat-card">
-          <div class="stat-value">8.0 MB</div>
-          <div class="stat-label">Single self-contained macOS binary (embedded shaders + viewer)</div>
+          <div class="stat-value">7.2 ms RTT</div>
+          <div class="stat-label">Wi-Fi p95 RTT with 0 expired drops &amp; 98.2% stereo pair efficiency</div>
         </div>
         <div class="stat-card">
           <div class="stat-value">0 allocs/op</div>
           <div class="stat-label">90 Hz wire + controller hot path (11–39 ns/op on M1 Max)</div>
+        </div>
+      </div>
+
+      <h2 id="visual-compare">Native Quest 3 OpenXR vs. OpenCloudXR (4.76M-Triangle PBR Shootout)</h2>
+      <p>
+        Drag the slider to compare pixel-aligned Eye-0 captures of the <strong>exact same 4.76M-triangle Khronos Sponza +
+        ABeautifulGame PBR scene</strong> rendered locally on standalone <strong>Meta Quest 3 (Native OpenXR 1.1 + GLES 3.2,
+        Adreno 740)</strong> versus streamed wirelessly from an <strong>Apple M1 Max</strong> via OpenCloudXR (real post-HEVC
+        <code>40 Mbps/eye</code> decoded frame). Notice the sharper lion carvings, razor-sharp 16&times; anisotropic marble floor
+        tiles, gold chessboard inlay, clearcoat highlights, and volumetric Mediterranean sunbeams — all running
+        <strong>4.4&times;–5.8&times; faster</strong> than standalone Quest 3.
+      </p>
+
+      <div class="compare-card" data-compare-card>
+        <div class="compare-head">
+          <div class="compare-title">
+            Interactive Frame Comparison
+            <span data-compare-caption>2.5&times; center detail — Lion relief, marble floor anisotropy &amp; banners</span>
+          </div>
+          <div class="compare-views" role="group" aria-label="Comparison view preset">
+            <button class="compare-view-btn active" type="button" aria-pressed="true"
+              data-before="./assets/compare-native-zoom.webp"
+              data-after="./assets/compare-opencloudxr-zoom.webp"
+              data-caption="2.5× center detail — Lion relief, marble floor anisotropy &amp; banners">2.5&times; Detail Zoom</button>
+            <button class="compare-view-btn" type="button" aria-pressed="false"
+              data-before="./assets/compare-native-chess.webp"
+              data-after="./assets/compare-opencloudxr-chess.webp"
+              data-caption="Chess &amp; marble close-up — Clearcoat pieces, gold inlay &amp; floor tile sharpness">Chess &amp; Marble</button>
+            <button class="compare-view-btn" type="button" aria-pressed="false"
+              data-before="./assets/compare-native-full.webp"
+              data-after="./assets/compare-opencloudxr-full.webp"
+              data-caption="Full matched Eye-0 courtyard — 1680×1680 native vs 2048×2048 post-HEVC">Full Courtyard</button>
+          </div>
+        </div>
+
+        <div class="compare-stage">
+          <img class="compare-img compare-img-after" src="./assets/compare-opencloudxr-zoom.webp"
+               alt="OpenCloudXR Apple M1 Max Metal 2048x2048 post-HEVC Eye-0 capture at 81 FPS" />
+          <img class="compare-img compare-img-before" src="./assets/compare-native-zoom.webp"
+               alt="Standalone Meta Quest 3 Native OpenXR 1680x1760 Eye-0 capture at 13.9 to 18.3 FPS" />
+          <div class="compare-badge left">
+            <strong>Native Quest 3 OpenXR</strong>
+            1680&times;1760 &middot; 13.9–18.3 FPS &middot; Adreno 740
+          </div>
+          <div class="compare-badge right">
+            <strong>OpenCloudXR (M1 Max &rarr; HEVC)</strong>
+            2048&times;2048 &middot; 81.0 FPS &middot; 16&times; Aniso + Volumetrics
+          </div>
+          <div class="compare-divider" aria-hidden="true">
+            <div class="compare-knob">&lsaquo;&rsaquo;</div>
+          </div>
+          <input class="compare-range" type="range" min="2" max="98" value="50"
+                 aria-label="Compare Native Quest 3 OpenXR (left) versus OpenCloudXR (right)" />
+        </div>
+
+        <div class="compare-highlights">
+          <div class="compare-hl">
+            <div class="k">Per-Eye Resolution</div>
+            <div class="v">2048&sup2; vs 1680&times;1760</div>
+            <div class="d">+42% native pixels (2867px foveal eq. w/ Möbius k=0.40)</div>
+          </div>
+          <div class="compare-hl">
+            <div class="k">Texture Sharpness</div>
+            <div class="v">16&times; Aniso + Tile CAS</div>
+            <div class="d">Crisp marble tiles &amp; lion relief vs grazing-angle blur</div>
+          </div>
+          <div class="compare-hl">
+            <div class="k">M1 Max PBR Effects</div>
+            <div class="v">Volumetrics + Clearcoat</div>
+            <div class="d">Shadow-mapped sun shafts, clearcoat GGX &amp; torch glow</div>
+          </div>
+          <div class="compare-hl">
+            <div class="k">Stereo Performance</div>
+            <div class="v">81–84 FPS vs 14–18 FPS</div>
+            <div class="d">4.4&times;–5.8&times; higher FPS on identical 4.76M-tri scene</div>
+          </div>
         </div>
       </div>
 

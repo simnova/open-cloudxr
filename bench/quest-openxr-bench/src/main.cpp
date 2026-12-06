@@ -592,6 +592,13 @@ void android_main(struct android_app *app) {
     }
 
     bool running = false;
+    bool captureMode = false;
+    bool capturedOnce = false;
+    if (FILE *cf = fopen("/sdcard/Android/data/com.simnova.opencloudxr.bench/files/capture_eye0.flag", "rb")) {
+        fclose(cf);
+        captureMode = true;
+        LOGI("Capture mode enabled: deterministic standing courtyard pose + Eye-0 PPM readback");
+    }
     uint64_t frameCount = 0;
     double tStart = now_ms(), lastLog = tStart;
     std::vector<double> frameMsHist;
@@ -642,7 +649,7 @@ void android_main(struct android_app *app) {
             uint32_t vc = 2;
             xrLocateViews(session, &li, &vs, 2, &vc, views);
 
-            float tSec = (float)((fT0 - tStart) * 0.001);
+            float tSec = captureMode ? 2.0f : (float)((fT0 - tStart) * 0.001);
             float sx = 0.32f + 0.08f * sinf(tSec * 0.15f), sy = 0.88f, sz = 0.25f;
             Mat4 lightVP = mat4_light_vp(sx, sy, sz);
 
@@ -717,8 +724,18 @@ void android_main(struct android_app *app) {
 
                 // Keep camera anchored around standing courtyard center (0, 1.6, 0) + real HMD pose
                 XrPosef pose = views[e].pose;
+                XrFovf fov = views[e].fov;
+                if (captureMode) {
+                    pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+                    pose.position = {e == 0 ? -0.032f : 0.032f, 1.60f, 0.0f};
+                    float aspect = (float)eyeW / (float)eyeH;
+                    fov.angleLeft  = -atanf(aspect);
+                    fov.angleRight =  atanf(aspect);
+                    fov.angleDown  = -atanf(1.0f);
+                    fov.angleUp    =  atanf(1.0f);
+                }
                 Mat4 V = mat4_view_pose(pose);
-                Mat4 P = mat4_proj_fov(views[e].fov, 0.05f, 100.0f);
+                Mat4 P = mat4_proj_fov(fov, 0.05f, 100.0f);
                 Mat4 VP = mat4_mul(P, V);
                 float planes[6][4];
                 extract_planes(VP, planes);
@@ -750,6 +767,29 @@ void android_main(struct android_app *app) {
                 glBindFramebuffer(GL_DRAW_FRAMEBUFFER, eyes[e].resolveFBO);
                 glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, eyes[e].imgs[imgIdx].image, 0);
                 glBlitFramebuffer(0, 0, eyeW, eyeH, 0, 0, eyeW, eyeH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+                if (captureMode && !capturedOnce && e == 0 && frameCount >= 8) {
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, eyes[e].resolveFBO);
+                    std::vector<uint8_t> rgba((size_t)eyeW * (size_t)eyeH * 4);
+                    glReadPixels(0, 0, eyeW, eyeH, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+                    FILE *out = fopen("/sdcard/Android/data/com.simnova.opencloudxr.bench/files/quest3_native_eye0.ppm", "wb");
+                    if (out) {
+                        fprintf(out, "P6\n%d %d\n255\n", eyeW, eyeH);
+                        std::vector<uint8_t> row((size_t)eyeW * 3);
+                        for (int y = eyeH - 1; y >= 0; y--) {
+                            const uint8_t *src = &rgba[(size_t)y * (size_t)eyeW * 4];
+                            for (int x = 0; x < eyeW; x++) {
+                                row[x * 3 + 0] = src[x * 4 + 0];
+                                row[x * 3 + 1] = src[x * 4 + 1];
+                                row[x * 3 + 2] = src[x * 4 + 2];
+                            }
+                            fwrite(row.data(), 1, row.size(), out);
+                        }
+                        fclose(out);
+                        capturedOnce = true;
+                        LOGI("CAPTURED_NATIVE_EYE0 %dx%d -> quest3_native_eye0.ppm", eyeW, eyeH);
+                    }
+                }
                 glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
                 XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};

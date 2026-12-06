@@ -350,6 +350,48 @@
         (native OpenXR 1.1 + GLES 3.2 APK, Adreno 740) vs. OpenCloudXR streaming from Apple M1 Max Metal
         (with volumetric sun shafts, clearcoat GGX, and analytical M&ouml;bius foveation <code>k = 0.40</code>):
       </p>
+
+      <div class="compare-card" data-compare-card>
+        <div class="compare-head">
+          <div class="compare-title">
+            Pixel-Aligned Eye-0 Visual Comparison
+            <span data-compare-caption>2.5&times; center detail — Lion relief, marble floor anisotropy &amp; banners</span>
+          </div>
+          <div class="compare-views" role="group" aria-label="Comparison view preset">
+            <button class="compare-view-btn active" type="button" aria-pressed="true"
+              data-before="./assets/compare-native-zoom.webp"
+              data-after="./assets/compare-opencloudxr-zoom.webp"
+              data-caption="2.5× center detail — Lion relief, marble floor anisotropy &amp; banners">2.5&times; Detail Zoom</button>
+            <button class="compare-view-btn" type="button" aria-pressed="false"
+              data-before="./assets/compare-native-chess.webp"
+              data-after="./assets/compare-opencloudxr-chess.webp"
+              data-caption="Chess &amp; marble close-up — Clearcoat pieces, gold inlay &amp; floor tile sharpness">Chess &amp; Marble</button>
+            <button class="compare-view-btn" type="button" aria-pressed="false"
+              data-before="./assets/compare-native-full.webp"
+              data-after="./assets/compare-opencloudxr-full.webp"
+              data-caption="Full matched Eye-0 courtyard — 1680×1680 native vs 2048×2048 post-HEVC">Full Courtyard</button>
+          </div>
+        </div>
+        <div class="compare-stage">
+          <img class="compare-img compare-img-after" src="./assets/compare-opencloudxr-zoom.webp"
+               alt="OpenCloudXR Apple M1 Max Metal 2048x2048 post-HEVC Eye-0 capture at 81 FPS" />
+          <img class="compare-img compare-img-before" src="./assets/compare-native-zoom.webp"
+               alt="Standalone Meta Quest 3 Native OpenXR 1680x1760 Eye-0 capture at 13.9 to 18.3 FPS" />
+          <div class="compare-badge left">
+            <strong>Native Quest 3 OpenXR</strong>
+            1680&times;1760 &middot; 13.9–18.3 FPS &middot; Adreno 740
+          </div>
+          <div class="compare-badge right">
+            <strong>OpenCloudXR (M1 Max &rarr; HEVC)</strong>
+            2048&times;2048 &middot; 81.0 FPS &middot; 16&times; Aniso + Volumetrics
+          </div>
+          <div class="compare-divider" aria-hidden="true">
+            <div class="compare-knob">&lsaquo;&rsaquo;</div>
+          </div>
+          <input class="compare-range" type="range" min="2" max="98" value="50"
+                 aria-label="Compare Native Quest 3 OpenXR (left) versus OpenCloudXR (right)" />
+        </div>
+      </div>
       <div class="table-wrap">
         <table>
           <thead>

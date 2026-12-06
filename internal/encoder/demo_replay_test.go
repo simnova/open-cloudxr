@@ -342,3 +342,71 @@ func TestScenePBRVisualDump(t *testing.T) {
 	dumpOne("sponza_2048_fov040_60m", Raster2048x2048, 0.40, 60)
 	dumpOne("sponza_2048_flat_100m_ref", Raster2048x2048, 0.0, 100)
 }
+
+// TestScenePBRComparisonCapture renders Eye 0 from the exact same standing
+// courtyard pose & projection as bench/quest-openxr-bench captureMode
+// (pos=(-0.032, 1.60, 0), tSec=2.0, halfFovX=halfFovY=1680/1760) through the
+// real Apple M1 Max Metal + VideoToolbox hevc.rtvc 2048x2048 @ 40 Mbps/eye
+// pipeline for pixel-aligned visual comparison against standalone Quest 3.
+func TestScenePBRComparisonCapture(t *testing.T) {
+	scenePath := os.Getenv("OPENCLOUDXR_SCENE_BENCH")
+	dumpDir := os.Getenv("OPENCLOUDXR_SCENE_DUMP_DIR")
+	if scenePath == "" || dumpDir == "" {
+		t.Skip("set OPENCLOUDXR_SCENE_BENCH and OPENCLOUDXR_SCENE_DUMP_DIR")
+	}
+	if err := os.MkdirAll(dumpDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	var mu sync.Mutex
+	var eye0, hvcc []byte
+	cfg := DefaultConfig()
+	cfg.Raster = Raster2048x2048
+	cfg.BitrateMbpsPerEye = 40
+	enc, err := Open(cfg, func(f EncodedFrame) {
+		if f.Eye != 0 {
+			return
+		}
+		mu.Lock()
+		if len(hvcc) == 0 && len(f.HVCC) > 0 {
+			hvcc = append([]byte(nil), f.HVCC...)
+		}
+		eye0 = append(eye0, f.AU...)
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := enc.LoadScene(scenePath); err != nil {
+		_ = enc.Close()
+		t.Fatalf("LoadScene: %v", err)
+	}
+	// Exact frustum matching Quest 3 native 1680x1760 cropped to 1680x1680 square:
+	// tan(halfFovX) = tan(halfFovY) = 1680/1760 -> P[0] = P[5] = 1760/1680.
+	const f = float32(1760.0 / 1680.0)
+	const zn = float32(0.05)
+	const zf = float32(100.0)
+	proj := [16]float32{
+		f, 0, 0, 0,
+		0, f, 0, 0,
+		0, 0, -(zf + zn) / (zf - zn), -1,
+		0, 0, -(2 * zf * zn) / (zf - zn), 0,
+	}
+	lC2W := [16]float32{
+		1, 0, 0, 0,
+		0, 1, 0, 0,
+		0, 0, 1, 0,
+		-0.032, 1.60, 0, 1,
+	}
+	rC2W := lC2W
+	rC2W[12] = 0.032
+	scene := DemoSceneParams{TimeSec: 2.0, FovK: 0.0, FovCx: 0.5, FovCy: 0.5}
+	// Submit 12 identical frames so HEVC rate-control settles cleanly onto the scene.
+	for i := 0; i < 12; i++ {
+		_ = enc.SubmitScenePair(uint64(i+1), int64(i)*11111, scene, lC2W, proj, rC2W, proj)
+		time.Sleep(15 * time.Millisecond)
+	}
+	_ = enc.Close()
+	_ = os.WriteFile(filepath.Join(dumpDir, "opencloudxr_compare_2048.hvcc"), hvcc, 0o644)
+	_ = os.WriteFile(filepath.Join(dumpDir, "opencloudxr_compare_2048.h265"), eye0, 0o644)
+	t.Logf("wrote opencloudxr_compare_2048.h265 (%d bytes, hvcc=%d)", len(eye0), len(hvcc))
+}
