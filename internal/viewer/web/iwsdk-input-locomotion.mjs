@@ -170,6 +170,8 @@ export class IWSDKInputLocomotor {
     this.rigX = 0;
     this.rigZ = 0;
     this.rigYaw = 0;
+    this.absorbMat = null; // identity until XRReferenceSpace 'reset' fires with event.transform
+    this._absScratch = new Float32Array(16);
     this.snapArmed = true;
     this.teleAiming = false;
     this.teleX = 0;
@@ -249,9 +251,66 @@ export class IWSDKInputLocomotor {
     }
   }
 
-  // Transform a local XR view matrix into world rig coordinates.
+  // Absorb a WebXR XRReferenceSpaceEvent('reset') transform (T = new origin in old space)
+  // so local_new = inv(T) * local_old composes as absorb_new * local_new = absorb_old * local_old.
+  // Keeps world pose, hands, and cached stereo reprojection 100% continuous across sitting<->standing
+  // Guardian floor shifts and Meta-button recenters with zero world jump or flash.
+  absorbResetTransform(T) {
+    if (!T || T.length !== 16) return false;
+    if (!this.absorbMat) {
+      this.absorbMat = new Float32Array(T);
+    } else {
+      const a = this.absorbMat;
+      const out = new Float32Array(16);
+      for (let c = 0; c < 4; c++) {
+        const b0 = T[c * 4], b1 = T[c * 4 + 1], b2 = T[c * 4 + 2], b3 = T[c * 4 + 3];
+        out[c * 4 + 0] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+        out[c * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+        out[c * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+        out[c * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+      }
+      this.absorbMat = out;
+    }
+    return true;
+  }
+
+  _absorbMat4(localMat) {
+    const a = this.absorbMat;
+    if (!a || !localMat) return localMat;
+    const out = this._absScratch;
+    for (let c = 0; c < 4; c++) {
+      const b0 = localMat[c * 4], b1 = localMat[c * 4 + 1], b2 = localMat[c * 4 + 2], b3 = localMat[c * 4 + 3];
+      out[c * 4 + 0] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+      out[c * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+      out[c * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+      out[c * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+    }
+    return out;
+  }
+
+  _absorbPoint(x, y, z) {
+    const a = this.absorbMat;
+    if (!a) return [x, y, z];
+    return [
+      a[0] * x + a[4] * y + a[8] * z + a[12],
+      a[1] * x + a[5] * y + a[9] * z + a[13],
+      a[2] * x + a[6] * y + a[10] * z + a[14],
+    ];
+  }
+
+  _absorbDir(x, y, z) {
+    const a = this.absorbMat;
+    if (!a) return [x, y, z];
+    return [
+      a[0] * x + a[4] * y + a[8] * z,
+      a[1] * x + a[5] * y + a[9] * z,
+      a[2] * x + a[6] * y + a[10] * z,
+    ];
+  }
+
+  // Transform a local XR view matrix into world rig coordinates (rig * absorb * local).
   worldMatrix(localMat, out = new Float32Array(16)) {
-    return composeRigMat4(this.rigX, this.rigZ, this.rigYaw, localMat, out);
+    return composeRigMat4(this.rigX, this.rigZ, this.rigYaw, this._absorbMat4(localMat), out);
   }
 
   // Sample all WebXR controllers + articulated hands, update locomotion, and
@@ -359,11 +418,14 @@ export class IWSDKInputLocomotor {
     let headFwdXZ = [0, -1];
     let headLocalXZ = null;
     if (headLocalC2W) {
-      const worldHead = this.worldMatrix(headLocalC2W);
+      const absHead = this._absorbMat4(headLocalC2W);
+      const worldHead = composeRigMat4(this.rigX, this.rigZ, this.rigYaw, absHead);
       headFwdXZ = [-worldHead[8], -worldHead[10]];
-      headLocalXZ = [headLocalC2W[12] || 0, headLocalC2W[14] || 0];
+      headLocalXZ = [absHead[12] || 0, absHead[14] || 0];
     }
     const teleLocal = localHands[1].mode > 0 ? localHands[1] : localHands[0];
+    const teleGripAbs = teleLocal.mode > 0 ? this._absorbPoint(...teleLocal.grip) : null;
+    const teleAimAbs = teleLocal.mode > 0 ? this._absorbDir(...teleLocal.aim) : null;
     this.stepLocomotion({
       dtSec,
       headForwardXZ: headFwdXZ,
@@ -372,12 +434,12 @@ export class IWSDKInputLocomotor {
       leftStickY,
       rightStickX,
       rightStickY,
-      aimOrigin: teleLocal.mode > 0 ? transformPoint(this.rigX, this.rigZ, this.rigYaw, ...teleLocal.grip) : null,
-      aimDir: teleLocal.mode > 0 ? transformDir(this.rigYaw, ...teleLocal.aim) : null,
+      aimOrigin: teleGripAbs ? transformPoint(this.rigX, this.rigZ, this.rigYaw, ...teleGripAbs) : null,
+      aimDir: teleAimAbs ? transformDir(this.rigYaw, ...teleAimAbs) : null,
     });
 
     // Transform hands/controllers using the UPDATED rig so head & hands share
-    // the exact same world frame even on snap-turn or teleport frames.
+    // the exact same world frame even on snap-turn, teleport, or refSpace reset frames.
     const hands = [emptyHand(), emptyHand()];
     for (let i = 0; i < 2; i++) {
       const srcH = localHands[i];
@@ -388,11 +450,14 @@ export class IWSDKInputLocomotor {
       dstH.trigger = srcH.trigger;
       dstH.squeeze = srcH.squeeze;
       if (srcH.mode > 0) {
-        dstH.grip = transformPoint(this.rigX, this.rigZ, this.rigYaw, ...srcH.grip);
-        dstH.aim = transformDir(this.rigYaw, ...srcH.aim);
+        const gAbs = this._absorbPoint(...srcH.grip);
+        const aAbs = this._absorbDir(...srcH.aim);
+        dstH.grip = transformPoint(this.rigX, this.rigZ, this.rigYaw, ...gAbs);
+        dstH.aim = transformDir(this.rigYaw, ...aAbs);
         for (let f = 0; f < 5; f++) {
           if (srcH.tips[f][3] > 0.5) {
-            const w = transformPoint(this.rigX, this.rigZ, this.rigYaw, srcH.tips[f][0], srcH.tips[f][1], srcH.tips[f][2]);
+            const tAbs = this._absorbPoint(srcH.tips[f][0], srcH.tips[f][1], srcH.tips[f][2]);
+            const w = transformPoint(this.rigX, this.rigZ, this.rigYaw, ...tAbs);
             dstH.tips[f] = [w[0], w[1], w[2], 1];
           }
         }

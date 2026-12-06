@@ -482,7 +482,12 @@
     dv.setUint16(4, hvccLen, true);
     dv.setUint16(6, 0, true);
     const tsKey = Math.round(chunk.timestamp);
-    const pairIDFromTs = tsToPair.get(tsKey) ?? BigInt(Math.max(1, Math.round(tsKey / 11111)));
+    const pairIDFromTs = tsToPair.get(tsKey);
+    if (pairIDFromTs === undefined) {
+      // Never fabricate a guessed pairID if encode stalled >128 frames; request clean IDR.
+      pendingKey[eye] = true;
+      return;
+    }
     dv.setBigUint64(8, pairIDFromTs, true);
     dv.setBigInt64(16, BigInt(Math.max(0, Math.round(chunk.timestamp))), true);
     dv.setUint32(24, codecEpoch, true);
@@ -563,7 +568,7 @@
     encodeCalls++;
     const ts = encodeCalls * 11111;
     tsToPair.set(ts, pairID);
-    if (tsToPair.size > 64) tsToPair.delete(tsToPair.keys().next().value);
+    if (tsToPair.size > 128) tsToPair.delete(tsToPair.keys().next().value);
     for (let eye = 0; eye < 2; eye++) {
       const isKey = pendingKey[eye] || (frameCounters[eye] % GOP_FRAMES === 0);
       pendingKey[eye] = false;

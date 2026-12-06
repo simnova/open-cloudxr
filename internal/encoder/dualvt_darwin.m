@@ -1117,7 +1117,9 @@ static int q72e_is_busy_locked(struct q72e *e) {
   if (e->bad) return 1;
   for (int eye = 0; eye < 2; eye++) {
     int used = e->pendingNv12[eye];
-    for (int i = 0; i < Q72E_POOL; i++) if (e->slots[eye][i].used) used++;
+    for (int i = 0; i < Q72E_POOL; i++) {
+      if (e->slots[eye][i].used || e->nv12busy[eye][i]) used++;
+    }
     if (used >= e->maxInflight) return 1;
   }
   return 0;
@@ -1295,7 +1297,9 @@ int q72e_submit_bgra_pair(q72e_t e, uint64_t pair_id, int64_t pts_us,
   if (e->bad) { pthread_mutex_unlock(&e->lock); return -100; }
   for (int eye = 0; eye < 2; eye++) {
     int used = 0;
-    for (int i = 0; i < Q72E_POOL; i++) if (e->slots[eye][i].used) used++;
+    for (int i = 0; i < Q72E_POOL; i++) {
+      if (e->slots[eye][i].used || e->nv12busy[eye][i]) used++;
+    }
     if (used >= e->maxInflight) { e->droppedPairs++; pthread_mutex_unlock(&e->lock); return 1; }
   }
   for (int i = 0; i < Q72E_POOL; i++) {

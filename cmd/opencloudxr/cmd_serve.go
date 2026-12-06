@@ -551,7 +551,7 @@ func runLiveTraceReplayLoop(ctx context.Context, srv *transport.Server, samples 
 		copy(mats[48:64], pR[:])
 		srv.InjectPose(transport.PoseDatagram{
 			Seq:      seq,
-			SampleMs: float64(seq) * (1000.0 / 90.0),
+			SampleMs: 0, // leave unset so viewer ageAtDraw falls back to real measured RTT instead of cross-clock delta
 			Mats:     mats,
 		})
 		nextTick = nextTick.Add(period)

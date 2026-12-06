@@ -255,4 +255,63 @@ describe('IWSDKInputLocomotor & Q72I wire encoding', () => {
     assert.ok(Math.abs(after[12] - before[12]) < 1e-5, `head world X swung: ${before[12]} -> ${after[12]}`);
     assert.ok(Math.abs(after[14] - before[14]) < 1e-5, `head world Z swung: ${before[14]} -> ${after[14]}`);
   });
+
+  it('absorbs WebXR reference-space reset transforms continuously with zero world teleport or yaw snap', () => {
+    const loc = new IWSDKInputLocomotor();
+    loc.rigX = 1.4;
+    loc.rigZ = -2.2;
+    loc.rigYaw = 0.65;
+
+    const rigidMat = (yaw, tx, ty, tz) => {
+      const c = Math.cos(yaw), s = Math.sin(yaw);
+      return new Float32Array([
+        c, 0, -s, 0,
+        0, 1, 0, 0,
+        s, 0, c, 0,
+        tx, ty, tz, 1,
+      ]);
+    };
+    const invertRigid = (m) => {
+      const out = new Float32Array(16);
+      out[0] = m[0]; out[1] = m[4]; out[2] = m[8];
+      out[4] = m[1]; out[5] = m[5]; out[6] = m[9];
+      out[8] = m[2]; out[9] = m[6]; out[10] = m[10];
+      const tx = m[12], ty = m[13], tz = m[14];
+      out[12] = -(out[0] * tx + out[4] * ty + out[8] * tz);
+      out[13] = -(out[1] * tx + out[5] * ty + out[9] * tz);
+      out[14] = -(out[2] * tx + out[6] * ty + out[10] * tz);
+      out[15] = 1;
+      return out;
+    };
+    const mul4 = (a, b) => {
+      const out = new Float32Array(16);
+      for (let c = 0; c < 4; c++) {
+        for (let r = 0; r < 4; r++) {
+          out[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+        }
+      }
+      return out;
+    };
+
+    const local0 = rigidMat(0.4, 0.35, 1.15, -0.25);
+    const worldBefore = loc.worldMatrix(local0);
+
+    // Reset 1: sitting -> standing floor shift + 135-deg Meta-button recenter.
+    const T1 = rigidMat(2.356, 0.5, -0.45, 0.8);
+    const local1 = mul4(invertRigid(T1), local0);
+    assert.equal(loc.absorbResetTransform(T1), true);
+    const worldAfter1 = loc.worldMatrix(local1);
+    for (let i = 0; i < 16; i++) {
+      assert.ok(Math.abs(worldAfter1[i] - worldBefore[i]) < 1e-4, `reset1 mismatch idx=${i}: ${worldAfter1[i]} vs ${worldBefore[i]}`);
+    }
+
+    // Reset 2: second Guardian boundary recenter stacked on top of Reset 1.
+    const T2 = rigidMat(-1.1, -0.9, 0.15, 0.4);
+    const local2 = mul4(invertRigid(T2), local1);
+    assert.equal(loc.absorbResetTransform(T2), true);
+    const worldAfter2 = loc.worldMatrix(local2);
+    for (let i = 0; i < 16; i++) {
+      assert.ok(Math.abs(worldAfter2[i] - worldBefore[i]) < 1e-4, `reset2 mismatch idx=${i}: ${worldAfter2[i]} vs ${worldBefore[i]}`);
+    }
+  });
 });

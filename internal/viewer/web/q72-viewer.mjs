@@ -1073,11 +1073,17 @@ export class Q72Viewer {
     }
     // Recover seamlessly when Quest OS shifts the reference space (sitting <-> standing,
     // Guardian boundary change, or Meta-button recenter) or returns from system overlay.
-    const onSpaceReset = (reason) => {
+    const onSpaceReset = (reason, ev = null) => {
       if (!this.running || gen !== this.gen) return;
-      this.log(`XR space/visibility reset (${reason}); requesting fresh IDR`);
-      // Keep cachedPair alive for zero-flash continuity across sitting<->standing
-      // Guardian shifts while the post-reset IDR is in flight; only discard queued latestPair.
+      const tMat = ev?.transform?.matrix;
+      if (tMat && this.locomotor?.absorbResetTransform(tMat)) {
+        // Exact WebXR spec absorption: absorb_new = absorb_old * T keeps world = rig * absorb * local
+        // 100% continuous with zero scene jump, zero flash, and valid cached stereo reprojection!
+        this.log(`XR space reset (${reason}); absorbed transform continuously`);
+        return;
+      }
+      this.log(`XR space/visibility reset (${reason}); clearing stale cache & requesting fresh IDR`);
+      this.cachedPair = null;
       if (this.latestPair) {
         try { this.latestPair.L.close(); } catch { /* noop */ }
         try { this.latestPair.R.close(); } catch { /* noop */ }
@@ -1086,7 +1092,7 @@ export class Q72Viewer {
       try { this.asm._setNeedKey(performance.now()); } catch { this.asm.needKey = true; }
     };
     try {
-      this.xrRefSpace.addEventListener('reset', () => onSpaceReset('refSpace.reset'));
+      this.xrRefSpace.addEventListener('reset', (ev) => onSpaceReset('refSpace.reset', ev));
     } catch { /* noop */ }
     try {
       session.addEventListener('visibilitychange', () => {
@@ -1288,11 +1294,6 @@ export class Q72Viewer {
     this.hudLastPaintMs = now;
     this.hudBitrateMbps = (this.hudAuBytes * 8) / dtSec / 1e6;
     this.hudAuBytes = 0;
-    this.lastAuBytes = [0, 0];
-    this.xrYawRateDps = 0;
-    this.xrPitchRateDps = 0;
-    this._prevXrFwd = null;
-    this._prevXrSampleMs = 0;
 
     const fps = this.xrRafHz() || this.noxrHz || 0;
     const rtt = this.rtts.length > 0 ? this.rtts[this.rtts.length - 1] : 0;
@@ -1880,27 +1881,19 @@ export class Q72Viewer {
         if (this.hudTex) this.gl.deleteTexture(this.hudTex);
         if (this.hudQuad) this.gl.deleteBuffer(this.hudQuad);
         if (this.hudProg) this.gl.deleteProgram(this.hudProg);
+        if (this.rtex) for (const tx of this.rtex) { try { this.gl.deleteTexture(tx); } catch { /* noop */ } }
+        if (this.rquad) { try { this.gl.deleteBuffer(this.rquad); } catch { /* noop */ } }
+        if (this.rprog) { try { this.gl.deleteProgram(this.rprog); } catch { /* noop */ } }
       }
     } catch { /* noop */ }
     this.xrFBO = null;
     this.hudTex = null; this.hudQuad = null; this.hudProg = null; this.hudLoc = null;
+    this.rtex = null; this.rquad = null; this.rprog = null; this.rloc = null;
+    this.glReady = false;
     // Upload-only arm cleanup (generation-guarded via stop's gen++ above):
-    // delete the arm's GL resources so a later generation never draws with a
-    // stale context, and never touches a real XR session. Default runs
-    // (flag off / never ready) take no action here.
     if (this.noxrGlUpload && this.glUploadReady) {
-      try {
-        const gl = this.gl;
-        if (gl) {
-          if (this.rtex) for (const tx of this.rtex) { try { gl.deleteTexture(tx); } catch { /* noop */ } }
-          if (this.rquad) { try { gl.deleteBuffer(this.rquad); } catch { /* noop */ } }
-          if (this.rprog) { try { gl.deleteProgram(this.rprog); } catch { /* noop */ } }
-        }
-      } catch { /* noop */ }
-      this.rtex = null; this.rquad = null; this.rprog = null; this.rloc = null;
       try { this.gl?.getExtension?.('WEBGL_lose_context')?.loseContext(); } catch { /* noop */ }
       this.gl = null;
-      this.glReady = false;
       this.glUploadReady = false;
     }
     // WebGPU upload-only arm teardown (generation-guarded via stop's gen++

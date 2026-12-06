@@ -119,3 +119,35 @@ test('directional frustum shift P[8] extends turn coverage with zero stationary 
   const Hturn = computeReprojectHomography(capC2W, capProj, curTurnR, curProj);
   assert.equal(homographyCoversViewport(Hturn), true);
 });
+
+test('sitting-to-standing vertical shift compensates smoothly and guards >90deg snap turns cleanly', () => {
+  const curProj = new Float32Array([
+    0.9027, 0, 0, 0,
+    0, 0.8355, 0, 0,
+    -0.2425, -0.1932, -1.0002, -1,
+    0, 0, -0.20002, 0,
+  ]);
+  const capProj = new Float32Array(curProj);
+  capProj[0] /= 1.18;
+  capProj[5] /= 1.18;
+
+  // Smooth stand-up (+0.12 m over 55 ms) on asymmetric Quest 3 optics: stays covered & VOR-aligned.
+  const sitC2W = rotYXZ(0.2, -0.05, 0);
+  sitC2W[13] = 1.10;
+  const standStep = new Float32Array(sitC2W);
+  standStep[13] = 1.22;
+  const Hstand = computeReprojectHomography(sitC2W, capProj, standStep, curProj, DEFAULT_PARALLAX_DEPTH_M);
+  assert.ok(Hstand && Hstand[8] > 0.5);
+  assert.equal(homographyCoversViewport(Hstand), true);
+
+  // Instant +0.65 m sitting->standing Guardian reset: clamped safely, finite H[8] > 0.
+  const standJump = new Float32Array(sitC2W);
+  standJump[13] = 1.75;
+  const Hjump = computeReprojectHomography(sitC2W, capProj, standJump, curProj, DEFAULT_PARALLAX_DEPTH_M);
+  assert.ok(Hjump && Number.isFinite(Hjump[8]) && Hjump[8] > 0.5);
+
+  // 180-degree behind-the-head snap-turn: homography rejects cleanly (H[8] <= 0 or null) without NaN.
+  const behind = rotYXZ(0.2 + Math.PI, -0.05, 0);
+  const Hbehind = computeReprojectHomography(sitC2W, capProj, behind, curProj, DEFAULT_PARALLAX_DEPTH_M);
+  assert.ok(!Hbehind || !(Hbehind[8] > 1e-6), 'expected 180-deg turn to reject cleanly');
+});
