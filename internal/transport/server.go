@@ -32,25 +32,28 @@ type ServerConfig struct {
 	BitrateMbpsPerEye int    // initial per-eye target bitrate (default 15)
 	FoveationMode     string // "auto", "off", "fixed", "eye"
 	Logger            *slog.Logger
-	OnIDRRequest      func()       // invoked when a viewer requests an immediate keyframe
-	URLBridgeHandler  http.Handler // optional /api/url-bridge WebSocket handler for --url mode
+	OnIDRRequest      func()                    // invoked when a viewer requests an immediate keyframe
+	OnMicAudio        func(AudioHeader, []byte) // invoked on incoming Q72M Quest microphone datagrams
+	URLBridgeHandler  http.Handler              // optional /api/url-bridge WebSocket handler for --url mode
 }
 
 // StatusSnapshot is served at GET /api/status for the WebXR viewer and tooling.
 type StatusSnapshot struct {
-	Version         string    `json:"version"`
-	CertHash        string    `json:"certHash"`
-	WebTransportURL string    `json:"webtransportURL"`
-	PairingURLs     []string  `json:"pairingURLs"`
-	Connected       bool      `json:"connected"`
-	PosesReceived   uint64    `json:"posesReceived"`
-	InputsReceived  uint64    `json:"inputsReceived"`
-	FeedbackPackets uint64    `json:"feedbackPackets"`
-	FramesSent      [2]uint64 `json:"framesSent"`
-	FramesDropped   [2]uint64 `json:"framesDropped"`
-	ControllerState string    `json:"controllerState"`
-	FoveationTier   uint8     `json:"foveationTier"`
-	FoveationK      float64   `json:"foveationK"`
+	Version          string    `json:"version"`
+	CertHash         string    `json:"certHash"`
+	WebTransportURL  string    `json:"webtransportURL"`
+	PairingURLs      []string  `json:"pairingURLs"`
+	Connected        bool      `json:"connected"`
+	PosesReceived    uint64    `json:"posesReceived"`
+	InputsReceived   uint64    `json:"inputsReceived"`
+	FeedbackPackets  uint64    `json:"feedbackPackets"`
+	FramesSent       [2]uint64 `json:"framesSent"`
+	FramesDropped    [2]uint64 `json:"framesDropped"`
+	AudioDownPackets uint64    `json:"audioDownPackets"`
+	AudioMicPackets  uint64    `json:"audioMicPackets"`
+	ControllerState  string    `json:"controllerState"`
+	FoveationTier    uint8     `json:"foveationTier"`
+	FoveationK       float64   `json:"foveationK"`
 }
 
 type pairSnapshot struct {
@@ -76,30 +79,32 @@ type Server struct {
 	fovPol *controller.FovController
 	start  time.Time
 
-	mu              sync.RWMutex
-	sess            *webtransport.Session
-	latestPose      PoseDatagram
-	hasPose         bool
-	latestInput     InputDatagram
-	hasInput        bool
-	sessFirstPose   bool
-	prevPoseTime    time.Time
-	prevFwd         [3]float64
-	smoothedRateDps float64
-	lastIDRTime     time.Time
-	nextPoseSeq     uint32
-	pairMeta        [256]pairSnapshot
-	prevSeq         [2]uint32
-	eyeNeedsIDR     [2]bool
-	sendCh          [2]chan encoder.EncodedFrame
-	lastCtrlState   string
-	lastFovTier     uint8
-	lastFovK        float64
-	posesReceived   atomic.Uint64
-	inputsReceived  atomic.Uint64
-	feedbackPackets atomic.Uint64
-	framesSent      [2]atomic.Uint64
-	framesDropped   [2]atomic.Uint64
+	mu               sync.RWMutex
+	sess             *webtransport.Session
+	latestPose       PoseDatagram
+	hasPose          bool
+	latestInput      InputDatagram
+	hasInput         bool
+	sessFirstPose    bool
+	prevPoseTime     time.Time
+	prevFwd          [3]float64
+	smoothedRateDps  float64
+	lastIDRTime      time.Time
+	nextPoseSeq      uint32
+	pairMeta         [256]pairSnapshot
+	prevSeq          [2]uint32
+	eyeNeedsIDR      [2]bool
+	sendCh           [2]chan encoder.EncodedFrame
+	lastCtrlState    string
+	lastFovTier      uint8
+	lastFovK         float64
+	posesReceived    atomic.Uint64
+	inputsReceived   atomic.Uint64
+	feedbackPackets  atomic.Uint64
+	framesSent       [2]atomic.Uint64
+	framesDropped    [2]atomic.Uint64
+	audioDownPackets atomic.Uint64
+	audioMicPackets  atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -332,19 +337,21 @@ func (s *Server) Status() StatusSnapshot {
 	}
 
 	return StatusSnapshot{
-		Version:         "0.1.0",
-		CertHash:        s.cert.FingerprintHex,
-		WebTransportURL: fmt.Sprintf("https://%s:%d/q72b", host, wtPort),
-		PairingURLs:     urls,
-		Connected:       connected,
-		PosesReceived:   s.posesReceived.Load(),
-		InputsReceived:  s.inputsReceived.Load(),
-		FeedbackPackets: s.feedbackPackets.Load(),
-		FramesSent:      [2]uint64{s.framesSent[0].Load(), s.framesSent[1].Load()},
-		FramesDropped:   [2]uint64{s.framesDropped[0].Load(), s.framesDropped[1].Load()},
-		ControllerState: ctrlState,
-		FoveationTier:   fovTier,
-		FoveationK:      fovK,
+		Version:          "0.1.0",
+		CertHash:         s.cert.FingerprintHex,
+		WebTransportURL:  fmt.Sprintf("https://%s:%d/q72b", host, wtPort),
+		PairingURLs:      urls,
+		Connected:        connected,
+		PosesReceived:    s.posesReceived.Load(),
+		InputsReceived:   s.inputsReceived.Load(),
+		FeedbackPackets:  s.feedbackPackets.Load(),
+		FramesSent:       [2]uint64{s.framesSent[0].Load(), s.framesSent[1].Load()},
+		FramesDropped:    [2]uint64{s.framesDropped[0].Load(), s.framesDropped[1].Load()},
+		AudioDownPackets: s.audioDownPackets.Load(),
+		AudioMicPackets:  s.audioMicPackets.Load(),
+		ControllerState:  ctrlState,
+		FoveationTier:    fovTier,
+		FoveationK:       fovK,
 	}
 }
 
@@ -461,6 +468,40 @@ func (s *Server) DemoSceneParams(timeSec float32) encoder.DemoSceneParams {
 		}
 	}
 	return p
+}
+
+// LatestHeadC2W returns the latest headset left-eye camera-to-world matrix for
+// 3D spatial audio listener positioning.
+func (s *Server) LatestHeadC2W() ([16]float32, bool) {
+	s.mu.RLock()
+	has := s.hasPose
+	var c2w [16]float32
+	if has {
+		copy(c2w[:], s.latestPose.Mats[0:16])
+	}
+	s.mu.RUnlock()
+	return c2w, has
+}
+
+// SendAudioDownlink transmits one Q72A speaker audio datagram to the active
+// WebTransport headset session without blocking or heap allocations.
+func (s *Server) SendAudioDownlink(hdr AudioHeader, payload []byte) bool {
+	s.mu.RLock()
+	sess := s.sess
+	s.mu.RUnlock()
+	if sess == nil {
+		return false
+	}
+	var pkt [1200]byte
+	n, err := EncodeQ72A(&pkt, hdr, payload)
+	if err != nil {
+		return false
+	}
+	if sendErr := sess.SendDatagram(pkt[:n]); sendErr != nil {
+		return false
+	}
+	s.audioDownPackets.Add(1)
+	return true
 }
 
 // SendEyeFrame enqueues a completed encoded eye frame for asynchronous
@@ -708,6 +749,16 @@ func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
 	switch {
 	case IsRTTPing(dg):
 		_ = sess.SendDatagram(dg)
+
+	case IsAudioUplink(dg):
+		hdr, payload, err := DecodeQ72M(dg)
+		if err != nil {
+			return
+		}
+		s.audioMicPackets.Add(1)
+		if s.cfg.OnMicAudio != nil {
+			s.cfg.OnMicAudio(hdr, payload)
+		}
 
 	case len(dg) == CombinedLen:
 		pose, in, err := DecodeCombined(dg)

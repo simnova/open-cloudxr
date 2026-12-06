@@ -1,0 +1,638 @@
+// Q72A (Mac->Quest speaker downlink) and Q72M (Quest->Mac microphone uplink)
+// low-latency bidirectional WebXR audio codec + AudioWorklet/WebCodecs engine.
+// Wire functions are pure JS (runnable under Node for exact Go parity tests).
+
+export const AUDIO_HDR_LEN = 16;
+export const AUDIO_MAX_DATAGRAM = 1172;
+export const AUDIO_MAX_PAYLOAD = AUDIO_MAX_DATAGRAM - AUDIO_HDR_LEN;
+export const AUDIO_SAMPLE_RATE = 48000;
+
+export const AUDIO_CODEC = Object.freeze({
+  PCM16: 0,
+  MULAW: 1,
+  ADPCM: 2,
+  OPUS: 3,
+});
+
+export const AUDIO_FLAG = Object.freeze({
+  STEREO: 1 << 0,
+  PLC_OK: 1 << 1,
+  VAD: 1 << 1,
+  CHIME_MIX: 1 << 2,
+});
+
+const MAGIC_Q72A = new Uint8Array([0x51, 0x37, 0x32, 0x41]); // 'Q72A'
+const MAGIC_Q72M = new Uint8Array([0x51, 0x37, 0x32, 0x4d]); // 'Q72M'
+
+// ---- G.711 u-law lookup tables (exact parity with internal/transport/audio_wire.go) ----
+const ULAW_TO_LIN = new Int16Array(256);
+const LIN_TO_ULAW = new Uint8Array(8192);
+(() => {
+  const bias = 0x84;
+  const clip = 32635;
+  for (let u = 0; u < 256; u++) {
+    const v = ~u & 0xff;
+    const sign = v & 0x80;
+    const exp = (v >> 4) & 0x07;
+    const mant = v & 0x0f;
+    let sample = (((mant << 3) + bias) << exp) - bias;
+    if (sign !== 0) sample = -sample;
+    ULAW_TO_LIN[u] = sample;
+  }
+  for (let i = 0; i < 8192; i++) {
+    let mag = i << 2;
+    if (mag > clip) mag = clip;
+    mag += bias;
+    let exp = 7;
+    for (let mask = 0x4000; (mag & mask) === 0 && exp > 0; mask >>= 1) exp--;
+    const mant = (mag >> (exp + 3)) & 0x0f;
+    LIN_TO_ULAW[i] = (exp << 4) | mant;
+  }
+})();
+
+export function linearToMuLaw(s) {
+  let sign = 0;
+  let mag = s | 0;
+  if (mag < 0) {
+    sign = 0x80;
+    mag = -mag;
+  }
+  const idx = mag >> 2 > 8191 ? 8191 : mag >> 2;
+  return ~(sign | LIN_TO_ULAW[idx]) & 0xff;
+}
+
+export function muLawToLinear(u) {
+  return ULAW_TO_LIN[u & 0xff];
+}
+
+export function encodeMuLawFromFloat32(f32, out = new Uint8Array(f32.length)) {
+  const n = Math.min(f32.length, out.length);
+  for (let i = 0; i < n; i++) {
+    const clamped = f32[i] < -1 ? -1 : f32[i] > 1 ? 1 : f32[i];
+    out[i] = linearToMuLaw(Math.round(clamped * 32767));
+  }
+  return out;
+}
+
+export function decodeMuLawStereoToFloat32(src, outL, outR) {
+  const frames = Math.min(src.length >> 1, outL.length, outR.length);
+  for (let i = 0; i < frames; i++) {
+    outL[i] = ULAW_TO_LIN[src[i * 2]] * (1 / 32768);
+    outR[i] = ULAW_TO_LIN[src[i * 2 + 1]] * (1 / 32768);
+  }
+  return frames;
+}
+
+export function isQ72A(u8) {
+  return (
+    u8 instanceof Uint8Array &&
+    u8.length >= AUDIO_HDR_LEN &&
+    u8.length <= AUDIO_MAX_DATAGRAM &&
+    u8[0] === MAGIC_Q72A[0] &&
+    u8[1] === MAGIC_Q72A[1] &&
+    u8[2] === MAGIC_Q72A[2] &&
+    u8[3] === MAGIC_Q72A[3]
+  );
+}
+
+export function isQ72M(u8) {
+  return (
+    u8 instanceof Uint8Array &&
+    u8.length >= AUDIO_HDR_LEN &&
+    u8.length <= AUDIO_MAX_DATAGRAM &&
+    u8[0] === MAGIC_Q72M[0] &&
+    u8[1] === MAGIC_Q72M[1] &&
+    u8[2] === MAGIC_Q72M[2] &&
+    u8[3] === MAGIC_Q72M[3]
+  );
+}
+
+function encodeAudioPacket(magic, { seq, rtpTs, codec, flags, samplesPerCh, payload }) {
+  if (!Number.isInteger(seq) || seq < 1) throw new Error('audio: seq >= 1');
+  if (samplesPerCh !== 240 && samplesPerCh !== 480 && samplesPerCh !== 960) {
+    throw new Error('audio: samplesPerCh must be 240, 480, or 960');
+  }
+  if (!(payload instanceof Uint8Array) || payload.length < 1 || payload.length > AUDIO_MAX_PAYLOAD) {
+    throw new Error('audio: payload length out of bounds');
+  }
+  const out = new Uint8Array(AUDIO_HDR_LEN + payload.length);
+  out.set(magic, 0);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(4, seq >>> 0, true);
+  dv.setUint32(8, rtpTs >>> 0, true);
+  out[12] = codec & 0xff;
+  out[13] = flags & 0xff;
+  dv.setUint16(14, samplesPerCh & 0xffff, true);
+  out.set(payload, AUDIO_HDR_LEN);
+  return out;
+}
+
+function decodeAudioPacket(u8, magic, label) {
+  if (
+    !(u8 instanceof Uint8Array) ||
+    u8.length <= AUDIO_HDR_LEN ||
+    u8.length > AUDIO_MAX_DATAGRAM ||
+    u8[0] !== magic[0] ||
+    u8[1] !== magic[1] ||
+    u8[2] !== magic[2] ||
+    u8[3] !== magic[3]
+  ) {
+    throw new Error(`${label}: invalid magic or length`);
+  }
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const seq = dv.getUint32(4, true);
+  const rtpTs = dv.getUint32(8, true);
+  const codec = u8[12];
+  const flags = u8[13];
+  const samplesPerCh = dv.getUint16(14, true);
+  if (seq < 1) throw new Error(`${label}: seq must be >= 1`);
+  if (flags & ~0x07) throw new Error(`${label}: reserved flags nonzero`);
+  if (samplesPerCh !== 240 && samplesPerCh !== 480 && samplesPerCh !== 960) {
+    throw new Error(`${label}: bad samplesPerCh`);
+  }
+  const payload = u8.subarray(AUDIO_HDR_LEN);
+  return { seq, rtpTs, codec, flags, samplesPerCh, payload };
+}
+
+export function encodeQ72A(pkt) {
+  return encodeAudioPacket(MAGIC_Q72A, pkt);
+}
+export function decodeQ72A(u8) {
+  return decodeAudioPacket(u8, MAGIC_Q72A, 'Q72A');
+}
+export function encodeQ72M(pkt) {
+  if (pkt.flags & AUDIO_FLAG.STEREO) throw new Error('Q72M: uplink must be mono');
+  return encodeAudioPacket(MAGIC_Q72M, pkt);
+}
+export function decodeQ72M(u8) {
+  const pkt = decodeAudioPacket(u8, MAGIC_Q72M, 'Q72M');
+  if (pkt.flags & AUDIO_FLAG.STEREO) throw new Error('Q72M: uplink must be mono');
+  return pkt;
+}
+
+// ---- Inline AudioWorklet Processors (zero external file fetches, zero GC in process()) ----
+const WORKLET_SRC = `
+class Q72PlayoutProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.cap = 16384; // ~341 ms @ 48 kHz
+    this.ringL = new Float32Array(this.cap);
+    this.ringR = new Float32Array(this.cap);
+    this.rIdx = 0;
+    this.wIdx = 0;
+    this.avail = 0;
+    this.frac = 0;
+    this.targetFill = 1920; // 40 ms adaptive jitter target (absorbs Wi-Fi micro-bursts)
+    this.started = false;
+    this.inUnderrun = false;
+    this.lastL = 0;
+    this.lastR = 0;
+    this.underruns = 0;
+    this.overruns = 0;
+    this.ticks = 0;
+    this.port.onmessage = (ev) => {
+      const d = ev.data;
+      if (!d || !d.l) return;
+      const l = d.l;
+      const r = d.r || d.l;
+      const n = l.length;
+      if (this.avail + n > this.cap - 256) {
+        const drop = (this.avail + n) - (this.cap - 256);
+        this.rIdx = (this.rIdx + drop) % this.cap;
+        this.avail = Math.max(0, this.avail - drop);
+        this.overruns++;
+      }
+      for (let i = 0; i < n; i++) {
+        this.ringL[this.wIdx] = l[i];
+        this.ringR[this.wIdx] = r[i];
+        this.wIdx = (this.wIdx + 1) % this.cap;
+      }
+      this.avail += n;
+      if (!this.started && this.avail >= this.targetFill) {
+        this.started = true;
+        this.inUnderrun = false;
+      }
+    };
+  }
+  process(_inputs, outputs) {
+    const out = outputs[0];
+    if (!out || out.length === 0) return true;
+    const outL = out[0];
+    const outR = out.length > 1 ? out[1] : null;
+    const n = outL.length;
+    if (!this.started || this.avail < 2) {
+      if (this.started && !this.inUnderrun) {
+        this.underruns++;
+        this.inUnderrun = true;
+        this.started = false; // smoothly re-buffer to targetFill before resuming
+      }
+      for (let i = 0; i < n; i++) {
+        this.lastL *= 0.92;
+        this.lastR *= 0.92;
+        outL[i] = this.lastL;
+        if (outR) outR[i] = this.lastR;
+      }
+      return true;
+    }
+    // Gentle +-0.5% linear rate resampling to absorb Mac/Quest clock drift without clicks
+    let step = 1.0;
+    const err = this.avail - this.targetFill;
+    if (err > 720) step = 1.005;
+    else if (err < -720) step = 0.995;
+
+    for (let i = 0; i < n; i++) {
+      if (this.avail < 2) {
+        this.underruns++;
+        this.lastL *= 0.92;
+        this.lastR *= 0.92;
+        outL[i] = this.lastL;
+        if (outR) outR[i] = this.lastR;
+        continue;
+      }
+      const p0 = this.rIdx;
+      const p1 = (p0 + 1) % this.cap;
+      const f = this.frac;
+      const sL = this.ringL[p0] * (1 - f) + this.ringL[p1] * f;
+      const sR = this.ringR[p0] * (1 - f) + this.ringR[p1] * f;
+      outL[i] = sL;
+      if (outR) outR[i] = sR;
+      this.lastL = sL;
+      this.lastR = sR;
+      this.frac += step;
+      while (this.frac >= 1.0 && this.avail > 1) {
+        this.frac -= 1.0;
+        this.rIdx = (this.rIdx + 1) % this.cap;
+        this.avail--;
+      }
+    }
+    this.ticks++;
+    if ((this.ticks & 63) === 0) {
+      this.port.postMessage({ avail: this.avail, underruns: this.underruns, overruns: this.overruns });
+    }
+    return true;
+  }
+}
+
+class Q72CaptureProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.buf = new Float32Array(480); // 10 ms @ 48 kHz
+    this.pos = 0;
+  }
+  process(inputs) {
+    const inp = inputs[0];
+    if (!inp || inp.length === 0 || !inp[0]) return true;
+    const ch0 = inp[0];
+    const ch1 = inp.length > 1 ? inp[1] : null;
+    for (let i = 0; i < ch0.length; i++) {
+      this.buf[this.pos++] = ch1 ? 0.5 * (ch0[i] + ch1[i]) : ch0[i];
+      if (this.pos >= 480) {
+        const chunk = this.buf.slice(0);
+        this.port.postMessage(chunk, [chunk.buffer]);
+        this.pos = 0;
+      }
+    }
+    return true;
+  }
+}
+
+registerProcessor('q72-playout', Q72PlayoutProcessor);
+registerProcessor('q72-capture', Q72CaptureProcessor);
+`;
+
+export class Q72AudioEngine {
+  constructor({ onMicPacket, onLog } = {}) {
+    this.onMicPacket = onMicPacket || (() => {});
+    this.onLog = onLog || (() => {});
+    this.ctx = null;
+    this.playNode = null;
+    this.capNode = null;
+    this.micStream = null;
+    this.micSource = null;
+    this.opusDec = null;
+    this.opusEnc = null;
+    this.useOpusMic = false;
+    this.running = false;
+    this.micActive = false;
+    this.muted = false;
+    this.micSeq = 0;
+    this.micRtpTs = 0;
+    this.rxPackets = 0;
+    this.txMicPackets = 0;
+    this.underruns = 0;
+    this.overruns = 0;
+    this.bufferMs = 0;
+    this.micLevel = 0;
+    this.lastDownlinkCodec = -1;
+    this.workletUrl = null;
+  }
+
+  // Call synchronously inside user click gesture so Quest Browser unlocks AudioContext.
+  prepareSync() {
+    if (this.ctx) {
+      if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+      return;
+    }
+    const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
+    if (!AC) return;
+    this.ctx = new AC({ sampleRate: AUDIO_SAMPLE_RATE, latencyHint: 'interactive' });
+    if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+  }
+
+  async start({ enableSpeaker = true, enableMic = false } = {}) {
+    this.prepareSync();
+    if (!this.ctx || !this.ctx.audioWorklet) {
+      this.onLog('audio: AudioWorklet unavailable');
+      return;
+    }
+    this.running = true;
+    const blob = new Blob([WORKLET_SRC], { type: 'application/javascript' });
+    this.workletUrl = URL.createObjectURL(blob);
+    await this.ctx.audioWorklet.addModule(this.workletUrl);
+
+    if (enableSpeaker) {
+      this.playNode = new AudioWorkletNode(this.ctx, 'q72-playout', {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+      });
+      this.playNode.port.onmessage = (ev) => {
+        const d = ev.data;
+        if (!d) return;
+        this.bufferMs = +((d.avail / AUDIO_SAMPLE_RATE) * 1000).toFixed(1);
+        this.underruns = d.underruns || 0;
+        this.overruns = d.overruns || 0;
+      };
+      this.playNode.connect(this.ctx.destination);
+      this.initOpusDecoder();
+    }
+
+    if (enableMic) {
+      await this.startMic();
+    }
+  }
+
+  initOpusDecoder() {
+    if (typeof globalThis.AudioDecoder !== 'function') return;
+    try {
+      this.opusDec = new AudioDecoder({
+        output: (audioData) => {
+          try {
+            const frames = audioData.numberOfFrames;
+            const ch = audioData.numberOfChannels;
+            const l = new Float32Array(frames);
+            const r = new Float32Array(frames);
+            if (audioData.format && audioData.format.endsWith('-planar')) {
+              audioData.copyTo(l, { planeIndex: 0, format: 'f32-planar' });
+              if (ch > 1) audioData.copyTo(r, { planeIndex: 1, format: 'f32-planar' });
+              else r.set(l);
+            } else {
+              const inter = new Float32Array(frames * ch);
+              audioData.copyTo(inter, { planeIndex: 0, format: 'f32' });
+              for (let i = 0; i < frames; i++) {
+                l[i] = inter[i * ch];
+                r[i] = ch > 1 ? inter[i * ch + 1] : inter[i * ch];
+              }
+            }
+            if (!this.muted && this.playNode) {
+              this.playNode.port.postMessage({ l, r }, [l.buffer, r.buffer]);
+            }
+          } finally {
+            audioData.close();
+          }
+        },
+        error: (e) => this.onLog(`audio opus decode err: ${e?.message || e}`),
+      });
+      this.opusDec.configure({
+        codec: 'opus',
+        sampleRate: AUDIO_SAMPLE_RATE,
+        numberOfChannels: 2,
+      });
+    } catch {
+      this.opusDec = null;
+    }
+  }
+
+  onDownlinkDatagram(u8) {
+    if (!this.running || !this.playNode || this.muted) return;
+    let pkt;
+    try {
+      pkt = decodeQ72A(u8);
+    } catch {
+      return;
+    }
+    this.rxPackets++;
+    this.lastDownlinkCodec = pkt.codec;
+    const stereo = (pkt.flags & AUDIO_FLAG.STEREO) !== 0;
+
+    if (pkt.codec === AUDIO_CODEC.MULAW) {
+      const frames = stereo ? pkt.payload.length >> 1 : pkt.payload.length;
+      const l = new Float32Array(frames);
+      const r = new Float32Array(frames);
+      if (stereo) {
+        decodeMuLawStereoToFloat32(pkt.payload, l, r);
+      } else {
+        for (let i = 0; i < frames; i++) {
+          const v = ULAW_TO_LIN[pkt.payload[i]] * (1 / 32768);
+          l[i] = v;
+          r[i] = v;
+        }
+      }
+      this.playNode.port.postMessage({ l, r }, [l.buffer, r.buffer]);
+      return;
+    }
+
+    if (pkt.codec === AUDIO_CODEC.PCM16) {
+      const dv = new DataView(pkt.payload.buffer, pkt.payload.byteOffset, pkt.payload.byteLength);
+      const frames = stereo ? pkt.payload.byteLength >> 2 : pkt.payload.byteLength >> 1;
+      const l = new Float32Array(frames);
+      const r = new Float32Array(frames);
+      for (let i = 0; i < frames; i++) {
+        if (stereo) {
+          l[i] = dv.getInt16(i * 4, true) * (1 / 32768);
+          r[i] = dv.getInt16(i * 4 + 2, true) * (1 / 32768);
+        } else {
+          const v = dv.getInt16(i * 2, true) * (1 / 32768);
+          l[i] = v;
+          r[i] = v;
+        }
+      }
+      this.playNode.port.postMessage({ l, r }, [l.buffer, r.buffer]);
+      return;
+    }
+
+    if (pkt.codec === AUDIO_CODEC.OPUS && this.opusDec && this.opusDec.state === 'configured') {
+      try {
+        this.opusDec.decode(
+          new EncodedAudioChunk({
+            type: 'key',
+            timestamp: Math.round((pkt.rtpTs * 1_000_000) / AUDIO_SAMPLE_RATE),
+            duration: Math.round((pkt.samplesPerCh * 1_000_000) / AUDIO_SAMPLE_RATE),
+            data: pkt.payload,
+          }),
+        );
+      } catch {
+        /* ignore corrupt opus frame */
+      }
+    }
+  }
+
+  async startMic() {
+    if (this.micActive || !this.ctx) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      this.onLog('audio mic: getUserMedia unavailable');
+      return;
+    }
+    try {
+      this.micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+          sampleRate: AUDIO_SAMPLE_RATE,
+        },
+        video: false,
+      });
+    } catch (e) {
+      this.onLog(`audio mic denied/unavailable: ${e?.message || e}`);
+      return;
+    }
+
+    // Prefer Opus WebCodecs encoder if supported, otherwise fall back to zero-latency G.711 u-law
+    this.useOpusMic = false;
+    if (typeof globalThis.AudioEncoder === 'function') {
+      try {
+        const sup = await AudioEncoder.isConfigSupported({
+          codec: 'opus',
+          sampleRate: AUDIO_SAMPLE_RATE,
+          numberOfChannels: 1,
+          bitrate: 32000,
+        });
+        if (sup && sup.supported) {
+          this.opusEnc = new AudioEncoder({
+            output: (chunk) => {
+              const payload = new Uint8Array(chunk.byteLength);
+              chunk.copyTo(payload);
+              this.emitMicPacket(AUDIO_CODEC.OPUS, 480, payload, this.micLevel > 0.012);
+            },
+            error: () => {
+              this.useOpusMic = false;
+            },
+          });
+          this.opusEnc.configure({
+            codec: 'opus',
+            sampleRate: AUDIO_SAMPLE_RATE,
+            numberOfChannels: 1,
+            bitrate: 32000,
+            opus: { frameDuration: 10000 },
+          });
+          this.useOpusMic = true;
+        }
+      } catch {
+        this.useOpusMic = false;
+      }
+    }
+
+    this.micSource = this.ctx.createMediaStreamSource(this.micStream);
+    this.capNode = new AudioWorkletNode(this.ctx, 'q72-capture', {
+      numberOfInputs: 1,
+      numberOfOutputs: 0,
+      channelCount: 1,
+    });
+    this.capNode.port.onmessage = (ev) => {
+      if (!this.running || !this.micActive) return;
+      const mono = ev.data;
+      if (!(mono instanceof Float32Array) || mono.length !== 480) return;
+      let sumSq = 0;
+      for (let i = 0; i < mono.length; i++) sumSq += mono[i] * mono[i];
+      this.micLevel = Math.sqrt(sumSq / mono.length);
+      const voiced = this.micLevel > 0.012;
+
+      if (this.useOpusMic && this.opusEnc && this.opusEnc.state === 'configured') {
+        try {
+          const ad = new AudioData({
+            format: 'f32-planar',
+            sampleRate: this.ctx.sampleRate || AUDIO_SAMPLE_RATE,
+            numberOfFrames: mono.length,
+            numberOfChannels: 1,
+            timestamp: Math.round((this.micRtpTs * 1_000_000) / AUDIO_SAMPLE_RATE),
+            data: mono,
+          });
+          this.opusEnc.encode(ad);
+          ad.close();
+          return;
+        } catch {
+          this.useOpusMic = false;
+        }
+      }
+      const ulaw = encodeMuLawFromFloat32(mono);
+      this.emitMicPacket(AUDIO_CODEC.MULAW, 480, ulaw, voiced);
+    };
+    this.micSource.connect(this.capNode);
+    this.micActive = true;
+    this.onLog(`audio mic started (${this.useOpusMic ? 'opus' : 'mulaw'} 48kHz mono)`);
+  }
+
+  emitMicPacket(codec, samplesPerCh, payload, voiced) {
+    this.micSeq = (this.micSeq % 0xffffffff) + 1;
+    const rtpTs = this.micRtpTs >>> 0;
+    this.micRtpTs = (this.micRtpTs + samplesPerCh) >>> 0;
+    try {
+      const dg = encodeQ72M({
+        seq: this.micSeq,
+        rtpTs,
+        codec,
+        flags: voiced ? AUDIO_FLAG.VAD : 0,
+        samplesPerCh,
+        payload,
+      });
+      this.txMicPackets++;
+      this.onMicPacket(dg);
+    } catch {
+      /* ignore oversized */
+    }
+  }
+
+  stopMic() {
+    this.micActive = false;
+    try { this.micSource?.disconnect(); } catch { /* noop */ }
+    try { this.capNode?.disconnect(); } catch { /* noop */ }
+    if (this.micStream) {
+      for (const tr of this.micStream.getTracks()) tr.stop();
+      this.micStream = null;
+    }
+    try { this.opusEnc?.close(); } catch { /* noop */ }
+    this.opusEnc = null;
+  }
+
+  summary() {
+    return {
+      speakerRx: this.rxPackets,
+      micTx: this.txMicPackets,
+      micActive: this.micActive,
+      micLevel: +this.micLevel.toFixed(3),
+      bufferMs: this.bufferMs,
+      underruns: this.underruns,
+      overruns: this.overruns,
+      codec: this.lastDownlinkCodec,
+    };
+  }
+
+  async stop() {
+    this.running = false;
+    this.stopMic();
+    try { this.playNode?.disconnect(); } catch { /* noop */ }
+    this.playNode = null;
+    try { this.opusDec?.close(); } catch { /* noop */ }
+    this.opusDec = null;
+    if (this.workletUrl) {
+      URL.revokeObjectURL(this.workletUrl);
+      this.workletUrl = null;
+    }
+    if (this.ctx) {
+      try { await this.ctx.close(); } catch { /* noop */ }
+      this.ctx = null;
+    }
+  }
+}

@@ -11,6 +11,7 @@ import {
 import { computeReprojectHomography, homographyCoversViewport } from './q72-reproject.mjs';
 import { WgpuLiveProbe } from './q72-wgpu-live-probe.mjs';
 import { IWSDKInputLocomotor, encodeCombinedDatagram, COMBINED_LEN } from './iwsdk-input-locomotion.mjs';
+import { Q72AudioEngine, isQ72A } from './q72-audio.mjs';
 
 export const POSE_HZ = 90;
 const IDR_HOLD_MS = 1500;   // bounded repeat of IDR-request flag since needKey arose
@@ -213,6 +214,16 @@ export class Q72Viewer {
     this.overscan = opts.overscan ?? 0.07;
     this.mode = opts.mode ?? 'xr'; // 'xr' | 'noxr'
     this.turnMode = opts.turnMode ?? 'snap';
+    this.enableAudio = opts.enableAudio ?? true;
+    this.enableMic = opts.enableMic ?? false;
+    this.audio = opts.audioEngine ?? new Q72AudioEngine({
+      onMicPacket: (dg) => this.sendLatest(dg),
+      onLog: (s) => this.log(s),
+    });
+    if (opts.audioEngine) {
+      this.audio.onMicPacket = (dg) => this.sendLatest(dg);
+      this.audio.onLog = (s) => this.log(s);
+    }
     this.locomotor = new IWSDKInputLocomotor({ turnMode: this.turnMode });
     this.worldViewMats = [new Float32Array(16), new Float32Array(16)];
     this.poseBuf = new Float32Array(64);
@@ -371,6 +382,10 @@ export class Q72Viewer {
     this.recvDatagrams(gen);
     this.acceptStreams(gen);
     this.rttLoop(gen);
+    if (this.enableAudio || this.enableMic) {
+      this.audio.start({ enableSpeaker: this.enableAudio, enableMic: this.enableMic })
+        .catch((e) => this.log(`audio start warn: ${e?.message || e}`));
+    }
     if (this.mode === 'xr') {
       this.poseFromRafOnly = true; // uplink driven by XR RAF (latest-only)
       await this.startXR(gen);
@@ -605,10 +620,11 @@ export class Q72Viewer {
 
   currentFlags() {
     let f = this.mode === 'noxr' ? 2 : 0; // bit1 bench/fixture
-    // IDR requests bounded by time since needKey arose (not lastKeyAt).
+    // Bounded IDR request: assert during initial hold, then re-pulse briefly
+    // every 2s if still stranded in needKey after a Wi-Fi burst drop.
     if (this.asm.needKey) {
-      const since = this.asm.needKeySince || performance.now();
-      if (performance.now() - since < IDR_HOLD_MS) f |= 1;
+      const elapsed = performance.now() - (this.asm.needKeySince || performance.now());
+      if (elapsed < IDR_HOLD_MS || (elapsed % 2000) < 350) f |= 1;
     }
     return f;
   }
@@ -745,6 +761,10 @@ export class Q72Viewer {
       if (!this.running || gen !== this.gen) return; // stale reader: never touch new run
       if (!res || res.done) return;
       const value = res.value;
+      if (isQ72A(value)) {
+        this.audio.onDownlinkDatagram(value);
+        continue;
+      }
       try {
         const r = decodeRtt(value);
         const rec = this.pingAt.get(r.nonce);
@@ -1370,6 +1390,7 @@ export class Q72Viewer {
         yawDeg: Math.round((this.locomotor.rigYaw * 180) / Math.PI),
         turnMode: this.locomotor.turnMode,
       } : null,
+      audio: this.audio ? this.audio.summary() : null,
     };
   }
 
@@ -1383,6 +1404,7 @@ export class Q72Viewer {
     if (!this.running && this.gen !== 0 && !this.xrSession && !this.transport) return;
     this.gen++;
     this.running = false;
+    try { await this.audio?.stop(); } catch { /* noop */ }
     const s = this.xrSession; this.xrSession = null;
     try { await s?.end(); } catch { /* noop */ }
     try { this.uniReader?.cancel?.(); } catch { /* noop */ }

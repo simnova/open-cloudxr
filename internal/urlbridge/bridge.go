@@ -37,6 +37,7 @@ type Config struct {
 	AutoEnterVR       bool
 	Logger            *slog.Logger
 	OnFrame           func(encoder.EncodedFrame)
+	OnAudioDown       func(rtpTs uint32, codec, flags uint8, samplesPerCh uint16, payload []byte)
 }
 
 // Bridge manages the host Chromium process, CDP injection, and binary pose/HEVC
@@ -117,7 +118,22 @@ func (b *Bridge) Handler() http.Handler {
 			if readErr != nil {
 				return
 			}
-			if op != wsOpBinary || len(msg) < 28 || msg[0] != 0x02 {
+			if op != wsOpBinary || len(msg) < 12 {
+				continue
+			}
+			// 0x03: encoded page speaker audio (Chrome -> Go -> Q72A Quest speakers)
+			if msg[0] == 0x03 {
+				codec := msg[1]
+				flags := msg[2]
+				samplesPerCh := binary.LittleEndian.Uint16(msg[4:6])
+				rtpTs := binary.LittleEndian.Uint32(msg[8:12])
+				payload := msg[12:]
+				if len(payload) > 0 && b.cfg.OnAudioDown != nil {
+					b.cfg.OnAudioDown(rtpTs, codec, flags, samplesPerCh, payload)
+				}
+				continue
+			}
+			if len(msg) < 28 || msg[0] != 0x02 {
 				continue
 			}
 			eye := int(msg[1])
@@ -213,6 +229,28 @@ func (b *Bridge) PushPose(pairID uint64, poseSeq uint32,
 	return ws.WriteBinary(pkt) == nil
 }
 
+// PushMicAudio forwards a Quest 3 Q72M microphone audio packet into host
+// Chromium so webxr_shim.js injects it into navigator.mediaDevices.getUserMedia.
+func (b *Bridge) PushMicAudio(rtpTs uint32, codec, flags uint8, samplesPerCh uint16, payload []byte) bool {
+	if len(payload) == 0 || len(payload) > 1160 {
+		return false
+	}
+	b.mu.Lock()
+	ws := b.bridgeWS
+	b.mu.Unlock()
+	if ws == nil {
+		return false
+	}
+	pkt := make([]byte, 12+len(payload))
+	pkt[0] = 0x04
+	pkt[1] = codec
+	pkt[2] = flags
+	binary.LittleEndian.PutUint16(pkt[4:6], samplesPerCh)
+	binary.LittleEndian.PutUint32(pkt[8:12], rtpTs)
+	copy(pkt[12:], payload)
+	return ws.WriteBinary(pkt) == nil
+}
+
 // StartWithWSURL sets the runtime BridgeWSURL (after the HTTP server binds its port) and launches Chromium.
 func (b *Bridge) StartWithWSURL(ctx context.Context, wsURL string) error {
 	b.cfg.BridgeWSURL = wsURL
@@ -250,6 +288,7 @@ func (b *Bridge) Start(ctx context.Context) error {
 		"--disable-backgrounding-occluded-windows",
 		"--disable-frame-rate-limit",
 		"--autoplay-policy=no-user-gesture-required",
+		"--use-fake-ui-for-media-stream",
 		fmt.Sprintf("--window-size=%d,%d", b.cfg.EyeWidth*2, b.cfg.EyeHeight),
 	}
 	if runtime.GOOS == "darwin" {

@@ -577,13 +577,275 @@
     }
   }
 
+  // ---- 6. Bidirectional WebXR Audio Bridge (Page Speaker Tap 0x03 + Quest Mic Inject 0x04) ----
+  let audioTxPackets = 0;
+  let audioMicRxPackets = 0;
+  let audioRtpTs = 0;
+  let audioEnc = null;
+  let audioUseOpus = false;
+  let audioEncInit = false;
+  const tappedContexts = new WeakMap();
+  const tappedMediaEls = new WeakSet();
+
+  // Compact G.711 u-law tables for zero-config fallback when AudioEncoder/AudioDecoder lacks opus
+  const ulawToLin = new Int16Array(256);
+  const linToUlaw = new Uint8Array(8192);
+  (() => {
+    const bias = 0x84, clip = 32635;
+    for (let u = 0; u < 256; u++) {
+      const v = ~u & 0xff, sign = v & 0x80, exp = (v >> 4) & 7, mant = v & 0x0f;
+      let s = (((mant << 3) + bias) << exp) - bias;
+      if (sign) s = -s;
+      ulawToLin[u] = s;
+    }
+    for (let i = 0; i < 8192; i++) {
+      let mag = Math.min(i << 2, clip) + bias;
+      let exp = 7;
+      for (let mask = 0x4000; (mag & mask) === 0 && exp > 0; mask >>= 1) exp--;
+      linToUlaw[i] = (exp << 4) | ((mag >> (exp + 3)) & 0x0f);
+    }
+  })();
+
+  function floatToUlaw(v) {
+    const s = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
+    const sign = s < 0 ? 0x80 : 0;
+    const mag = s < 0 ? -s : s;
+    return ~(sign | linToUlaw[Math.min(mag >> 2, 8191)]) & 0xff;
+  }
+
+  function sendPageAudio(codec, flags, samplesPerCh, payload) {
+    if (!ws || ws.readyState !== WebSocket.OPEN || !payload || payload.byteLength === 0) return;
+    const buf = new ArrayBuffer(12 + payload.byteLength);
+    const dv = new DataView(buf);
+    dv.setUint8(0, 0x03);
+    dv.setUint8(1, codec);
+    dv.setUint8(2, flags);
+    dv.setUint16(4, samplesPerCh, true);
+    dv.setUint32(8, audioRtpTs >>> 0, true);
+    new Uint8Array(buf, 12).set(payload);
+    audioRtpTs = (audioRtpTs + samplesPerCh) >>> 0;
+    audioTxPackets++;
+    ws.send(buf);
+  }
+
+  async function ensurePageAudioEncoder() {
+    if (audioEncInit) return;
+    audioEncInit = true;
+    if (typeof AudioEncoder !== 'function') return;
+    try {
+      const sup = await AudioEncoder.isConfigSupported({
+        codec: 'opus', sampleRate: 48000, numberOfChannels: 2, bitrate: 64000,
+      });
+      if (sup && sup.supported) {
+        audioEnc = new AudioEncoder({
+          output: (chunk) => {
+            const p = new Uint8Array(chunk.byteLength);
+            chunk.copyTo(p);
+            sendPageAudio(3, 3, 480, p); // codec=OPUS, flags=STEREO|PLC_OK
+          },
+          error: () => { audioUseOpus = false; },
+        });
+        audioEnc.configure({
+          codec: 'opus', sampleRate: 48000, numberOfChannels: 2, bitrate: 64000,
+          opus: { frameDuration: 10000 },
+        });
+        audioUseOpus = true;
+      }
+    } catch { audioUseOpus = false; }
+  }
+
+  const TAP_WORKLET_SRC = `
+    class OcxrTap extends AudioWorkletProcessor {
+      constructor() { super(); this.l = new Float32Array(480); this.r = new Float32Array(480); this.p = 0; }
+      process(inputs) {
+        const inp = inputs[0];
+        if (!inp || !inp[0]) return true;
+        const c0 = inp[0], c1 = inp[1] || inp[0];
+        for (let i = 0; i < c0.length; i++) {
+          this.l[this.p] = c0[i]; this.r[this.p] = c1[i]; this.p++;
+          if (this.p >= 480) {
+            const l = this.l.slice(0), r = this.r.slice(0);
+            this.port.postMessage({ l, r }, [l.buffer, r.buffer]);
+            this.p = 0;
+          }
+        }
+        return true;
+      }
+    }
+    registerProcessor('ocxr-audio-tap', OcxrTap);
+  `;
+
+  function ensureContextTap(ctx) {
+    if (!ctx || tappedContexts.has(ctx) || ctx.__ocxrInternal) return tappedContexts.get(ctx) || null;
+    const entry = { bus: ctx.createGain(), ready: false };
+    entry.bus.gain.value = 1.0;
+    tappedContexts.set(ctx, entry);
+    ensurePageAudioEncoder();
+    if (ctx.audioWorklet) {
+      const url = URL.createObjectURL(new Blob([TAP_WORKLET_SRC], { type: 'application/javascript' }));
+      ctx.audioWorklet.addModule(url).then(() => {
+        URL.revokeObjectURL(url);
+        const node = new AudioWorkletNode(ctx, 'ocxr-audio-tap', { numberOfInputs: 1, numberOfOutputs: 0, channelCount: 2 });
+        node.port.onmessage = (ev) => {
+          const { l, r } = ev.data || {};
+          if (!l || !r || !ws || ws.readyState !== WebSocket.OPEN) return;
+          if (audioUseOpus && audioEnc && audioEnc.state === 'configured') {
+            try {
+              const planar = new Float32Array(960);
+              planar.set(l, 0); planar.set(r, 480);
+              const ad = new AudioData({
+                format: 'f32-planar', sampleRate: ctx.sampleRate || 48000,
+                numberOfFrames: 480, numberOfChannels: 2,
+                timestamp: Math.round((audioRtpTs * 1_000_000) / 48000), data: planar,
+              });
+              audioEnc.encode(ad);
+              ad.close();
+              return;
+            } catch { audioUseOpus = false; }
+          }
+          const ulaw = new Uint8Array(960);
+          for (let i = 0; i < 480; i++) {
+            ulaw[i * 2] = floatToUlaw(l[i]);
+            ulaw[i * 2 + 1] = floatToUlaw(r[i]);
+          }
+          sendPageAudio(1, 3, 480, ulaw); // codec=MULAW, flags=STEREO|PLC_OK
+        };
+        entry.bus.connect(node);
+        entry.ready = true;
+      }).catch(() => {});
+    }
+    return entry;
+  }
+
+  // Parallel-tap any Web Audio node that connects to ctx.destination
+  if (typeof AudioNode !== 'undefined' && AudioNode.prototype?.connect) {
+    const origConnect = AudioNode.prototype.connect;
+    AudioNode.prototype.connect = function hookedConnect(dst, ...rest) {
+      const res = origConnect.call(this, dst, ...rest);
+      try {
+        const ctx = this.context;
+        if (ctx && !ctx.__ocxrInternal && dst === ctx.destination) {
+          const tap = ensureContextTap(ctx);
+          if (tap && this !== tap.bus) {
+            origConnect.call(this, tap.bus);
+          }
+        }
+      } catch { /* never break page audio */ }
+      return res;
+    };
+  }
+
+  // Also tap <audio> / <video> elements on play
+  document.addEventListener('play', (ev) => {
+    const el = ev.target;
+    if (!(el instanceof HTMLMediaElement) || tappedMediaEls.has(el)) return;
+    tappedMediaEls.add(el);
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      const ctx = new AC({ sampleRate: 48000 });
+      const src = ctx.createMediaElementSource(el);
+      src.connect(ctx.destination); // hookedConnect automatically forks into tap bus
+    } catch { /* CORS / already attached */ }
+  }, true);
+
+  // Quest 3 Microphone Injection -> hooked navigator.mediaDevices.getUserMedia
+  let micCtx = null;
+  let micDst = null;
+  let micDec = null;
+  let micSchedTime = 0;
+
+  function ensureMicInjector() {
+    if (micDst) return micDst;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    micCtx = new AC({ sampleRate: 48000 });
+    micCtx.__ocxrInternal = true;
+    micDst = micCtx.createMediaStreamDestination();
+    if (typeof AudioDecoder === 'function') {
+      try {
+        micDec = new AudioDecoder({
+          output: (ad) => {
+            try {
+              const f = new Float32Array(ad.numberOfFrames);
+              ad.copyTo(f, { planeIndex: 0, format: 'f32-planar' });
+              scheduleMicPCM(f);
+            } finally { ad.close(); }
+          },
+          error: () => {},
+        });
+        micDec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 1 });
+      } catch { micDec = null; }
+    }
+    return micDst;
+  }
+
+  function scheduleMicPCM(f32) {
+    if (!micCtx || !micDst || !f32 || f32.length === 0) return;
+    if (micCtx.state === 'suspended') micCtx.resume().catch(() => {});
+    const ab = micCtx.createBuffer(1, f32.length, 48000);
+    ab.copyToChannel(f32, 0);
+    const src = micCtx.createBufferSource();
+    src.buffer = ab;
+    src.connect(micDst);
+    const now = micCtx.currentTime;
+    if (micSchedTime < now + 0.005 || micSchedTime > now + 0.12) micSchedTime = now + 0.02;
+    src.start(micSchedTime);
+    micSchedTime += f32.length / 48000;
+  }
+
+  function handleMicAudioMessage(buf) {
+    if (buf.byteLength <= 12) return;
+    const dv = new DataView(buf);
+    const codec = dv.getUint8(1);
+    const sp = dv.getUint16(4, true);
+    const rtpTs = dv.getUint32(8, true);
+    const payload = new Uint8Array(buf, 12);
+    audioMicRxPackets++;
+    if (!micDst) return; // lazy: only decode once page requests mic via getUserMedia
+    if (codec === 1) {
+      const f = new Float32Array(payload.length);
+      for (let i = 0; i < payload.length; i++) f[i] = ulawToLin[payload[i]] * (1 / 32768);
+      scheduleMicPCM(f);
+    } else if (codec === 0) {
+      const n = payload.byteLength >> 1;
+      const f = new Float32Array(n);
+      const pdv = new DataView(buf, 12);
+      for (let i = 0; i < n; i++) f[i] = pdv.getInt16(i * 2, true) * (1 / 32768);
+      scheduleMicPCM(f);
+    } else if (codec === 3 && micDec && micDec.state === 'configured') {
+      try {
+        micDec.decode(new EncodedAudioChunk({
+          type: 'key',
+          timestamp: Math.round((rtpTs * 1_000_000) / 48000),
+          duration: Math.round((sp * 1_000_000) / 48000),
+          data: payload,
+        }));
+      } catch { /* ignore */ }
+    }
+  }
+
+  if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function') {
+    const origGUM = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = async function hookedGUM(constraints) {
+      if (constraints && constraints.audio && !constraints.video) {
+        const dst = ensureMicInjector();
+        if (dst) return new MediaStream(dst.stream.getAudioTracks().map((t) => t.clone()));
+      }
+      return origGUM(constraints);
+    };
+  }
+
   function connectBridge() {
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     ws = new WebSocket(WS_URL);
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => console.log('[opencloudxr-urlbridge] connected to Go bridge:', WS_URL);
     ws.onmessage = (ev) => {
-      if (ev.data instanceof ArrayBuffer) handlePoseMessage(ev.data);
+      if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < 1) return;
+      const typ = new Uint8Array(ev.data, 0, 1)[0];
+      if (typ === 0x01) handlePoseMessage(ev.data);
+      else if (typ === 0x04) handleMicAudioMessage(ev.data);
     };
     ws.onclose = () => {
       if (activeSession) setTimeout(connectBridge, 500);
@@ -609,6 +871,8 @@
       encodedR: encodedFrames[1],
       achievedFPS: +(renderedFrames / dt).toFixed(1),
       encodedFPS: +(encodedFrames[0] / dt).toFixed(1),
+      audioTxPackets,
+      audioMicRxPackets,
       wsReady: ws ? ws.readyState === WebSocket.OPEN : false,
     };
   };

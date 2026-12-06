@@ -33,6 +33,14 @@
   <option value="snap">Snap Turn (30&deg;, comfort default)</option>
   <option value="smooth">Smooth Turn (75&deg;/s)</option>
 </select></label>
+<div style="display:flex; gap:18px; align-items:center; margin:8px 0; font-size:0.9rem; color:#9fb0c7;">
+  <label style="display:inline-flex; align-items:center; gap:6px; margin:0; cursor:pointer;">
+    <input id="audioSpeaker" type="checkbox" checked style="width:auto; margin:0;"> Speaker Audio (Mac &rarr; Quest)
+  </label>
+  <label style="display:inline-flex; align-items:center; gap:6px; margin:0; cursor:pointer;">
+    <input id="audioMic" type="checkbox" style="width:auto; margin:0;"> Microphone (Quest &rarr; Mac)
+  </label>
+</div>
 <p style="font-size:0.82rem;color:#8b949e;margin:6px 0 4px;">
   Controls: Left stick = Move &bull; Right stick L/R = Turn &bull; Right stick Fwd+Release = Teleport &bull; Trigger / Hand Pinch = Highlight sphere
 </p>
@@ -48,6 +56,7 @@
 <pre id="log"></pre>
 <script type="module">
 import { Q72Viewer, requestImmersiveSessionNow } from './q72-viewer.mjs';
+import { Q72AudioEngine } from './q72-audio.mjs';
 const $ = (id) => document.getElementById(id);
 
 // Auto-fill connection parameters from LAN pairing URL (?wt=...&hash=...&mode=...).
@@ -56,6 +65,8 @@ if (params.get('wt')) $('url').value = params.get('wt');
 if (params.get('hash')) $('hash').value = params.get('hash');
 if (params.get('mode') === 'noxr' || params.get('mode') === 'xr') $('mode').value = params.get('mode');
 if (params.get('turn') === 'smooth' || params.get('turn') === 'snap') $('turnMode').value = params.get('turn');
+if (params.get('audio') === '0') $('audioSpeaker').checked = false;
+if (params.get('mic') === '1') $('audioMic').checked = true;
 
 // Always sync analytical Möbius foveation factor from /api/status (unless ?fovK= overrides).
 const fovOverride = params.get('fovK');
@@ -77,9 +88,13 @@ let v = null;
 const log = (s) => { $('log').textContent += s + '\n'; $('log').scrollTop = $('log').scrollHeight; };
 $('turnMode').onchange = () => { v?.setTurnMode($('turnMode').value); };
 
-// Request immersive XR synchronously inside user click so activation is preserved.
+// Request immersive XR and unlock AudioContext synchronously inside user click.
 $('start').onclick = () => {
   const mode = $('mode').value;
+  const enableAudio = $('audioSpeaker').checked;
+  const enableMic = $('audioMic').checked;
+  const audioEngine = new Q72AudioEngine();
+  if (enableAudio || enableMic) audioEngine.prepareSync();
   let sessionPromise = null;
   if (mode === 'xr') {
     try { sessionPromise = requestImmersiveSessionNow(); }
@@ -94,6 +109,9 @@ $('start').onclick = () => {
       overscan: parseFloat($('os').value),
       mode,
       turnMode: $('turnMode').value,
+      enableAudio,
+      enableMic,
+      audioEngine,
       onLog: log,
       xrSessionPromise: sessionPromise,
     });

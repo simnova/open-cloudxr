@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -9,9 +10,11 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/simnova/open-cloudxr/internal/audio"
 	"github.com/simnova/open-cloudxr/internal/encoder"
 	"github.com/simnova/open-cloudxr/internal/transport"
 	"github.com/simnova/open-cloudxr/internal/urlbridge"
@@ -30,6 +33,8 @@ func runServe(args []string) error {
 	chromeBin := fs.String("chrome-bin", "", "Optional explicit path to Chrome/Chromium binary for --url mode")
 	visibleChrome := fs.Bool("visible", false, "Show host Chromium window in --url mode (default: headless)")
 	autoEnterVR := fs.Bool("auto-enter-vr", true, "Automatically click the external page's Enter VR button in --url mode")
+	enableAudio := fs.Bool("audio", true, "Enable 48 kHz bidirectional WebXR audio (Q72A speaker + Q72M mic)")
+	audioLoopback := fs.Bool("audio-loopback", false, "Mix incoming Quest 3 microphone audio into spatial speaker output for roundtrip testing")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -57,6 +62,12 @@ func runServe(args []string) error {
 	var bridgeHandler http.Handler
 	var srv *transport.Server
 	var enc *encoder.Session
+	var spatialAudio *audio.SpatialEngine
+	var urlAudioSeq atomic.Uint32
+
+	if *enableAudio && *targetURL == "" {
+		spatialAudio = audio.NewSpatialEngine(*audioLoopback)
+	}
 
 	if *targetURL != "" {
 		// External WebXR URLs render uniform rectilinear stereo eyes in host Chromium.
@@ -77,6 +88,19 @@ func runServe(args []string) error {
 				if srv != nil {
 					srv.SendEyeFrame(f)
 				}
+			},
+			OnAudioDown: func(rtpTs uint32, codec, flags uint8, samplesPerCh uint16, payload []byte) {
+				if !*enableAudio || srv == nil {
+					return
+				}
+				seq := urlAudioSeq.Add(1)
+				srv.SendAudioDownlink(transport.AudioHeader{
+					Seq:          seq,
+					RTPTs:        rtpTs,
+					Codec:        codec,
+					Flags:        flags,
+					SamplesPerCh: samplesPerCh,
+				}, payload)
 			},
 		})
 		if err != nil {
@@ -100,6 +124,34 @@ func runServe(args []string) error {
 			}
 			if bridge != nil {
 				bridge.RequestIDR()
+			}
+		},
+		OnMicAudio: func(hdr transport.AudioHeader, payload []byte) {
+			if !*enableAudio {
+				return
+			}
+			if bridge != nil {
+				bridge.PushMicAudio(hdr.RTPTs, hdr.Codec, hdr.Flags, hdr.SamplesPerCh, payload)
+				return
+			}
+			if spatialAudio != nil {
+				var mono [960]int16
+				n := 0
+				switch hdr.Codec {
+				case transport.AudioCodecMuLaw:
+					n = transport.DecodeMuLawStereo(mono[:], payload)
+				case transport.AudioCodecPCM16:
+					n = len(payload) / 2
+					if n > len(mono) {
+						n = len(mono)
+					}
+					for i := 0; i < n; i++ {
+						mono[i] = int16(binary.LittleEndian.Uint16(payload[i*2 : i*2+2]))
+					}
+				}
+				if n > 0 {
+					spatialAudio.PushMicSamples(mono[:n])
+				}
 			}
 		},
 	})
@@ -147,6 +199,9 @@ func runServe(args []string) error {
 		}
 
 		go runTestPatternLoop(ctx, srv, enc, useScene, logger)
+		if spatialAudio != nil {
+			go runSpatialAudioLoop(ctx, srv, spatialAudio)
+		}
 	}
 
 	fmt.Printf("opencloudxr %s listening\n", version)
@@ -154,6 +209,9 @@ func runServe(args []string) error {
 	fmt.Printf("  WebTransport UDP:  https://%s/q72b\n", srv.WTAddr())
 	fmt.Printf("  Cert SHA-256 pin:  %s\n", srv.CertFingerprint())
 	fmt.Printf("  Foveation mode:    %s\n", fovMode)
+	if *enableAudio {
+		fmt.Printf("  Spatial Audio:     48 kHz bidirectional Q72A/Q72M (loopback=%v)\n", *audioLoopback)
+	}
 	switch {
 	case bridge != nil:
 		fmt.Printf("  External WebXR:    %s (%dx%d/eye @ 90 Hz, %d Mbps/eye via host GPU)\n", *targetURL, encW, encH, *bitrate)
@@ -200,6 +258,55 @@ func runURLBridgeLoop(ctx context.Context, srv *transport.Server, bridge *urlbri
 		scene := srv.DemoSceneParams(float32(elapsed.Seconds()))
 		bridge.PushPose(pairID, uint32(pairID), lC2W, lProj, rC2W, rProj, &scene.Hands)
 		nextTick = now.Add(targetPeriod)
+	}
+}
+
+func runSpatialAudioLoop(ctx context.Context, srv *transport.Server, eng *audio.SpatialEngine) {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	var pcm [audio.FrameSamples10ms * 2]int16
+	var ulaw [audio.FrameSamples10ms * 2]byte
+	var seq, rtpTs uint32
+	var prevTele bool
+	var prevTrig [2]bool
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if c2w, ok := srv.LatestHeadC2W(); ok {
+			eng.SetListenerFromC2W(c2w)
+		}
+		scene := srv.DemoSceneParams(0)
+		if scene.TeleActive && !prevTele {
+			eng.TriggerChime([3]float32{scene.TeleX, 0.2, scene.TeleZ}, 0)
+		}
+		prevTele = scene.TeleActive
+		for i := 0; i < 2; i++ {
+			down := scene.Hands[i].Trigger > 0.5
+			if down && !prevTrig[i] {
+				eng.TriggerChime(scene.Hands[i].Grip, 1)
+			}
+			prevTrig[i] = down
+		}
+
+		eng.MixStereo10ms(&pcm)
+		transport.EncodeMuLawStereo(ulaw[:], pcm[:])
+		seq++
+		if seq == 0 {
+			seq = 1
+		}
+		srv.SendAudioDownlink(transport.AudioHeader{
+			Seq:          seq,
+			RTPTs:        rtpTs,
+			Codec:        transport.AudioCodecMuLaw,
+			Flags:        transport.AudioFlagStereo | transport.AudioFlagPLCOK,
+			SamplesPerCh: audio.FrameSamples10ms,
+		}, ulaw[:])
+		rtpTs += audio.FrameSamples10ms
 	}
 }
 
