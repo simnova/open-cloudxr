@@ -596,7 +596,12 @@ export class Q72Viewer {
       }
       this.inflight++;
       const handler = this.pairStream ? this.handlePairStream(stream) : this.handleStream(stream);
-      handler.catch((e) => this.log(`stream reject: ${e.message}`)).finally(() => { this.inflight--; });
+      handler.catch((e) => {
+        this.log(`stream reject: ${e.message}`);
+        if (this.running && gen === this.gen) {
+          try { this.asm._setNeedKey(performance.now()); } catch { this.asm.needKey = true; }
+        }
+      }).finally(() => { this.inflight--; });
     }
   }
 
@@ -974,6 +979,27 @@ export class Q72Viewer {
     } catch {
       this.xrRefSpace = await session.requestReferenceSpace('viewer');
     }
+    // Recover seamlessly when Quest OS shifts the reference space (sitting <-> standing,
+    // Guardian boundary change, or Meta-button recenter) or returns from system overlay.
+    const onSpaceReset = (reason) => {
+      if (!this.running || gen !== this.gen) return;
+      this.log(`XR space/visibility reset (${reason}); requesting fresh IDR`);
+      this.cachedPair = null;
+      if (this.latestPair) {
+        try { this.latestPair.L.close(); } catch { /* noop */ }
+        try { this.latestPair.R.close(); } catch { /* noop */ }
+        this.latestPair = null;
+      }
+      try { this.asm._setNeedKey(performance.now()); } catch { this.asm.needKey = true; }
+    };
+    try {
+      this.xrRefSpace.addEventListener('reset', () => onSpaceReset('refSpace.reset'));
+    } catch { /* noop */ }
+    try {
+      session.addEventListener('visibilitychange', () => {
+        if (session.visibilityState === 'visible') onSpaceReset('visibilitychange');
+      });
+    } catch { /* noop */ }
     const canvas = document.getElementById('q72gl');
     this.gl = canvas.getContext('webgl2', {
       xrCompatible: true,
@@ -1272,22 +1298,19 @@ export class Q72Viewer {
       if (isFresh) {
         // Upload BOTH eyes before any success claim; close exactly once.
         const Hs = [null, null];
+        const IDENT_H = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
         for (let eye = 0; eye < 2; eye++) {
           const cap = eye === 0 ? fresh.L : fresh.R;
           const curProj = views[eye].projectionMatrix;
           const curC2W = worldMats ? worldMats[eye] : views[eye].transform.matrix;
-          const H = computeReprojectHomography(cap._capC2W, cap._capProj, curC2W, curProj);
+          let H = computeReprojectHomography(cap._capC2W, cap._capProj, curC2W, curProj);
           if (!H || !(H[8] > 1e-6)) {
+            // Never discard a fresh frame across a sitting<->standing recenter or >90deg jump:
+            // fall back to identity homography so cachedPair updates immediately to the new space.
             this.outOfRange++;
-            fresh.L.close(); fresh.R.close();
-            this.latestPair = null;
-            return;
-          }
-          if (!homographyCoversViewport(H)) {
+            H = IDENT_H;
+          } else if (!homographyCoversViewport(H)) {
             this.outOfRange++;
-            // Graceful edge fallback: keep uploading and drawing the fresh frame
-            // (the GLSL shader masks out-of-bounds corner pixels cleanly to black)
-            // instead of dropping frames and stuttering during rapid whip-pans.
           }
           Hs[eye] = H;
         }
@@ -1322,7 +1345,16 @@ export class Q72Viewer {
           eye === 0 ? this.cachedPair.capProj_L : this.cachedPair.capProj_R,
           worldMats ? worldMats[eye] : view.transform.matrix, view.projectionMatrix,
         ));
-        if (!Hs.every((h) => h && h[8] > 1e-6)) { this.outOfRange++; return; }
+        if (!Hs.every((h) => h && h[8] > 1e-6)) {
+          this.outOfRange++;
+          // Head turned >90deg away from stale frame (e.g. Guardian/recenter): draw clean
+          // loading state and request a fresh IDR rather than skipping the swapchain write.
+          const pulse = 0.03 + 0.02 * Math.sin(now * 0.005);
+          this.uploadHudIfDirty();
+          for (let eye = 0; eye < 2; eye++) this.drawLoadingEye(eye, views[eye], pulse, views);
+          try { this.asm._setNeedKey(now); } catch { this.asm.needKey = true; }
+          return;
+        }
         if (!Hs.every(homographyCoversViewport)) { this.outOfRange++; }
         this.uploadHudIfDirty();
         for (let eye = 0; eye < 2; eye++) this.drawEye(eye, views[eye], Hs[eye], views);

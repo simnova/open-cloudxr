@@ -796,9 +796,12 @@ func (s *Server) writeEyeFrame(f encoder.EncodedFrame) {
 		return
 	}
 
-	timeout := 90 * time.Millisecond
+	timeout := 220 * time.Millisecond
 	if f.IsKey {
-		timeout = 200 * time.Millisecond
+		// Large PBR scenes (e.g. 4.76M-tri Sponza) emit 150-300 KB IDRs that can take
+		// 3-5 RTTs over Wi-Fi QUIC slow-start; never cancel keyframes prematurely into a
+		// RESET_STREAM loop.
+		timeout = 800 * time.Millisecond
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, timeout)
 	defer cancel()
@@ -1145,10 +1148,26 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	}
 	s.sess = sess
 	s.sessFirstPose = false
+	s.hasPose = false
+	s.hasInput = false
+	s.latestPose = PoseDatagram{}
+	s.latestInput = InputDatagram{}
+	s.smoothedRateDps = 0
+	s.prevPoseTime = time.Time{}
 	s.prevSeq = [2]uint32{}
 	s.eyeNeedsIDR = [2]bool{true, true}
 	s.nextPoseSeq = 0
 	s.lastIDRTime = time.Now()
+	for eye := 0; eye < 2; eye++ {
+		for {
+			select {
+			case <-s.sendCh[eye]:
+			default:
+				goto drained
+			}
+		}
+	drained:
+	}
 	s.mu.Unlock()
 
 	if s.cfg.OnIDRRequest != nil {
