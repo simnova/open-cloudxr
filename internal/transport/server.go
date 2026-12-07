@@ -258,8 +258,16 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 func (s *Server) CertFingerprint() string { return s.cert.FingerprintHex }
 
 // PoseNotify returns a non-blocking signal channel woken on each incoming headset pose
-// so the host render loop can phase-lock to the headset's display VSYNC cadence.
+// (and on initial viewer connect) so the host render loop can phase-lock to VSYNC.
 func (s *Server) PoseNotify() <-chan struct{} { return s.poseNotify }
+
+// Connected reports whether an active WebTransport headset session is connected.
+func (s *Server) Connected() bool {
+	s.mu.RLock()
+	ok := s.sess != nil
+	s.mu.RUnlock()
+	return ok
+}
 
 // PosesReceived returns the total number of live headset pose datagrams received.
 func (s *Server) PosesReceived() uint64 { return s.posesReceived.Load() }
@@ -1377,6 +1385,10 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 
 	if s.cfg.OnIDRRequest != nil {
 		s.cfg.OnIDRRequest()
+	}
+	select {
+	case s.poseNotify <- struct{}{}:
+	default:
 	}
 
 	defer func() {

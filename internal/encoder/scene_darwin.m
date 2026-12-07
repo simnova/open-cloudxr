@@ -728,10 +728,10 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
         simd_float3 sunDir = simd_normalize(simd_make_float3(0.35f, 0.86f, 0.25f));
         simd_float4x4 lightVP = make_light_vp(sunDir);
 
-        id<MTLCommandBuffer> cb = [sc->cmdq commandBuffer];
-        if (!cb) return -2;
+        id<MTLCommandBuffer> cb[2] = { [sc->cmdq commandBuffer], [sc->cmdq commandBuffer] };
+        if (!cb[0] || !cb[1]) return -2;
 
-        // Pass 1: 2048x2048 Directional Sun Shadow Map (built once on first frame)
+        // Pass 1: 2048x2048 Directional Sun Shadow Map (built once on first frame, in cb[0])
         if (!sc->shadowBuilt) {
             sc->shadowBuilt = 1;
             MTLRenderPassDescriptor *shRP = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -740,7 +740,7 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
             shRP.depthAttachment.clearDepth = 1.0;
             shRP.depthAttachment.storeAction = MTLStoreActionStore;
 
-            id<MTLRenderCommandEncoder> sre = [cb renderCommandEncoderWithDescriptor:shRP];
+            id<MTLRenderCommandEncoder> sre = [cb[0] renderCommandEncoderWithDescriptor:shRP];
             [sre setRenderPipelineState:sc->shadowPSO];
             [sre setDepthStencilState:sc->depthWriteState];
             [sre setDepthBias:1.5f slopeScale:2.0f clamp:0.01f];
@@ -856,7 +856,7 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
             rp.depthAttachment.clearDepth = 1.0;
             rp.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
 
-            id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+            id<MTLRenderCommandEncoder> re = [cb[eye] renderCommandEncoderWithDescriptor:rp];
 
             // 2a. PBR Scene Draws (opaque Early-Z HSR partition first, then masked 4x MSAA A2C)
             pbr_frame_u_t fu;
@@ -931,17 +931,35 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
             [re endEncoding];
         }
 
-        // Pass 3: Analytical Möbius Foveated + 1x Post-Depth Volumetric Sun + ACES + CAS + TPDF Resolve -> NV12
-        if (encode_eye_resolve(sc, cb, 0, pbL, scene, invVPs[0], lightVP, camPositions[0], sunDir) != 0 ||
-            encode_eye_resolve(sc, cb, 1, pbR, scene, invVPs[1], lightVP, camPositions[1], sunDir) != 0) {
+        // Pass 3: Eye-staggered Resolve + Metal->VideoToolbox kick!
+        // Both cb[0] and cb[1] are committed back-to-back with zero GPU idle bubble;
+        // as soon as Eye 0 GPU finishes (~4 ms), Eye 0 immediately kicks hevc.rtvc
+        // on Media Engine 0 while Metal simultaneously renders Eye 1 (cb[1]).
+        if (encode_eye_resolve(sc, cb[0], 0, pbL, scene, invVPs[0], lightVP, camPositions[0], sunDir) != 0 ||
+            encode_eye_resolve(sc, cb[1], 1, pbR, scene, invVPs[1], lightVP, camPositions[1], sunDir) != 0) {
             return -3;
         }
-        [cb commit];
-        [cb waitUntilCompleted];
+        [cb[0] commit];
+        [cb[1] commit];
+
+        [cb[0] waitUntilCompleted];
+        (void)q72e_wait_eye_ready(e, 0, 10000);
+        int forceKey = 0;
+        uint32_t epoch = 0;
+        int rcBegin = q72e_begin_pair(e, &forceKey, &epoch);
+        int rcL = rcBegin;
+        if (rcBegin == 0) {
+            rcL = q72e_submit_nv12_eye(e, 0, pair_id, pts_us, pbL, forceKey, epoch);
+        }
+
+        [cb[1] waitUntilCompleted];
         if ((idx & 3u) == 0u) {
             CVMetalTextureCacheFlush(sc->texCache, 0);
         }
-        (void)q72e_wait_ready(e, 8000);
-        return q72e_submit_nv12_pair(e, pair_id, pts_us, pbL, pbR);
+        if (rcBegin != 0 || rcL != 0) {
+            return (rcBegin != 0) ? rcBegin : rcL;
+        }
+        (void)q72e_wait_eye_ready(e, 1, 12000);
+        return q72e_submit_nv12_eye(e, 1, pair_id, pts_us, pbR, forceKey, epoch);
     }
 }

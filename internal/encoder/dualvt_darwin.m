@@ -1112,16 +1112,84 @@ static BOOL q72e_nv12_ok(CVPixelBufferRef px, int W, int H) {
          q72e_attach_ok(px, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2);
 }
 
+static int q72e_eye_busy_locked(struct q72e *e, int eye) {
+  if (e->bad || eye < 0 || eye > 1) return 1;
+  int used = e->pendingNv12[eye];
+  for (int i = 0; i < Q72E_POOL; i++) {
+    if (e->slots[eye][i].used || e->nv12busy[eye][i]) used++;
+  }
+  return used >= e->maxInflight ? 1 : 0;
+}
+
 static int q72e_is_busy_locked(struct q72e *e) {
   if (e->bad) return 1;
-  for (int eye = 0; eye < 2; eye++) {
-    int used = e->pendingNv12[eye];
-    for (int i = 0; i < Q72E_POOL; i++) {
-      if (e->slots[eye][i].used || e->nv12busy[eye][i]) used++;
+  return (q72e_eye_busy_locked(e, 0) || q72e_eye_busy_locked(e, 1)) ? 1 : 0;
+}
+
+int q72e_wait_eye_ready(q72e_t e, int eye, int timeout_us) {
+  if (!e || eye < 0 || eye > 1) return -1;
+  pthread_mutex_lock(&e->lock);
+  if (q72e_eye_busy_locked(e, eye) && !e->bad && timeout_us > 0) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    long long nsec = (long long)tv.tv_usec * 1000LL + (long long)timeout_us * 1000LL;
+    struct timespec ts;
+    ts.tv_sec = tv.tv_sec + (time_t)(nsec / 1000000000LL);
+    ts.tv_nsec = (long)(nsec % 1000000000LL);
+    while (q72e_eye_busy_locked(e, eye) && !e->bad) {
+      if (pthread_cond_timedwait(&e->readyCond, &e->lock, &ts) != 0) break;
     }
-    if (used >= e->maxInflight) return 1;
   }
+  int busy = q72e_eye_busy_locked(e, eye);
+  int bad = e->bad;
+  pthread_mutex_unlock(&e->lock);
+  if (bad) return -100;
+  return busy ? 1 : 0;
+}
+
+int q72e_begin_pair(q72e_t e, int *out_force_key, uint32_t *out_epoch) {
+  if (!e) return -1;
+  pthread_mutex_lock(&e->lock);
+  if (e->bad) { pthread_mutex_unlock(&e->lock); return -100; }
+  if (q72e_eye_busy_locked(e, 0)) {
+    e->droppedPairs++;
+    pthread_mutex_unlock(&e->lock);
+    return 1;
+  }
+  int fk = e->forceKeyPending;
+  e->forceKeyPending = 0;
+  uint32_t ep = e->epoch;
+  e->admittedPairs++;
+  pthread_mutex_unlock(&e->lock);
+  if (out_force_key) *out_force_key = fk;
+  if (out_epoch) *out_epoch = ep;
   return 0;
+}
+
+int q72e_submit_nv12_eye(q72e_t e, int eye, uint64_t pair_id, int64_t pts_us,
+                         CVPixelBufferRef nv12, int force_key, uint32_t epoch) {
+  if (!e || pair_id == 0 || eye < 0 || eye > 1) return -1;
+  if (!q72e_nv12_ok(nv12, e->W, e->H)) return -2;
+  pthread_mutex_lock(&e->lock);
+  if (e->bad) { pthread_mutex_unlock(&e->lock); return -100; }
+  if (q72e_eye_busy_locked(e, eye)) {
+    e->droppedEye[eye]++;
+    pthread_mutex_unlock(&e->lock);
+    return 1;
+  }
+  if (e->lowLatencyRtvc) {
+    e->pendingNv12[eye]++;
+    CVPixelBufferRetain(nv12);
+    struct q72e *ee = e;
+    dispatch_async(e->workq[eye], ^{
+      (void)q72e_encode_eye(ee, eye, pair_id, pts_us, nv12, -1, force_key, epoch, 1);
+      CVPixelBufferRelease(nv12);
+    });
+    pthread_mutex_unlock(&e->lock);
+    return 0;
+  }
+  pthread_mutex_unlock(&e->lock);
+  return q72e_encode_eye(e, eye, pair_id, pts_us, nv12, -1, force_key, epoch, 0);
 }
 
 int q72e_is_busy(q72e_t e) {

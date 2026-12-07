@@ -374,6 +374,23 @@ func runURLBridgeLoop(ctx context.Context, srv *transport.Server, bridge *urlbri
 	lastSubmit := time.Time{}
 	nextTick := start
 	for {
+		// Pause GPU rendering & HEVC encoding while no headset is connected so the
+		// Mac stays cool/quiet and never contends with offline replay or other apps.
+		if !srv.Connected() {
+			idleTimer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				idleTimer.Stop()
+				return
+			case <-poseCh:
+				idleTimer.Stop()
+			case <-idleTimer.C:
+			}
+			lastSubmit = time.Time{}
+			nextTick = time.Now()
+			continue
+		}
+
 		wait := time.Until(nextTick)
 		if wait > 0 {
 			timer := time.NewTimer(wait)
@@ -518,6 +535,23 @@ func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder
 	nextTick := start
 
 	for {
+		// Pause GPU rendering & HEVC encoding while no headset is connected so the
+		// Mac stays cool/quiet and never contends with offline replay or other apps.
+		if !srv.Connected() {
+			idleTimer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				idleTimer.Stop()
+				return
+			case <-poseCh:
+				idleTimer.Stop()
+			case <-idleTimer.C:
+			}
+			lastSubmit = time.Time{}
+			nextTick = time.Now()
+			continue
+		}
+
 		wait := time.Until(nextTick)
 		if wait > 0 {
 			timer := time.NewTimer(wait)

@@ -79,6 +79,10 @@ void q72e_destroy(q72e_t e);
 int q72e_set_max_inflight(q72e_t e, int n);
 int q72e_is_busy(q72e_t e);
 int q72e_wait_ready(q72e_t e, int timeout_us);
+int q72e_wait_eye_ready(q72e_t e, int eye, int timeout_us);
+int q72e_begin_pair(q72e_t e, int *out_force_key, uint32_t *out_epoch);
+int q72e_submit_nv12_eye(q72e_t e, int eye, uint64_t pair_id, int64_t pts_us,
+                         CVPixelBufferRef nv12, int force_key, uint32_t epoch);
 
 // Pair submit. Both eyes share one pair_id/pts (same capture PTS).
 // Admission is per-PAIR latest-only BEFORE any GPU work or VT submit: if
