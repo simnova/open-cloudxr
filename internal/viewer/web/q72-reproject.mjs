@@ -224,6 +224,80 @@ export function computeReprojectHomography(capC2W, capProj, curC2W, curProj, ref
   return H;
 }
 
+const MAX_TANGENTIAL_SHIFT_M = 0.14;
+const MAX_SWAY_JUMP_M = 0.50;
+
+// Pitch-adaptive inverse reference depth (m^-1) for tangential physical-sway ATW:
+//  - Looking up toward sky (pitch >= +12 deg, sinDown <= -0.21): 0 (exact pure rotation, 0 px sky warp).
+//  - Looking level (0 deg): gentle 3.2 m comfort depth for lateral physical sway.
+//  - Looking down (-15..-90 deg): geometric tabletop/floor depth d = clamp((eyeY - 0.65) / sinDown, 0.85, 2.60)
+//    so nearby tables/chessboards (~0.9 m) and floor (~1.8 m) stay VOR-locked when swaying back & forth.
+export function adaptivePhysicalSwayInvDepth(curC2W) {
+  if (!curC2W || curC2W.length < 15) return 0;
+  // Forward = -col2, so sinDown = -fwd.y = curC2W[9] (+1 straight down, -1 straight up).
+  const sinDown = clamp(curC2W[9] || 0, -1, 1);
+  if (sinDown <= -0.21) return 0;
+  const eyeY = Number.isFinite(curC2W[13]) ? curC2W[13] : 1.5;
+  const uLevel = clamp((sinDown + 0.21) / 0.36, 0, 1);
+  const wLevel = uLevel * uLevel * (3 - 2 * uLevel);
+  const invDLevel = wLevel * (1.0 / 3.2);
+  if (sinDown <= 0.15) return invDLevel;
+  const uDown = clamp((sinDown - 0.15) / 0.43, 0, 1);
+  const wDown = uDown * uDown * (3 - 2 * uDown);
+  const hEff = Math.max(0.65, eyeY - 0.65);
+  const dDown = clamp(hEff / sinDown, 0.85, 2.60);
+  const invDDown = 1.0 / dDown;
+  return invDLevel + wDown * (invDDown - invDLevel);
+}
+
+// Pitch-adaptive, tangential-only (tz=0) physical-sway ATW homography:
+// - Never applies axial tz zoom -> 0.0 px Hitchcock FOV breathing and 0.0 px
+//   Quest 3 asymmetric-lens (P[8]=+-0.2425) binocular cross-eye vergence shift.
+// - Scaled by swayGain in [0, 1] (0 during thumbstick slide/teleport so walking
+//   never triggers planar warp; 1 during physical head sway).
+export function computeAdaptiveReprojectHomography(capC2W, capProj, curC2W, curProj, swayGain = 1.0) {
+  const invCur = cachedInverse(curProj);
+  if (!invCur) return null;
+  const A = rotOf(capC2W);
+  const B = rotOf(curC2W);
+  const R = _scratchR;
+  R.fill(0);
+  R[15] = 1;
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+    R[c * 4 + r] = A[r][0] * B[c][0] + A[r][1] * B[c][1] + A[r][2] * B[c][2];
+  }
+  const gain = clamp(Number.isFinite(swayGain) ? swayGain : 0, 0, 1);
+  const invD = gain > 1e-4 ? gain * adaptivePhysicalSwayInvDepth(curC2W) : 0;
+  if (invD > 1e-6) {
+    const dx = (curC2W[12] || 0) - (capC2W[12] || 0);
+    const dy = (curC2W[13] || 0) - (capC2W[13] || 0);
+    const dz = (curC2W[14] || 0) - (capC2W[14] || 0);
+    if (Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(dz)) {
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist > 1e-6 && dist < MAX_SWAY_JUMP_M) {
+        let tx = A[0][0] * dx + A[0][1] * dy + A[0][2] * dz;
+        let ty = A[1][0] * dx + A[1][1] * dy + A[1][2] * dz;
+        const tTang = Math.hypot(tx, ty);
+        if (tTang > MAX_TANGENTIAL_SHIFT_M) {
+          const s = MAX_TANGENTIAL_SHIFT_M / tTang;
+          tx *= s; ty *= s;
+        }
+        // Tangential-only (tx, ty): deliberately omit R[10] (tz) so axial depth
+        // zoom never induces asymmetric-lens binocular vergence divergence.
+        R[8] -= tx * invD;
+        R[9] -= ty * invD;
+      }
+    }
+  }
+  const tmp = mat4MultiplyInto(R, invCur, _scratchTmp);
+  const M = mat4MultiplyInto(capProj, tmp, _scratchM);
+  const H = new Float32Array(9);
+  H[0] = M[0]; H[1] = M[1]; H[2] = M[3];
+  H[3] = M[4]; H[4] = M[5]; H[5] = M[7];
+  H[6] = M[12] - M[8]; H[7] = M[13] - M[9]; H[8] = M[15] - M[11];
+  return H;
+}
+
 export function applyHomography(H, nx, ny) {
   const X = H[0] * nx + H[3] * ny + H[6];
   const Y = H[1] * nx + H[4] * ny + H[7];

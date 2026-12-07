@@ -8,7 +8,7 @@ import {
   encodePose, encodeRtt, decodeRtt, decodeFrameHeader, ageMs, rttEchoValid,
   FrameSlot, StereoAssembler, FixedRing, FixedSubmitRing, RING_CAP,
 } from './q72-wire.mjs';
-import { computeReprojectHomography, homographyCoversViewport } from './q72-reproject.mjs';
+import { computeAdaptiveReprojectHomography, homographyCoversViewport } from './q72-reproject.mjs';
 import { WgpuLiveProbe } from './q72-wgpu-live-probe.mjs';
 import {
   IWSDKInputLocomotor,
@@ -1433,14 +1433,15 @@ export class Q72Viewer {
         // Upload BOTH eyes before any success claim; close exactly once.
         const Hs = [null, null];
         const IDENT_H = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+        const swayGain = this.locomotor ? this.locomotor.swayReprojectGain(now) : 1.0;
         for (let eye = 0; eye < 2; eye++) {
           const cap = eye === 0 ? fresh.L : fresh.R;
           const curProj = views[eye].projectionMatrix;
           const curC2W = worldMats ? worldMats[eye] : views[eye].transform.matrix;
-          // Pure rotational ATW (refDepthM=0): exact at all scene depths (near props,
-          // distant architecture, and sky) with zero planar-parallax keystone shear
-          // or asymmetric-lens binocular vergence shift during forward walking.
-          let H = computeReprojectHomography(cap._capC2W, cap._capProj, curC2W, curProj, 0);
+          // Pitch-adaptive tangential-only physical-sway ATW: exact pure rotation when
+          // looking up at the sky or walking via thumbstick (0 px sky warp / 0 px vergence
+          // shift), and VOR-locked tangential compensation when looking down & swaying.
+          let H = computeAdaptiveReprojectHomography(cap._capC2W, cap._capProj, curC2W, curProj, swayGain);
           if (!H || !(H[8] > 1e-6)) {
             // Never discard a fresh frame across a sitting<->standing recenter or >90deg jump:
             // fall back to identity homography so cachedPair updates immediately to the new space.
@@ -1477,10 +1478,11 @@ export class Q72Viewer {
         this.latestPair = null;
       } else if (this.cachedPair && this.glReady) {
         // Validate both eyes before touching either XR sub-image.
-        const Hs = views.map((view, eye) => computeReprojectHomography(
+        const swayGain = this.locomotor ? this.locomotor.swayReprojectGain(now) : 1.0;
+        const Hs = views.map((view, eye) => computeAdaptiveReprojectHomography(
           eye === 0 ? this.cachedPair.capC2W_L : this.cachedPair.capC2W_R,
           eye === 0 ? this.cachedPair.capProj_L : this.cachedPair.capProj_R,
-          worldMats ? worldMats[eye] : view.transform.matrix, view.projectionMatrix, 0,
+          worldMats ? worldMats[eye] : view.transform.matrix, view.projectionMatrix, swayGain,
         ));
         if (!Hs.every((h) => h && h[8] > 1e-6)) {
           this.outOfRange++;

@@ -177,6 +177,7 @@ export class IWSDKInputLocomotor {
     this.teleX = 0;
     this.teleZ = 0;
     this.lastTimeMs = 0;
+    this.lastLocomotionMs = -1e9;
     this.seq = 0;
     this.hands = [emptyHand(), emptyHand()];
   }
@@ -203,6 +204,7 @@ export class IWSDKInputLocomotor {
       const dz = (fz * forwardAmt + rz * lx) * this.slideSpeed * dt;
       this.rigX = Math.max(-18, Math.min(18, this.rigX + dx));
       this.rigZ = Math.max(-18, Math.min(18, this.rigZ + dz));
+      this.lastLocomotionMs = this.lastTimeMs;
     }
 
     // 2. Turn (right stick X: comfort snap turn or smooth turn, pivoted in-place around head XZ)
@@ -246,6 +248,7 @@ export class IWSDKInputLocomotor {
       this.rigX = this.teleX;
       this.rigZ = this.teleZ;
       this.teleAiming = false;
+      this.lastLocomotionMs = this.lastTimeMs;
     } else if (!pushingTele) {
       this.teleAiming = false;
     }
@@ -306,6 +309,17 @@ export class IWSDKInputLocomotor {
       a[1] * x + a[5] * y + a[9] * z,
       a[2] * x + a[6] * y + a[10] * z,
     ];
+  }
+
+  // Returns [0, 1] gain for tangential physical-sway ATW: 0 while actively
+  // sliding/teleporting with thumbstick (pure rotational ATW, zero walk warp),
+  // smoothly ramping back to 1 over 140 ms once artificial locomotion stops.
+  swayReprojectGain(nowMs) {
+    const dt = (nowMs || 0) - this.lastLocomotionMs;
+    if (dt < 120) return 0;
+    if (dt >= 260) return 1;
+    const u = (dt - 120) / 140;
+    return u * u * (3 - 2 * u);
   }
 
   // Transform a local XR view matrix into world rig coordinates (rig * absorb * local).

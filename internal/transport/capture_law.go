@@ -186,15 +186,16 @@ func (l *CaptureLaw) ObservePose(c2wL [16]float32, sampleMs float64, now time.Ti
 				}
 				prevSpd := math.Sqrt(l.smoothedVel[0]*l.smoothedVel[0] + l.smoothedVel[1]*l.smoothedVel[1] + l.smoothedVel[2]*l.smoothedVel[2])
 				dotV := vx*l.smoothedVel[0] + vy*l.smoothedVel[1] + vz*l.smoothedVel[2]
-				if dotV < 0 && spd > 0.15 && prevSpd > 0.15 {
-					// Hard sway reversal brake: kill stale velocity immediately so reversals never overshoot.
-					l.smoothedVel = [3]float64{0.45 * vx, 0.45 * vy, 0.45 * vz}
+				if dotV < 0 && spd > 0.04 && prevSpd > 0.04 {
+					// Hard sway reversal brake: kill stale velocity immediately even on gentle
+					// sinusoidal look-down sway turnarounds so predictions never overshoot.
+					l.smoothedVel = [3]float64{0.35 * vx, 0.35 * vy, 0.35 * vz}
 				} else {
 					alpha := 0.50
 					if dotV < 0 {
-						alpha = 0.72
+						alpha = 0.80
 					} else if spd < prevSpd {
-						alpha = 0.65
+						alpha = 0.80
 					}
 					l.smoothedVel[0] = alpha*vx + (1-alpha)*l.smoothedVel[0]
 					l.smoothedVel[1] = alpha*vy + (1-alpha)*l.smoothedVel[1]
@@ -294,13 +295,12 @@ func (l *CaptureLaw) Apply(leftC2W, leftProj, rightC2W, rightProj [16]float32, p
 	rollRad := math.Min(0.32, l.smoothedRollDps*(math.Pi/180.0)*latS)
 	rollScale := 1.0 + 0.75*(math.Cos(rollRad)+math.Sin(rollRad)-1.0)
 
-	// Pure rotational ATW on the headset eliminates planar-parallax border shift,
-	// so keep translational overscan minimal (small safety margin for residual sway).
-	needX := controller.OverscanNeedXRad(yawAbs, l.smoothedYawAcc*0.50, l.smoothedLatMps*0.25, latS)
+	// Tangential physical-sway ATW needs modest border margin when swaying near tabletops/floor.
+	needX := controller.OverscanNeedXRad(yawAbs, l.smoothedYawAcc*0.50, l.smoothedLatMps*0.35, latS)
 	ffOx := math.Min(1.80, controller.OverscanFeedforward(projBaseX, needX, controller.OXFloor, 1.75)*rollScale)
 
 	pitchAbs := math.Abs(l.smoothedPitchDps)
-	needY := controller.OverscanNeedYRad(pitchAbs, l.smoothedPitchAcc*0.50, latS)
+	needY := controller.OverscanNeedYRad(pitchAbs, l.smoothedPitchAcc*0.50, latS) + math.Atan2(math.Min(0.06, l.smoothedLatMps*latS*0.35), 1.4)
 	oyPitch := controller.OverscanFeedforward(projBaseY, needY, controller.OYFloor, 1.75) * rollScale
 	// Horizontal yaw on Quest 3's 54° outer lens edge creates cos(54°)/cos(54°+dyaw) vertical
 	// keystone magnification (~0.95x of horizontal overscan expansion at rapid whip-pans).

@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  adaptivePhysicalSwayInvDepth,
   applyHomography,
+  computeAdaptiveReprojectHomography,
   computeReprojectHomography,
   DEFAULT_PARALLAX_DEPTH_M,
   homographyCoversViewport,
@@ -179,4 +181,48 @@ test('pure rotational ATW (refDepthM=0) has zero sky warp and zero asymmetric bi
     assert.ok(Math.abs(bL.u - aL.u) < 1e-6 && Math.abs(bL.v - aL.v) < 1e-6, `L sky warp at (${nx},${ny})`);
     assert.ok(Math.abs(bR.u - aR.u) < 1e-6 && Math.abs(bR.v - aR.v) < 1e-6, `R sky warp at (${nx},${ny})`);
   }
+});
+
+test('computeAdaptiveReprojectHomography locks look-down sway without sky warp or binocular vergence shift', () => {
+  const curProjL = new Float32Array([0.9027385, 0, 0, 0, 0, 0.83547896, 0, 0, -0.24251266, -0.19318742, -1.0002, -1, 0, 0, -0.20002, 0]);
+  const curProjR = new Float32Array([0.9027385, 0, 0, 0, 0, 0.83547896, 0, 0, +0.24251266, -0.19318742, -1.0002, -1, 0, 0, -0.20002, 0]);
+  const capProjL = new Float32Array(curProjL); capProjL[0] /= 1.15; capProjL[5] /= 1.15;
+  const capProjR = new Float32Array(curProjR); capProjR[0] /= 1.15; capProjR[5] /= 1.15;
+
+  // 1) Looking UP (+35 deg at sky) while moving: invD == 0 -> exact pure rotation (0 px sky warp).
+  const upCap = rotYXZ(0, 35 * Math.PI / 180, 0);
+  const upCur = new Float32Array(upCap); upCur[14] -= 0.12; upCur[12] += 0.05;
+  assert.equal(adaptivePhysicalSwayInvDepth(upCur), 0);
+  const HupStill = computeAdaptiveReprojectHomography(upCap, capProjL, upCap, curProjL, 1.0);
+  const HupMove = computeAdaptiveReprojectHomography(upCap, capProjL, upCur, curProjL, 1.0);
+  assert.deepEqual(Array.from(HupMove), Array.from(HupStill));
+
+  // 2) Looking DOWN (-50 deg at chessboard/floor) and swaying RIGHT (+6 cm):
+  //    VOR shifts view symmetrically in L and R (identical du in both eyes -> 0 binocular vergence shift!).
+  const dnCap = rotYXZ(0, -50 * Math.PI / 180, 0);
+  const dnCur = new Float32Array(dnCap); dnCur[12] += 0.06;
+  const invD = adaptivePhysicalSwayInvDepth(dnCur);
+  assert.ok(invD > 0.6 && invD < 1.1, `expected downward invD ~0.8 m^-1, got ${invD}`);
+  const HdnL0 = computeAdaptiveReprojectHomography(dnCap, capProjL, dnCap, curProjL, 1.0);
+  const HdnL1 = computeAdaptiveReprojectHomography(dnCap, capProjL, dnCur, curProjL, 1.0);
+  const HdnR0 = computeAdaptiveReprojectHomography(dnCap, capProjR, dnCap, curProjR, 1.0);
+  const HdnR1 = computeAdaptiveReprojectHomography(dnCap, capProjR, dnCur, curProjR, 1.0);
+  assert.equal(homographyCoversViewport(HdnL1), true);
+  assert.equal(homographyCoversViewport(HdnR1), true);
+  const duL = applyHomography(HdnL1, 0, 0).u - applyHomography(HdnL0, 0, 0).u;
+  const duR = applyHomography(HdnR1, 0, 0).u - applyHomography(HdnR0, 0, 0).u;
+  assert.ok(duL > 0.015, `expected positive VOR shift duL > 0.015, got ${duL}`);
+  assert.ok(Math.abs(duL - duR) < 1e-5, `expected zero L/R vergence divergence, got duL=${duL} duR=${duR}`);
+
+  // 3) Pure axial movement along gaze ray (tz only) when looking down: 0 px zoom & 0 px vergence!
+  const fwd = [-dnCap[8], -dnCap[9], -dnCap[10]];
+  const dnAxial = new Float32Array(dnCap);
+  dnAxial[12] += fwd[0] * 0.08; dnAxial[13] += fwd[1] * 0.08; dnAxial[14] += fwd[2] * 0.08;
+  const HaxL = computeAdaptiveReprojectHomography(dnCap, capProjL, dnAxial, curProjL, 1.0);
+  assert.ok(Math.abs(applyHomography(HaxL, 0.7, 0.7).u - applyHomography(HdnL0, 0.7, 0.7).u) < 1e-5);
+  assert.ok(Math.abs(applyHomography(HaxL, 0.7, 0.7).v - applyHomography(HdnL0, 0.7, 0.7).v) < 1e-5);
+
+  // 4) Thumbstick slide active (swayGain=0): exact pure rotation even when looking down!
+  const Hslide = computeAdaptiveReprojectHomography(dnCap, capProjL, dnCur, curProjL, 0.0);
+  assert.deepEqual(Array.from(Hslide), Array.from(HdnL0));
 });
