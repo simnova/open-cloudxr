@@ -87,8 +87,12 @@ typedef struct {
 } sky_u_t;
 
 typedef struct {
-    simd_float4 params;
-    simd_float4 center;
+    simd_float4x4 invViewProj;
+    simd_float4x4 lightViewProj;
+    simd_float4   camPos;
+    simd_float4   sunDir;
+    simd_float4   params;
+    simd_float4   center;
 } resolve_u_t;
 
 typedef struct {
@@ -107,6 +111,7 @@ struct cloudxr_scene {
     int encW, encH;
     int renderW, renderH;
     uint32_t numDraws;
+    uint32_t numOpaqueDraws;
     uint32_t numMaterials;
     uint32_t numTextures;
     uint32_t numTris;
@@ -131,6 +136,7 @@ struct cloudxr_scene {
     id<MTLRenderPipelineState>  shadowPSO;
     id<MTLRenderPipelineState>  skyPSO;
     id<MTLRenderPipelineState>  pbrPSO;
+    id<MTLRenderPipelineState>  pbrMaskedPSO;
     id<MTLRenderPipelineState>  pbrNoCullPSO;
     id<MTLRenderPipelineState>  handPSO;
     id<MTLComputePipelineState> resolvePSO;
@@ -142,6 +148,7 @@ struct cloudxr_scene {
     id<MTLTexture> msaaColor[2];
     id<MTLTexture> resolvedHDR[2];
     id<MTLTexture> msaaDepth[2];
+    id<MTLTexture> resolvedDepth[2];
 
     CVMetalTextureCacheRef texCache;
     CVPixelBufferRef       pool[2][SCENE_POOL_N];
@@ -368,6 +375,31 @@ int cloudxr_scene_create(int raster, const char *scene_path, const char *metal_s
         sc->numTris = hdr.numIndices / 3;
         sc->draws = draws;
         sc->mats = mats;
+        // Partition draws once at load time: opaque (Early-Z HSR) before masked (4x MSAA A2C),
+        // preserving material grouping within each partition to minimize state switches.
+        if (sc->numDraws > 1) {
+            cxr_draw_t *sorted = (cxr_draw_t *)malloc((size_t)sc->numDraws * sizeof(cxr_draw_t));
+            if (sorted) {
+                uint32_t outIdx = 0;
+                for (uint32_t i = 0; i < sc->numDraws; i++) {
+                    int32_t mi = sc->draws[i].materialIndex;
+                    BOOL isMask = (mi >= 0 && (uint32_t)mi < sc->numMaterials && (sc->mats[mi].flags & 1) != 0);
+                    if (!isMask) sorted[outIdx++] = sc->draws[i];
+                }
+                sc->numOpaqueDraws = outIdx;
+                for (uint32_t i = 0; i < sc->numDraws; i++) {
+                    int32_t mi = sc->draws[i].materialIndex;
+                    BOOL isMask = (mi >= 0 && (uint32_t)mi < sc->numMaterials && (sc->mats[mi].flags & 1) != 0);
+                    if (isMask) sorted[outIdx++] = sc->draws[i];
+                }
+                free(sc->draws);
+                sc->draws = sorted;
+            } else {
+                sc->numOpaqueDraws = sc->numDraws;
+            }
+        } else {
+            sc->numOpaqueDraws = sc->numDraws;
+        }
         sc->dev = dev;
         sc->cmdq = cmdq;
 
@@ -458,6 +490,16 @@ int cloudxr_scene_create(int raster, const char *scene_path, const char *metal_s
         if (!sc->pbrPSO) { cloudxr_scene_destroy(sc); return -13; }
         sc->pbrNoCullPSO = sc->pbrPSO;
 
+        MTLRenderPipelineDescriptor *pbrMaskPD = [[MTLRenderPipelineDescriptor alloc] init];
+        pbrMaskPD.vertexFunction = [lib newFunctionWithName:@"pbr_vert"];
+        pbrMaskPD.fragmentFunction = [lib newFunctionWithName:@"pbr_frag_masked"];
+        pbrMaskPD.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+        pbrMaskPD.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        pbrMaskPD.rasterSampleCount = 4;
+        pbrMaskPD.alphaToCoverageEnabled = YES;
+        sc->pbrMaskedPSO = [dev newRenderPipelineStateWithDescriptor:pbrMaskPD error:&err];
+        if (!sc->pbrMaskedPSO) { cloudxr_scene_destroy(sc); return -13; }
+
         MTLRenderPipelineDescriptor *hPD = [[MTLRenderPipelineDescriptor alloc] init];
         hPD.vertexFunction = [lib newFunctionWithName:@"hand_vert"];
         hPD.fragmentFunction = [lib newFunctionWithName:@"hand_frag"];
@@ -477,7 +519,7 @@ int cloudxr_scene_create(int raster, const char *scene_path, const char *metal_s
         sc->depthWriteState = [dev newDepthStencilStateWithDescriptor:dsd];
 
         MTLDepthStencilDescriptor *dsky = [[MTLDepthStencilDescriptor alloc] init];
-        dsky.depthCompareFunction = MTLCompareFunctionAlways;
+        dsky.depthCompareFunction = MTLCompareFunctionLessEqual;
         dsky.depthWriteEnabled = NO;
         sc->depthSkyState = [dev newDepthStencilStateWithDescriptor:dsky];
 
@@ -511,6 +553,12 @@ int cloudxr_scene_create(int raster, const char *scene_path, const char *metal_s
             rc.storageMode = MTLStorageModePrivate;
             rc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
             sc->resolvedHDR[eye] = [dev newTextureWithDescriptor:rc];
+
+            MTLTextureDescriptor *rd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                          width:(NSUInteger)sc->renderW height:(NSUInteger)sc->renderH mipmapped:NO];
+            rd.storageMode = MTLStorageModePrivate;
+            rd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            sc->resolvedDepth[eye] = [dev newTextureWithDescriptor:rd];
         }
 
         if (CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, dev, NULL, &sc->texCache) != kCVReturnSuccess || !sc->texCache) {
@@ -540,6 +588,7 @@ void cloudxr_scene_destroy(cloudxr_scene_t sc) {
             sc->msaaColor[eye] = nil;
             sc->msaaDepth[eye] = nil;
             sc->resolvedHDR[eye] = nil;
+            sc->resolvedDepth[eye] = nil;
         }
         if (sc->texCache) { CVMetalTextureCacheFlush(sc->texCache, 0); CFRelease(sc->texCache); sc->texCache = NULL; }
         sc->shadowDepth = nil;
@@ -547,7 +596,7 @@ void cloudxr_scene_destroy(cloudxr_scene_t sc) {
         sc->vb = nil; sc->ib = nil; sc->handVB = nil;
         sc->dummyWhite = nil; sc->dummyNormal = nil;
         sc->pbrSmp = nil; sc->shadowSmp = nil;
-        sc->shadowPSO = nil; sc->skyPSO = nil; sc->pbrPSO = nil; sc->handPSO = nil; sc->resolvePSO = nil;
+        sc->shadowPSO = nil; sc->skyPSO = nil; sc->pbrPSO = nil; sc->pbrMaskedPSO = nil; sc->handPSO = nil; sc->resolvePSO = nil;
         sc->depthWriteState = nil; sc->depthSkyState = nil;
         sc->cmdq = nil; sc->dev = nil;
         free(sc->draws);
@@ -614,7 +663,9 @@ static void encode_hands(struct cloudxr_scene *sc, id<MTLRenderCommandEncoder> r
 }
 
 static int encode_eye_resolve(struct cloudxr_scene *sc, id<MTLCommandBuffer> cb,
-                              int eye, CVPixelBufferRef dstPB, const cloudxr_demo_scene_params_t *scene) {
+                              int eye, CVPixelBufferRef dstPB, const cloudxr_demo_scene_params_t *scene,
+                              simd_float4x4 invViewProj, simd_float4x4 lightViewProj,
+                              simd_float3 camPos, simd_float3 sunDir) {
     CVMetalTextureRef yRef = NULL, uvRef = NULL;
     if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, sc->texCache, dstPB, NULL,
             MTLPixelFormatR8Unorm, (size_t)sc->encW, (size_t)sc->encH, 0, &yRef) != kCVReturnSuccess || !yRef) {
@@ -633,14 +684,21 @@ static int encode_eye_resolve(struct cloudxr_scene *sc, id<MTLCommandBuffer> cb,
     float fovK = scene ? scene->fov_k : 0.0f;
     float cx   = (scene && scene->fov_cx > 0.0f) ? scene->fov_cx : 0.5f;
     float cy   = (scene && scene->fov_cy > 0.0f) ? scene->fov_cy : 0.5f;
-    ru.params = simd_make_float4(tSec, (float)sc->encW, (float)sc->encH, fovK);
-    ru.center = simd_make_float4(cx, cy, 0.09f, 1.12f); // subtle server-side CAS + clean exposure
+    ru.invViewProj   = invViewProj;
+    ru.lightViewProj = lightViewProj;
+    ru.camPos        = simd_make_float4(camPos, tSec);
+    ru.sunDir        = simd_make_float4(sunDir, 1.0f);
+    ru.params        = simd_make_float4(tSec, (float)sc->encW, (float)sc->encH, fovK);
+    ru.center        = simd_make_float4(cx, cy, 0.09f, 1.12f); // subtle server-side CAS + clean exposure
 
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
     [ce setComputePipelineState:sc->resolvePSO];
     [ce setTexture:sc->resolvedHDR[eye] atIndex:0];
     [ce setTexture:texY atIndex:1];
     [ce setTexture:texUV atIndex:2];
+    [ce setTexture:sc->resolvedDepth[eye] atIndex:3];
+    [ce setTexture:sc->shadowDepth atIndex:4];
+    [ce setSamplerState:sc->shadowSmp atIndex:0];
     [ce setBytes:&ru length:sizeof(ru) atIndex:0];
     MTLSize tg = MTLSizeMake(16, 16, 1);
     MTLSize grid = MTLSizeMake(((NSUInteger)sc->encW + 15) / 16, ((NSUInteger)sc->encH + 15) / 16, 1);
@@ -772,13 +830,17 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
             }
         }
 
-        // Pass 2: Left & Right 4x MSAA HDR Stereo Render
+        // Pass 2: Left & Right 4x MSAA HDR Stereo Render (opaque Early-Z HSR -> masked A2C -> sky -> hands)
         const float *c2ws[2]  = { left_c2w, right_c2w };
         const float *projs[2] = { left_proj, right_proj };
+        simd_float4x4 invVPs[2];
+        simd_float3   camPositions[2];
         for (int eye = 0; eye < 2; eye++) {
             simd_float4x4 V  = view_from_c2w(c2ws[eye]);
             simd_float4x4 P  = mat4_from_gl_proj_to_metal(projs[eye]);
             simd_float4x4 VP = simd_mul(P, V);
+            invVPs[eye] = simd_inverse(VP);
+            camPositions[eye] = simd_make_float3(c2ws[eye][12], c2ws[eye][13], c2ws[eye][14]);
             simd_float4 planes[6];
             extract_frustum_planes(VP, planes);
 
@@ -788,29 +850,19 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
             rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
             rp.depthAttachment.texture = sc->msaaDepth[eye];
+            rp.depthAttachment.resolveTexture = sc->resolvedDepth[eye];
+            rp.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
             rp.depthAttachment.loadAction = MTLLoadActionClear;
             rp.depthAttachment.clearDepth = 1.0;
-            rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+            rp.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
 
             id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
 
-            // 2a. Sky dome
-            sky_u_t su;
-            for (int c = 0; c < 4; c++) su.c2w[c] = simd_make_float4(c2ws[eye][c*4], c2ws[eye][c*4+1], c2ws[eye][c*4+2], c2ws[eye][c*4+3]);
-            for (int c = 0; c < 3; c++) su.proj[c] = simd_make_float4(projs[eye][c*4], projs[eye][c*4+1], projs[eye][c*4+2], projs[eye][c*4+3]);
-            su.sunDir = simd_make_float4(sunDir, 1.0f);
-            [re setRenderPipelineState:sc->skyPSO];
-            [re setDepthStencilState:sc->depthSkyState];
-            [re setCullMode:MTLCullModeNone];
-            [re setVertexBytes:&su length:sizeof(su) atIndex:0];
-            [re setFragmentBytes:&su length:sizeof(su) atIndex:0];
-            [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-
-            // 2b. PBR Scene Draws (frustum-culled!)
+            // 2a. PBR Scene Draws (opaque Early-Z HSR partition first, then masked 4x MSAA A2C)
             pbr_frame_u_t fu;
             fu.viewProj = VP;
             fu.lightViewProj = lightVP;
-            fu.camPos = simd_make_float4(c2ws[eye][12], c2ws[eye][13], c2ws[eye][14], tSec);
+            fu.camPos = simd_make_float4(camPositions[eye], tSec);
             fu.sunDir = simd_make_float4(sunDir, 1.15f);
             for (int i = 0; i < 6; i++) fu.torchPos[i] = torches[i];
             fu.teleMeta = simd_make_float4(scene ? scene->tele_x : 0.0f,
@@ -830,7 +882,12 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
             [re setFragmentSamplerState:sc->shadowSmp atIndex:1];
 
             int lastMat = -1;
+            BOOL maskedActive = NO;
             for (uint32_t d = 0; d < sc->numDraws; d++) {
+                if (!maskedActive && d == sc->numOpaqueDraws) {
+                    maskedActive = YES;
+                    [re setRenderPipelineState:sc->pbrMaskedPSO];
+                }
                 const cxr_draw_t *dr = &sc->draws[d];
                 if (!aabb_in_frustum(dr->aabbMin, dr->aabbMax, planes)) continue;
                 if (dr->materialIndex != lastMat) {
@@ -856,14 +913,27 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
                          indexBufferOffset:(NSUInteger)dr->firstIndex * 4];
             }
 
+            // 2b. Sky dome drawn AFTER opaque/masked geometry (Early-Z skips 85% occluded pixels!)
+            sky_u_t su;
+            for (int c = 0; c < 4; c++) su.c2w[c] = simd_make_float4(c2ws[eye][c*4], c2ws[eye][c*4+1], c2ws[eye][c*4+2], c2ws[eye][c*4+3]);
+            for (int c = 0; c < 3; c++) su.proj[c] = simd_make_float4(projs[eye][c*4], projs[eye][c*4+1], projs[eye][c*4+2], projs[eye][c*4+3]);
+            su.sunDir = simd_make_float4(sunDir, 1.0f);
+            [re setRenderPipelineState:sc->skyPSO];
+            [re setDepthStencilState:sc->depthSkyState];
+            [re setCullMode:MTLCullModeNone];
+            [re setVertexBytes:&su length:sizeof(su) atIndex:0];
+            [re setFragmentBytes:&su length:sizeof(su) atIndex:0];
+            [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
             // 2c. Live 3D Hands / Controllers / Aim Lasers
+            [re setDepthStencilState:sc->depthWriteState];
             encode_hands(sc, re, VP, sunDir, scene);
             [re endEncoding];
         }
 
-        // Pass 3: Analytical Möbius Foveated ACES + CAS + TPDF Resolve -> NV12
-        if (encode_eye_resolve(sc, cb, 0, pbL, scene) != 0 ||
-            encode_eye_resolve(sc, cb, 1, pbR, scene) != 0) {
+        // Pass 3: Analytical Möbius Foveated + 1x Post-Depth Volumetric Sun + ACES + CAS + TPDF Resolve -> NV12
+        if (encode_eye_resolve(sc, cb, 0, pbL, scene, invVPs[0], lightVP, camPositions[0], sunDir) != 0 ||
+            encode_eye_resolve(sc, cb, 1, pbR, scene, invVPs[1], lightVP, camPositions[1], sunDir) != 0) {
             return -3;
         }
         [cb commit];

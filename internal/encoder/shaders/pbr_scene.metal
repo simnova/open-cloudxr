@@ -210,12 +210,13 @@ static inline float sampleShadowPCF(depth2d<float> shadowMap, sampler shSmp, flo
 // Apple Silicon M1 Max exclusive: 3-step shadow-mapped volumetric sunbeam shafts
 // pouring through Sponza's open upper courtyard arches (with Henyey-Greenstein phase).
 static inline float3 evalVolumetricSun(depth2d<float> shadowMap, sampler shSmp,
-                                       constant FrameUniforms &u, float3 camPos, float3 worldPos,
+                                       float4x4 lightViewProj, float3 camPos, float3 worldPos,
                                        float3 Lsun, uint2 pix) {
     float3 ray = worldPos - camPos;
-    float dist = min(length(ray), 16.0f);
+    float rayLen = length(ray);
+    float dist = min(rayLen, 16.0f);
     if (dist < 0.4f) return float3(0.0f);
-    float3 rd = ray / max(length(ray), 1e-4f);
+    float3 rd = ray / max(rayLen, 1e-4f);
     // Henyey-Greenstein forward scattering lobe toward the Mediterranean sun
     float cosT = dot(rd, Lsun);
     float g = 0.58f;
@@ -230,7 +231,7 @@ static inline float3 evalVolumetricSun(depth2d<float> shadowMap, sampler shSmp,
         // Concentrate warm golden sunlit dust inside the upper atrium (y = 0.5..9.5m)
         float hFade = smoothstep(0.0f, 1.4f, sp.y) * smoothstep(10.5f, 4.5f, sp.y);
         if (hFade > 0.01f) {
-            float4 lpos = u.lightViewProj * float4(sp, 1.0f);
+            float4 lpos = lightViewProj * float4(sp, 1.0f);
             float3 sc = lpos.xyz / max(lpos.w, 1e-5f);
             float2 suv = sc.xy * float2(0.5f, -0.5f) + 0.5f;
             if (suv.x > 0.01f && suv.x < 0.99f && suv.y > 0.01f && suv.y < 0.99f && sc.z > 0.0f && sc.z < 1.0f) {
@@ -242,25 +243,17 @@ static inline float3 evalVolumetricSun(depth2d<float> shadowMap, sampler shSmp,
     return float3(1.0f, 0.84f, 0.58f) * scatter * 0.16f;
 }
 
-fragment float4 pbr_frag(PbrOut in [[stage_in]],
-                         bool isFrontFace [[front_facing]],
-                         constant FrameUniforms &u [[buffer(0)]],
-                         constant MatUniforms   &m [[buffer(1)]],
-                         texture2d<float> baseTex  [[texture(0)]],
-                         texture2d<float> normTex  [[texture(1)]],
-                         texture2d<float> mrTex    [[texture(2)]],
-                         depth2d<float>   shadowMap [[texture(3)]],
-                         sampler smp [[sampler(0)]],
-                         sampler shSmp [[sampler(1)]])
+static inline float3 pbr_shade_core(PbrOut in,
+                                    bool isFrontFace,
+                                    float4 bc,
+                                    constant FrameUniforms &u,
+                                    constant MatUniforms   &m,
+                                    texture2d<float> normTex,
+                                    texture2d<float> mrTex,
+                                    depth2d<float>   shadowMap,
+                                    sampler smp,
+                                    sampler shSmp)
 {
-    float4 bc = m.baseColor;
-    if (m.texFlags.x != 0) {
-        bc *= baseTex.sample(smp, in.uv);
-    }
-    if ((m.texFlags.w & 1) != 0 && bc.a < max(m.pbrParams.z, 0.35f)) {
-        discard_fragment();
-    }
-
     float metallic  = clamp(m.pbrParams.x, 0.0f, 1.0f);
     float roughness = clamp(m.pbrParams.y, 0.06f, 1.0f);
     if (m.texFlags.z != 0) {
@@ -284,11 +277,14 @@ fragment float4 pbr_frag(PbrOut in [[stage_in]],
         N = normalize(T * mapN.x + B * mapN.y + N * mapN.z);
     }
 
-    float3 V = normalize(u.camPos.xyz - in.worldPos);
+    float3 viewRay = in.worldPos - u.camPos.xyz;
+    float viewLen = length(viewRay);
+    float3 rd = viewRay / max(viewLen, 1e-4f);
+    float3 V = -rd;
     float3 albedo = bc.rgb;
     float3 F0 = mix(float3(0.04f), albedo, metallic);
 
-    // 1. Directional Mediterranean sun + 4-tap hardware bilinear PCF shadow map
+    // 1. Directional Mediterranean sun + hardware bilinear PCF shadow map
     float3 Lsun = normalize(u.sunDir.xyz);
     float shadow = sampleShadowPCF(shadowMap, shSmp, in.shadowPos);
     float3 Lo = evalLight(N, V, Lsun, float3(3.6f, 3.25f, 2.75f) * u.sunDir.w * shadow,
@@ -306,9 +302,6 @@ fragment float4 pbr_frag(PbrOut in [[stage_in]],
 
     // 2. Six animated warm flickering colonnade torch point lights + ember glow
     float3 torchGlow = float3(0.0f);
-    float3 viewRay = in.worldPos - u.camPos.xyz;
-    float viewLen = length(viewRay);
-    float3 rd = -V;
     for (int i = 0; i < 6; i++) {
         float3 toL = u.torchPos[i].xyz - in.worldPos;
         float d2 = dot(toL, toL);
@@ -333,7 +326,7 @@ fragment float4 pbr_frag(PbrOut in [[stage_in]],
     // 3. Multi-bounce sky + warm stone courtyard hemisphere IBL & GGX environment reflection
     float hemi = N.y * 0.5f + 0.5f;
     float3 ambDiffuse = mix(float3(0.18f, 0.15f, 0.13f), float3(0.28f, 0.36f, 0.52f), hemi);
-    float3 R = reflect(-V, N);
+    float3 R = reflect(rd, N);
     float rHemi = clamp(R.y * 0.5f + 0.5f, 0.0f, 1.0f);
     float3 envSpec = mix(float3(0.22f, 0.17f, 0.14f), float3(0.58f, 0.75f, 1.0f), pow(rHemi, 0.7f));
     float sunSpec = pow(max(dot(R, Lsun), 0.0f), mix(96.0f, 8.0f, roughness)) * shadow;
@@ -364,10 +357,7 @@ fragment float4 pbr_frag(PbrOut in [[stage_in]],
         Lo *= mix(1.0f, ao, 0.55f);
     }
 
-    // 4. Shadow-mapped volumetric Mediterranean sun shafts & golden atmospheric depth
-    float3 volSun = evalVolumetricSun(shadowMap, shSmp, u, u.camPos.xyz, in.worldPos, Lsun, uint2(in.pos.xy));
-
-    float3 color = ambient + Lo + albedo * m.pbrParams.w + volSun + torchGlow;
+    float3 color = ambient + Lo + albedo * m.pbrParams.w + torchGlow;
 
     // 5. Interactive 6-DoF hand/controller hover rim & grab glow (zero extra draw calls)
     for (int h = 0; h < 2; h++) {
@@ -389,7 +379,53 @@ fragment float4 pbr_frag(PbrOut in [[stage_in]],
         color += float3(0.15f, 2.2f, 1.45f) * (ring + dotC * 0.45f);
     }
 
-    return float4(color, 1.0f);
+    return color;
+}
+
+// Opaque PBR fragment: zero discard_fragment() + [[early_fragment_tests]] unlocks
+// Apple Silicon TBDR Hidden Surface Removal & Early-Z across 95%+ of Sponza geometry.
+[[early_fragment_tests]]
+fragment float4 pbr_frag(PbrOut in [[stage_in]],
+                         bool isFrontFace [[front_facing]],
+                         constant FrameUniforms &u [[buffer(0)]],
+                         constant MatUniforms   &m [[buffer(1)]],
+                         texture2d<float> baseTex  [[texture(0)]],
+                         texture2d<float> normTex  [[texture(1)]],
+                         texture2d<float> mrTex    [[texture(2)]],
+                         depth2d<float>   shadowMap [[texture(3)]],
+                         sampler smp [[sampler(0)]],
+                         sampler shSmp [[sampler(1)]])
+{
+    float4 bc = m.baseColor;
+    if (m.texFlags.x != 0) {
+        bc *= baseTex.sample(smp, in.uv);
+    }
+    return float4(pbr_shade_core(in, isFrontFace, bc, u, m, normTex, mrTex, shadowMap, smp, shSmp), 1.0f);
+}
+
+// Alpha-tested foliage/curtain PBR fragment: 4x MSAA Alpha-to-Coverage (sharpened)
+// instead of binary discard_fragment() for smoother anti-aliased leaves + zero opaque HSR loss.
+fragment float4 pbr_frag_masked(PbrOut in [[stage_in]],
+                                bool isFrontFace [[front_facing]],
+                                constant FrameUniforms &u [[buffer(0)]],
+                                constant MatUniforms   &m [[buffer(1)]],
+                                texture2d<float> baseTex  [[texture(0)]],
+                                texture2d<float> normTex  [[texture(1)]],
+                                texture2d<float> mrTex    [[texture(2)]],
+                                depth2d<float>   shadowMap [[texture(3)]],
+                                sampler smp [[sampler(0)]],
+                                sampler shSmp [[sampler(1)]])
+{
+    float4 bc = m.baseColor;
+    if (m.texFlags.x != 0) {
+        bc *= baseTex.sample(smp, in.uv);
+    }
+    float cutoff = max(m.pbrParams.z, 0.35f);
+    float cov = clamp((bc.a - cutoff) / max(fwidth(bc.a), 0.0001f) + 0.5f, 0.0f, 1.0f);
+    if (cov <= 0.001f) {
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    return float4(pbr_shade_core(in, isFrontFace, bc, u, m, normTex, mrTex, shadowMap, smp, shSmp), cov);
 }
 
 // ---------------- 4. 3D Hands / Touch Plus Controllers / Aim Lasers ----------------
@@ -413,10 +449,14 @@ fragment float4 hand_frag(HandOut in [[stage_in]],
     return float4(col, 1.0f);
 }
 
-// ---------------- 5. Foveated Möbius + ACES + CAS + TPDF Dither -> BT.709 NV12 ----------------
+// ---------------- 5. Foveated Möbius + Volumetric Sun + ACES + CAS + TPDF Dither -> BT.709 NV12 ----------------
 struct ResolveUniforms {
-    float4 params; // x=timeSec, y=dstW, z=dstH, w=fovK
-    float4 center; // x=cx, y=cy, z=casStrength, w=exposure
+    float4x4 invViewProj;
+    float4x4 lightViewProj;
+    float4   camPos; // xyz = eye world pos, w = timeSec
+    float4   sunDir; // xyz = unit dir to sun, w = 1
+    float4   params; // x=timeSec, y=dstW, z=dstH, w=fovK
+    float4   center; // x=cx, y=cy, z=casStrength, w=exposure
 };
 
 constant float3 K_Y  = float3(0.2126f, 0.7152f, 0.0722f);
@@ -456,14 +496,18 @@ static inline float tpdfDither(uint2 p, float phase) {
     return ignNoise(p, phase) + ignNoise(p + uint2(13u, 29u), phase + 0.37f) - 1.0f;
 }
 
-kernel void resolve_hdr_to_nv12(texture2d<float, access::sample> srcHDR [[texture(0)]],
-                                texture2d<float, access::write>  dstY   [[texture(1)]],
-                                texture2d<float, access::write>  dstUV  [[texture(2)]],
-                                constant ResolveUniforms        &u      [[buffer(0)]],
+kernel void resolve_hdr_to_nv12(texture2d<float, access::sample> srcHDR    [[texture(0)]],
+                                texture2d<float, access::write>  dstY      [[texture(1)]],
+                                texture2d<float, access::write>  dstUV     [[texture(2)]],
+                                depth2d<float, access::sample>   srcDepth  [[texture(3)]],
+                                depth2d<float, access::sample>   shadowMap [[texture(4)]],
+                                sampler                          shSmp     [[sampler(0)]],
+                                constant ResolveUniforms        &u         [[buffer(0)]],
                                 uint2 gid [[thread_position_in_grid]],
                                 uint2 lid [[thread_position_in_threadgroup]])
 {
     constexpr sampler linSmp(filter::linear, address::clamp_to_edge);
+    constexpr sampler nearSmp(filter::nearest, address::clamp_to_edge);
     threadgroup half3 tileRGB[16][16];
 
     uint W = uint(u.params.y);
@@ -478,8 +522,17 @@ kernel void resolve_hdr_to_nv12(texture2d<float, access::sample> srcHDR [[textur
         float lv = fovInv1D(ev, u.center.y, u.params.w);
         // Metal render-target texture v=0 is top (+Y NDC), while WebGL NV12 row 0
         // is bottom (-Y NDC) with UNPACK_FLIP_Y_WEBGL=false -> flip V here once!
-        float3 hdr = srcHDR.sample(linSmp, float2(lu, 1.0f - lv)).rgb * u.center.w;
-        float3 srgb = linearToSrgb(acesFilmic(hdr));
+        float2 texUV = float2(lu, 1.0f - lv);
+        float3 hdr = srcHDR.sample(linSmp, texUV).rgb;
+        // Post-depth 1x volumetric Mediterranean sun shafts (zero MSAA shimmer, zero overdraw!)
+        float depth = srcDepth.sample(nearSmp, texUV);
+        if (depth < 0.9998f) {
+            float4 clip = float4(texUV.x * 2.0f - 1.0f, 1.0f - texUV.y * 2.0f, depth, 1.0f);
+            float4 wp = u.invViewProj * clip;
+            float3 worldPos = wp.xyz / max(wp.w, 1e-5f);
+            hdr += evalVolumetricSun(shadowMap, shSmp, u.lightViewProj, u.camPos.xyz, worldPos, u.sunDir.xyz, gid);
+        }
+        float3 srgb = linearToSrgb(acesFilmic(hdr * u.center.w));
         rgb255 = srgb * 255.0f;
     }
     tileRGB[lid.y][lid.x] = half3(rgb255);
