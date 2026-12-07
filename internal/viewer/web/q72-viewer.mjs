@@ -472,7 +472,7 @@ export class Q72Viewer {
     this.hudCtx = null;
     this.gl = null; this.xrBinding = null; this.projLayer = null;
     this.xrFBO = null;         // private reusable FBO for texture-type layers
-    this.latestPair = null;   // retained source frames (closed on replacement), consumed ONLY in XR RAF
+    this.pairQueue = [];      // bounded 2-slot FIFO jitter buffer (absorbs +/-5ms Wi-Fi/decode jitter without pulldown stutter)
     this.cachedPair = null;   // uploaded GPU textures: {poseSeq,epoch,capC2W_L,capProj_L,capC2W_R,capProj_R,sampleMs,recvMs,decodeMs}
     this.poseMats = null;     // latest local pose matrices for uplink
     this.rafTimes = new TimeRing(SUBMIT_CAP);  // XR RAF timestamps (O(1) ring, zero splice)
@@ -605,18 +605,17 @@ export class Q72Viewer {
     this.retainPair(now);
   }
 
+  closePairQueue() {
+    while (this.pairQueue.length > 0) {
+      const p = this.pairQueue.shift();
+      try { p?.L?.close(); } catch { /* noop */ }
+      try { p?.R?.close(); } catch { /* noop */ }
+    }
+  }
+
   retainPair(now) {
     const pair = this.asm.pairReady(now);
     if (!pair) return;
-    // Retain ONLY the latest source frames; a superseded retained pair is
-    // closed exactly once (no leak, no double-close: caller-owned frames).
-    // GPU upload + close happens in the XR RAF (fresh once per identity);
-    // cached textures reproject on every RAF thereafter.
-    if (this.latestPair) {
-      try { this.latestPair.L.close(); } catch { /* noop */ }
-      try { this.latestPair.R.close(); } catch { /* noop */ }
-    }
-    this.latestPair = pair;
     this.pairedCount++;
     if (this.lastPairMs) {
       this.laterEyeGaps.push(now - this.lastPairMs);
@@ -624,14 +623,23 @@ export class Q72Viewer {
     }
     this.lastPairMs = now;
     if (this.mode === 'xr') {
-      // Draw happens ONLY inside the XR RAF (consumeLatestPair), never here.
+      // Bounded 2-slot FIFO playout queue: absorbs normal +/-5 ms Wi-Fi and
+      // decoder jitter so two decoded pairs arriving inside one 11.1 ms VSYNC
+      // interval pace smoothly across two consecutive VSYNCs instead of
+      // overwriting and starving the next VSYNC (eliminates 90<->45 Hz judder).
+      this.pairQueue.push(pair);
+      while (this.pairQueue.length > 2) {
+        const dropped = this.pairQueue.shift();
+        try { dropped.L.close(); } catch { /* noop */ }
+        try { dropped.R.close(); } catch { /* noop */ }
+      }
+      // Draw happens ONLY inside the XR RAF (drawTrackedPair), never here.
     } else {
       if (this.noxrWebGpuActive) this.present2DWebGpuUploadOnly(pair);
       if (this.noxrGlUpload) this.present2DGlUploadOnly(pair);
       this.present2D(pair, now);
       try { pair.L.close(); } catch { /* noop */ }
       try { pair.R.close(); } catch { /* noop */ }
-      this.latestPair = null;
       this.submittedPairs++;
       // Mark first submit by exact identity: indexed fast path when carried,
       // scan fallback otherwise (same row snapshot as the XR path).
@@ -1092,11 +1100,7 @@ export class Q72Viewer {
       this._prevXrFwd = null;
       this.xrYawRateDps = 0;
       this.xrPitchRateDps = 0;
-      if (this.latestPair) {
-        try { this.latestPair.L.close(); } catch { /* noop */ }
-        try { this.latestPair.R.close(); } catch { /* noop */ }
-        this.latestPair = null;
-      }
+      this.closePairQueue();
       // Keep healthy HEVC decoders running instead of forcing need-key drops on
       // Guardian/visibilitychange (avoids 1-2.5s blue-screen stalls); the very next
       // decoded stereo pair (~15-25 ms) refreshes cachedPair in the new space.
@@ -1125,16 +1129,16 @@ export class Q72Viewer {
     if (!this.gl) throw new Error('webgl2 unavailable');
     await this.gl.makeXRCompatible();
     this.xrBinding = new XRWebGLBinding(session, this.gl);
-    // Target 1.25x (~2100x2200 per eye — 1:1 exact match to Quest 3's 2064x2208
-    // physical LCD panel) without depth attachment so Adreno 740 stays locked
-    // at 90.0 Hz (1.40x = 4704x2464 pushed fill-rate over the 11.1 ms budget).
+    // Target 1.10x (~1848x1936 per eye — >1:1 match to our 1792x1792 foveated
+    // stream while cutting Adreno 740 fill-rate 23% vs 1.25x so Quest 3's
+    // onXRFrame and HW HEVC decoder stay locked at 90.0 Hz without dropped VSYNCs).
     let nativeScale = 1.0;
     try {
       if (typeof XRWebGLLayer !== 'undefined' && typeof XRWebGLLayer.getNativeFramebufferScaleFactor === 'function') {
         nativeScale = XRWebGLLayer.getNativeFramebufferScaleFactor(session) || 1.0;
       }
     } catch { /* noop */ }
-    const candidates = [Math.min(1.25, Math.max(nativeScale, 1.25)), nativeScale, 1.0];
+    const candidates = [Math.min(1.10, Math.max(nativeScale, 1.10)), nativeScale, 1.0];
     this.projLayer = null;
     for (const sf of candidates) {
       if (!(sf > 0)) continue;
@@ -1426,10 +1430,18 @@ export class Q72Viewer {
     // GPU textures with the current views' homography. App draw/submit
     // timestamps (drawTimes) are distinct from RAF cadence (rafTimes).
     const now = performance.now();
+    let fresh = null;
     try {
-      const fresh = this.latestPair;
-      const isFresh = fresh && (!this.cachedPair || fresh.poseSeq !== this.cachedPair.poseSeq);
-      if (isFresh) {
+      while (this.pairQueue.length > 0) {
+        const cand = this.pairQueue.shift();
+        if (!this.cachedPair || cand.poseSeq !== this.cachedPair.poseSeq) {
+          fresh = cand;
+          break;
+        }
+        try { cand.L.close(); } catch { /* noop */ }
+        try { cand.R.close(); } catch { /* noop */ }
+      }
+      if (fresh) {
         // Upload BOTH eyes before any success claim; close exactly once.
         const Hs = [null, null];
         const IDENT_H = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
@@ -1475,7 +1487,7 @@ export class Q72Viewer {
         };
         try { fresh.L.close(); } catch { /* noop */ }
         try { fresh.R.close(); } catch { /* noop */ }
-        this.latestPair = null;
+        fresh = null;
       } else if (this.cachedPair && this.glReady) {
         // Validate both eyes before touching either XR sub-image.
         const swayGain = this.locomotor ? this.locomotor.swayReprojectGain(now) : 1.0;
@@ -1507,11 +1519,10 @@ export class Q72Viewer {
     } catch (e) {
       this.noteDrawError(e);
       // On failed fresh upload: close exactly once to avoid leaks, keep cache.
-      const fresh = this.latestPair;
-      if (fresh && (!this.cachedPair || fresh.poseSeq !== this.cachedPair.poseSeq)) {
+      if (fresh) {
         try { fresh.L.close(); } catch { /* noop */ }
         try { fresh.R.close(); } catch { /* noop */ }
-        this.latestPair = null;
+        fresh = null;
       }
     }
   }
@@ -1924,12 +1935,8 @@ export class Q72Viewer {
     }
     this.wgpuReady = false;
     this.cachedPair = null;
-    // Final closure audit: retained pair + slots closed exactly once.
-    if (this.latestPair) {
-      try { this.latestPair.L.close(); } catch { /* noop */ }
-      try { this.latestPair.R.close(); } catch { /* noop */ }
-      this.latestPair = null;
-    }
+    // Final closure audit: retained queue + slots closed exactly once.
+    this.closePairQueue();
     for (const sl of this.asm.slots) {
       if (typeof sl.closeAll === 'function') sl.closeAll();
       else { const f = sl.take(); if (f) { try { f.close(); } catch { /* noop */ } } }
