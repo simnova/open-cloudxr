@@ -171,3 +171,26 @@ func TestCaptureLawRTTHorizonAndAsymmetricProjInvariance(t *testing.T) {
 		t.Fatalf("shiftY clamp mismatch: got %.5f want %.5f", clamped[9]-proj[9], -wantMaxY)
 	}
 }
+
+func TestCaptureLawPhotonAgeDrivenWalkPrediction(t *testing.T) {
+	var law CaptureLaw
+	proj := questAsymProj()
+	t0 := time.Unix(1000, 0)
+	// Feed realistic Quest measured photon age (48 ms) and smooth 2.2 m/s forward walk (-Z).
+	for i := 0; i < 6; i++ {
+		law.ObservePhotonAge(48.0)
+	}
+	for i := 0; i < 10; i++ {
+		ts := float64(i) * (1000.0 / 90.0)
+		p := makePoseMatrix(0, 1.6, -2.2*(ts/1000.0), 0, 0, 0)
+		law.ObservePose(p, ts, t0.Add(time.Duration(ts*float64(time.Millisecond))))
+	}
+	dec := law.Apply(makePoseMatrix(0, 1.6, -0.22, 0, 0, 0), proj, makePoseMatrix(0.06, 1.6, -0.22, 0, 0, 0), proj, 0)
+	// Lead ~0.72 * 48ms = 34.6ms -> shift ~7.6 cm (must not be clipped at old 6.0 cm ceiling).
+	if dec.LeadSec < 0.030 || dec.LeadSec > 0.042 {
+		t.Fatalf("expected photon-age-driven lead ~34.6ms, got %.1fms", dec.LeadSec*1000)
+	}
+	if -dec.PredShift[2] < 0.065 || -dec.PredShift[2] > 0.115 {
+		t.Fatalf("expected smooth 2.2 m/s walk shift in [6.5, 11.5] cm, got %.2f cm", -dec.PredShift[2]*100)
+	}
+}

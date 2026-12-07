@@ -175,7 +175,9 @@ static inline float geomSmith(float NdotV, float NdotL, float r) {
 }
 
 static inline float3 fresnelSchlick(float cosTheta, float3 F0) {
-    return F0 + (1.0f - F0) * pow(clamp(1.0f - cosTheta, 0.0f, 1.0f), 5.0f);
+    float t = clamp(1.0f - cosTheta, 0.0f, 1.0f);
+    float t2 = t * t;
+    return F0 + (1.0f - F0) * (t2 * t2 * t);
 }
 
 static inline float3 evalLight(float3 N, float3 V, float3 L, float3 radiance,
@@ -217,7 +219,8 @@ static inline float3 evalVolumetricSun(depth2d<float> shadowMap, sampler shSmp,
     // Henyey-Greenstein forward scattering lobe toward the Mediterranean sun
     float cosT = dot(rd, Lsun);
     float g = 0.58f;
-    float phase = (1.0f - g * g) / max(4.0f * 3.14159f * pow(1.0f + g * g - 2.0f * g * cosT, 1.5f), 0.12f);
+    float hgBase = max(1.0f + g * g - 2.0f * g * cosT, 0.01f);
+    float phase = (1.0f - g * g) / max(4.0f * 3.14159f * hgBase * sqrt(hgBase), 0.12f);
     // Spatially interleaved jitter removes volumetric banding
     float jitter = fract(52.9829189f * fract(dot(float2(pix), float2(0.06711056f, 0.00583715f))));
     float lit = 0.0f;
@@ -303,6 +306,9 @@ fragment float4 pbr_frag(PbrOut in [[stage_in]],
 
     // 2. Six animated warm flickering colonnade torch point lights + ember glow
     float3 torchGlow = float3(0.0f);
+    float3 viewRay = in.worldPos - u.camPos.xyz;
+    float viewLen = length(viewRay);
+    float3 rd = -V;
     for (int i = 0; i < 6; i++) {
         float3 toL = u.torchPos[i].xyz - in.worldPos;
         float d2 = dot(toL, toL);
@@ -314,9 +320,6 @@ fragment float4 pbr_frag(PbrOut in [[stage_in]],
         }
         // Subtle volumetric warm ember halo around each brazier along the view ray
         float3 camToT = u.torchPos[i].xyz - u.camPos.xyz;
-        float3 viewRay = in.worldPos - u.camPos.xyz;
-        float viewLen = length(viewRay);
-        float3 rd = viewRay / max(viewLen, 1e-4f);
         float proj = dot(camToT, rd);
         if (proj > 0.2f && proj < viewLen) {
             float3 closest = camToT - rd * proj;

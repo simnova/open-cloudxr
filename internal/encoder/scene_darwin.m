@@ -664,16 +664,17 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
         CVPixelBufferRef pbR = sc->pool[1][idx];
 
         float tSec = scene ? scene->time_sec : 0.0f;
-        // Gently drifting Mediterranean sunbeams through the Sponza upper courtyard arches
-        simd_float3 sunDir = simd_normalize(simd_make_float3(0.32f + 0.08f * sinf(tSec * 0.15f), 0.88f, 0.25f));
+        // Fixed golden-hour Mediterranean sun angle so the static 2048x2048 4.76M-tri
+        // shadow map builds once instead of causing 22ms GPU spikes every 8th frame.
+        // Six colonnade torches and volumetric sunbeams still animate smoothly at 90 Hz.
+        simd_float3 sunDir = simd_normalize(simd_make_float3(0.35f, 0.86f, 0.25f));
         simd_float4x4 lightVP = make_light_vp(sunDir);
 
         id<MTLCommandBuffer> cb = [sc->cmdq commandBuffer];
         if (!cb) return -2;
 
-        // Pass 1: 2048x2048 Directional Sun Shadow Map (re-rendered every 8th frame;
-        // sun drifts <0.1 deg per 88ms so shadow penumbras remain silky smooth at 90 Hz)
-        if (!sc->shadowBuilt || (pair_id & 7u) == 0u) {
+        // Pass 1: 2048x2048 Directional Sun Shadow Map (built once on first frame)
+        if (!sc->shadowBuilt) {
             sc->shadowBuilt = 1;
             MTLRenderPassDescriptor *shRP = [MTLRenderPassDescriptor renderPassDescriptor];
             shRP.depthAttachment.texture = sc->shadowDepth;

@@ -365,8 +365,8 @@ func runServe(args []string) error {
 func runURLBridgeLoop(ctx context.Context, srv *transport.Server, bridge *urlbridge.Bridge) {
 	const (
 		targetPeriod    = time.Second / 90
-		minPoseInterval = 10200 * time.Microsecond
-		fallbackPeriod  = 12500 * time.Microsecond
+		minPoseInterval = 8500 * time.Microsecond
+		fallbackPeriod  = 36000 * time.Microsecond
 	)
 	start := time.Now()
 	var pairID uint64
@@ -508,8 +508,8 @@ func runSpatialAudioLoop(ctx context.Context, srv *transport.Server, eng *audio.
 func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder.Session, useScene bool, log *slog.Logger) {
 	const (
 		targetPeriod    = time.Second / 90
-		minPoseInterval = 10200 * time.Microsecond
-		fallbackPeriod  = 12500 * time.Microsecond
+		minPoseInterval = 8500 * time.Microsecond
+		fallbackPeriod  = 36000 * time.Microsecond
 	)
 	start := time.Now()
 	var pairID uint64

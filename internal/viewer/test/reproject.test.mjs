@@ -151,3 +151,32 @@ test('sitting-to-standing vertical shift compensates smoothly and guards >90deg 
   const Hbehind = computeReprojectHomography(sitC2W, capProj, behind, curProj, DEFAULT_PARALLAX_DEPTH_M);
   assert.ok(!Hbehind || !(Hbehind[8] > 1e-6), 'expected 180-deg turn to reject cleanly');
 });
+
+test('pure rotational ATW (refDepthM=0) has zero sky warp and zero asymmetric binocular vergence shift when walking forward looking up', () => {
+  // Real Quest 3 asymmetric optics: P[8] = -0.2425 (L) and +0.2425 (R).
+  const curProjL = new Float32Array([0.9027385, 0, 0, 0, 0, 0.83547896, 0, 0, -0.24251266, -0.19318742, -1.0002, -1, 0, 0, -0.20002, 0]);
+  const curProjR = new Float32Array([0.9027385, 0, 0, 0, 0, 0.83547896, 0, 0, +0.24251266, -0.19318742, -1.0002, -1, 0, 0, -0.20002, 0]);
+  const capProjL = new Float32Array(curProjL); capProjL[0] /= 1.15; capProjL[5] /= 1.15;
+  const capProjR = new Float32Array(curProjR); capProjR[0] /= 1.15; capProjR[5] /= 1.15;
+
+  const pitch = 45 * Math.PI / 180;
+  const cap = rotYXZ(0, pitch, 0);
+  const cur = new Float32Array(cap);
+  cur[14] -= 0.14; // walked forward 14 cm while looking up 45 deg at the sky
+
+  const H_stillL = computeReprojectHomography(cap, capProjL, cap, curProjL, 0);
+  const H_walkL = computeReprojectHomography(cap, capProjL, cur, curProjL, 0);
+  const H_stillR = computeReprojectHomography(cap, capProjR, cap, curProjR, 0);
+  const H_walkR = computeReprojectHomography(cap, capProjR, cur, curProjR, 0);
+
+  assert.equal(homographyCoversViewport(H_walkL), true);
+  assert.equal(homographyCoversViewport(H_walkR), true);
+  for (const [nx, ny] of [[0, -0.8], [0, 0], [0, 0.8], [0.8, 0.8], [-0.8, 0.8]]) {
+    const aL = applyHomography(H_stillL, nx, ny);
+    const bL = applyHomography(H_walkL, nx, ny);
+    const aR = applyHomography(H_stillR, nx, ny);
+    const bR = applyHomography(H_walkR, nx, ny);
+    assert.ok(Math.abs(bL.u - aL.u) < 1e-6 && Math.abs(bL.v - aL.v) < 1e-6, `L sky warp at (${nx},${ny})`);
+    assert.ok(Math.abs(bR.u - aR.u) < 1e-6 && Math.abs(bR.v - aR.v) < 1e-6, `R sky warp at (${nx},${ny})`);
+  }
+});

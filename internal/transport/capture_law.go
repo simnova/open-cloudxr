@@ -190,11 +190,11 @@ func (l *CaptureLaw) ObservePose(c2wL [16]float32, sampleMs float64, now time.Ti
 					// Hard sway reversal brake: kill stale velocity immediately so reversals never overshoot.
 					l.smoothedVel = [3]float64{0.45 * vx, 0.45 * vy, 0.45 * vz}
 				} else {
-					alpha := 0.35
+					alpha := 0.50
 					if dotV < 0 {
-						alpha = 0.65
+						alpha = 0.72
 					} else if spd < prevSpd {
-						alpha = 0.55
+						alpha = 0.65
 					}
 					l.smoothedVel[0] = alpha*vx + (1-alpha)*l.smoothedVel[0]
 					l.smoothedVel[1] = alpha*vy + (1-alpha)*l.smoothedVel[1]
@@ -240,10 +240,15 @@ func (l *CaptureLaw) Apply(leftC2W, leftProj, rightC2W, rightProj [16]float32, p
 	if rttS <= 0 {
 		rttS = 0.018
 	}
-	baseLead := clampFloat64(0.5*rttS+0.018, 0.016, 0.048)
-	predMaxShiftM := 0.06
-	if baseLead > 0.036 {
-		predMaxShiftM = 0.085
+	baseLead := clampFloat64(0.5*rttS+0.020, 0.018, 0.052)
+	if l.photonAgeS > 0 {
+		// Use 72% of measured Quest capture-to-display photon age so smooth
+		// walking/locomotion feels responsive without overshooting on stops.
+		baseLead = clampFloat64(0.72*l.photonAgeS, 0.020, 0.052)
+	}
+	predMaxShiftM := 0.075
+	if baseLead > 0.028 {
+		predMaxShiftM = 0.115
 	}
 
 	var predShift [3]float32
@@ -286,19 +291,16 @@ func (l *CaptureLaw) Apply(leftC2W, leftProj, rightC2W, rightProj [16]float32, p
 	// Full motion-to-photon horizon: max(RTT + 42 ms, measured Quest age-at-draw), bounded to [60, 145] ms.
 	latS := clampFloat64(math.Max(0.042+rttS, l.photonAgeS), 0.060, 0.145)
 	yawAbs := math.Max(math.Abs(l.smoothedYawDps), l.smoothedRateDps)
-	vHoriz := math.Hypot(l.smoothedVel[0], l.smoothedVel[2])
-	vVert := math.Abs(l.smoothedVel[1])
-	parallaxX := math.Atan2(math.Min(0.18, math.Max(vHoriz, l.smoothedLatMps)*latS+0.015), 2.2)
-	parallaxY := math.Atan2(math.Min(0.18, vVert*latS+0.015), 2.2)
 	rollRad := math.Min(0.32, l.smoothedRollDps*(math.Pi/180.0)*latS)
 	rollScale := 1.0 + 0.75*(math.Cos(rollRad)+math.Sin(rollRad)-1.0)
 
-	needX := controller.OverscanNeedXRad(yawAbs, l.smoothedYawAcc*0.50, l.smoothedLatMps*0.55, latS) + parallaxX
-	needX += 0.30 * math.Atan2(l.smoothedLatMps*latS, 0.85) * math.Min(1.0, yawAbs/120.0)
+	// Pure rotational ATW on the headset eliminates planar-parallax border shift,
+	// so keep translational overscan minimal (small safety margin for residual sway).
+	needX := controller.OverscanNeedXRad(yawAbs, l.smoothedYawAcc*0.50, l.smoothedLatMps*0.25, latS)
 	ffOx := math.Min(1.80, controller.OverscanFeedforward(projBaseX, needX, controller.OXFloor, 1.75)*rollScale)
 
 	pitchAbs := math.Abs(l.smoothedPitchDps)
-	needY := controller.OverscanNeedYRad(pitchAbs, l.smoothedPitchAcc*0.50, latS) + parallaxY
+	needY := controller.OverscanNeedYRad(pitchAbs, l.smoothedPitchAcc*0.50, latS)
 	oyPitch := controller.OverscanFeedforward(projBaseY, needY, controller.OYFloor, 1.75) * rollScale
 	// Horizontal yaw on Quest 3's 54° outer lens edge creates cos(54°)/cos(54°+dyaw) vertical
 	// keystone magnification (~0.95x of horizontal overscan expansion at rapid whip-pans).

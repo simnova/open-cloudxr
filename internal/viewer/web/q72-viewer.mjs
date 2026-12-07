@@ -1437,7 +1437,10 @@ export class Q72Viewer {
           const cap = eye === 0 ? fresh.L : fresh.R;
           const curProj = views[eye].projectionMatrix;
           const curC2W = worldMats ? worldMats[eye] : views[eye].transform.matrix;
-          let H = computeReprojectHomography(cap._capC2W, cap._capProj, curC2W, curProj);
+          // Pure rotational ATW (refDepthM=0): exact at all scene depths (near props,
+          // distant architecture, and sky) with zero planar-parallax keystone shear
+          // or asymmetric-lens binocular vergence shift during forward walking.
+          let H = computeReprojectHomography(cap._capC2W, cap._capProj, curC2W, curProj, 0);
           if (!H || !(H[8] > 1e-6)) {
             // Never discard a fresh frame across a sitting<->standing recenter or >90deg jump:
             // fall back to identity homography so cachedPair updates immediately to the new space.
@@ -1477,7 +1480,7 @@ export class Q72Viewer {
         const Hs = views.map((view, eye) => computeReprojectHomography(
           eye === 0 ? this.cachedPair.capC2W_L : this.cachedPair.capC2W_R,
           eye === 0 ? this.cachedPair.capProj_L : this.cachedPair.capProj_R,
-          worldMats ? worldMats[eye] : view.transform.matrix, view.projectionMatrix,
+          worldMats ? worldMats[eye] : view.transform.matrix, view.projectionMatrix, 0,
         ));
         if (!Hs.every((h) => h && h[8] > 1e-6)) {
           this.outOfRange++;
