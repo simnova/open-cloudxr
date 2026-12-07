@@ -1084,32 +1084,28 @@ export class Q72Viewer {
       this.xrRefSpace = await session.requestReferenceSpace('viewer');
     }
     // Recover seamlessly when Quest OS shifts the reference space (sitting <-> standing,
-    // Guardian boundary change, or Meta-button recenter) or returns from system overlay.
-    const onSpaceReset = (reason, ev = null) => {
+    // Guardian floor recalibration, or Meta-button recenter) or returns from system overlay.
+    // Never absorb Y or pitch/roll from ev.transform: local-floor y=0 and +Y gravity must
+    // always remain 100% locked to Quest OS's calibrated physical room floor.
+    const onSpaceReset = (reason) => {
       if (!this.running || gen !== this.gen) return;
-      const tMat = ev?.transform?.matrix;
-      if (tMat && this.locomotor?.absorbResetTransform(tMat)) {
-        // Exact WebXR spec absorption: absorb_new = absorb_old * T keeps world = rig * absorb * local
-        // 100% continuous with zero scene jump, zero flash, and valid cached stereo reprojection!
-        this.log(`XR space reset (${reason}); absorbed transform continuously`);
-        return;
-      }
+      if (this.locomotor) this.locomotor.absorbMat = null;
       const needDecoderKey = !this.configured[0] || !this.configured[1];
-      this.log(`XR space/visibility reset (${reason}); clearing stale pose cache${needDecoderKey ? ' & requesting IDR' : ' (stream healthy)'}`);
-      this.cachedPair = null;
+      this.log(`XR space/visibility reset (${reason}); synced to local-floor${needDecoderKey ? ' & requesting IDR' : ' (stream healthy)'}`);
+      if (needDecoderKey) this.cachedPair = null;
       this._prevXrFwd = null;
       this.xrYawRateDps = 0;
       this.xrPitchRateDps = 0;
       this.closePairQueue();
       // Keep healthy HEVC decoders running instead of forcing need-key drops on
       // Guardian/visibilitychange (avoids 1-2.5s blue-screen stalls); the very next
-      // decoded stereo pair (~15-25 ms) refreshes cachedPair in the new space.
+      // decoded stereo pair (~25-35 ms) refreshes cachedPair cleanly in the new floor space.
       if (needDecoderKey) {
         try { this.asm._setNeedKey(performance.now()); } catch { this.asm.needKey = true; }
       }
     };
     try {
-      this.xrRefSpace.addEventListener('reset', (ev) => onSpaceReset('refSpace.reset', ev));
+      this.xrRefSpace.addEventListener('reset', () => onSpaceReset('refSpace.reset'));
     } catch { /* noop */ }
     try {
       session.addEventListener('visibilitychange', () => {
@@ -1432,6 +1428,20 @@ export class Q72Viewer {
     const now = performance.now();
     let fresh = null;
     try {
+      // Age-gated low-watermark drain: keep the 2-slot queue's 1-frame jitter
+      // cushion while healthy, but shed a stale queued pair (>60 ms old) if a
+      // Wi-Fi burst leaves two frames backed up so latency never stays elevated.
+      while (this.pairQueue.length >= 2) {
+        const front = this.pairQueue[0];
+        const frontAge = (front?.L?._sampleMs > 0) ? (now - front.L._sampleMs) : 0;
+        if (frontAge > 60 && frontAge < 2000) {
+          this.pairQueue.shift();
+          try { front.L.close(); } catch { /* noop */ }
+          try { front.R.close(); } catch { /* noop */ }
+        } else {
+          break;
+        }
+      }
       while (this.pairQueue.length > 0) {
         const cand = this.pairQueue.shift();
         if (!this.cachedPair || cand.poseSeq !== this.cachedPair.poseSeq) {

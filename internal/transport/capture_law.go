@@ -241,15 +241,16 @@ func (l *CaptureLaw) Apply(leftC2W, leftProj, rightC2W, rightProj [16]float32, p
 	if rttS <= 0 {
 		rttS = 0.018
 	}
-	baseLead := clampFloat64(0.5*rttS+0.020, 0.018, 0.052)
+	baseLead := clampFloat64(0.5*rttS+0.022, 0.020, 0.056)
 	if l.photonAgeS > 0 {
-		// Use 72% of measured Quest capture-to-display photon age so smooth
-		// walking/locomotion feels responsive without overshooting on stops.
-		baseLead = clampFloat64(0.72*l.photonAgeS, 0.020, 0.052)
+		// Use 84% of measured Quest capture-to-display photon age (backed by the
+		// 0.04 m/s reversal brake + 0.80 decel damping) so walking up to close
+		// props like the chessboard and swaying feels crisp without overshoot.
+		baseLead = clampFloat64(0.84*l.photonAgeS, 0.022, 0.056)
 	}
-	predMaxShiftM := 0.075
+	predMaxShiftM := 0.080
 	if baseLead > 0.028 {
-		predMaxShiftM = 0.115
+		predMaxShiftM = 0.125
 	}
 
 	var predShift [3]float32

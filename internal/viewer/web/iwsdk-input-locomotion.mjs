@@ -313,12 +313,12 @@ export class IWSDKInputLocomotor {
 
   // Returns [0, 1] gain for tangential physical-sway ATW: 0 while actively
   // sliding/teleporting with thumbstick (pure rotational ATW, zero walk warp),
-  // smoothly ramping back to 1 over 140 ms once artificial locomotion stops.
+  // smoothly ramping back to 1 over 90 ms once artificial locomotion stops.
   swayReprojectGain(nowMs) {
     const dt = (nowMs || 0) - this.lastLocomotionMs;
-    if (dt < 120) return 0;
-    if (dt >= 260) return 1;
-    const u = (dt - 120) / 140;
+    if (dt < 45) return 0;
+    if (dt >= 135) return 1;
+    const u = (dt - 45) / 90;
     return u * u * (3 - 2 * u);
   }
 

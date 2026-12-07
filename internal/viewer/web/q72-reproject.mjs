@@ -238,14 +238,14 @@ export function adaptivePhysicalSwayInvDepth(curC2W) {
   const sinDown = clamp(curC2W[9] || 0, -1, 1);
   if (sinDown <= -0.21) return 0;
   const eyeY = Number.isFinite(curC2W[13]) ? curC2W[13] : 1.5;
-  const uLevel = clamp((sinDown + 0.21) / 0.36, 0, 1);
+  const uLevel = clamp((sinDown + 0.21) / 0.33, 0, 1);
   const wLevel = uLevel * uLevel * (3 - 2 * uLevel);
-  const invDLevel = wLevel * (1.0 / 3.2);
-  if (sinDown <= 0.15) return invDLevel;
-  const uDown = clamp((sinDown - 0.15) / 0.43, 0, 1);
+  const invDLevel = wLevel * (1.0 / 3.0);
+  if (sinDown <= 0.12) return invDLevel;
+  const uDown = clamp((sinDown - 0.12) / 0.40, 0, 1);
   const wDown = uDown * uDown * (3 - 2 * uDown);
   const hEff = Math.max(0.65, eyeY - 0.65);
-  const dDown = clamp(hEff / sinDown, 0.85, 2.60);
+  const dDown = clamp(hEff / sinDown, 0.80, 2.50);
   const invDDown = 1.0 / dDown;
   return invDLevel + wDown * (invDDown - invDLevel);
 }
