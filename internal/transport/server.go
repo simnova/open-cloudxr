@@ -82,6 +82,7 @@ type StatusSnapshot struct {
 
 type pairSnapshot struct {
 	pairID   uint64
+	sessGen  uint64
 	poseSeq  uint32
 	sampleMs float64
 	c2w      [2][16]float32
@@ -106,6 +107,7 @@ type Server struct {
 
 	mu               sync.RWMutex
 	sess             *webtransport.Session
+	sessGen          uint64
 	latestPose       PoseDatagram
 	hasPose          bool
 	replayPoseActive atomic.Bool
@@ -518,6 +520,7 @@ func (s *Server) PrepareStereoPair(pairID uint64) (leftC2W, leftProj, rightC2W, 
 
 	s.pairMeta[pairID%256] = pairSnapshot{
 		pairID:   pairID,
+		sessGen:  s.sessGen,
 		poseSeq:  seq,
 		sampleMs: sampleMs,
 		c2w:      [2][16]float32{leftC2W, rightC2W},
@@ -749,13 +752,19 @@ func (s *Server) SendEyeFrame(f encoder.EncodedFrame) {
 }
 
 func (s *Server) markEyeNeedsIDR(eye int) {
+	s.markEyeNeedsIDRMode(eye, true)
+}
+
+func (s *Server) markEyeNeedsIDRMode(eye int, realLoss bool) {
 	now := time.Now()
 	need := false
 	pairedBump := false
 	s.mu.Lock()
 	wasNeeded := s.eyeNeedsIDR[eye]
 	s.eyeNeedsIDR[eye] = true
-	s.lossGen[eye]++
+	if realLoss {
+		s.lossGen[eye]++
+	}
 	cooldown := 350 * time.Millisecond
 	if wasNeeded {
 		// Already waiting for an IDR on this eye: wait >= 1500 ms before re-bumping
@@ -776,6 +785,8 @@ func (s *Server) markEyeNeedsIDR(eye int) {
 			s.lossGen[1]++
 			s.drainSendChLocked(0)
 			s.drainSendChLocked(1)
+		} else if !realLoss {
+			s.lossGen[eye]++
 		}
 	}
 	s.mu.Unlock()
@@ -856,15 +867,23 @@ func (s *Server) writeEyeFramePersistent(f encoder.EncodedFrame, curSess **webtr
 	}
 	// Never transmit a P-frame after any drop on this eye: wait for a clean IDR
 	// so Quest 3's hardware HEVC decoder never reconstructs against a missing ref.
+	// Use realLoss=false here so discarding expected pre-IDR P-frames never bumps
+	// lossGen while a recovery IDR is in flight.
 	wasDirty := s.eyeNeedsIDR[f.Eye]
 	genBefore := s.lossGen[f.Eye]
 	if !f.IsKey && wasDirty {
 		s.mu.Unlock()
 		s.framesDropped[f.Eye].Add(1)
-		s.markEyeNeedsIDR(f.Eye)
+		s.markEyeNeedsIDRMode(f.Eye, false)
 		return
 	}
 	snap := s.pairMeta[f.PairID%256]
+	if snap.pairID == f.PairID && snap.sessGen != s.sessGen {
+		// Discard pre-connect in-flight frame from an older session generation so
+		// it can never poison prevSeq or send stale coordinates to the new client.
+		s.mu.Unlock()
+		return
+	}
 	var poseSeq uint32
 	var sampleMs float64
 	var c2w, proj [16]float32
@@ -1330,6 +1349,7 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 		_ = s.sess.CloseWithError(1, "replaced by newer client")
 	}
 	s.sess = sess
+	s.sessGen++
 	s.sessFirstPose = false
 	s.hasPose = false
 	s.hasInput = false
@@ -1340,7 +1360,8 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	s.lastOverscan = [2]float32{}
 	s.prevSeq = [2]uint32{}
 	s.eyeNeedsIDR = [2]bool{true, true}
-	s.nextPoseSeq = 0
+	// Keep s.nextPoseSeq strictly monotonic across reconnects so no in-flight
+	// encoder pair can ever jump prevSeq ahead of subsequent post-connect frames.
 	s.lastIDRTime = time.Now()
 	for eye := 0; eye < 2; eye++ {
 		for {

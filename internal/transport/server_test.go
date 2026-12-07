@@ -303,4 +303,18 @@ func TestServerKeyframesFlushStaleDeltasAndPreventEpochChurn(t *testing.T) {
 	if idrCalls != 2 {
 		t.Fatalf("idrCalls = %d after 650 ms, want 2", idrCalls)
 	}
+
+	// Dirty-eye P-frame discard (realLoss=false) must NOT bump lossGen while an IDR is in flight.
+	srv.mu.Lock()
+	srv.eyeNeedsIDR[0] = true
+	srv.lastIDRTime = time.Now()
+	gen0 := srv.lossGen[0]
+	srv.mu.Unlock()
+	srv.markEyeNeedsIDRMode(0, false)
+	srv.mu.Lock()
+	genAfter := srv.lossGen[0]
+	srv.mu.Unlock()
+	if genAfter != gen0 {
+		t.Fatalf("dirty-eye P discard bumped lossGen %d -> %d; must stay unchanged during in-flight IDR", gen0, genAfter)
+	}
 }

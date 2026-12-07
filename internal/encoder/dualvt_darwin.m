@@ -41,7 +41,7 @@
 #define Q72E_STILL_HOLD_FRAMES 27    // ~300 ms @ 90 Hz
 #define Q72E_STILL_COOLDOWN_FRAMES 45 // 500 ms @ 90 Hz
 #define Q72E_STILL_QP_START_DFLT 30
-#define Q72E_STILL_QP_FLOOR 12
+#define Q72E_STILL_QP_FLOOR 24
 #define Q72E_STILL_QP_ABORT_CAP 46
 #define Q72E_STILL_QP_STEADY 51
 #define Q72E_STILL_QP_FRAMES_DFLT 3
@@ -623,8 +623,7 @@ int q72e_create_verbose(const q72e_cfg_t *cfg, q72e_frame_cb cb, void *ctx, q72e
       }
       const char *sm = getenv("Q72E_STILL_MODE");
       if (sm && strcmp(sm, "baseqp") == 0) e->stillModeBaseQp = 1;
-      else if (sm && strcmp(sm, "maxqp") == 0) e->stillModeBaseQp = 0;
-      else e->stillModeBaseQp = e->lowLatencyRtvc ? 1 : 0;
+      else e->stillModeBaseQp = 0; // MaxAllowedFrameQP restores 51 cleanly; BaseFrameQP is sticky on hevc.rtvc!
     }
     int dfltBaseQp = (e->bitrateMbps >= 45) ? 14 : ((e->bitrateMbps >= 35) ? 16 : ((e->bitrateMbps >= 25) ? 20 : 28));
     e->stillQpStart = q72e_env_int("Q72E_STILL_QP_START",
@@ -1387,10 +1386,29 @@ int q72e_live_set_max_qp(q72e_t e, int eye, int maxQp) {
 
 void q72e_request_keyframe(q72e_t e) {
   if (!e) return;
+  VTCompressionSessionRef s0 = NULL, s1 = NULL;
+  int restore = 0;
   pthread_mutex_lock(&e->lock);
   if (e->epoch < UINT32_MAX) e->epoch++; // simultaneous bump, both eyes
   e->forceKeyPending = 1;
+  if (e->stillPulseEnabled) {
+    e->curQP = e->stillQpStart;
+    e->pulseActive = 0;
+    e->pulseFramesLeft = 0;
+    e->pulseEye = -1;
+    e->lowByteStreak[0] = 0;
+    e->lowByteStreak[1] = 0;
+    if (!e->stillModeBaseQp) {
+      s0 = e->sess[0];
+      s1 = e->sess[1];
+      restore = 1;
+    }
+  }
   pthread_mutex_unlock(&e->lock);
+  if (restore) {
+    q72e_apply_max_qp_nolock(s0, Q72E_STILL_QP_STEADY);
+    q72e_apply_max_qp_nolock(s1, Q72E_STILL_QP_STEADY);
+  }
 }
 
 uint32_t q72e_epoch(q72e_t e) {
