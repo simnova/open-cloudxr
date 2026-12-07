@@ -122,6 +122,7 @@ type Server struct {
 	eyeNeedsIDR      [2]bool
 	lossGen          [2]uint64
 	sendCh           [2]chan encoder.EncodedFrame
+	poseNotify       chan struct{}
 	lastCtrlState    string
 	lastFovTier      uint8
 	initFovK         float64
@@ -244,6 +245,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			make(chan encoder.EncodedFrame, 16),
 			make(chan encoder.EncodedFrame, 16),
 		},
+		poseNotify: make(chan struct{}, 1),
 	}
 	srv.targetBitrateBps.Store(uint32(cfg.BitrateMbpsPerEye) * 1_000_000)
 	srv.renderScalePct.Store(100)
@@ -252,6 +254,13 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 // CertFingerprint returns the 64-char hex SHA-256 hash pinned by WebTransport clients.
 func (s *Server) CertFingerprint() string { return s.cert.FingerprintHex }
+
+// PoseNotify returns a non-blocking signal channel woken on each incoming headset pose
+// so the host render loop can phase-lock to the headset's display VSYNC cadence.
+func (s *Server) PoseNotify() <-chan struct{} { return s.poseNotify }
+
+// PosesReceived returns the total number of live headset pose datagrams received.
+func (s *Server) PosesReceived() uint64 { return s.posesReceived.Load() }
 
 // HTTPAddr returns the concrete bound TCP address once Start has succeeded.
 func (s *Server) HTTPAddr() string {
@@ -1548,6 +1557,10 @@ func (s *Server) handlePose(pose PoseDatagram) {
 		copy(traceSample.ProjR[:], pose.Mats[48:64])
 	}
 	s.mu.Unlock()
+	select {
+	case s.poseNotify <- struct{}{}:
+	default:
+	}
 	if recordTrace {
 		s.trace.Record(traceSample)
 	}

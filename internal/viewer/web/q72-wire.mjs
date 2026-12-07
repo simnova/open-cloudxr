@@ -218,6 +218,7 @@ export class StereoAssembler {
     this.lastSubmitted = [0, 0]; // last poseSeq submitted to decoder per eye (dependency order)
     this.encodeBuf = [new Map(), new Map()]; // poseSeq -> {h, at} buffered pre-decode
     this.keyBuf = { epoch: 0, L: null, R: null, at: 0 }; // unpaired keys awaiting pair
+    this.keyDeltas = [new Map(), new Map()]; // deltas of keyBuf.epoch arriving before 2nd key
     this.epochRaster = null; // {w,h} of current paired epoch
     this.epoch = 0;              // current paired epoch (0 = none)
     this.needKey = true;         // start demanding key (decoder cold)
@@ -246,6 +247,7 @@ export class StereoAssembler {
     const keyHoldMs = Math.max(1200, this.encodeHoldMs * 4);
     if (this.keyBuf.epoch !== 0 && nowMs - this.keyBuf.at > keyHoldMs) {
       this.keyBuf = { epoch: 0, L: null, R: null, at: 0 };
+      this.keyDeltas[0].clear(); this.keyDeltas[1].clear();
       expired = true;
     }
     if (expired) {
@@ -264,11 +266,16 @@ export class StereoAssembler {
     if (this.needKeySince === 0 && this.needKey) this.needKeySince = nowMs;
     if (h.prevEncoded !== 0) { this._setNeedKey(nowMs); this.droppedDep++; return { admit: false, reason: 'key-prev' }; }
     if (this.keyBuf.epoch !== 0 && this.keyBuf.epoch !== h.epoch) {
-      // Different epoch supersedes the older unpaired wait (bounded, no backlog).
+      if (h.epoch < this.keyBuf.epoch) {
+        return { admit: false, reason: 'stale-epoch' };
+      }
+      // Newer epoch supersedes the older unpaired wait (bounded, no backlog).
       this.keyBuf = { epoch: 0, L: null, R: null, at: 0 };
+      this.keyDeltas[0].clear(); this.keyDeltas[1].clear();
     }
     if (this.keyBuf.epoch === 0) {
       this.keyBuf = { epoch: h.epoch, L: null, R: null, at: nowMs };
+      this.keyDeltas[0].clear(); this.keyDeltas[1].clear();
     }
     const other = h.eye === 0 ? this.keyBuf.R : this.keyBuf.L;
     if (other && (other.width !== h.width || other.height !== h.height)) {
@@ -287,9 +294,18 @@ export class StereoAssembler {
       this.lastEncoded = [0, 0];
       this.lastSubmitted = [0, 0];
       this.encodeBuf[0].clear(); this.encodeBuf[1].clear();
-      // Move both keys into the ready buffers in dependency order.
+      // Move both keys and any buffered deltas for this new epoch into the ready
+      // buffers in unbroken dependency order (prevents DPB breaks across Wi-Fi skew).
       this.encodeBuf[0].set(this.keyBuf.L.poseSeq, { h: this.keyBuf.L, at: nowMs });
       this.encodeBuf[1].set(this.keyBuf.R.poseSeq, { h: this.keyBuf.R, at: nowMs });
+      for (let e = 0; e < 2; e++) {
+        for (const [seq, entry] of this.keyDeltas[e]) {
+          if (seq > (e === 0 ? this.keyBuf.L.poseSeq : this.keyBuf.R.poseSeq)) {
+            this.encodeBuf[e].set(seq, { h: entry.h, at: nowMs });
+          }
+        }
+        this.keyDeltas[e].clear();
+      }
       this.pending[h.eye] = { h, at: nowMs };
       this.keyBuf = { epoch: 0, L: null, R: null, at: 0 };
       this._clearNeedKey();
@@ -321,11 +337,43 @@ export class StereoAssembler {
     this._expireEncodeBuf(nowMs);
     // Epoch handling: new epoch must arrive as paired keys.
     if (this.epoch !== 0 && h.epoch !== this.epoch) {
-      if (!h.isKey) { this._setNeedKey(nowMs); this.droppedDep++; return { admit: false, reason: 'epoch' }; }
+      if (h.epoch < this.epoch) {
+        // Late trailing frame from an already-superseded epoch on the slower eye:
+        // discard silently without setting needKey or disturbing the healthy epoch.
+        return { admit: false, reason: 'stale-epoch' };
+      }
+      if (!h.isKey) {
+        // Faster-eye delta belonging to the pending new-epoch key pair: buffer so
+        // its HEVC DPB chain remains unbroken when the slower eye's key arrives.
+        if (this.keyBuf.epoch !== 0 && h.epoch === this.keyBuf.epoch) {
+          const kd = this.keyDeltas[h.eye];
+          if (kd.size >= this.encodeCap) {
+            const oldest = kd.keys().next().value;
+            kd.delete(oldest);
+            this.droppedDep++;
+          }
+          kd.set(h.poseSeq, { h, at: nowMs });
+          return { admit: true, pending: true };
+        }
+        this._setNeedKey(nowMs); this.droppedDep++;
+        return { admit: false, reason: 'epoch' };
+      }
       return this._admitKey(h, nowMs);
     }
     if (this.epoch === 0) {
-      if (!h.isKey) { this._setNeedKey(nowMs); this.droppedDep++; return { admit: false, reason: 'need-key' }; }
+      if (!h.isKey) {
+        if (this.keyBuf.epoch !== 0 && h.epoch === this.keyBuf.epoch) {
+          const kd = this.keyDeltas[h.eye];
+          if (kd.size >= this.encodeCap) {
+            const oldest = kd.keys().next().value;
+            kd.delete(oldest);
+            this.droppedDep++;
+          }
+          kd.set(h.poseSeq, { h, at: nowMs });
+          return { admit: true, pending: true };
+        }
+        this._setNeedKey(nowMs); this.droppedDep++; return { admit: false, reason: 'need-key' };
+      }
       return this._admitKey(h, nowMs);
     }
     // Epoch matches current.

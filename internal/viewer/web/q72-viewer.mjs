@@ -733,7 +733,10 @@ export class Q72Viewer {
       km.set(h.poseSeq, hvcc);
     }
     const adm = this.asm.admit(h, now);
-    if (!adm.admit) { this.dropLog(`drop poseSeq=${h.poseSeq} eye=${h.eye}: ${adm.reason}`); return; }
+    if (!adm.admit) {
+      if (adm.reason !== 'stale-epoch') this.dropLog(`drop poseSeq=${h.poseSeq} eye=${h.eye}: ${adm.reason}`);
+      return;
+    }
     // Drain in actual dependency order: submit parent before child even if
     // the child stream completed first (buffered in assembler.encodeBuf).
     for (let eye = 0; eye < 2; eye++) {

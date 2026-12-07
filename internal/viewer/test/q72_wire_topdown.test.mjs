@@ -99,3 +99,53 @@ test('StereoAssembler recovers across new-epoch keyframe pair under 110 ms Wi-Fi
   assert.ok(pair && pair.poseSeq === 100 && pair.epoch === 2);
   assert.equal(asm.mismatchRefused, 0);
 });
+
+test('StereoAssembler buffers faster-eye new-epoch deltas across Wi-Fi skew and ignores stale old-epoch frames', () => {
+  const asm = new StereoAssembler({ holdMs: 140, encodeHoldMs: 300 });
+  const hdr = (eye, seq, prev, isKey, epoch) => ({
+    poseSeq: seq,
+    prevEncoded: prev,
+    eye,
+    isKey,
+    epoch,
+    width: 1792,
+    height: 1792,
+    auLen: isKey ? 45000 : 12000,
+    sampleMs: 0,
+  });
+
+  // Establish healthy epoch 1 pair.
+  assert.equal(asm.admit(hdr(0, 10, 0, true, 1), 100).admit, true);
+  assert.equal(asm.admit(hdr(1, 10, 0, true, 1), 102).admit, true);
+  assert.equal(asm.nextReady(0).poseSeq, 10);
+  assert.equal(asm.nextReady(1).poseSeq, 10);
+  assert.equal(asm.epoch, 1);
+
+  // Epoch 2 starts: Eye 0 delivers key(20) AND deltas(21, 22) BEFORE Eye 1 delivers key(20).
+  assert.equal(asm.admit(hdr(0, 20, 0, true, 2), 200).admit, true);
+  const d21 = asm.admit(hdr(0, 21, 20, false, 2), 211);
+  assert.equal(d21.admit, true, 'faster-eye new-epoch delta must buffer instead of dropping');
+  assert.equal(d21.pending, true);
+  const d22 = asm.admit(hdr(0, 22, 21, false, 2), 222);
+  assert.equal(d22.admit, true);
+  assert.equal(asm.droppedDep, 0);
+
+  // Eye 1 delivers its epoch 2 key(20) 30 ms later -> both eyes advance to epoch 2
+  // and Eye 0 drains 20 -> 21 -> 22 in exact unbroken dependency order!
+  assert.equal(asm.admit(hdr(1, 20, 0, true, 2), 230).admit, true);
+  assert.equal(asm.epoch, 2);
+  assert.equal(asm.needKey, false);
+  assert.equal(asm.nextReady(0).poseSeq, 20);
+  assert.equal(asm.nextReady(0).poseSeq, 21);
+  assert.equal(asm.nextReady(0).poseSeq, 22);
+  assert.equal(asm.nextReady(1).poseSeq, 20);
+  assert.equal(asm.droppedDep, 0);
+  assert.equal(asm.expiredDrops, 0);
+
+  // Late trailing epoch 1 delta on slower eye must be silently ignored without setting needKey!
+  const stale = asm.admit(hdr(1, 19, 18, false, 1), 235);
+  assert.equal(stale.admit, false);
+  assert.equal(stale.reason, 'stale-epoch');
+  assert.equal(asm.needKey, false, 'stale old-epoch delta must never trigger needKey on healthy new epoch');
+  assert.equal(asm.droppedDep, 0);
+});

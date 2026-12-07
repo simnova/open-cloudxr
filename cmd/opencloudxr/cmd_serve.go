@@ -363,9 +363,15 @@ func runServe(args []string) error {
 }
 
 func runURLBridgeLoop(ctx context.Context, srv *transport.Server, bridge *urlbridge.Bridge) {
-	const targetPeriod = time.Second / 90
+	const (
+		targetPeriod    = time.Second / 90
+		minPoseInterval = 10200 * time.Microsecond
+		fallbackPeriod  = 12500 * time.Microsecond
+	)
 	start := time.Now()
 	var pairID uint64
+	poseCh := srv.PoseNotify()
+	lastSubmit := time.Time{}
 	nextTick := start
 	for {
 		wait := time.Until(nextTick)
@@ -375,18 +381,43 @@ func runURLBridgeLoop(ctx context.Context, srv *transport.Server, bridge *urlbri
 			case <-ctx.Done():
 				timer.Stop()
 				return
+			case <-poseCh:
+				if !lastSubmit.IsZero() {
+					if rem := minPoseInterval - time.Since(lastSubmit); rem > 0 {
+						timer.Stop()
+						t2 := time.NewTimer(rem)
+						select {
+						case <-ctx.Done():
+							t2.Stop()
+							return
+						case <-t2.C:
+						}
+					} else {
+						timer.Stop()
+					}
+				} else {
+					timer.Stop()
+				}
 			case <-timer.C:
 			}
 		} else if ctx.Err() != nil {
 			return
 		}
 		now := time.Now()
+		lastSubmit = now
 		pairID++
 		elapsed := now.Sub(start)
 		lC2W, lProj, rC2W, rProj := srv.PrepareStereoPair(pairID)
 		scene := srv.DemoSceneParams(float32(elapsed.Seconds()))
 		bridge.PushPose(pairID, uint32(pairID), lC2W, lProj, rC2W, rProj, &scene.Hands)
-		nextTick = now.Add(targetPeriod)
+		if srv.PosesReceived() > 0 {
+			nextTick = now.Add(fallbackPeriod)
+		} else {
+			nextTick = nextTick.Add(targetPeriod)
+			if now.After(nextTick.Add(2 * targetPeriod)) {
+				nextTick = now.Add(targetPeriod)
+			}
+		}
 	}
 }
 
@@ -475,9 +506,15 @@ func runSpatialAudioLoop(ctx context.Context, srv *transport.Server, eng *audio.
 }
 
 func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder.Session, useScene bool, log *slog.Logger) {
-	const targetPeriod = time.Second / 90
+	const (
+		targetPeriod    = time.Second / 90
+		minPoseInterval = 10200 * time.Microsecond
+		fallbackPeriod  = 12500 * time.Microsecond
+	)
 	start := time.Now()
 	var pairID uint64
+	poseCh := srv.PoseNotify()
+	lastSubmit := time.Time{}
 	nextTick := start
 
 	for {
@@ -488,6 +525,23 @@ func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder
 			case <-ctx.Done():
 				timer.Stop()
 				return
+			case <-poseCh:
+				if !lastSubmit.IsZero() {
+					if rem := minPoseInterval - time.Since(lastSubmit); rem > 0 {
+						timer.Stop()
+						t2 := time.NewTimer(rem)
+						select {
+						case <-ctx.Done():
+							t2.Stop()
+							return
+						case <-t2.C:
+						}
+					} else {
+						timer.Stop()
+					}
+				} else {
+					timer.Stop()
+				}
 			case <-timer.C:
 			}
 		} else if ctx.Err() != nil {
@@ -512,7 +566,15 @@ func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder
 		if err != nil {
 			log.Warn("render/submit failed", "pair", pairID, "err", err)
 		}
-		nextTick = now.Add(targetPeriod)
+		lastSubmit = now
+		if srv.PosesReceived() > 0 {
+			nextTick = now.Add(fallbackPeriod)
+		} else {
+			nextTick = nextTick.Add(targetPeriod)
+			if now.After(nextTick.Add(2 * targetPeriod)) {
+				nextTick = now.Add(targetPeriod)
+			}
+		}
 	}
 }
 
