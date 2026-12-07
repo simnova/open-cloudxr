@@ -1880,6 +1880,7 @@ export class Q72Viewer {
         z: Number(this.locomotor.rigZ.toFixed(2)),
         yawDeg: Math.round((this.locomotor.rigYaw * 180) / Math.PI),
         turnMode: this.locomotor.turnMode,
+        floorLocked: !this.locomotor.absorbMat,
       } : null,
       audio: this.audio ? this.audio.summary() : null,
       hapticsPlayed: this.hapticsPlayed,
