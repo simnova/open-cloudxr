@@ -358,6 +358,10 @@ export class Q72Viewer {
     this.combinedBuf = new Uint8Array(COMBINED_LEN);
     this.texDims = [[2048, 2048], [2048, 2048]];
     this.texAllocated = [[0, 0], [0, 0]];
+    this.rtexRing = null; // 2-slot ping-pong ring [[texL0,texR0],[texL1,texR1]]
+    this.texAllocatedRing = [[[0, 0], [0, 0]], [[0, 0], [0, 0]]];
+    this.texTopDownRing = [[false, false], [false, false]];
+    this.activeTexSlot = 0;
     this.layerWidth = 0;
     this.layerHeight = 0;
     this.layerScaleFactor = 1.0;
@@ -608,6 +612,8 @@ export class Q72Viewer {
   closePairQueue() {
     while (this.pairQueue.length > 0) {
       const p = this.pairQueue.shift();
+      // Handles both raw VideoFrame entries ({L,R}) and lightweight
+      // pre-uploaded metadata entries ({preUploadedSlot,...} with no L/R).
       try { p?.L?.close(); } catch { /* noop */ }
       try { p?.R?.close(); } catch { /* noop */ }
     }
@@ -627,11 +633,55 @@ export class Q72Viewer {
       // decoder jitter so two decoded pairs arriving inside one 11.1 ms VSYNC
       // interval pace smoothly across two consecutive VSYNCs instead of
       // overwriting and starving the next VSYNC (eliminates 90<->45 Hz judder).
-      this.pairQueue.push(pair);
-      while (this.pairQueue.length > 2) {
-        const dropped = this.pairQueue.shift();
-        try { dropped.L.close(); } catch { /* noop */ }
-        try { dropped.R.close(); } catch { /* noop */ }
+      // Pre-RAF double-buffered upload: when the queue is empty and GL is
+      // ready, upload BOTH eyes immediately into the NEXT free ping-pong slot
+      // (outside the XR RAF), close the VideoFrames right away to save memory,
+      // and queue a lightweight pre-uploaded metadata entry. When the queue
+      // already holds an item, keep normal VideoFrame queuing.
+      if (this.glReady && this.rtexRing && this.pairQueue.length === 0) {
+        const nextSlot = 1 - (this.activeTexSlot | 0);
+        let uploaded = false;
+        try {
+          this.uploadEyeTextureToSlot(0, pair.L, nextSlot);
+          this.uploadEyeTextureToSlot(1, pair.R, nextSlot);
+          uploaded = true;
+        } catch { uploaded = false; }
+        if (uploaded) {
+          const meta = {
+            preUploadedSlot: nextSlot,
+            poseSeq: pair.poseSeq, epoch: pair.epoch,
+            sampleMs: pair.L?._sampleMs || 0, recvMs: pair.L?._recvMs || 0,
+            ringIdxL: pair.L?._ringIdx, ringIdxR: pair.R?._ringIdx,
+            capC2W_L: pair.L?._capC2W?.slice() ?? null,
+            capProj_L: pair.L?._capProj?.slice() ?? null,
+            capC2W_R: pair.R?._capC2W?.slice() ?? null,
+            capProj_R: pair.R?._capProj?.slice() ?? null,
+            topDownL: !!pair.L?._topDown, topDownR: !!pair.R?._topDown,
+          };
+          try { pair.L.close(); } catch { /* noop */ }
+          try { pair.R.close(); } catch { /* noop */ }
+          this.pairQueue.push(meta);
+          while (this.pairQueue.length > 2) {
+            const dropped = this.pairQueue.shift();
+            try { dropped?.L?.close(); } catch { /* noop */ }
+            try { dropped?.R?.close(); } catch { /* noop */ }
+          }
+          // Draw happens ONLY inside the XR RAF (drawTrackedPair), never here.
+        } else {
+          this.pairQueue.push(pair);
+          while (this.pairQueue.length > 2) {
+            const dropped = this.pairQueue.shift();
+            try { dropped?.L?.close(); } catch { /* noop */ }
+            try { dropped?.R?.close(); } catch { /* noop */ }
+          }
+        }
+      } else {
+        this.pairQueue.push(pair);
+        while (this.pairQueue.length > 2) {
+          const dropped = this.pairQueue.shift();
+          try { dropped?.L?.close(); } catch { /* noop */ }
+          try { dropped?.R?.close(); } catch { /* noop */ }
+        }
       }
       // Draw happens ONLY inside the XR RAF (drawTrackedPair), never here.
     } else {
@@ -775,7 +825,7 @@ export class Q72Viewer {
       catch (e) { this.dropLog(`drop key: bad hvcC (${e.message})`); return true; }
       try {
         if (!this.configured[h.eye] || this.configCodec[h.eye] !== codec) {
-          this.decoders[h.eye].configure({ codec, description: hvcc, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware' });
+          this.decoders[h.eye].configure({ codec, description: hvcc, optimizeForLatency: true, latencyMode: 'realtime', hardwareAcceleration: 'prefer-hardware' });
           this.configured[h.eye] = true; this.configCodec[h.eye] = codec;
           this.reconfigs++;
         }
@@ -1225,14 +1275,22 @@ export class Q72Viewer {
     gl.bindBuffer(gl.ARRAY_BUFFER, quad);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
     this.rquad = quad;
-    this.rtex = [gl.createTexture(), gl.createTexture()];
-    for (const tx of this.rtex) {
-      gl.bindTexture(gl.TEXTURE_2D, tx);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.rtexRing = [[gl.createTexture(), gl.createTexture()], [gl.createTexture(), gl.createTexture()]];
+    for (const slot of this.rtexRing) {
+      for (const tx of slot) {
+        gl.bindTexture(gl.TEXTURE_2D, tx);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      }
     }
+    this.activeTexSlot = 0;
+    this.rtex = this.rtexRing[0]; // legacy alias: active slot
+    this.texAllocatedRing = [[[0, 0], [0, 0]], [[0, 0], [0, 0]]];
+    this.texAllocated = this.texAllocatedRing[0]; // legacy alias: active slot
+    this.texTopDownRing = [[false, false], [false, false]];
+    this.texTopDown = this.texTopDownRing[0]; // legacy alias: active slot
     try {
       if ('unpackColorSpace' in gl) gl.unpackColorSpace = 'srgb'; // decode once
     } catch { /* noop */ }
@@ -1433,11 +1491,12 @@ export class Q72Viewer {
       // Wi-Fi burst leaves two frames backed up so latency never stays elevated.
       while (this.pairQueue.length >= 2) {
         const front = this.pairQueue[0];
-        const frontAge = (front?.L?._sampleMs > 0) ? (now - front.L._sampleMs) : 0;
+        const frontSampleMs = front?.L?._sampleMs ?? front?.sampleMs ?? 0;
+        const frontAge = (frontSampleMs > 0) ? (now - frontSampleMs) : 0;
         if (frontAge > 60 && frontAge < 2000) {
           this.pairQueue.shift();
-          try { front.L.close(); } catch { /* noop */ }
-          try { front.R.close(); } catch { /* noop */ }
+          try { front?.L?.close(); } catch { /* noop */ }
+          try { front?.R?.close(); } catch { /* noop */ }
         } else {
           break;
         }
@@ -1448,10 +1507,55 @@ export class Q72Viewer {
           fresh = cand;
           break;
         }
-        try { cand.L.close(); } catch { /* noop */ }
-        try { cand.R.close(); } catch { /* noop */ }
+        try { cand?.L?.close(); } catch { /* noop */ }
+        try { cand?.R?.close(); } catch { /* noop */ }
       }
       if (fresh) {
+        if (fresh.preUploadedSlot !== undefined) {
+          // Pre-RAF double-buffered fast path: textures already uploaded
+          // outside the RAF into rtexRing[preUploadedSlot]. ZERO
+          // texSubImage2D inside the XR RAF: simply flip the active slot.
+          this.activeTexSlot = fresh.preUploadedSlot;
+          this.rtex = this.rtexRing[this.activeTexSlot];
+          this.texAllocated = this.texAllocatedRing[this.activeTexSlot];
+          this.texTopDown = this.texTopDownRing[this.activeTexSlot];
+          const Hs = [null, null];
+          const IDENT_H = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+          const swayGain = this.locomotor ? this.locomotor.swayReprojectGain(now) : 1.0;
+          const caps = [
+            { c2w: fresh.capC2W_L, proj: fresh.capProj_L },
+            { c2w: fresh.capC2W_R, proj: fresh.capProj_R },
+          ];
+          for (let eye = 0; eye < 2; eye++) {
+            const curProj = views[eye].projectionMatrix;
+            const curC2W = worldMats ? worldMats[eye] : views[eye].transform.matrix;
+            let H = computeAdaptiveReprojectHomography(caps[eye].c2w, caps[eye].proj, curC2W, curProj, swayGain);
+            if (!H || !(H[8] > 1e-6)) {
+              this.outOfRange++;
+              H = IDENT_H;
+            } else if (!homographyCoversViewport(H)) {
+              this.outOfRange++;
+            }
+            Hs[eye] = H;
+          }
+          this.uploadHudIfDirty();
+          for (let eye = 0; eye < 2; eye++) {
+            this.drawEye(eye, views[eye], Hs[eye], views);
+          }
+          this.submittedPairs++;
+          this.freshUploads++;
+          this.reprojectDraws++;
+          this.ring.markSubmit(fresh.poseSeq, 0, now, fresh.ringIdxL);
+          this.ring.markSubmit(fresh.poseSeq, 1, now, fresh.ringIdxR);
+          this.submitRing.push([fresh.poseSeq, fresh.epoch, fresh.sampleMs, fresh.recvMs, now, now]);
+          this.drawTimes.push(now);
+          this.cachedPair = {
+            poseSeq: fresh.poseSeq, epoch: fresh.epoch, sampleMs: fresh.sampleMs || 0,
+            capC2W_L: fresh.capC2W_L?.slice(), capProj_L: fresh.capProj_L?.slice(),
+            capC2W_R: fresh.capC2W_R?.slice(), capProj_R: fresh.capProj_R?.slice(),
+          };
+          fresh = null;
+        } else {
         // Upload BOTH eyes before any success claim; close exactly once.
         const Hs = [null, null];
         const IDENT_H = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
@@ -1498,6 +1602,7 @@ export class Q72Viewer {
         try { fresh.L.close(); } catch { /* noop */ }
         try { fresh.R.close(); } catch { /* noop */ }
         fresh = null;
+        }
       } else if (this.cachedPair && this.glReady) {
         // Validate both eyes before touching either XR sub-image.
         const swayGain = this.locomotor ? this.locomotor.swayReprojectGain(now) : 1.0;
@@ -1528,15 +1633,47 @@ export class Q72Viewer {
     } catch (e) {
       this.noteDrawError(e);
       // On failed fresh upload: close exactly once to avoid leaks, keep cache.
+      // Pre-uploaded metadata entries hold no VideoFrames (already closed).
       if (fresh) {
-        try { fresh.L.close(); } catch { /* noop */ }
-        try { fresh.R.close(); } catch { /* noop */ }
+        try { fresh?.L?.close(); } catch { /* noop */ }
+        try { fresh?.R?.close(); } catch { /* noop */ }
         fresh = null;
       }
     }
   }
 
+  uploadEyeTextureToSlot(eye, frame, slot) {
+    const gl = this.gl;
+    if (!gl || !this.rtexRing) throw new Error('GL textures not ready');
+    if (slot !== 0 && slot !== 1) throw new Error('slot 0/1');
+    const fw = (frame && frame.displayWidth > 0) ? frame.displayWidth : this.texDims[eye][0];
+    const fh = (frame && frame.displayHeight > 0) ? frame.displayHeight : this.texDims[eye][1];
+    this.texDims[eye][0] = fw;
+    this.texDims[eye][1] = fh;
+    this.texTopDownRing[slot][eye] = !!(frame && (frame._topDown ?? (slot === this.activeTexSlot ? this.texTopDown?.[eye] : false)));
+    // When uploading into the active slot keep the legacy alias coherent;
+    // pre-RAF uploads target the NEXT slot so the alias flips on draw.
+    if (slot === this.activeTexSlot) {
+      this.texTopDown = this.texTopDownRing[slot];
+      this.texAllocated = this.texAllocatedRing[slot];
+      this.rtex = this.rtexRing[slot];
+    }
+    gl.bindTexture(gl.TEXTURE_2D, this.rtexRing[slot][eye]);
+    try {
+      if (this.texAllocatedRing[slot][eye][0] === fw && this.texAllocatedRing[slot][eye][1] === fh) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.SRGB8_ALPHA8, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+        this.texAllocatedRing[slot][eye][0] = fw;
+        this.texAllocatedRing[slot][eye][1] = fh;
+      }
+    } catch (e) { throw new Error(`texImage2D eye${eye}: ${(e && e.message) || e}`); }
+  }
+
   uploadEyeTexture(eye, frame) {
+    // Legacy single-slot entry (no-XR upload-only arms): uploads into the
+    // currently active ping-pong slot so behavior is unchanged.
+    if (this.rtexRing) return this.uploadEyeTextureToSlot(eye, frame, this.activeTexSlot | 0);
     const gl = this.gl;
     if (!gl || !this.rtex) throw new Error('GL textures not ready');
     const fw = (frame && frame.displayWidth > 0) ? frame.displayWidth : this.texDims[eye][0];
@@ -1612,7 +1749,7 @@ export class Q72Viewer {
     gl.enableVertexAttribArray(this.rloc.p);
     gl.vertexAttribPointer(this.rloc.p, 2, gl.FLOAT, false, 0, 0);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.rtex[eye]); // cached upload, no VideoFrame here
+    gl.bindTexture(gl.TEXTURE_2D, (this.rtexRing ? this.rtexRing[this.activeTexSlot | 0][eye] : this.rtex[eye])); // cached upload, no VideoFrame here
     gl.uniform1i(this.rloc.t, 0);
     try {
       const _fov = (typeof window !== 'undefined' && window.__q72Fov) || { cx: 0.5, cy: 0.5, kx: 0, ky: 0 };
@@ -1920,14 +2057,16 @@ export class Q72Viewer {
         if (this.hudTex) this.gl.deleteTexture(this.hudTex);
         if (this.hudQuad) this.gl.deleteBuffer(this.hudQuad);
         if (this.hudProg) this.gl.deleteProgram(this.hudProg);
-        if (this.rtex) for (const tx of this.rtex) { try { this.gl.deleteTexture(tx); } catch { /* noop */ } }
+        if (this.rtexRing) for (const slot of this.rtexRing) for (const tx of slot) { try { this.gl.deleteTexture(tx); } catch { /* noop */ } }
+        else if (this.rtex) for (const tx of this.rtex) { try { this.gl.deleteTexture(tx); } catch { /* noop */ } }
         if (this.rquad) { try { this.gl.deleteBuffer(this.rquad); } catch { /* noop */ } }
         if (this.rprog) { try { this.gl.deleteProgram(this.rprog); } catch { /* noop */ } }
       }
     } catch { /* noop */ }
     this.xrFBO = null;
     this.hudTex = null; this.hudQuad = null; this.hudProg = null; this.hudLoc = null;
-    this.rtex = null; this.rquad = null; this.rprog = null; this.rloc = null;
+    this.rtex = null; this.rtexRing = null; this.rquad = null; this.rprog = null; this.rloc = null;
+    this.activeTexSlot = 0;
     this.glReady = false;
     // Upload-only arm cleanup (generation-guarded via stop's gen++ above):
     if (this.noxrGlUpload && this.glUploadReady) {

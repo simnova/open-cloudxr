@@ -79,13 +79,14 @@ void main() {
   vec3 c = H * vec3(v * 2.0 - 1.0, 1.0);
   if (!(c.z > 0.0)) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
   vec2 uv = c.xy / c.z * 0.5 + 0.5;
-  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+  if (uv.x < -0.0015 || uv.x > 1.0015 || uv.y < -0.0015 || uv.y > 1.0015) {
     gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
     return;
   }
+  vec2 cuv = clamp(uv, 0.0, 1.0);
   vec2 encUV = vec2(
-    fovFwd1D(uv.x, uFovCenter.x, uFovK.x),
-    fovFwd1D(uv.y, uFovCenter.y, uFovK.y)
+    fovFwd1D(cuv.x, uFovCenter.x, uFovK.x),
+    fovFwd1D(cuv.y, uFovCenter.y, uFovK.y)
   );
   if (uFlipY > 0.5) encUV.y = 1.0 - encUV.y;
   gl_FragColor = texture2D(t, encUV);
