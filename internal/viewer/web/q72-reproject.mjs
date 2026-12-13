@@ -121,11 +121,17 @@ export function mat4Inverse(m) {
   return mat4InverseGJ(m);
 }
 
-function rotOf(c2w) {
-  const c0 = norm3(c2w[0], c2w[1], c2w[2]);
-  const c1 = norm3(c2w[4], c2w[5], c2w[6]);
-  const c2 = norm3(c2w[8], c2w[9], c2w[10]);
-  return [c0, c1, c2];
+function rotOf(c2w, out) {
+  // Writes the 3 normalized rotation columns into out[0..8] (col-major, 3 per
+  // column) and returns out. Callers pass module-level _rotA/_rotB scratch so
+  // the hot 90 Hz homography path allocates nothing.
+  const l0 = Math.hypot(c2w[0], c2w[1], c2w[2]) || 1;
+  out[0] = c2w[0] / l0; out[1] = c2w[1] / l0; out[2] = c2w[2] / l0;
+  const l1 = Math.hypot(c2w[4], c2w[5], c2w[6]) || 1;
+  out[3] = c2w[4] / l1; out[4] = c2w[5] / l1; out[5] = c2w[6] / l1;
+  const l2 = Math.hypot(c2w[8], c2w[9], c2w[10]) || 1;
+  out[6] = c2w[8] / l2; out[7] = c2w[9] / l2; out[8] = c2w[10] / l2;
+  return out;
 }
 
 export const DEFAULT_PARALLAX_DEPTH_M = 2.2;
@@ -141,6 +147,18 @@ let _invCacheNext = 0;
 const _scratchR = new Float32Array(16);
 const _scratchTmp = new Float32Array(16);
 const _scratchM = new Float32Array(16);
+const _rotA = new Float32Array(9);
+const _rotB = new Float32Array(9);
+// Rotating 8-slot homography pool: stereo L/R calls within one RAF (and tests
+// holding a few Hs at once) get distinct buffers; a slot is only reused after
+// 8 intervening calls. The viewer consumes H immediately in drawEye().
+const _hPool = Array.from({ length: 8 }, () => new Float32Array(9));
+let _hPoolNext = 0;
+function nextHomography() {
+  const H = _hPool[_hPoolNext];
+  _hPoolNext = (_hPoolNext + 1) % _hPool.length;
+  return H;
+}
 
 function mat4Eq16(a, b) {
   for (let i = 0; i < 16; i++) if (a[i] !== b[i]) return false;
@@ -174,13 +192,13 @@ function mat4MultiplyInto(a, b, o) {
 }
 
 function relativeTransform4Into(capC2W, curC2W, refDepthM, R) {
-  const A = rotOf(capC2W); // columns [a0, a1, a2] of Rcap
-  const B = rotOf(curC2W); // columns [b0, b1, b2] of Rcur
+  const A = rotOf(capC2W, _rotA); // columns [a0, a1, a2] of Rcap, 3 floats each
+  const B = rotOf(curC2W, _rotB); // columns [b0, b1, b2] of Rcur
   R.fill(0);
   R[15] = 1;
   // (transpose(Rcap) * Rcur)[r, c] = dot(col_r(Rcap), col_c(Rcur))
   for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
-    R[c * 4 + r] = A[r][0] * B[c][0] + A[r][1] * B[c][1] + A[r][2] * B[c][2];
+    R[c * 4 + r] = A[r * 3] * B[c * 3] + A[r * 3 + 1] * B[c * 3 + 1] + A[r * 3 + 2] * B[c * 3 + 2];
   }
   // Planar-parallax translational compensation at z_cur = -refDepthM:
   // For every pixel ray d_cur = [x, y, -1]^T, X_cap / d = Rrel*d_cur + t_rel/d
@@ -193,9 +211,9 @@ function relativeTransform4Into(capC2W, curC2W, refDepthM, R) {
     if (Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(dz)) {
       const dist = Math.hypot(dx, dy, dz);
       if (dist > 1e-6 && dist < MAX_PARALLAX_JUMP_M) {
-        let tx = A[0][0] * dx + A[0][1] * dy + A[0][2] * dz;
-        let ty = A[1][0] * dx + A[1][1] * dy + A[1][2] * dz;
-        let tz = A[2][0] * dx + A[2][1] * dy + A[2][2] * dz;
+        let tx = A[0] * dx + A[1] * dy + A[2] * dz;
+        let ty = A[3] * dx + A[4] * dy + A[5] * dz;
+        let tz = A[6] * dx + A[7] * dy + A[8] * dz;
         const tLen = Math.hypot(tx, ty, tz);
         if (tLen > MAX_PARALLAX_SHIFT_M) {
           const s = MAX_PARALLAX_SHIFT_M / tLen;
@@ -217,7 +235,7 @@ export function computeReprojectHomography(capC2W, capProj, curC2W, curProj, ref
   const R = relativeTransform4Into(capC2W, curC2W, refDepthM, _scratchR);
   const tmp = mat4MultiplyInto(R, invCur, _scratchTmp);
   const M = mat4MultiplyInto(capProj, tmp, _scratchM);
-  const H = new Float32Array(9);
+  const H = nextHomography();
   H[0] = M[0]; H[1] = M[1]; H[2] = M[3];
   H[3] = M[4]; H[4] = M[5]; H[5] = M[7];
   H[6] = M[12] - M[8]; H[7] = M[13] - M[9]; H[8] = M[15] - M[11];
@@ -258,13 +276,13 @@ export function adaptivePhysicalSwayInvDepth(curC2W) {
 export function computeAdaptiveReprojectHomography(capC2W, capProj, curC2W, curProj, swayGain = 1.0) {
   const invCur = cachedInverse(curProj);
   if (!invCur) return null;
-  const A = rotOf(capC2W);
-  const B = rotOf(curC2W);
+  const A = rotOf(capC2W, _rotA);
+  const B = rotOf(curC2W, _rotB);
   const R = _scratchR;
   R.fill(0);
   R[15] = 1;
   for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
-    R[c * 4 + r] = A[r][0] * B[c][0] + A[r][1] * B[c][1] + A[r][2] * B[c][2];
+    R[c * 4 + r] = A[r * 3] * B[c * 3] + A[r * 3 + 1] * B[c * 3 + 1] + A[r * 3 + 2] * B[c * 3 + 2];
   }
   const gain = clamp(Number.isFinite(swayGain) ? swayGain : 0, 0, 1);
   const invD = gain > 1e-4 ? gain * adaptivePhysicalSwayInvDepth(curC2W) : 0;
@@ -275,8 +293,8 @@ export function computeAdaptiveReprojectHomography(capC2W, capProj, curC2W, curP
     if (Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(dz)) {
       const dist = Math.hypot(dx, dy, dz);
       if (dist > 1e-6 && dist < MAX_SWAY_JUMP_M) {
-        let tx = A[0][0] * dx + A[0][1] * dy + A[0][2] * dz;
-        let ty = A[1][0] * dx + A[1][1] * dy + A[1][2] * dz;
+        let tx = A[0] * dx + A[1] * dy + A[2] * dz;
+        let ty = A[3] * dx + A[4] * dy + A[5] * dz;
         const tTang = Math.hypot(tx, ty);
         if (tTang > MAX_TANGENTIAL_SHIFT_M) {
           const s = MAX_TANGENTIAL_SHIFT_M / tTang;
@@ -291,7 +309,7 @@ export function computeAdaptiveReprojectHomography(capC2W, capProj, curC2W, curP
   }
   const tmp = mat4MultiplyInto(R, invCur, _scratchTmp);
   const M = mat4MultiplyInto(capProj, tmp, _scratchM);
-  const H = new Float32Array(9);
+  const H = nextHomography();
   H[0] = M[0]; H[1] = M[1]; H[2] = M[3];
   H[3] = M[4]; H[4] = M[5]; H[5] = M[7];
   H[6] = M[12] - M[8]; H[7] = M[13] - M[9]; H[8] = M[15] - M[11];

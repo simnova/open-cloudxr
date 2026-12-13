@@ -84,6 +84,7 @@ const PENDING_CAP = 32;      // bounded decode-flight map per eye
 const PING_CAP = 64;         // bounded outstanding RTT pings
 const VEC_CAP = 512;         // bounded telemetry vectors (rtts/gaps)
 const SUBMIT_CAP = 16384;    // bounded paired-submit ring (120 s @90 Hz = 10800)
+const IDENT_H = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 
 function hexToBytes(hex) {
   const s = hex.replace(/[^0-9a-fA-F]/g, '');
@@ -761,10 +762,10 @@ export class Q72Viewer {
             poseSeq: pair.poseSeq, epoch: pair.epoch,
             sampleMs: pair.L?._sampleMs || 0, recvMs: pair.L?._recvMs || 0,
             ringIdxL: pair.L?._ringIdx, ringIdxR: pair.R?._ringIdx,
-            capC2W_L: pair.L?._capC2W?.slice() ?? null,
-            capProj_L: pair.L?._capProj?.slice() ?? null,
-            capC2W_R: pair.R?._capC2W?.slice() ?? null,
-            capProj_R: pair.R?._capProj?.slice() ?? null,
+            capC2W_L: pair.L?._capC2W ?? null,
+            capProj_L: pair.L?._capProj ?? null,
+            capC2W_R: pair.R?._capC2W ?? null,
+            capProj_R: pair.R?._capProj ?? null,
             topDownL: !!pair.L?._topDown, topDownR: !!pair.R?._topDown,
           };
           this.pairQueue.push(meta);
@@ -1861,7 +1862,6 @@ export class Q72Viewer {
           this.texAllocated = this.texAllocatedRing[this.activeTexSlot];
           this.texTopDown = this.texTopDownRing[this.activeTexSlot];
           const Hs = [null, null];
-          const IDENT_H = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
           const swayGain = this.locomotor ? this.locomotor.swayReprojectGain(now) : 1.0;
           const caps = [
             { c2w: fresh.capC2W_L, proj: fresh.capProj_L },
@@ -1892,14 +1892,13 @@ export class Q72Viewer {
           this.drawTimes.push(now);
           this.cachedPair = {
             poseSeq: fresh.poseSeq, epoch: fresh.epoch, sampleMs: fresh.sampleMs || 0,
-            capC2W_L: fresh.capC2W_L?.slice(), capProj_L: fresh.capProj_L?.slice(),
-            capC2W_R: fresh.capC2W_R?.slice(), capProj_R: fresh.capProj_R?.slice(),
+            capC2W_L: fresh.capC2W_L, capProj_L: fresh.capProj_L,
+            capC2W_R: fresh.capC2W_R, capProj_R: fresh.capProj_R,
           };
           fresh = null;
         } else {
         // Upload BOTH eyes before any success claim; close exactly once.
         const Hs = [null, null];
-        const IDENT_H = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
         const swayGain = this.locomotor ? this.locomotor.swayReprojectGain(now) : 1.0;
         for (let eye = 0; eye < 2; eye++) {
           const cap = eye === 0 ? fresh.L : fresh.R;
@@ -1937,8 +1936,8 @@ export class Q72Viewer {
         this.drawTimes.push(now);
         this.cachedPair = {
           poseSeq: fresh.poseSeq, epoch: fresh.epoch, sampleMs: fresh.L._sampleMs || 0,
-          capC2W_L: fresh.L._capC2W.slice(), capProj_L: fresh.L._capProj.slice(),
-          capC2W_R: fresh.R._capC2W.slice(), capProj_R: fresh.R._capProj.slice(),
+          capC2W_L: fresh.L._capC2W, capProj_L: fresh.L._capProj,
+          capC2W_R: fresh.R._capC2W, capProj_R: fresh.R._capProj,
         };
         try { fresh.L.close(); } catch { /* noop */ }
         try { fresh.R.close(); } catch { /* noop */ }
@@ -2076,7 +2075,7 @@ export class Q72Viewer {
     try {
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sub.colorTexture, 0);
     } catch (e) { throw new Error(`FBO attach eye${eye}: ${(e && e.message) || e}`); }
-    const verifyGL = this._glCheckedDraws < 4 || (this._glCheckedDraws % 180) === 0;
+    const verifyGL = this._glCheckedDraws === 0;
     this._glCheckedDraws++;
     if (verifyGL) {
       const fbStatus = gl.checkFramebufferStatus(gl.FRAMEBUFFER);

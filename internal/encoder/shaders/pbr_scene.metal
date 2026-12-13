@@ -207,8 +207,9 @@ static inline float sampleShadowPCF(depth2d<float> shadowMap, sampler shSmp, flo
     return shadowMap.sample_compare(shSmp, uv, sc.z - 0.0007f);
 }
 
-// Apple Silicon M1 Max exclusive: 3-step shadow-mapped volumetric sunbeam shafts
-// pouring through Sponza's open upper courtyard arches (with Henyey-Greenstein phase).
+// Apple Silicon M1 Max exclusive: single mid-ray jittered shadow-mapped
+// volumetric sunbeam tap pouring through Sponza's open upper courtyard
+// arches (with Henyey-Greenstein phase).
 static inline float3 evalVolumetricSun(depth2d<float> shadowMap, sampler shSmp,
                                        float4x4 lightViewProj, float3 camPos, float3 worldPos,
                                        float3 Lsun, uint2 pix) {
@@ -225,21 +226,19 @@ static inline float3 evalVolumetricSun(depth2d<float> shadowMap, sampler shSmp,
     // Spatially interleaved jitter removes volumetric banding
     float jitter = fract(52.9829189f * fract(dot(float2(pix), float2(0.06711056f, 0.00583715f))));
     float lit = 0.0f;
-    for (int s = 0; s < 3; s++) {
-        float t = ((float(s) + 0.15f + 0.7f * jitter) / 3.0f) * dist;
-        float3 sp = camPos + rd * t;
-        // Concentrate warm golden sunlit dust inside the upper atrium (y = 0.5..9.5m)
-        float hFade = smoothstep(0.0f, 1.4f, sp.y) * smoothstep(10.5f, 4.5f, sp.y);
-        if (hFade > 0.01f) {
-            float4 lpos = lightViewProj * float4(sp, 1.0f);
-            float3 sc = lpos.xyz / max(lpos.w, 1e-5f);
-            float2 suv = sc.xy * float2(0.5f, -0.5f) + 0.5f;
-            if (suv.x > 0.01f && suv.x < 0.99f && suv.y > 0.01f && suv.y < 0.99f && sc.z > 0.0f && sc.z < 1.0f) {
-                lit += shadowMap.sample_compare(shSmp, suv, sc.z - 0.002f) * hFade;
-            }
+    float t = (0.20f + 0.65f * jitter) * dist;
+    float3 sp = camPos + rd * t;
+    // Concentrate warm golden sunlit dust inside the upper atrium (y = 0.5..9.5m)
+    float hFade = smoothstep(0.0f, 1.4f, sp.y) * smoothstep(10.5f, 4.5f, sp.y);
+    if (hFade > 0.01f) {
+        float4 lpos = lightViewProj * float4(sp, 1.0f);
+        float3 sc = lpos.xyz / max(lpos.w, 1e-5f);
+        float2 suv = sc.xy * float2(0.5f, -0.5f) + 0.5f;
+        if (suv.x > 0.01f && suv.x < 0.99f && suv.y > 0.01f && suv.y < 0.99f && sc.z > 0.0f && sc.z < 1.0f) {
+            lit = shadowMap.sample_compare(shSmp, suv, sc.z - 0.002f) * hFade;
         }
     }
-    float scatter = (lit / 3.0f) * (dist / 16.0f) * clamp(0.28f + phase * 0.48f, 0.0f, 1.6f);
+    float scatter = lit * (dist / 16.0f) * clamp(0.28f + phase * 0.48f, 0.0f, 1.6f);
     return float3(1.0f, 0.84f, 0.58f) * scatter * 0.16f;
 }
 
@@ -336,17 +335,10 @@ static inline float3 pbr_shade_core(PbrOut in,
     float3 kD = (1.0f - F) * (1.0f - metallic);
     float3 ambient = kD * albedo * ambDiffuse + F * envSpec * (1.0f - roughness * 0.70f);
 
-    // 3b. Fast analytical contact AO (shadow gradient + fwidth crevice + floor/chessboard graze)
+    // 3b. Fast analytical contact AO (fwidth crevice + floor/chessboard graze)
     float aoStrength = clamp(u.teleMeta.w, 0.0f, 1.0f);
     if (aoStrength > 0.01f) {
-        float contact = 1.0f;
-        if (in.worldPos.y < 2.5f && shadow < 0.98f) {
-            float3 sc = in.shadowPos.xyz / max(in.shadowPos.w, 1e-5f);
-            float2 suv = sc.xy * float2(0.5f, -0.5f) + 0.5f;
-            float off = 0.0018f + 0.0012f * fwidth(in.worldPos.y);
-            float s2 = shadowMap.sample_compare(shSmp, suv + float2(off, off), sc.z - 0.0007f);
-            contact = clamp(0.58f + 0.42f * min(shadow + s2, 1.5f), 0.0f, 1.0f);
-        }
+        float contact = (in.worldPos.y < 2.5f) ? clamp(0.65f + 0.35f * shadow, 0.0f, 1.0f) : 1.0f;
         float curv = clamp(length(fwidth(N)) * 1.8f, 0.0f, 1.0f);
         float crev = 1.0f - curv * 0.30f * step(0.35f, fwidth(in.worldPos.y) * 8.0f);
         float hBand = smoothstep(0.45f, 0.0f, abs(in.worldPos.y)) * 0.5f

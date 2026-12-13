@@ -183,9 +183,9 @@ export class PlayoutRing {
     this.avail = 0;
     this.frac = 0;
     this.baseStep = AUDIO_SAMPLE_RATE / (outputSampleRate > 8000 ? outputSampleRate : AUDIO_SAMPLE_RATE);
-    this.minTarget = 1440;  // 30 ms (fast LAN floor)
+    this.minTarget = 1920;  // 40 ms (fast LAN floor)
     this.maxTarget = 5280;  // 110 ms (absorbs 100 ms Android Wi-Fi DTIM power-save bursts)
-    this.targetFill = 1920; // 40 ms initial target
+    this.targetFill = 2160; // 45 ms initial target
     this.maxLatency = 8640; // 180 ms anti-bloat trim threshold (above Wi-Fi DTIM burst size)
     this.started = false;
     this.inUnderrun = false;
@@ -342,9 +342,9 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
     this.avail = 0;
     this.frac = 0;
     this.baseStep = 48000 / (typeof sampleRate === 'number' && sampleRate > 8000 ? sampleRate : 48000);
-    this.minTarget = 1440;  // 30 ms
+    this.minTarget = 1920;  // 40 ms
     this.maxTarget = 5280;  // 110 ms (absorbs 100 ms Android Wi-Fi DTIM bursts)
-    this.targetFill = 1920; // 40 ms adaptive jitter target
+    this.targetFill = 2160; // 45 ms adaptive jitter target
     this.maxLatency = 8640; // 180 ms anti-bloat crossfade trim cap
     this.started = false;
     this.inUnderrun = false;

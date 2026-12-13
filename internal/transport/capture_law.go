@@ -320,7 +320,7 @@ func (l *CaptureLaw) Apply(leftC2W, leftProj, rightC2W, rightProj [16]float32, p
 	transNeedX := math.Atan2(math.Abs(l.smoothedLatMps*0.35)*latS, controller.ParallaxDepthM)
 	needX := rotNeedX + transNeedX
 	if moving {
-		needX *= 1.55
+		needX *= 1.72
 	}
 	ffOx := math.Min(1.80, controller.OverscanFeedforward(projBaseX, needX, controller.OXFloor, 1.75)*rollScale)
 
@@ -330,7 +330,7 @@ func (l *CaptureLaw) Apply(leftC2W, leftProj, rightC2W, rightProj [16]float32, p
 	rotNeedY *= 1.0 + 0.11*pitchBoost
 	needY := rotNeedY + math.Atan2(math.Min(0.06, l.smoothedLatMps*latS*0.35), 1.4)
 	if moving {
-		needY *= 1.55
+		needY *= 1.72
 	}
 	oyPitch := controller.OverscanFeedforward(projBaseY, needY, controller.OYFloor, 1.75) * rollScale
 	// Horizontal yaw on Quest 3's 54° outer lens edge creates cos(54°)/cos(54°+dyaw) vertical
