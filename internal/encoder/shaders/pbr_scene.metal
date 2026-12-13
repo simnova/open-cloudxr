@@ -46,7 +46,7 @@ struct PbrOut {
     float3 worldNrm;
     float4 worldTan;
     float2 uv;
-    float4 shadowPos;
+    float3 shadowPos; // Ratchet #73: light VP is orthographic (w==1), float3 saves TBDR bandwidth
 };
 
 struct SkyOut {
@@ -155,7 +155,7 @@ vertex PbrOut pbr_vert(const device CxrVertex *verts [[buffer(0)]],
     o.worldNrm  = n;
     o.worldTan  = t;
     o.uv        = float2(verts[vid].uv);
-    o.shadowPos = u.lightViewProj * float4(p + n * 0.025f, 1.0f);
+    o.shadowPos = (u.lightViewProj * float4(p + n * 0.025f, 1.0f)).xyz; // w==1 (orthographic)
     return o;
 }
 
@@ -166,39 +166,36 @@ static inline float distGGX(float NdotH, float r) {
     return a2 / max(3.14159265f * d * d, 1e-5f);
 }
 
-static inline float geomSmith(float NdotV, float NdotL, float r) {
-    float k = (r + 1.0f);
-    k = (k * k) * 0.125f;
-    float gv = NdotV / max(NdotV * (1.0f - k) + k, 1e-5f);
-    float gl = NdotL / max(NdotL * (1.0f - k) + k, 1e-5f);
-    return gv * gl;
-}
-
 static inline float3 fresnelSchlick(float cosTheta, float3 F0) {
     float t = clamp(1.0f - cosTheta, 0.0f, 1.0f);
     float t2 = t * t;
     return F0 + (1.0f - F0) * (t2 * t2 * t);
 }
 
-static inline float3 evalLight(float3 N, float3 V, float3 L, float3 radiance,
-                               float3 albedo, float metallic, float roughness, float3 F0) {
+// Ratchet #73: per-pixel invariants (NdotV, a2, a2m1, gv, k, 1-k) hoisted once
+// in pbr_shade_core and passed in, instead of recomputing 7x (sun + 6 torches).
+// Algebraically identical to the former evalLight/distGGX/geomSmith composition.
+static inline float3 evalLightFast(float3 N, float3 V, float3 L, float3 radiance,
+                                   float3 albedo, float metallic, float3 F0,
+                                   float NdotV, float a2, float a2m1, float gv, float k, float oneMinusK) {
     float NdotL = max(dot(N, L), 0.0f);
     if (NdotL <= 0.0f) return float3(0.0f);
     float3 H = normalize(V + L);
-    float NdotV = max(dot(N, V), 0.001f);
     float NdotH = max(dot(N, H), 0.0f);
     float HdotV = max(dot(H, V), 0.0f);
 
-    float  D = distGGX(NdotH, roughness);
-    float  G = geomSmith(NdotV, NdotL, roughness);
+    float dTerm = (NdotH * NdotH) * a2m1 + 1.0f;
+    float D = a2 / max(3.14159265f * dTerm * dTerm, 1e-5f);
+    float gl = NdotL / max(NdotL * oneMinusK + k, 1e-5f);
+    float G = gv * gl;
     float3 F = fresnelSchlick(HdotV, F0);
     float3 spec = (D * G * F) / max(4.0f * NdotV * NdotL, 0.001f);
     float3 kD = (1.0f - F) * (1.0f - metallic);
     return (kD * albedo * 0.31830989f + spec) * radiance * NdotL;
 }
 
-static inline float sampleShadowPCF(depth2d<float> shadowMap, sampler shSmp, float4 shadowPos) {
-    float3 sc = shadowPos.xyz / max(shadowPos.w, 1e-5f);
+static inline float sampleShadowPCF(depth2d<float> shadowMap, sampler shSmp, float3 shadowPos) {
+    float3 sc = shadowPos; // Ratchet #73: orthographic light VP => w==1, no divide
     float2 uv = sc.xy * float2(0.5f, -0.5f) + 0.5f;
     if (uv.x < 0.002f || uv.x > 0.998f || uv.y < 0.002f || uv.y > 0.998f || sc.z <= 0.0f || sc.z >= 1.0f) {
         return 1.0f;
@@ -283,11 +280,22 @@ static inline float3 pbr_shade_core(PbrOut in,
     float3 albedo = bc.rgb;
     float3 F0 = mix(float3(0.04f), albedo, metallic);
 
+    // Ratchet #73: hoist view/roughness invariants ONCE before sun + 6 torches.
+    // u.sunDir.xyz is already unit length (scene_darwin.m simd_normalize), so no
+    // per-pixel normalize is needed; the single assignment below replaces it.
+    float3 Lsun = u.sunDir.xyz;
+    float NdotV = max(dot(N, V), 0.001f);
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float a2m1 = a2 - 1.0f;
+    float k = (roughness + 1.0f) * (roughness + 1.0f) * 0.125f;
+    float oneMinusK = 1.0f - k;
+    float gv = NdotV / max(NdotV * oneMinusK + k, 1e-5f);
+
     // 1. Directional Mediterranean sun + hardware bilinear PCF shadow map
-    float3 Lsun = normalize(u.sunDir.xyz);
     float shadow = sampleShadowPCF(shadowMap, shSmp, in.shadowPos);
-    float3 Lo = evalLight(N, V, Lsun, float3(3.6f, 3.25f, 2.75f) * u.sunDir.w * shadow,
-                          albedo, metallic, roughness, F0);
+    float3 Lo = evalLightFast(N, V, Lsun, float3(3.6f, 3.25f, 2.75f) * u.sunDir.w * shadow,
+                              albedo, metallic, F0, NdotV, a2, a2m1, gv, k, oneMinusK);
 
     // Physical clearcoat GGX specular highlight on polished marble, glass chess pieces & gold trim
     float clearcoat = smoothstep(0.42f, 0.14f, roughness) * (isGlass ? 1.0f : 0.55f);
@@ -307,15 +315,16 @@ static inline float3 pbr_shade_core(PbrOut in,
         if (d2 < 64.0f) {
             float invD = rsqrt(max(d2, 0.04f));
             float att = u.torchPos[i].w / (1.0f + 0.22f * d2);
-            Lo += evalLight(N, V, toL * invD, float3(1.0f, 0.54f, 0.20f) * att,
-                            albedo, metallic, roughness, F0);
+            Lo += evalLightFast(N, V, toL * invD, float3(1.0f, 0.54f, 0.20f) * att,
+                                albedo, metallic, F0, NdotV, a2, a2m1, gv, k, oneMinusK);
         }
         // Subtle volumetric warm ember halo around each brazier along the view ray
         float3 camToT = u.torchPos[i].xyz - u.camPos.xyz;
         float proj = dot(camToT, rd);
         if (proj > 0.2f && proj < viewLen) {
-            float3 closest = camToT - rd * proj;
-            float r2 = dot(closest, closest);
+            // Ratchet #73: rd is unit length here (viewLen > 0.2), so
+            // |camToT - rd*proj|^2 == dot(camToT, camToT) - proj*proj exactly.
+            float r2 = dot(camToT, camToT) - proj * proj;
             if (r2 < 0.36f) {
                 torchGlow += float3(1.0f, 0.52f, 0.14f) * exp(-r2 * 18.0f) * (u.torchPos[i].w * 0.11f);
             }
@@ -455,17 +464,19 @@ constant float3 K_Y  = float3(0.2126f, 0.7152f, 0.0722f);
 constant float3 K_CB = float3(-0.114572f, -0.385428f, 0.5f);
 constant float3 K_CR = float3(0.5f, -0.454153f, -0.045847f);
 
-static inline float fovInv1D(float e, float c, float k) {
-    if (k <= 1e-5f) return e;
-    float ec = clamp(e, 0.0f, 1.0f);
-    if (ec >= c) {
-        float sp = max(1.0f - c, 1e-5f);
-        float y = clamp((ec - c) / sp, 0.0f, 1.0f);
-        return clamp(c + sp * (y / (1.0f + k - k * y)), 0.0f, 1.0f);
-    }
-    float sp = max(c, 1e-5f);
-    float y = clamp((c - ec) / sp, 0.0f, 1.0f);
-    return clamp(c - sp * (y / (1.0f + k - k * y)), 0.0f, 1.0f);
+// Ratchet #73: branchless float2 vectorization of fovInv1D (exact algebraic
+// equivalent per component; both arms are always safe to evaluate because
+// sp >= 1e-5 and the denominator 1+k-k*y stays in [1, 1+k] for y in [0,1]).
+static inline float2 fovInv2D(float2 e, float2 c, float k) {
+    float2 ec = clamp(e, 0.0f, 1.0f);
+    float2 spPos = max(1.0f - c, float2(1e-5f));
+    float2 spNeg = max(c, float2(1e-5f));
+    float2 yPos = clamp((ec - c) / spPos, 0.0f, 1.0f);
+    float2 yNeg = clamp((c - ec) / spNeg, 0.0f, 1.0f);
+    float2 rPos = clamp(c + spPos * (yPos / (1.0f + k - k * yPos)), 0.0f, 1.0f);
+    float2 rNeg = clamp(c - spNeg * (yNeg / (1.0f + k - k * yNeg)), 0.0f, 1.0f);
+    float2 res = select(rNeg, rPos, ec >= c);
+    return select(res, e, k <= 1e-5f);
 }
 
 static inline float3 acesFilmic(float3 x) {
@@ -501,6 +512,7 @@ kernel void resolve_hdr_to_nv12(texture2d<float, access::sample> srcHDR    [[tex
     constexpr sampler linSmp(filter::linear, address::clamp_to_edge);
     constexpr sampler nearSmp(filter::nearest, address::clamp_to_edge);
     threadgroup half3 tileRGB[16][16];
+    threadgroup half tileY[16][16]; // Ratchet #73: precomputed luma, avoids 4x dot() per pixel in CAS
 
     uint W = uint(u.params.y);
     uint H = uint(u.params.z);
@@ -513,8 +525,9 @@ kernel void resolve_hdr_to_nv12(texture2d<float, access::sample> srcHDR    [[tex
         // a 1/renderW texel step. CAS below runs on encode-grid neighbors.
         float eu = (float(gid.x) + 0.5f) / float(W);
         float ev = (float(gid.y) + 0.5f) / float(H);
-        float lu = fovInv1D(eu, u.center.x, u.params.w);
-        float lv = fovInv1D(ev, u.center.y, u.params.w);
+        float2 fovUV = fovInv2D(float2(eu, ev), float2(u.center.x, u.center.y), u.params.w);
+        float lu = fovUV.x;
+        float lv = fovUV.y;
         // Metal render-target texture v=0 is top (+Y NDC), while WebGL NV12 row 0
         // is bottom (-Y NDC) with UNPACK_FLIP_Y_WEBGL=false -> flip V here once!
         float2 texUV = float2(lu, 1.0f - lv);
@@ -531,6 +544,7 @@ kernel void resolve_hdr_to_nv12(texture2d<float, access::sample> srcHDR    [[tex
         rgb255 = srgb * 255.0f;
     }
     tileRGB[lid.y][lid.x] = half3(rgb255);
+    tileY[lid.y][lid.x] = half(dot(rgb255, K_Y)); // Ratchet #73: half(yf) stored before barrier
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float phase = fract(u.params.x * 1.73f);
@@ -538,10 +552,10 @@ kernel void resolve_hdr_to_nv12(texture2d<float, access::sample> srcHDR    [[tex
         float yf = dot(rgb255, K_Y);
         float casK = u.center.z;
         if (casK > 0.001f && lid.x > 0u && lid.x < 15u && lid.y > 0u && lid.y < 15u) {
-            float yn = dot(float3(tileRGB[lid.y - 1u][lid.x]), K_Y);
-            float ys = dot(float3(tileRGB[lid.y + 1u][lid.x]), K_Y);
-            float yw = dot(float3(tileRGB[lid.y][lid.x - 1u]), K_Y);
-            float ye = dot(float3(tileRGB[lid.y][lid.x + 1u]), K_Y);
+            float yn = float(tileY[lid.y - 1u][lid.x]);
+            float ys = float(tileY[lid.y + 1u][lid.x]);
+            float yw = float(tileY[lid.y][lid.x - 1u]);
+            float ye = float(tileY[lid.y][lid.x + 1u]);
             float mn = min(min(min(yn, ys), min(yw, ye)), yf);
             float mx = max(max(max(yn, ys), max(yw, ye)), yf);
             float amp = clamp(min(mn, 255.0f - mx) / max(mx, 1.0f), 0.0f, 1.0f);
