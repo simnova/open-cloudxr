@@ -379,7 +379,7 @@ func (s *Server) Start(parent context.Context) error {
 		CheckOrigin: func(*http.Request) bool { return true },
 	}
 
-	s.wg.Add(5)
+	s.wg.Add(4)
 	go func() {
 		defer s.wg.Done()
 		s.aimdLoop()
@@ -396,13 +396,10 @@ func (s *Server) Start(parent context.Context) error {
 			s.log.Error("webtransport server error", "err", err)
 		}
 	}()
-	for eye := 0; eye < 2; eye++ {
-		e := eye
-		go func() {
-			defer s.wg.Done()
-			s.sendLoop(e)
-		}()
-	}
+	go func() {
+		defer s.wg.Done()
+		s.pairSendLoop()
+	}()
 
 	return nil
 }
@@ -809,7 +806,7 @@ func (s *Server) markEyeNeedsIDRMode(eye int, realLoss bool) {
 
 var magicStream = [4]byte{'Q', '7', '2', 'S'}
 
-func (s *Server) sendLoop(eye int) {
+func (s *Server) pairSendLoop() {
 	var curSess *webtransport.Session
 	var curStream *webtransport.SendStream
 	var pktBuf []byte
@@ -825,36 +822,175 @@ func (s *Server) sendLoop(eye int) {
 	}
 	defer closeStream(false)
 
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case f := <-s.sendCh[eye]:
-			// Only drop backlog on genuine severe congestion (channel nearly full >= 14 frames
-			// = >155 ms stale). Normal 30-105 ms Wi-Fi TXOP/DTIM bursts queue 3-10 frames and
-			// drain smoothly over persistent Q72S without breaking the HEVC DPB chain!
-			skipped := 0
-			if len(s.sendCh[eye]) >= 14 {
-				for len(s.sendCh[eye]) > 0 {
-					select {
-					case newer := <-s.sendCh[eye]:
-						f = newer
-						skipped++
-					default:
-					}
+	// Severe-congestion backlog guard (same >=14 threshold as before): if the
+	// channel for this eye is nearly full (>= 14 frames = >155 ms stale),
+	// fast-forward to the newest frame. Normal 30-105 ms Wi-Fi TXOP/DTIM
+	// bursts queue 3-10 frames and drain smoothly without breaking HEVC DPB.
+	drainSevere := func(eye int, f encoder.EncodedFrame) (encoder.EncodedFrame, bool) {
+		if len(s.sendCh[eye]) < 14 {
+			return f, false
+		}
+		skipped := 0
+		for {
+			select {
+			case newer := <-s.sendCh[eye]:
+				f = newer
+				skipped++
+			default:
+				goto drained
+			}
+		}
+	drained:
+		if skipped > 0 && !f.IsKey {
+			s.framesDropped[eye].Add(uint64(skipped + 1))
+			s.markEyeNeedsIDR(eye)
+			return f, true
+		}
+		return f, false
+	}
+
+	var pending *encoder.EncodedFrame
+	var timer *time.Timer
+	var timerC <-chan time.Time
+
+	armTimer := func() {
+		if timer == nil {
+			timer = time.NewTimer(4 * time.Millisecond)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
 				}
 			}
-			if skipped > 0 && !f.IsKey {
-				s.framesDropped[eye].Add(uint64(skipped + 1))
-				s.markEyeNeedsIDR(eye)
+			timer.Reset(4 * time.Millisecond)
+		}
+		timerC = timer.C
+	}
+	disarmTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timerC = nil
+		}
+	}
+
+	// handleNew parks or pairs a freshly arrived frame against pending.
+	// It sends completed solos/pairs via writePairPersistent and maintains pending.
+	handleNew := func(nf encoder.EncodedFrame) {
+		if pending == nil {
+			cp := nf
+			pending = &cp
+			armTimer()
+			return
+		}
+		if nf.Eye == pending.Eye {
+			// Same eye advanced while sibling missing: flush old solo now
+			// to preserve order, then park the newer frame with a fresh window.
+			old := *pending
+			s.writePairPersistent([]encoder.EncodedFrame{old}, &curSess, &curStream, &pktBuf)
+			cp := nf
+			pending = &cp
+			armTimer()
+			return
+		}
+		if nf.PairID == pending.PairID {
+			// Matched stereo pair: L then R in ONE contiguous write.
+			var batch []encoder.EncodedFrame
+			if pending.Eye == 0 {
+				batch = []encoder.EncodedFrame{*pending, nf}
+			} else {
+				batch = []encoder.EncodedFrame{nf, *pending}
+			}
+			s.writePairPersistent(batch, &curSess, &curStream, &pktBuf)
+			pending = nil
+			disarmTimer()
+			return
+		}
+		// Different pair IDs: sibling for pending never arrived; flush pending
+		// solo, then park the new frame.
+		old := *pending
+		s.writePairPersistent([]encoder.EncodedFrame{old}, &curSess, &curStream, &pktBuf)
+		cp := nf
+		pending = &cp
+		armTimer()
+	}
+
+	for {
+		if pending == nil {
+			select {
+			case <-s.ctx.Done():
+				disarmTimer()
+				return
+			case f := <-s.sendCh[0]:
+				nf, drop := drainSevere(0, f)
+				if drop {
+					continue
+				}
+				handleNew(nf)
+			case f := <-s.sendCh[1]:
+				nf, drop := drainSevere(1, f)
+				if drop {
+					continue
+				}
+				handleNew(nf)
+			}
+			continue
+		}
+		select {
+		case <-s.ctx.Done():
+			disarmTimer()
+			return
+		case f := <-s.sendCh[0]:
+			nf, drop := drainSevere(0, f)
+			if drop {
 				continue
 			}
-			s.writeEyeFramePersistent(f, &curSess, &curStream, &pktBuf)
+			handleNew(nf)
+		case f := <-s.sendCh[1]:
+			nf, drop := drainSevere(1, f)
+			if drop {
+				continue
+			}
+			handleNew(nf)
+		case <-timerC:
+			old := *pending
+			pending = nil
+			timerC = nil
+			s.writePairPersistent([]encoder.EncodedFrame{old}, &curSess, &curStream, &pktBuf)
 		}
 	}
 }
 
-func (s *Server) writeEyeFramePersistent(f encoder.EncodedFrame, curSess **webtransport.Session, curStream **webtransport.SendStream, pktBuf *[]byte) {
+func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **webtransport.Session, curStream **webtransport.SendStream, pktBuf *[]byte) {
+	if len(frames) == 0 {
+		return
+	}
+	// Canonical L-then-R order when both eyes are present.
+	if len(frames) == 2 && frames[0].Eye > frames[1].Eye {
+		frames[0], frames[1] = frames[1], frames[0]
+	}
+
+	type admittedFrame struct {
+		f         encoder.EncodedFrame
+		poseSeq   uint32
+		sampleMs  float64
+		c2w, proj [16]float32
+		prev      uint32
+		wasDirty  bool
+		genBefore uint64
+		rawHdr    [FrameHdrLen]byte
+	}
+	type rejectedFrame struct {
+		f        encoder.EncodedFrame
+		silent   bool // sessGen lap: drop without counters/IDR
+		dirtyPre bool // dirty P-frame discard: realLoss=false
+	}
+
 	s.mu.Lock()
 	sess := s.sess
 	if sess == nil {
@@ -873,149 +1009,206 @@ func (s *Server) writeEyeFramePersistent(f encoder.EncodedFrame, curSess **webtr
 		}
 		*curSess = sess
 	}
-	// Never transmit a P-frame after any drop on this eye: wait for a clean IDR
-	// so Quest 3's hardware HEVC decoder never reconstructs against a missing ref.
-	// Use realLoss=false here so discarding expected pre-IDR P-frames never bumps
-	// lossGen while a recovery IDR is in flight.
-	wasDirty := s.eyeNeedsIDR[f.Eye]
-	genBefore := s.lossGen[f.Eye]
-	if !f.IsKey && wasDirty {
-		s.mu.Unlock()
-		s.framesDropped[f.Eye].Add(1)
-		s.markEyeNeedsIDRMode(f.Eye, false)
-		return
-	}
-	snap := s.pairMeta[f.PairID%256]
-	if snap.pairID == f.PairID && snap.sessGen != s.sessGen {
-		// Discard pre-connect in-flight frame from an older session generation so
-		// it can never poison prevSeq or send stale coordinates to the new client.
-		s.mu.Unlock()
-		return
-	}
-	var poseSeq uint32
-	var sampleMs float64
-	var c2w, proj [16]float32
-	switch {
-	case snap.pairID == f.PairID && snap.poseSeq > 0:
-		poseSeq = snap.poseSeq
-		sampleMs = snap.sampleMs
-		c2w = snap.c2w[f.Eye]
-		proj = snap.proj[f.Eye]
-	case s.hasPose:
-		// Never stamp synthetic standing matrices onto a real headset frame if pairMeta lapped.
-		s.mu.Unlock()
-		s.framesDropped[f.Eye].Add(1)
-		s.markEyeNeedsIDR(f.Eye)
-		return
-	default:
-		s.nextPoseSeq++
-		poseSeq = s.nextPoseSeq
-		sampleMs = float64(f.PTSMicros) / 1000.0
-		c2w, proj = defaultEyeMatrices(f.Eye)
-	}
-	prev := s.prevSeq[f.Eye]
-	if f.IsKey {
-		prev = 0
-	} else if poseSeq <= prev {
-		s.mu.Unlock()
-		s.framesDropped[f.Eye].Add(1)
-		s.markEyeNeedsIDR(f.Eye)
-		return
+	var admitted []admittedFrame
+	var rejected []rejectedFrame
+	for _, f := range frames {
+		wasDirty := s.eyeNeedsIDR[f.Eye]
+		genBefore := s.lossGen[f.Eye]
+		// Never transmit a P-frame after any drop on this eye: wait for a clean IDR
+		// so Quest 3's hardware HEVC decoder never reconstructs against a missing ref.
+		// Use realLoss=false here so discarding expected pre-IDR P-frames never bumps
+		// lossGen while a recovery IDR is in flight.
+		if !f.IsKey && wasDirty {
+			rejected = append(rejected, rejectedFrame{f: f, dirtyPre: true})
+			continue
+		}
+		snap := s.pairMeta[f.PairID%256]
+		if snap.pairID == f.PairID && snap.sessGen != s.sessGen {
+			// Discard pre-connect in-flight frame from an older session generation so
+			// it can never poison prevSeq or send stale coordinates to the new client.
+			rejected = append(rejected, rejectedFrame{f: f, silent: true})
+			continue
+		}
+		var poseSeq uint32
+		var sampleMs float64
+		var c2w, proj [16]float32
+		switch {
+		case snap.pairID == f.PairID && snap.poseSeq > 0:
+			poseSeq = snap.poseSeq
+			sampleMs = snap.sampleMs
+			c2w = snap.c2w[f.Eye]
+			proj = snap.proj[f.Eye]
+		case s.hasPose:
+			// Never stamp synthetic standing matrices onto a real headset frame if pairMeta lapped.
+			rejected = append(rejected, rejectedFrame{f: f})
+			continue
+		default:
+			s.nextPoseSeq++
+			poseSeq = s.nextPoseSeq
+			sampleMs = float64(f.PTSMicros) / 1000.0
+			c2w, proj = defaultEyeMatrices(f.Eye)
+		}
+		prev := s.prevSeq[f.Eye]
+		if f.IsKey {
+			prev = 0
+		} else if poseSeq <= prev {
+			rejected = append(rejected, rejectedFrame{f: f})
+			continue
+		}
+		admitted = append(admitted, admittedFrame{
+			f: f, poseSeq: poseSeq, sampleMs: sampleMs,
+			c2w: c2w, proj: proj, prev: prev,
+			wasDirty: wasDirty, genBefore: genBefore,
+		})
 	}
 	s.mu.Unlock()
 
-	hdr := FrameHeader{
-		PoseSeq:     poseSeq,
-		PrevEncoded: prev,
-		Eye:         uint8(f.Eye),
-		IsKey:       f.IsKey,
-		TopDown:     f.TopDown,
-		SampleMs:    sampleMs,
-		Width:       s.cfg.Width,
-		Height:      s.cfg.Height,
-		HVCCLen:     uint32(len(f.HVCC)),
-		AULen:       uint32(len(f.AU)),
-		Epoch:       max(f.CodecEpoch, 1),
-		CamToWorld:  c2w,
-		Proj:        proj,
+	for _, r := range rejected {
+		if r.silent {
+			continue
+		}
+		s.framesDropped[r.f.Eye].Add(1)
+		if r.dirtyPre {
+			s.markEyeNeedsIDRMode(r.f.Eye, false)
+		} else {
+			s.markEyeNeedsIDR(r.f.Eye)
+		}
 	}
-	rawHdr, err := hdr.Encode()
-	if err != nil {
-		s.framesDropped[f.Eye].Add(1)
-		s.markEyeNeedsIDR(f.Eye)
+	if len(admitted) == 0 {
+		return
+	}
+
+	// Encode headers; drop any frame that fails validation.
+	kept := admitted[:0]
+	for _, a := range admitted {
+		hdr := FrameHeader{
+			PoseSeq:     a.poseSeq,
+			PrevEncoded: a.prev,
+			Eye:         uint8(a.f.Eye),
+			IsKey:       a.f.IsKey,
+			TopDown:     a.f.TopDown,
+			SampleMs:    a.sampleMs,
+			Width:       s.cfg.Width,
+			Height:      s.cfg.Height,
+			HVCCLen:     uint32(len(a.f.HVCC)),
+			AULen:       uint32(len(a.f.AU)),
+			Epoch:       max(a.f.CodecEpoch, 1),
+			CamToWorld:  a.c2w,
+			Proj:        a.proj,
+		}
+		rawHdr, err := hdr.Encode()
+		if err != nil {
+			s.framesDropped[a.f.Eye].Add(1)
+			s.markEyeNeedsIDR(a.f.Eye)
+			continue
+		}
+		a.rawHdr = rawHdr
+		kept = append(kept, a)
+	}
+	admitted = kept
+	if len(admitted) == 0 {
 		return
 	}
 
 	timeout := 350 * time.Millisecond
-	if f.IsKey {
-		timeout = 800 * time.Millisecond
+	for _, a := range admitted {
+		if a.f.IsKey {
+			timeout = 800 * time.Millisecond
+			break
+		}
 	}
 
-	// On recovery IDR after a drop/stall, gracefully close the old stream at the
-	// record boundary (clean EOF in consumeEyeStream, zero false needKey storm!)
-	// and open a fresh Q72S stream so the new IDR bypasses any stale retransmits.
-	if f.IsKey && wasDirty && *curStream != nil {
+	// On paired recovery IDR after a drop/stall, gracefully close the old stream
+	// ONCE at the record boundary (clean EOF in consumeEyeStream, zero false
+	// needKey storm!) and open a single fresh Q72S stream so the new IDRs bypass
+	// any stale retransmits.
+	needReset := false
+	for _, a := range admitted {
+		if a.f.IsKey && a.wasDirty {
+			needReset = true
+			break
+		}
+	}
+	if needReset && *curStream != nil {
 		_ = (*curStream).Close()
 		*curStream = nil
 	}
 
-	// Open ONE persistent Q72S uni-stream per eye per session (eliminates 180
-	// OpenUniStreamSync/s + MAX_STREAMS flow-control stalls over Wi-Fi!).
+	// Open ONE unified persistent Q72S uni-stream per session (eliminates
+	// per-eye OpenUniStreamSync/s + MAX_STREAMS flow-control stalls over Wi-Fi!).
 	if *curStream == nil {
 		ctx, cancel := context.WithTimeout(s.ctx, timeout)
 		str, openErr := sess.OpenUniStreamSync(ctx)
 		cancel()
 		if openErr != nil {
-			s.framesDropped[f.Eye].Add(1)
-			s.netDrops[f.Eye].Add(1)
-			s.markEyeNeedsIDR(f.Eye)
+			for _, a := range admitted {
+				s.framesDropped[a.f.Eye].Add(1)
+				s.netDrops[a.f.Eye].Add(1)
+				s.markEyeNeedsIDR(a.f.Eye)
+			}
 			return
 		}
 		_ = str.SetWriteDeadline(time.Now().Add(timeout))
 		if _, wErr := str.Write(magicStream[:]); wErr != nil {
 			str.CancelWrite(1)
-			s.framesDropped[f.Eye].Add(1)
-			s.netDrops[f.Eye].Add(1)
-			s.markEyeNeedsIDR(f.Eye)
+			for _, a := range admitted {
+				s.framesDropped[a.f.Eye].Add(1)
+				s.netDrops[a.f.Eye].Add(1)
+				s.markEyeNeedsIDR(a.f.Eye)
+			}
 			return
 		}
 		*curStream = str
 	}
 
-	// Assemble into one contiguous buffer so header + hvcc + AU enter QUIC in a single write.
-	needLen := len(rawHdr) + len(f.HVCC) + len(f.AU)
+	// Assemble all admitted Q72F records into ONE contiguous buffer so L+R enter
+	// QUIC in a single Write over the single persistent stream.
+	needLen := 0
+	for _, a := range admitted {
+		needLen += len(a.rawHdr) + len(a.f.HVCC) + len(a.f.AU)
+	}
 	if cap(*pktBuf) < needLen {
 		*pktBuf = make([]byte, needLen)
 	}
 	buf := (*pktBuf)[:needLen]
-	off := copy(buf, rawHdr[:])
-	if len(f.HVCC) > 0 {
-		off += copy(buf[off:], f.HVCC)
+	off := 0
+	for _, a := range admitted {
+		off += copy(buf[off:], a.rawHdr[:])
+		if len(a.f.HVCC) > 0 {
+			off += copy(buf[off:], a.f.HVCC)
+		}
+		off += copy(buf[off:], a.f.AU)
 	}
-	copy(buf[off:], f.AU)
 
 	str := *curStream
 	_ = str.SetWriteDeadline(time.Now().Add(timeout))
 	if _, err := str.Write(buf); err != nil {
 		str.CancelWrite(1)
 		*curStream = nil
-		s.framesDropped[f.Eye].Add(1)
-		s.netDrops[f.Eye].Add(1)
-		s.markEyeNeedsIDR(f.Eye)
+		for _, a := range admitted {
+			s.framesDropped[a.f.Eye].Add(1)
+			s.netDrops[a.f.Eye].Add(1)
+			s.markEyeNeedsIDR(a.f.Eye)
+		}
 		return
 	}
 
-	// Advance prevSeq ONLY after the entire Q72F record was committed to the persistent stream,
-	// and clear eyeNeedsIDR ONLY if no newer lossGen fired while Write was in flight.
+	// Advance prevSeq ONLY after the Q72F records were committed to the persistent
+	// stream, and clear eyeNeedsIDR ONLY if no newer lossGen fired while Write
+	// was in flight.
 	s.mu.Lock()
 	if s.sess == sess {
-		s.prevSeq[f.Eye] = poseSeq
-		if f.IsKey && s.lossGen[f.Eye] == genBefore {
-			s.eyeNeedsIDR[f.Eye] = false
+		for _, a := range admitted {
+			s.prevSeq[a.f.Eye] = a.poseSeq
+			if a.f.IsKey && s.lossGen[a.f.Eye] == a.genBefore {
+				s.eyeNeedsIDR[a.f.Eye] = false
+			}
 		}
 	}
 	s.mu.Unlock()
-	s.framesSent[f.Eye].Add(1)
+	for _, a := range admitted {
+		s.framesSent[a.f.Eye].Add(1)
+	}
 }
 
 // Shutdown gracefully closes HTTP, WebTransport, and active sessions.

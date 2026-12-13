@@ -366,7 +366,7 @@ func runURLBridgeLoop(ctx context.Context, srv *transport.Server, bridge *urlbri
 	const (
 		targetPeriod    = time.Second / 90
 		minPoseInterval = 8500 * time.Microsecond
-		fallbackPeriod  = 36000 * time.Microsecond
+		fallbackPeriod  = 18000 * time.Microsecond
 	)
 	start := time.Now()
 	var pairID uint64
@@ -470,8 +470,8 @@ func runSystemAudioLoop(ctx context.Context, srv *transport.Server, tap *audio.S
 }
 
 func runSpatialAudioLoop(ctx context.Context, srv *transport.Server, eng *audio.SpatialEngine) {
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
+	start := time.Now()
+	var tickIdx uint64
 
 	var pcm [audio.FrameSamples10ms * 2]int16
 	var ulaw [audio.FrameSamples10ms * 2]byte
@@ -480,10 +480,24 @@ func runSpatialAudioLoop(ctx context.Context, srv *transport.Server, eng *audio.
 	var prevTrig [2]bool
 
 	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
+		tickIdx++
+		deadline := start.Add(time.Duration(tickIdx) * 10 * time.Millisecond)
+		if wait := time.Until(deadline); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		} else {
+			if ctx.Err() != nil {
+				return
+			}
+			if -wait > 30*time.Millisecond {
+				start = time.Now()
+				tickIdx = 0
+			}
 		}
 		if c2w, ok := srv.LatestHeadC2W(); ok {
 			eng.SetListenerFromC2W(c2w)
@@ -526,7 +540,7 @@ func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder
 	const (
 		targetPeriod    = time.Second / 90
 		minPoseInterval = 8500 * time.Microsecond
-		fallbackPeriod  = 36000 * time.Microsecond
+		fallbackPeriod  = 18000 * time.Microsecond
 	)
 	start := time.Now()
 	var pairID uint64

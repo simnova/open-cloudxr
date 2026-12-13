@@ -16,8 +16,8 @@ import (
 )
 
 // TestPersistentQ72SStreamsLoopback proves that 150 stereo pairs (300 eye frames)
-// flow end-to-end over real QUIC/WebTransport using ONLY 2 persistent Q72S uni-streams
-// (1 Left + 1 Right), with exact Q72F framing and zero per-frame stream opens.
+// flow end-to-end over real QUIC/WebTransport using ONLY 1 unified persistent
+// Q72S pair uni-stream, with exact Q72F framing and zero per-frame stream opens.
 func TestPersistentQ72SStreamsLoopback(t *testing.T) {
 	srv, err := NewServer(ServerConfig{
 		HTTPAddr: "127.0.0.1:0",
@@ -164,7 +164,7 @@ func TestPersistentQ72SStreamsLoopback(t *testing.T) {
 			received[0].Load(), received[1].Load(), streamsOpened.Load())
 	}
 
-	if got := streamsOpened.Load(); got != 2 {
-		t.Fatalf("expected exactly 2 persistent Q72S streams (1 L + 1 R) for %d stereo pairs, got %d", totalPairs, got)
+	if got := streamsOpened.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 unified persistent Q72S pair stream for %d stereo pairs, got %d", totalPairs, got)
 	}
 }

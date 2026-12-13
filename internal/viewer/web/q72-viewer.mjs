@@ -1513,7 +1513,6 @@ export class Q72Viewer {
           const pulse = 0.03 + 0.02 * Math.sin(now * 0.005);
           this.uploadHudIfDirty();
           for (let eye = 0; eye < 2; eye++) this.drawLoadingEye(eye, views[eye], pulse, views);
-          try { this.asm._setNeedKey(now); } catch { this.asm.needKey = true; }
           return;
         }
         if (!Hs.every(homographyCoversViewport)) { this.outOfRange++; }
