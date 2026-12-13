@@ -126,10 +126,10 @@ fragment float4 sky_frag(SkyOut in [[stage_in]],
     // Warm sunlit Mediterranean sky zenith -> crisp horizon haze
     float3 zenith  = float3(0.08f, 0.24f, 0.62f);
     float3 horizon = float3(0.58f, 0.74f, 0.92f);
-    float3 col = mix(horizon, zenith, pow(h, 0.55f));
+    float3 col = mix(horizon, zenith, fast::powr(h, 0.55f));
     float sunDot = max(dot(rd, sun), 0.0f);
-    col += float3(1.0f, 0.88f, 0.65f) * pow(sunDot, 12.0f) * 0.35f;
-    col += float3(4.5f, 3.8f, 2.8f) * pow(sunDot, 256.0f);
+    col += float3(1.0f, 0.88f, 0.65f) * fast::powr(sunDot, 12.0f) * 0.35f;
+    col += float3(4.5f, 3.8f, 2.8f) * fast::powr(sunDot, 256.0f);
     return float4(col, 1.0f);
 }
 
@@ -142,11 +142,14 @@ vertex PbrOut pbr_vert(const device CxrVertex *verts [[buffer(0)]],
     float3 p = float3(verts[vid].pos);
     float3 n = float3(verts[vid].norm);
     float4 t = float4(verts[vid].tangent);
-    for (int h = 0; h < 2; h++) {
-        if (u.selMisc[h].x > 0.5f && u.selMisc[h].y > 0.01f) {
-            float d = distance(p, u.selPos[h].xyz);
-            if (d < u.selPos[h].w) {
-                p.y += u.selMisc[h].y * 0.22f;
+    // Ratchet #74: uniform whole-shader guard; 99% of frames skip the loop entirely.
+    if (u.selMisc[0].y > 0.01f || u.selMisc[1].y > 0.01f) {
+        for (int h = 0; h < 2; h++) {
+            if (u.selMisc[h].x > 0.5f && u.selMisc[h].y > 0.01f) {
+                float d = distance(p, u.selPos[h].xyz);
+                if (d < u.selPos[h].w) {
+                    p.y += u.selMisc[h].y * 0.22f;
+                }
             }
         }
     }
@@ -175,10 +178,14 @@ static inline float3 fresnelSchlick(float cosTheta, float3 F0) {
 // Ratchet #73: per-pixel invariants (NdotV, a2, a2m1, gv, k, 1-k) hoisted once
 // in pbr_shade_core and passed in, instead of recomputing 7x (sun + 6 torches).
 // Algebraically identical to the former evalLight/distGGX/geomSmith composition.
+// Ratchet #74: NdotL and albedoDiffuse (= albedo*(1-metallic)*0.31830989f) are
+// likewise precomputed once per pixel/light in pbr_shade_core, so the diffuse
+// factor is not recomputed 7x: (1-F)*(1-metallic)*albedo*0.31830989f becomes
+// (1-F)*albedoDiffuse, identical up to float reassociation.
 static inline float3 evalLightFast(float3 N, float3 V, float3 L, float3 radiance,
-                                   float3 albedo, float metallic, float3 F0,
+                                   float3 F0,
+                                   float NdotL, float3 albedoDiffuse,
                                    float NdotV, float a2, float a2m1, float gv, float k, float oneMinusK) {
-    float NdotL = max(dot(N, L), 0.0f);
     if (NdotL <= 0.0f) return float3(0.0f);
     float3 H = normalize(V + L);
     float NdotH = max(dot(N, H), 0.0f);
@@ -190,8 +197,7 @@ static inline float3 evalLightFast(float3 N, float3 V, float3 L, float3 radiance
     float G = gv * gl;
     float3 F = fresnelSchlick(HdotV, F0);
     float3 spec = (D * G * F) / max(4.0f * NdotV * NdotL, 0.001f);
-    float3 kD = (1.0f - F) * (1.0f - metallic);
-    return (kD * albedo * 0.31830989f + spec) * radiance * NdotL;
+    return ((1.0f - F) * albedoDiffuse + spec) * radiance * NdotL;
 }
 
 static inline float sampleShadowPCF(depth2d<float> shadowMap, sampler shSmp, float3 shadowPos) {
@@ -228,8 +234,7 @@ static inline float3 evalVolumetricSun(depth2d<float> shadowMap, sampler shSmp,
     // Concentrate warm golden sunlit dust inside the upper atrium (y = 0.5..9.5m)
     float hFade = smoothstep(0.0f, 1.4f, sp.y) * smoothstep(10.5f, 4.5f, sp.y);
     if (hFade > 0.01f) {
-        float4 lpos = lightViewProj * float4(sp, 1.0f);
-        float3 sc = lpos.xyz / max(lpos.w, 1e-5f);
+        float3 sc = (lightViewProj * float4(sp, 1.0f)).xyz; // orthographic: w == 1.0f
         float2 suv = sc.xy * float2(0.5f, -0.5f) + 0.5f;
         if (suv.x > 0.01f && suv.x < 0.99f && suv.y > 0.01f && suv.y < 0.99f && sc.z > 0.0f && sc.z < 1.0f) {
             lit = shadowMap.sample_compare(shSmp, suv, sc.z - 0.002f) * hFade;
@@ -279,6 +284,8 @@ static inline float3 pbr_shade_core(PbrOut in,
     float3 V = -rd;
     float3 albedo = bc.rgb;
     float3 F0 = mix(float3(0.04f), albedo, metallic);
+    // Ratchet #74: diffuse factor computed ONCE per pixel (was 7x in evalLightFast).
+    float3 albedoDiffuse = albedo * (1.0f - metallic) * 0.31830989f;
 
     // Ratchet #73: hoist view/roughness invariants ONCE before sun + 6 torches.
     // u.sunDir.xyz is already unit length (scene_darwin.m simd_normalize), so no
@@ -294,16 +301,16 @@ static inline float3 pbr_shade_core(PbrOut in,
 
     // 1. Directional Mediterranean sun + hardware bilinear PCF shadow map
     float shadow = sampleShadowPCF(shadowMap, shSmp, in.shadowPos);
+    float NdotLsun = max(dot(N, Lsun), 0.0f);
     float3 Lo = evalLightFast(N, V, Lsun, float3(3.6f, 3.25f, 2.75f) * u.sunDir.w * shadow,
-                              albedo, metallic, F0, NdotV, a2, a2m1, gv, k, oneMinusK);
+                              F0, NdotLsun, albedoDiffuse, NdotV, a2, a2m1, gv, k, oneMinusK);
 
     // Physical clearcoat GGX specular highlight on polished marble, glass chess pieces & gold trim
     float clearcoat = smoothstep(0.42f, 0.14f, roughness) * (isGlass ? 1.0f : 0.55f);
     if (clearcoat > 0.02f) {
         float3 Hc = normalize(V + Lsun);
         float NdotHc = max(dot(N, Hc), 0.0f);
-        float NdotLc = max(dot(N, Lsun), 0.0f);
-        float ccSpec = distGGX(NdotHc, 0.075f) * 0.25f * NdotLc * shadow;
+        float ccSpec = distGGX(NdotHc, 0.075f) * 0.25f * NdotLsun * shadow;
         Lo += float3(1.1f, 1.02f, 0.90f) * ccSpec * clearcoat * 0.65f;
     }
 
@@ -312,11 +319,15 @@ static inline float3 pbr_shade_core(PbrOut in,
     for (int i = 0; i < 6; i++) {
         float3 toL = u.torchPos[i].xyz - in.worldPos;
         float d2 = dot(toL, toL);
-        if (d2 < 64.0f) {
+        float NdotToL = dot(N, toL);
+        // Ratchet #74: invD > 0, so sign(NdotL) == sign(NdotToL); back-facing
+        // torches skip rsqrt, attenuation and BRDF entirely (identical result:
+        // evalLightFast would have returned 0 for NdotL <= 0 anyway).
+        if (d2 < 64.0f && NdotToL > 0.0f) {
             float invD = rsqrt(max(d2, 0.04f));
             float att = u.torchPos[i].w / (1.0f + 0.22f * d2);
             Lo += evalLightFast(N, V, toL * invD, float3(1.0f, 0.54f, 0.20f) * att,
-                                albedo, metallic, F0, NdotV, a2, a2m1, gv, k, oneMinusK);
+                                F0, NdotToL * invD, albedoDiffuse, NdotV, a2, a2m1, gv, k, oneMinusK);
         }
         // Subtle volumetric warm ember halo around each brazier along the view ray
         float3 camToT = u.torchPos[i].xyz - u.camPos.xyz;
@@ -336,8 +347,8 @@ static inline float3 pbr_shade_core(PbrOut in,
     float3 ambDiffuse = mix(float3(0.18f, 0.15f, 0.13f), float3(0.28f, 0.36f, 0.52f), hemi);
     float3 R = reflect(rd, N);
     float rHemi = clamp(R.y * 0.5f + 0.5f, 0.0f, 1.0f);
-    float3 envSpec = mix(float3(0.22f, 0.17f, 0.14f), float3(0.58f, 0.75f, 1.0f), pow(rHemi, 0.7f));
-    float sunSpec = pow(max(dot(R, Lsun), 0.0f), mix(96.0f, 8.0f, roughness)) * shadow;
+    float3 envSpec = mix(float3(0.22f, 0.17f, 0.14f), float3(0.58f, 0.75f, 1.0f), fast::powr(rHemi, 0.7f));
+    float sunSpec = fast::powr(max(dot(R, Lsun), 0.0f), mix(96.0f, 8.0f, roughness)) * shadow;
     envSpec += float3(3.0f, 2.55f, 2.0f) * sunSpec * (1.0f - roughness * 0.85f);
 
     float3 F = fresnelSchlick(max(dot(N, V), 0.0f), F0);
@@ -485,7 +496,7 @@ static inline float3 acesFilmic(float3 x) {
 }
 
 static inline float3 linearToSrgb(float3 c) {
-    return select(1.055f * pow(max(c, 0.0f), float3(1.0f / 2.4f)) - 0.055f,
+    return select(1.055f * fast::powr(max(c, 0.0f), float3(1.0f / 2.4f)) - 0.055f,
                   c * 12.92f,
                   c <= 0.0031308f);
 }
