@@ -35,6 +35,8 @@ typedef struct q72e_cfg {
   int realtime_mode;        // 0 = driver-default (observe RealTime, no set; default compat),
                             // 1 = force RealTime=TRUE (typed diagnostic; startup receipt verifies),
                             // 2 = force RealTime=FALSE (typed explicit-false; matches vt-pixel-scaling 6.84ms p95 arm)
+  int enc_w;                // 0 = raster width. Nonzero overrides the VT/NV12 size
+  int enc_h;                // (foveated 1792 raster encodes 1536x1536).
 } q72e_cfg_t;
 
 typedef struct q72e *q72e_t;
@@ -172,7 +174,9 @@ int cloudxr_demo_render_submit(cloudxr_demo_t d, q72e_t e, uint64_t pair_id,
 // Sponza + ABeautifulGame with 4x MSAA HDR, 2048px PCF shadow map, 16x Aniso
 // PBR, 6 dynamic torch lights, 3D IWSDK hands/lasers, and foveated NV12 resolve).
 typedef struct cloudxr_scene *cloudxr_scene_t;
-int cloudxr_scene_create(int raster, const char *scene_path, const char *metal_src, cloudxr_scene_t *out);
+// enc_w/enc_h 0 = NV12 pool matches the raster. Nonzero keeps the 4x MSAA HDR
+// render target at the raster and writes NV12 at enc_w x enc_h.
+int cloudxr_scene_create(int raster, int enc_w, int enc_h, const char *scene_path, const char *metal_src, cloudxr_scene_t *out);
 void cloudxr_scene_destroy(cloudxr_scene_t sc);
 int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
                                 int64_t pts_us,

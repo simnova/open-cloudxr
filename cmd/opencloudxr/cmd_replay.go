@@ -647,6 +647,10 @@ func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster 
 	ecfg := encoder.DefaultConfig()
 	ecfg.Raster = raster
 	ecfg.BitrateMbpsPerEye = bitrateMbps
+	// Replay always drives fovK=0.40 on the PBR scene. Decouple NV12 to 1536.
+	if scenePath != "" && raster == encoder.Raster1792x1792 {
+		ecfg.FoveatedEncode = true
+	}
 
 	enc, err := encoder.Open(ecfg, func(f encoder.EncodedFrame) {
 		if f.Status != 0 || len(f.AU) == 0 {

@@ -581,7 +581,11 @@ int q72e_create_verbose(const q72e_cfg_t *cfg, q72e_frame_cb cb, void *ctx, q72e
   if (!cfg || !cb || !out) return -1;
   *out = NULL;
   int W = 0, H = 0;
-  if (q72e_raster_dims(cfg->raster, &W, &H)) return -1;
+  if (cfg->enc_w > 0 && cfg->enc_h > 0) {
+    if ((cfg->enc_w & 1) || (cfg->enc_h & 1)) return -1;
+    W = cfg->enc_w;
+    H = cfg->enc_h;
+  } else if (q72e_raster_dims(cfg->raster, &W, &H)) return -1;
   if (cfg->bitrate_mbps_per_eye < 25 || cfg->bitrate_mbps_per_eye > 30) {
     /* BITRATE lane-private diagnostic: allow exactly 15 Mbps/eye only when
        Q72E_DIAGNOSTIC_15M=1 in the encoder process environment (coordinator

@@ -1272,8 +1272,9 @@ export class Q72Viewer {
         if(uc>=c){float sp=max(1.-c,0.00001);float s=clamp((uc-c)/sp,0.,1.);return clamp(c+sp*((1.+k)*s/(1.+k*s)),0.,1.);}
         float sp=max(c,0.00001);float s=clamp((c-uc)/sp,0.,1.);return clamp(c-sp*((1.+k)*s/(1.+k*s)),0.,1.);}
       void main(){vec3 c=H*vec3(v*2.-1.,1.);if(!(c.z>0.)){gl_FragColor=vec4(0.,0.,0.,1.);return;}
-      vec2 uv=c.xy/c.z*0.5+0.5;if(uv.x<0.||uv.x>1.||uv.y<0.||uv.y>1.){gl_FragColor=vec4(0.,0.,0.,1.);return;}
-      vec2 euv=vec2(fovFwd1D(uv.x,uFovCenter.x,uFovK.x),fovFwd1D(uv.y,uFovCenter.y,uFovK.y));
+      vec2 uv=c.xy/c.z*0.5+0.5;if(uv.x<-0.0015||uv.x>1.0015||uv.y<-0.0015||uv.y>1.0015){gl_FragColor=vec4(0.,0.,0.,1.);return;}
+      vec2 cuv=clamp(uv,0.,1.);
+      vec2 euv=vec2(fovFwd1D(cuv.x,uFovCenter.x,uFovK.x),fovFwd1D(cuv.y,uFovCenter.y,uFovK.y));
       if(uFlipY>0.5)euv.y=1.-euv.y;
       gl_FragColor=texture2D(t,euv);}`;
     const comp = (t, s) => {

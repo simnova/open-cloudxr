@@ -309,11 +309,17 @@ static id<MTLTexture> make_solid_tex(id<MTLDevice> dev, uint8_t r, uint8_t g, ui
     return t;
 }
 
-int cloudxr_scene_create(int raster, const char *scene_path, const char *metal_src, cloudxr_scene_t *out) {
+int cloudxr_scene_create(int raster, int encW, int encH, const char *scene_path, const char *metal_src, cloudxr_scene_t *out) {
     if (!out || !scene_path || !metal_src) return -1;
     *out = NULL;
-    int encW = 0, encH = 0;
-    if (q72e_raster_dims(raster, &encW, &encH) != 0) return -1;
+    int renderW = 0, renderH = 0;
+    if (q72e_raster_dims(raster, &renderW, &renderH) != 0) return -1;
+    // 0,0 keeps NV12 matched to the raster (foveation off / other sizes).
+    if (encW <= 0 || encH <= 0) {
+        encW = renderW;
+        encH = renderH;
+    }
+    if ((encW & 1) || (encH & 1)) return -1;
 
     FILE *fp = fopen(scene_path, "rb");
     if (!fp) {
@@ -364,11 +370,10 @@ int cloudxr_scene_create(int raster, const char *scene_path, const char *metal_s
         struct cloudxr_scene *sc = (struct cloudxr_scene *)calloc(1, sizeof(*sc));
         sc->encW = encW;
         sc->encH = encH;
-        // Render 4x MSAA HDR natively at encode resolution (1792x1792 or 2048x2048)
-        // with memoryless TBDR MSAA attachments so M1 Max locks 90.0 FPS on 4.76M tris
-        // with zero wasted supersample fragment shading prior to HEVC compression.
-        sc->renderW = encW;
-        sc->renderH = encH;
+        // 4x MSAA HDR stays at the full raster (1792x1792 when foveated encode
+        // is 1536x1536). Memoryless TBDR attachments; Möbius resolve writes NV12.
+        sc->renderW = renderW;
+        sc->renderH = renderH;
         sc->numDraws = hdr.numDraws;
         sc->numMaterials = hdr.numMaterials;
         sc->numTextures = hdr.numTextures;

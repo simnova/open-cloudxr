@@ -56,10 +56,11 @@ func runServe(args []string) error {
 	default:
 		return fmt.Errorf("unsupported --raster %d (use 1680, 1792, 2048, or 2176)", *rasterFlag)
 	}
-	encW, encH, err := encRaster.Dimensions()
+	renderW, renderH, err := encRaster.Dimensions()
 	if err != nil {
 		return err
 	}
+	encW, encH := renderW, renderH
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
@@ -90,6 +91,14 @@ func runServe(args []string) error {
 	if *targetURL != "" {
 		// External WebXR URLs render uniform rectilinear stereo eyes in host Chromium.
 		fovMode = "off"
+	}
+	// Ratchet #22: foveated 1792 raster still shades 1792x1792 4x MSAA HDR.
+	// NV12/HEVC and the Q72S header shrink to 1536x1536. URL mode stays matched.
+	foveatedEncode := *targetURL == "" && *scenePath != "" && fovMode != "off" && encRaster == encoder.Raster1792x1792
+	if foveatedEncode {
+		encW, encH = encoder.FoveatedEncodeWH, encoder.FoveatedEncodeWH
+	}
+	if *targetURL != "" {
 		if *bitrate == 15 {
 			*bitrate = 35
 		}
@@ -280,6 +289,7 @@ func runServe(args []string) error {
 	} else if *testPattern || *scenePath != "" {
 		ecfg := encoder.DefaultConfig()
 		ecfg.Raster = encRaster
+		ecfg.FoveatedEncode = foveatedEncode
 		ecfg.BitrateMbpsPerEye = *bitrate
 		enc, err = encoder.Open(ecfg, srv.SendEyeFrame)
 		if err != nil {
@@ -345,7 +355,7 @@ func runServe(args []string) error {
 	case bridge != nil:
 		fmt.Printf("  External WebXR:    %s (%dx%d/eye @ 90 Hz, %d Mbps/eye via host GPU)\n", *targetURL, encW, encH, *bitrate)
 	case *scenePath != "":
-		fmt.Printf("  VideoToolbox:      Metal 4x MSAA HDR PBR scene (%s) %dx%d @ 90 Hz (%d Mbps/eye)\n", *scenePath, encW, encH, *bitrate)
+		fmt.Printf("  VideoToolbox:      Metal 4x MSAA HDR PBR scene (%s) render %dx%d encode %dx%d @ 90 Hz (%d Mbps/eye)\n", *scenePath, renderW, renderH, encW, encH, *bitrate)
 	case *testPattern:
 		fmt.Printf("  VideoToolbox:      live 6-DoF 3D Metal stereo demo %dx%d @ 90 Hz (%d Mbps/eye)\n", encW, encH, *bitrate)
 	}

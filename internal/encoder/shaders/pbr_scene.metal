@@ -516,6 +516,9 @@ kernel void resolve_hdr_to_nv12(texture2d<float, access::sample> srcHDR    [[tex
 
     float3 rgb255 = float3(0.0f);
     if (inBounds) {
+        // W/H are the NV12 encode size (1536 when foveated). UV is normalized,
+        // so the linear sample addresses the full raster HDR (1792) without
+        // a 1/renderW texel step. CAS below runs on encode-grid neighbors.
         float eu = (float(gid.x) + 0.5f) / float(W);
         float ev = (float(gid.y) + 0.5f) / float(H);
         float lu = fovInv1D(eu, u.center.x, u.params.w);

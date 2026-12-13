@@ -28,6 +28,10 @@ const (
 	Raster2176x2176 Raster = 3
 )
 
+// FoveatedEncodeWH is the NV12/HEVC size used when FoveatedEncode is set on
+// Raster1792x1792. 1536 is divisible by 64 (NV12 chroma 768x768).
+const FoveatedEncodeWH = 1536
+
 // Dimensions returns the width and height in pixels for the raster.
 func (r Raster) Dimensions() (width, height int, err error) {
 	switch r {
@@ -52,6 +56,12 @@ type Config struct {
 	LowLatencyRTVC    bool // use hevc.rtvc + BaseFrameQP still-hold pulses (recommended)
 	StillQPPulse      bool // enable alternating-eye still-hold quality refresh
 	RealtimeMode      int  // 0 = driver default, 1 = force true, 2 = force false
+	// FoveatedEncode decouples the NV12/HEVC size from the Metal raster when
+	// Raster is 1792x1792 and foveation is active: the GPU still shades
+	// 1792x1792 4x MSAA HDR, and VideoToolbox encodes 1536x1536 (Möbius k
+	// applied in the resolve). Other rasters, and foveation off, keep
+	// encW == renderW.
+	FoveatedEncode bool
 }
 
 // DefaultConfig returns the recommended Apple Silicon hevc.rtvc configuration.
@@ -66,9 +76,22 @@ func DefaultConfig() Config {
 	}
 }
 
+// EncodeDimensions is the VideoToolbox / Q72S NV12 size. The Metal raster
+// stays at Raster.Dimensions(). FoveatedEncode only shrinks 1792x1792.
+func (c Config) EncodeDimensions() (width, height int, err error) {
+	w, h, err := c.Raster.Dimensions()
+	if err != nil {
+		return 0, 0, err
+	}
+	if c.FoveatedEncode && c.Raster == Raster1792x1792 {
+		return FoveatedEncodeWH, FoveatedEncodeWH, nil
+	}
+	return w, h, nil
+}
+
 // Validate checks Config fields before touching hardware.
 func (c Config) Validate() error {
-	if _, _, err := c.Raster.Dimensions(); err != nil {
+	if _, _, err := c.EncodeDimensions(); err != nil {
 		return err
 	}
 	if c.FPS != 90 {

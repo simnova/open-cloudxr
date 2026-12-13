@@ -33,6 +33,7 @@ type Session struct {
 	demo         C.cloudxr_demo_t
 	scene        C.cloudxr_scene_t
 	raster       Raster
+	encW, encH   int
 	cbHandle     cgo.Handle
 	shaderTmpDir string
 	startupRep   string
@@ -103,12 +104,19 @@ func Open(cfg Config, onFrame FrameHandler) (*Session, error) {
 	cShader := C.CString(shaderPath)
 	defer C.free(unsafe.Pointer(cShader))
 
+	encW, encH, err := cfg.EncodeDimensions()
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, err
+	}
 	ccfg := C.q72e_cfg_t{
 		raster:               C.int(cfg.Raster),
 		bitrate_mbps_per_eye: C.int(cfg.BitrateMbpsPerEye),
 		fps:                  C.int(cfg.FPS),
 		metal_lib_path:       cShader,
 		realtime_mode:        C.int(cfg.RealtimeMode),
+		enc_w:                C.int(encW),
+		enc_h:                C.int(encH),
 	}
 
 	cbHandle := cgo.NewHandle(onFrame)
@@ -136,6 +144,8 @@ func Open(cfg Config, onFrame FrameHandler) (*Session, error) {
 	return &Session{
 		handle:       raw,
 		raster:       cfg.Raster,
+		encW:         encW,
+		encH:         encH,
 		cbHandle:     cbHandle,
 		shaderTmpDir: tmpDir,
 		startupRep:   cStringFromBuf(propBuf),
@@ -248,7 +258,7 @@ func (s *Session) LoadScene(scenePath string) error {
 	defer C.free(unsafe.Pointer(cPath))
 	defer C.free(unsafe.Pointer(cSrc))
 	var sc C.cloudxr_scene_t
-	if rc := C.cloudxr_scene_create(C.int(s.raster), cPath, cSrc, &sc); rc != 0 || sc == nil {
+	if rc := C.cloudxr_scene_create(C.int(s.raster), C.int(s.encW), C.int(s.encH), cPath, cSrc, &sc); rc != 0 || sc == nil {
 		return fmt.Errorf("encoder: load Metal PBR scene %s failed (rc=%d)", scenePath, int(rc))
 	}
 	s.scene = sc
