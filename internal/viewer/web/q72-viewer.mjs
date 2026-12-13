@@ -93,6 +93,46 @@ function hexToBytes(hex) {
   return b;
 }
 
+// Ratchet #40: fetch the LIVE server cert pin from the same HTTP origin
+// (GET /api/status -> {certHash}) so a stale Quest Browser tab still holding
+// a previous server run's ?hash= can never black-screen on TLS pin mismatch
+// after a restart. Bounded to 1.5 s by default; every failure mode (offline,
+// no endpoint, unit-test harness without a server) returns null and the
+// caller keeps its manual hash untouched.
+export async function fetchLiveCertHashHex(opts = {}) {
+  const fetchFn = opts.fetchImpl ?? (typeof fetch === 'function' ? fetch : null);
+  if (!fetchFn) return null;
+  const url = opts.url ?? '/api/status';
+  const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : 1500;
+  let ctrl = null;
+  try { ctrl = new AbortController(); } catch { ctrl = null; }
+  let timer = null;
+  const timeoutP = new Promise((resolve) => {
+    timer = setTimeout(() => { try { ctrl?.abort(); } catch { /* noop */ } resolve(null); }, timeoutMs);
+  });
+  let fetchP;
+  try {
+    fetchP = Promise.resolve(fetchFn(url, ctrl ? { signal: ctrl.signal } : undefined));
+  } catch {
+    if (timer) clearTimeout(timer);
+    return null;
+  }
+  fetchP.catch(() => {}); // timeout may win the race; never unhandled
+  try {
+    const res = await Promise.race([fetchP, timeoutP]);
+    if (!res || res.ok === false) return null;
+    const j = await res.json();
+    const raw = (j && (j.certHash ?? j.certHashHex ?? j.hash)) ?? null;
+    if (typeof raw !== 'string') return null;
+    const clean = raw.replace(/[^0-9a-fA-F]/g, '').toLowerCase();
+    return clean.length === 64 ? clean : null;
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // ---- HEVC codec derivation from wire hvcC (ISO 14496-15) ----
 // hvcC[0]=version(1), [1]=space(2b)|tier(1b)|profile(5b), [2..5]=compat u32 BE,
 // [6..11]=constraints, [12]=level_idc. Codec string carries profile + level so
@@ -379,6 +419,13 @@ export class Q72Viewer {
     this.dgReader = null;    // single stable datagram reader
     this.dgWriter = null;    // single cached datagram writer (latest-only, no await)
     this.decoders = [null, null];
+    // Ratchet #40 dedicated decode worker (XR mode only, lazy-created on the
+    // first stream; null = main-thread decode path is active/fallback).
+    this.decodeWorker = null;
+    this._workerFailed = false;  // latched per start(): worker/transfer failure -> main-thread fallback
+    this._workerGen = -1;        // viewer generation the live worker was created for
+    this._workerStallBase = 0;   // main-thread ingressStalls offset folded into worker snapshots
+    this._workerRingIdx = new Map(); // "poseSeq:eye" -> ring row index (bounded, see _setWorkerRingIdx)
     this.configured = [false, false];
     this.configCodec = [null, null]; // derived codec string per eye
     this.pendingDecode = [new Map(), new Map()]; // ts(us poseSeq) -> header, bounded
@@ -506,6 +553,8 @@ export class Q72Viewer {
   }
 
   async start() {
+    this._workerFailed = false; // fresh session: retry the decode worker lazily
+    this._workerRingIdx.clear();
     // Isolated WebGPU upload-arm warmup BEFORE the transport ready/start
     // handshake: adapter/device + precreated 2x1792^2 targets/pipeline/
     // sampler. Fail closed with an explicit diagnostic; never gates
@@ -519,6 +568,22 @@ export class Q72Viewer {
         if (!this.wgpuUnsupportedReason) this.wgpuUnsupportedReason = String((e && e.message) || e);
       }
       if (generation !== this.gen) return;
+    }
+    // Ratchet #40: auto-refresh the live cert pin from same-origin /api/status
+    // BEFORE opening WebTransport, so a stale Quest Browser tab (?hash= from a
+    // previous server run) never black-screens on TLS pin mismatch. 1.5 s bound;
+    // any failure (offline / unit test / no endpoint) keeps the manual hash.
+    {
+      const genBeforeRefresh = this.gen;
+      const liveHash = await fetchLiveCertHashHex({ timeoutMs: 1500 });
+      if (genBeforeRefresh !== this.gen) return;
+      if (liveHash) {
+        const curHash = String(this.certHashHex || '').replace(/[^0-9a-fA-F]/g, '').toLowerCase();
+        if (liveHash !== curHash) {
+          this.log('cert hash refreshed from live /api/status (stale pin replaced)');
+          this.certHashHex = liveHash;
+        }
+      }
     }
     const hashes = [hexToBytes(this.certHashHex)];
     this.transport = new WebTransport(this.url, { allowPooling: false, serverCertificateHashes: hashes.map((b) => ({ algorithm: 'sha-256', value: b.buffer })) });
@@ -619,8 +684,12 @@ export class Q72Viewer {
     }
   }
 
-  retainPair(now) {
-    const pair = this.asm.pairReady(now);
+  // Ratchet #40: worker-decoded pairs enter here directly (pairOverride);
+  // the main-thread decode path keeps the legacy asm.pairReady(now) source.
+  // Everything downstream (3-slot rtexRing pre-upload, pairQueue depth <= 2)
+  // is shared unchanged by both paths.
+  retainPair(now, pairOverride = null) {
+    const pair = pairOverride || this.asm.pairReady(now);
     if (!pair) return;
     this.pairedCount++;
     if (this.lastPairMs) {
@@ -758,6 +827,12 @@ export class Q72Viewer {
         try { stream.getReader?.().releaseLock?.(); } catch { /* noop */ }
         continue;
       }
+      // Ratchet #40: in XR mode hand the Q72S uni-stream to the dedicated
+      // decode worker (ownership moves with the transfer; the worker owns
+      // ingest + VideoDecode + stereo assembly from here). Any Worker /
+      // ReadableStream-transfer failure falls through to the main-thread
+      // consumeEyeStream + VideoDecoder path below, unchanged.
+      if (!this.pairStream && this.tryTransferStreamToDecodeWorker(stream, gen)) continue;
       this.inflight++;
       const handler = this.pairStream ? this.handlePairStream(stream) : this.handleStream(stream, gen);
       handler.catch((e) => {
@@ -843,6 +918,238 @@ export class Q72Viewer {
       (h, hvcc, au) => this.onWireFrame(h, hvcc, au),
       { isRunning: () => this.running && gen === this.gen },
     );
+  }
+
+  // ---- Ratchet #40: dedicated decode worker lifecycle ----
+  // XR-only lazy worker (q72-decode-worker.mjs): owns consumeEyeStream +
+  // per-eye VideoDecoders + StereoAssembler; this thread keeps transport,
+  // XR rendering (3-slot rtexRing / pairQueue unchanged), pose/RTT/feedback
+  // loops, and a stats mirror so every counter stays exact. Any failure
+  // latches _workerFailed for the session and the main-thread path above
+  // (handleStream/onWireFrame/submitEncoded/onDecoded) takes over cleanly.
+  ensureDecodeWorker(gen) {
+    if (this.decodeWorker) return true;
+    if (this._workerFailed) return false;
+    if (!(this.mode === 'xr' && typeof Worker === 'function' && typeof window !== 'undefined')) return false;
+    let w;
+    try {
+      w = new Worker(new URL('./q72-decode-worker.mjs', import.meta.url), { type: 'module' });
+    } catch (e) {
+      this._latchDecodeWorkerFailed(`create failed: ${(e && e.message) || e}`);
+      return false;
+    }
+    const genAtCreate = gen;
+    w.onmessage = (ev) => {
+      try { this.onDecodeWorkerMessage((ev && ev.data) || {}, genAtCreate); }
+      catch (e) { this.log(`decode worker message error: ${(e && e.message) || e}`); }
+    };
+    w.onerror = (ev) => {
+      if (genAtCreate === this.gen) this._latchDecodeWorkerFailed(`error: ${(ev && ev.message) || 'worker error'}`);
+    };
+    w.onmessageerror = () => {
+      if (genAtCreate === this.gen) this._latchDecodeWorkerFailed('messageerror (ReadableStream transfer unsupported)');
+    };
+    this.decodeWorker = w;
+    this._workerGen = genAtCreate;
+    this._workerStallBase = this.ingressStalls;
+    try {
+      // Clock-origin sync: the worker stamps receipt/decode/needKey times with
+      // winNow() = performance.now() + (workerTimeOrigin - mainTimeOrigin), so
+      // every timestamp stays on this exact Window clock.
+      w.postMessage({
+        type: 'init',
+        mainTimeOrigin: performance.timeOrigin,
+        holdMs: this.asm.holdMs,
+        encodeHoldMs: this.asm.encodeHoldMs,
+      });
+    } catch (e) {
+      this._latchDecodeWorkerFailed(`init failed: ${(e && e.message) || e}`);
+      return false;
+    }
+    return true;
+  }
+
+  tryTransferStreamToDecodeWorker(stream, gen) {
+    if (!(this.mode === 'xr' && typeof Worker === 'function' && typeof window !== 'undefined')) return false;
+    if (this.pairStream) return false;
+    if (!this.ensureDecodeWorker(gen)) return false;
+    try {
+      this.decodeWorker.postMessage({ type: 'stream', readable: stream, epoch: gen }, [stream]);
+      return true;
+    } catch (e) {
+      this._latchDecodeWorkerFailed(`stream transfer failed: ${(e && e.message) || e}`);
+      return false; // caller falls back to main-thread handleStream for this stream
+    }
+  }
+
+  _latchDecodeWorkerFailed(reason) {
+    if (!this._workerFailed) this.log(`decode worker unavailable (${reason}); main-thread decode fallback`);
+    this._workerFailed = true;
+    try { this.decodeWorker?.terminate(); } catch { /* noop */ }
+    this.decodeWorker = null;
+    this._workerGen = -1;
+    this._workerRingIdx.clear();
+    // Main-thread decoders sat idle while the worker owned decode: force a
+    // fresh paired-key configuration on the fallback path.
+    this.configured = [false, false];
+    this.configCodec = [null, null];
+    for (const d of this.decoders) { try { d?.reset?.(); } catch { /* noop */ } }
+  }
+
+  forwardWorkerNeedKey() {
+    if (!this.decodeWorker || this._workerFailed) return;
+    try {
+      this.decodeWorker.postMessage({ type: 'need-key', nowMs: performance.now() });
+    } catch (e) {
+      this._latchDecodeWorkerFailed(`need-key forward failed: ${(e && e.message) || e}`);
+    }
+  }
+
+  _setWorkerRingIdx(poseSeq, eye, idx) {
+    this._workerRingIdx.set(`${poseSeq}:${eye}`, idx);
+    while (this._workerRingIdx.size > 4096) {
+      this._workerRingIdx.delete(this._workerRingIdx.keys().next().value);
+    }
+  }
+
+  // Apply one worker statsDelta snapshot. Counter fields are absolute worker
+  // values (idempotent); auBytesDelta accumulates onto the HUD counter the
+  // main thread consumes; ingressStalls folds in the main-thread offset taken
+  // at worker creation so stream-arrival stalls counted here are preserved.
+  applyWorkerStats(sd) {
+    if (!sd || typeof sd !== 'object') return;
+    if (Number.isInteger(sd.ingressStalls)) {
+      this.ingressStalls = sd.ingressStalls + (this._workerStallBase | 0);
+    }
+    if (Number.isFinite(sd.lastReceiptMs) && sd.lastReceiptMs > 0) this.lastReceiptMs = sd.lastReceiptMs;
+    if (Array.isArray(sd.decodedCount)) {
+      this.decodedCount[0] = sd.decodedCount[0] || 0;
+      this.decodedCount[1] = sd.decodedCount[1] || 0;
+    }
+    if (Number.isFinite(sd.orphanOutputs)) this.orphanOutputs = sd.orphanOutputs;
+    if (Number.isFinite(sd.reconfigs)) this.reconfigs = sd.reconfigs;
+    if (Array.isArray(sd.lastAuBytes)) {
+      this.lastAuBytes[0] = sd.lastAuBytes[0] || 0;
+      this.lastAuBytes[1] = sd.lastAuBytes[1] || 0;
+    }
+    if (Number.isFinite(sd.auBytesDelta) && sd.auBytesDelta > 0) this.hudAuBytes += sd.auBytesDelta;
+    if (Array.isArray(sd.configured)) {
+      this.configured[0] = !!sd.configured[0];
+      this.configured[1] = !!sd.configured[1];
+    }
+    if (sd.asm && typeof sd.asm === 'object') {
+      this.asm.needKey = !!sd.asm.needKey;
+      this.asm.needKeySince = sd.asm.needKeySince || 0;
+      this.asm.droppedDep = sd.asm.droppedDep || 0;
+      this.asm.expiredDrops = sd.asm.expiredDrops || 0;
+      this.asm.mismatchRefused = sd.asm.mismatchRefused || 0;
+      if (Array.isArray(sd.asm.superseded)) {
+        this.asm.slots[0].superseded = sd.asm.superseded[0] || 0;
+        this.asm.slots[1].superseded = sd.asm.superseded[1] || 0;
+      }
+      // asm.paired is mirrored implicitly via pairedCount (retainPair increments),
+      // never overwritten here, so a pair can never double-count.
+    }
+  }
+
+  onDecodeWorkerMessage(data, gen) {
+    if (gen !== this.gen) {
+      // Stale worker from a prior generation: close any frames, touch nothing.
+      try { data?.L?.close(); } catch { /* noop */ }
+      try { data?.R?.close(); } catch { /* noop */ }
+      return;
+    }
+    if (!data || typeof data.type !== 'string') return;
+    switch (data.type) {
+      case 'pair':
+        this.handleWorkerPair(data);
+        return;
+      case 'ready':
+        this.applyWorkerStats(data.statsDelta);
+        this.log('decode worker ready (clock-synced)');
+        return;
+      case 'decoded': {
+        this.applyWorkerStats(data.statsDelta);
+        const row = data.frameRing;
+        if (Array.isArray(row) && row.length >= 8 && Number.isInteger(data.poseSeq) &&
+            (data.eye === 0 || data.eye === 1)) {
+          const idx = this.ring.n;
+          if (this.ring.push(row)) this._setWorkerRingIdx(data.poseSeq, data.eye, idx);
+        }
+        return;
+      }
+      case 'decoder-error':
+        this.applyWorkerStats(data.statsDelta);
+        this.log(data.message || 'decoder error');
+        return;
+      case 'reconfigured':
+        this.applyWorkerStats(data.statsDelta); // silent, exactly like submitEncoded
+        return;
+      case 'drop':
+        this.applyWorkerStats(data.statsDelta);
+        if (data.message) this.dropLog(data.message);
+        return;
+      case 'stream-error':
+        this.applyWorkerStats(data.statsDelta);
+        this.log(`stream reject: ${data.message || 'worker stream error'}`);
+        // Mirror the acceptStreams rejection path (worker stats already carry
+        // needKey; this keeps the flag up even if a snapshot raced a reset).
+        if (this.running && gen === this.gen) {
+          try { this.asm._setNeedKey(performance.now()); } catch { this.asm.needKey = true; }
+        }
+        return;
+      default:
+        // stall / needkey / orphan / telemetry / stream-end / reset-ok / worker-error:
+        // every counter lives in statsDelta, applied idempotently above.
+        this.applyWorkerStats(data.statsDelta);
+        return;
+    }
+  }
+
+  handleWorkerPair(data) {
+    const { L, R, meta, frameRings } = data;
+    this.applyWorkerStats(data.statsDelta);
+    if (!L || !R || !meta) {
+      try { L?.close(); } catch { /* noop */ }
+      try { R?.close(); } catch { /* noop */ }
+      return;
+    }
+    if (!this.running) {
+      try { L.close(); } catch { /* noop */ }
+      try { R.close(); } catch { /* noop */ }
+      return;
+    }
+    // Ring identity: decoded events normally pre-push both rows (FIFO port);
+    // otherwise push the pair's frameRings now. Indexes feed markSubmit.
+    let ringIdxL = this._workerRingIdx.get(`${meta.poseSeq}:0`);
+    let ringIdxR = this._workerRingIdx.get(`${meta.poseSeq}:1`);
+    if (ringIdxL === undefined && Array.isArray(frameRings?.L)) {
+      const idx = this.ring.n;
+      if (this.ring.push(frameRings.L)) ringIdxL = idx;
+    }
+    if (ringIdxR === undefined && Array.isArray(frameRings?.R)) {
+      const idx = this.ring.n;
+      if (this.ring.push(frameRings.R)) ringIdxR = idx;
+    }
+    this._workerRingIdx.delete(`${meta.poseSeq}:0`);
+    this._workerRingIdx.delete(`${meta.poseSeq}:1`);
+    // Frame expandos do not reliably survive transfer: rebuild every field
+    // retainPair/drawTrackedPair reads from meta (all Window-clock stamps).
+    try {
+      L._poseSeq = meta.poseSeq; L._epoch = meta.epoch;
+      L._recvMs = meta.recvMs || 0; L._sampleMs = meta.sampleMs || 0;
+      L._capC2W = meta.capC2W_L ?? null; L._capProj = meta.capProj_L ?? null;
+      L._topDown = !!meta.topDownL;
+      if (Number.isInteger(ringIdxL)) L._ringIdx = ringIdxL;
+    } catch { /* noop */ }
+    try {
+      R._poseSeq = meta.poseSeq; R._epoch = meta.epoch;
+      R._recvMs = meta.recvMs || 0; R._sampleMs = meta.sampleMs || 0;
+      R._capC2W = meta.capC2W_R ?? null; R._capProj = meta.capProj_R ?? null;
+      R._topDown = !!meta.topDownR;
+      if (Number.isInteger(ringIdxR)) R._ringIdx = ringIdxR;
+    } catch { /* noop */ }
+    this.retainPair(performance.now(), { L, R, poseSeq: meta.poseSeq, epoch: meta.epoch });
   }
 
   submitEncoded(h, recvMs) {
@@ -1184,6 +1491,7 @@ export class Q72Viewer {
       // decoded stereo pair (~25-35 ms) refreshes cachedPair cleanly in the new floor space.
       if (needDecoderKey) {
         try { this.asm._setNeedKey(performance.now()); } catch { this.asm.needKey = true; }
+        this.forwardWorkerNeedKey(); // Ratchet #40: mirror into the decode worker's assembler
       }
     };
     try {
@@ -1988,6 +2296,8 @@ export class Q72Viewer {
       decodedR: this.decodedCount[1],
       orphanOutputs: this.orphanOutputs,
       reconfigures: this.reconfigs,
+      decodeWorker: !!this.decodeWorker, // Ratchet #40: dedicated worker active (false = main-thread fallback)
+      decodeWorkerFailed: this._workerFailed,
       laterEyeGapP95Ms: q(this.laterEyeGaps, 0.95),
       ingressStallsOver30ms: this.ingressStalls,
       rttP95Ms: q(this.rtts, 0.95),
@@ -2079,6 +2389,13 @@ export class Q72Viewer {
     this.uniReader = this.dgReader = this.dgWriter = null;
     for (const d of this.decoders) try { d?.close(); } catch { /* noop */ }
     this.decoders = [null, null];
+    // Ratchet #40: reset + terminate the decode worker cleanly (a later
+    // start() lazily creates a fresh worker under the new generation).
+    try { this.decodeWorker?.postMessage({ type: 'reset' }); } catch { /* noop */ }
+    try { this.decodeWorker?.terminate(); } catch { /* noop */ }
+    this.decodeWorker = null;
+    this._workerGen = -1;
+    this._workerRingIdx.clear();
     this.pendingDecode[0].clear(); this.pendingDecode[1].clear();
     this.keyHvcc[0].clear(); this.keyHvcc[1].clear();
     this.pingAt.clear();

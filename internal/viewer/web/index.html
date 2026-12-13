@@ -78,14 +78,21 @@ if (fovOverride !== null && Number.isFinite(parseFloat(fovOverride))) {
   const k = Math.max(0, Math.min(0.8, parseFloat(fovOverride)));
   window.__q72Fov = { cx: 0.5, cy: 0.5, kx: k, ky: k };
 }
-const syncStatus = () => fetch('/api/status').then((r) => r.ok ? r.json() : null).then((s) => {
+const syncStatus = () => {
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => { try { ctrl.abort(); } catch { /* noop */ } }, 1500);
+  return fetch('/api/status', { signal: ctrl.signal }).then((r) => r.ok ? r.json() : null).then((s) => {
   if (!s) return;
-  if (!$('hash').value && s.certHash) $('hash').value = s.certHash;
+  // Ratchet #40: the LIVE cert pin always wins over a stale ?hash= pairing pin,
+  // so a Quest Browser tab left open across a server restart never black-screens
+  // on TLS pin mismatch. (Q72Viewer.start() re-checks again before WebTransport.)
+  if (s.certHash) $('hash').value = s.certHash;
   if (!params.get('wt') && s.webtransportURL) $('url').value = s.webtransportURL;
   if (fovOverride === null && typeof s.foveationK === 'number') {
     window.__q72Fov = { cx: 0.5, cy: 0.5, kx: s.foveationK, ky: s.foveationK };
   }
-}).catch(() => {});
+}).catch(() => {}).finally(() => clearTimeout(tid));
+};
 syncStatus();
 
 let v = null;
