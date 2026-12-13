@@ -524,6 +524,8 @@ export class Q72Viewer {
     this.hudCtx = null;
     this.gl = null; this.xrBinding = null; this.projLayer = null;
     this.xrFBO = null;         // private reusable FBO for texture-type layers
+    this.rvao = null;          // WebGL2 VAO for the reproject fullscreen triangle (null = fallback path)
+    this._boundXrColorTex = null; // colorTexture currently attached to xrFBO (TBDR flush avoidance)
     this.pairQueue = [];      // bounded 2-slot FIFO jitter buffer (absorbs +/-5ms Wi-Fi/decode jitter without pulldown stutter)
     this.cachedPair = null;   // uploaded GPU textures: {poseSeq,epoch,capC2W_L,capProj_L,capC2W_R,capProj_R,sampleMs,recvMs,decodeMs}
     this.poseMats = null;     // latest local pose matrices for uplink
@@ -1483,6 +1485,7 @@ export class Q72Viewer {
       const needDecoderKey = !this.configured[0] || !this.configured[1];
       this.log(`XR space/visibility reset (${reason}); synced to local-floor${needDecoderKey ? ' & requesting IDR' : ' (stream healthy)'}`);
       if (needDecoderKey) this.cachedPair = null;
+      this._boundXrColorTex = null; // session/space reset: force FBO (re)attach on next drawEye
       this._prevXrFwd = null;
       this.xrYawRateDps = 0;
       this.xrPitchRateDps = 0;
@@ -1564,28 +1567,32 @@ export class Q72Viewer {
   }
 
   buildReprojectGL() {
-    // Per-pixel homography warp. sRGB note: decoded input is treated as sRGB
+    // Homography warp (in vertex shader, see below). sRGB note: decoded input is treated as sRGB
     // once (UNPACK_COLORSPACE_CONVERSION) and the SRGB8_ALPHA8 framebuffer
     // encodes once on write; no double conversion. No additional overscan
     // scale: the header capture projection already carries the overscan.
     // Quest BT.709/color-parity probe still required on device (see README).
     const gl = this.gl;
-    const vs = `precision highp float;attribute vec2 p;varying vec2 v;void main(){v=p*0.5+0.5;gl_Position=vec4(p,0.,1.);}`;
+    // Homography in the vertex shader: p is NDC and v=p*0.5+0.5 made
+    // v*2.-1. === p, and H*vec3(p,1.) is affine in p, so interpolating vC
+    // is mathematically identical to the former per-pixel multiply.
+    const vs = `precision highp float;uniform mat3 H;attribute vec2 p;varying vec3 vC;void main(){vC = H * vec3(p, 1.0);gl_Position = vec4(p, 0.0, 1.0);}`;
     // CRITICAL: precision highp float (IEEE fp32) is mandatory on Adreno 740;
     // mediump (fp16) quantizes UVs to ~2px steps across a 2048x2048 eye texture!
     // Single-tap blit keeps Adreno 740 locked at 90.0 Hz (CAS pre-sharpening
     // runs on the Mac Metal GPU at <0.2 ms before HEVC encode).
-    const fs = `precision highp float;varying vec2 v;uniform sampler2D t;uniform mat3 H;
+    const fs = `precision highp float;varying vec3 vC;uniform sampler2D t;
       uniform vec2 uFovCenter;uniform vec2 uFovK;uniform float uFlipY;
-      float fovFwd1D(float u,float c,float k){if(k<=0.00001)return u;float uc=clamp(u,0.,1.);
-        if(uc>=c){float sp=max(1.-c,0.00001);float s=clamp((uc-c)/sp,0.,1.);return clamp(c+sp*((1.+k)*s/(1.+k*s)),0.,1.);}
-        float sp=max(c,0.00001);float s=clamp((c-uc)/sp,0.,1.);return clamp(c-sp*((1.+k)*s/(1.+k*s)),0.,1.);}
-      void main(){vec3 c=H*vec3(v*2.-1.,1.);if(!(c.z>0.)){gl_FragColor=vec4(0.,0.,0.,1.);return;}
+      vec2 fovFwd1D(vec2 u,vec2 c,vec2 k){vec2 uc=clamp(u,0.,1.);vec2 pos=step(c,uc);
+        vec2 span=mix(max(c,vec2(0.00001)),max(1.-c,vec2(0.00001)),pos);
+        vec2 s=clamp(abs(uc-c)/span,0.,1.);vec2 e=(1.+k)*s/(1.+k*s);
+        return clamp(c+mix(vec2(-1.),vec2(1.),pos)*span*e,0.,1.);}
+      void main(){vec3 c=vC;if(!(c.z>0.)){gl_FragColor=vec4(0.,0.,0.,1.);return;}
       vec2 uv=c.xy/c.z*0.5+0.5;if(uv.x<-0.0015||uv.x>1.0015||uv.y<-0.0015||uv.y>1.0015){gl_FragColor=vec4(0.,0.,0.,1.);return;}
       vec2 cuv=clamp(uv,0.,1.);
-      vec2 euv=vec2(fovFwd1D(cuv.x,uFovCenter.x,uFovK.x),fovFwd1D(cuv.y,uFovCenter.y,uFovK.y));
-      if(uFlipY>0.5)euv.y=1.-euv.y;
-      gl_FragColor=texture2D(t,euv);}`;
+      vec2 encUV=fovFwd1D(cuv,uFovCenter,uFovK);
+      if(uFlipY>0.5)encUV.y=1.-encUV.y;
+      gl_FragColor=texture2D(t, encUV);}`;
     const comp = (t, s) => {
       const o = gl.createShader(t);
       gl.shaderSource(o, s); gl.compileShader(o);
@@ -1603,7 +1610,6 @@ export class Q72Viewer {
     if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) {
       throw new Error(`program link: ${gl.getProgramInfoLog(pr)}`);
     }
-    gl.useProgram(pr);
     this.rprog = pr;
     this.rloc = {
       t: gl.getUniformLocation(pr, 't'),
@@ -1613,10 +1619,30 @@ export class Q72Viewer {
       uFovK: gl.getUniformLocation(pr, 'uFovK'),
       uFlipY: gl.getUniformLocation(pr, 'uFlipY'),
     };
+    // Sampler unit is invariant for the whole session: set it once at init
+    // (uniforms are per-program state) instead of per eye per frame.
+    gl.useProgram(this.rprog);
+    gl.uniform1i(this.rloc.t, 0);
     const quad = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, quad);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
     this.rquad = quad;
+    // Capture the fullscreen-triangle attribs in a VAO once at init so the
+    // 90 Hz path binds one object per eye instead of re-issuing
+    // bindBuffer/enableVertexAttribArray/vertexAttribPointer. Graceful
+    // fallback (this.rvao stays null) when VAOs are unavailable.
+    this.rvao = null;
+    if (typeof gl.createVertexArray === 'function' && typeof gl.bindVertexArray === 'function') {
+      this.rvao = gl.createVertexArray();
+      if (this.rvao) {
+        gl.bindVertexArray(this.rvao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.rquad);
+        gl.enableVertexAttribArray(this.rloc.p);
+        gl.vertexAttribPointer(this.rloc.p, 2, gl.FLOAT, false, 0, 0);
+        gl.bindVertexArray(null);
+      }
+    }
+    this._boundXrColorTex = null;
     this.rtexRing = [[gl.createTexture(), gl.createTexture()], [gl.createTexture(), gl.createTexture()], [gl.createTexture(), gl.createTexture()]];
     for (const slot of this.rtexRing) {
       for (const tx of slot) {
@@ -1825,6 +1851,10 @@ export class Q72Viewer {
     // Fresh upload once per new pair identity; otherwise reproject cached
     // GPU textures with the current views' homography. App draw/submit
     // timestamps (drawTimes) are distinct from RAF cadence (rafTimes).
+    // New XR frame: the swapchain hands a new colorTexture each frame, so
+    // force the eye-0 FBO attach (eyes 0+1 within this frame often share
+    // one side-by-side texture and skip the eye-1 attach/TBDR flush).
+    this._boundXrColorTex = null;
     const now = performance.now();
     let fresh = null;
     try {
@@ -1880,8 +1910,26 @@ export class Q72Viewer {
             Hs[eye] = H;
           }
           this.uploadHudIfDirty();
-          for (let eye = 0; eye < 2; eye++) {
-            this.drawEye(eye, views[eye], Hs[eye], views);
+          // Both eyes first with rprog (one program/VAO setup), then both
+          // HUD overlays together: eliminates 2 program + 2 VAO switches.
+          const eyeViewports = [
+            this.drawEye(0, views[0], Hs[0], views, true),
+            this.drawEye(1, views[1], Hs[1], views, true),
+          ];
+          if (this.enableHud && views) {
+            const gl = this.gl;
+            if (this.rvao && typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
+            gl.enable(gl.SCISSOR_TEST);
+            for (let eye = 0; eye < 2; eye++) {
+              const vp = eyeViewports[eye];
+              if (vp) {
+                gl.scissor(vp.x, vp.y, vp.width, vp.height);
+                gl.viewport(vp.x, vp.y, vp.width, vp.height);
+              }
+              this.drawHud(eye, views);
+            }
+            gl.disable(gl.SCISSOR_TEST);
+            if (this.rvao && typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
           }
           this.submittedPairs++;
           this.freshUploads++;
@@ -1924,8 +1972,24 @@ export class Q72Viewer {
           this.uploadEyeTexture(eye, cap);
         }
         this.uploadHudIfDirty();
-        for (let eye = 0; eye < 2; eye++) {
-          this.drawEye(eye, views[eye], Hs[eye], views);
+        const eyeViewports = [
+          this.drawEye(0, views[0], Hs[0], views, true),
+          this.drawEye(1, views[1], Hs[1], views, true),
+        ];
+        if (this.enableHud && views) {
+          const gl = this.gl;
+          if (this.rvao && typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
+          gl.enable(gl.SCISSOR_TEST);
+          for (let eye = 0; eye < 2; eye++) {
+            const vp = eyeViewports[eye];
+            if (vp) {
+              gl.scissor(vp.x, vp.y, vp.width, vp.height);
+              gl.viewport(vp.x, vp.y, vp.width, vp.height);
+            }
+            this.drawHud(eye, views);
+          }
+          gl.disable(gl.SCISSOR_TEST);
+          if (this.rvao && typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
         }
         this.submittedPairs++;
         this.freshUploads++;
@@ -1962,7 +2026,25 @@ export class Q72Viewer {
         }
         if (!Hs.every(homographyCoversViewport)) { this.outOfRange++; }
         this.uploadHudIfDirty();
-        for (let eye = 0; eye < 2; eye++) this.drawEye(eye, views[eye], Hs[eye], views);
+        const eyeViewports = [
+          this.drawEye(0, views[0], Hs[0], views, true),
+          this.drawEye(1, views[1], Hs[1], views, true),
+        ];
+        if (this.enableHud && views) {
+          const gl = this.gl;
+          if (this.rvao && typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
+          gl.enable(gl.SCISSOR_TEST);
+          for (let eye = 0; eye < 2; eye++) {
+            const vp = eyeViewports[eye];
+            if (vp) {
+              gl.scissor(vp.x, vp.y, vp.width, vp.height);
+              gl.viewport(vp.x, vp.y, vp.width, vp.height);
+            }
+            this.drawHud(eye, views);
+          }
+          gl.disable(gl.SCISSOR_TEST);
+          if (this.rvao && typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
+        }
         this.reprojectDraws++;
       } else if (this.glReady) {
         // Clean in-VR breathing dark-indigo loading state while awaiting first IDR pair.
@@ -2051,11 +2133,13 @@ export class Q72Viewer {
     gl.disable(gl.SCISSOR_TEST);
   }
 
-  drawEye(eye, view, H, views = null) {
+  drawEye(eye, view, H, views = null, deferHud = false) {
     // Draw one eye into its XRWebGLSubImage within the current XR RAF.
     // Spec: texture-type layers expose colorTexture/depthStencilTexture/
     // imageIndex/viewport and NO framebuffer; attach colorTexture to our
-    // private reusable FBO each frame. Depth stays inactive.
+    // private reusable FBO each frame. Depth stays inactive. With
+    // deferHud, the caller draws BOTH eyes first, then both HUDs, and uses
+    // the returned viewport for the deferred HUD pass.
     const gl = this.gl;
     if (!gl || !this.xrBinding || !this.projLayer) throw new Error('GL/XR binding not ready');
     if (!view) throw new Error('no current view (stale views forbidden)');
@@ -2071,10 +2155,17 @@ export class Q72Viewer {
     }
     if (!this.xrFBO) throw new Error('private XR FBO not ready');
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.xrFBO);
-    // Attach per-eye color texture each frame (reusable FBO, no per-frame alloc).
-    try {
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sub.colorTexture, 0);
-    } catch (e) { throw new Error(`FBO attach eye${eye}: ${(e && e.message) || e}`); }
+    // Attach the XR color texture only when it changed (reusable FBO, no
+    // per-frame alloc). Both eyes often share one side-by-side texture
+    // within a frame; re-attaching mid-frame forces an Adreno TBDR tile
+    // flush, so skip the attach when already bound. drawTrackedPair
+    // resets _boundXrColorTex at each new frame (new swapchain texture).
+    if (sub.colorTexture !== this._boundXrColorTex) {
+      try {
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sub.colorTexture, 0);
+      } catch (e) { throw new Error(`FBO attach eye${eye}: ${(e && e.message) || e}`); }
+      this._boundXrColorTex = sub.colorTexture;
+    }
     const verifyGL = this._glCheckedDraws === 0;
     this._glCheckedDraws++;
     if (verifyGL) {
@@ -2083,14 +2174,24 @@ export class Q72Viewer {
     }
     const vp = sub.viewport;
     gl.viewport(vp.x, vp.y, vp.width, vp.height);
-    try { gl.disable(gl.DEPTH_TEST); } catch { /* inactive depth */ }
-    gl.useProgram(this.rprog);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.rquad);
-    gl.enableVertexAttribArray(this.rloc.p);
-    gl.vertexAttribPointer(this.rloc.p, 2, gl.FLOAT, false, 0, 0);
-    gl.activeTexture(gl.TEXTURE0);
+    // In a deferred stereo pass, eye 1 inherits eye 0's program, texture
+    // unit, sampler uniform and depth state: only re-issue them for the
+    // first eye (or whenever this call stands alone, !deferHud).
+    const eyePassStart = eye === 0 || !deferHud;
+    if (eyePassStart) {
+      try { gl.disable(gl.DEPTH_TEST); } catch { /* inactive depth */ }
+      gl.useProgram(this.rprog);
+    }
+    if (this.rvao && typeof gl.bindVertexArray === 'function') {
+      gl.bindVertexArray(this.rvao);
+    } else {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.rquad);
+      gl.enableVertexAttribArray(this.rloc.p);
+      gl.vertexAttribPointer(this.rloc.p, 2, gl.FLOAT, false, 0, 0);
+    }
+    if (eyePassStart) gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, (this.rtexRing ? this.rtexRing[this.activeTexSlot | 0][eye] : this.rtex[eye])); // cached upload, no VideoFrame here
-    gl.uniform1i(this.rloc.t, 0);
+    if (eyePassStart) gl.uniform1i(this.rloc.t, 0);
     try {
       const _fov = (typeof window !== 'undefined' && window.__q72Fov) || { cx: 0.5, cy: 0.5, kx: 0, ky: 0 };
       if (this.rloc.uFovCenter) gl.uniform2f(this.rloc.uFovCenter, _fov.cx ?? 0.5, _fov.cy ?? 0.5);
@@ -2099,7 +2200,10 @@ export class Q72Viewer {
       gl.uniformMatrix3fv(this.rloc.H, false, H);
     } catch (e) { throw new Error(`homography uniform eye${eye}: ${(e && e.message) || e}`); }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    if (this.enableHud && views) {
+    if (!deferHud && this.enableHud && views) {
+      // drawHud issues its own VAO-less attrib setup: unbind rvao first so
+      // it cannot capture (corrupt) the reproject VAO's attributes.
+      if (this.rvao && typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
       gl.enable(gl.SCISSOR_TEST);
       gl.scissor(vp.x, vp.y, vp.width, vp.height);
       this.drawHud(eye, views);
@@ -2109,6 +2213,7 @@ export class Q72Viewer {
       const err = gl.getError();
       if (err !== gl.NO_ERROR) throw new Error(`GL error eye${eye}: ${err}`);
     }
+    return vp; // deferred path: caller HUDs this eye with vp after both eyes
   }
 
   // ---- Paced no-XR mode: same wire + dual decode, 2D canvas present ----
@@ -2408,13 +2513,15 @@ export class Q72Viewer {
         if (this.hudProg) this.gl.deleteProgram(this.hudProg);
         if (this.rtexRing) for (const slot of this.rtexRing) for (const tx of slot) { try { this.gl.deleteTexture(tx); } catch { /* noop */ } }
         else if (this.rtex) for (const tx of this.rtex) { try { this.gl.deleteTexture(tx); } catch { /* noop */ } }
+        if (this.rvao && typeof this.gl.deleteVertexArray === 'function') { try { this.gl.bindVertexArray(null); this.gl.deleteVertexArray(this.rvao); } catch { /* noop */ } }
         if (this.rquad) { try { this.gl.deleteBuffer(this.rquad); } catch { /* noop */ } }
         if (this.rprog) { try { this.gl.deleteProgram(this.rprog); } catch { /* noop */ } }
       }
     } catch { /* noop */ }
     this.xrFBO = null;
+    this._boundXrColorTex = null; // session stop: no texture is attached any more
     this.hudTex = null; this.hudQuad = null; this.hudProg = null; this.hudLoc = null;
-    this.rtex = null; this.rtexRing = null; this.rquad = null; this.rprog = null; this.rloc = null;
+    this.rtex = null; this.rtexRing = null; this.rquad = null; this.rprog = null; this.rloc = null; this.rvao = null;
     this.activeTexSlot = 0;
     this.glReady = false;
     // Upload-only arm cleanup (generation-guarded via stop's gen++ above):
