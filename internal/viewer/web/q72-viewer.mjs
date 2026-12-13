@@ -358,9 +358,9 @@ export class Q72Viewer {
     this.combinedBuf = new Uint8Array(COMBINED_LEN);
     this.texDims = [[2048, 2048], [2048, 2048]];
     this.texAllocated = [[0, 0], [0, 0]];
-    this.rtexRing = null; // 2-slot ping-pong ring [[texL0,texR0],[texL1,texR1]]
-    this.texAllocatedRing = [[[0, 0], [0, 0]], [[0, 0], [0, 0]]];
-    this.texTopDownRing = [[false, false], [false, false]];
+    this.rtexRing = null; // 3-slot ring [[texL0,texR0],[texL1,texR1],[texL2,texR2]]
+    this.texAllocatedRing = [[[0, 0], [0, 0]], [[0, 0], [0, 0]], [[0, 0], [0, 0]]];
+    this.texTopDownRing = [[false, false], [false, false], [false, false]];
     this.activeTexSlot = 0;
     this.layerWidth = 0;
     this.layerHeight = 0;
@@ -629,26 +629,66 @@ export class Q72Viewer {
     }
     this.lastPairMs = now;
     if (this.mode === 'xr') {
-      // Bounded 2-slot FIFO playout queue: absorbs normal +/-5 ms Wi-Fi and
-      // decoder jitter so two decoded pairs arriving inside one 11.1 ms VSYNC
-      // interval pace smoothly across two consecutive VSYNCs instead of
-      // overwriting and starving the next VSYNC (eliminates 90<->45 Hz judder).
-      // Pre-RAF double-buffered upload: when the queue is empty and GL is
-      // ready, upload BOTH eyes immediately into the NEXT free ping-pong slot
-      // (outside the XR RAF), close the VideoFrames right away to save memory,
-      // and queue a lightweight pre-uploaded metadata entry. When the queue
-      // already holds an item, keep normal VideoFrame queuing.
-      if (this.glReady && this.rtexRing && this.pairQueue.length === 0) {
-        const nextSlot = 1 - (this.activeTexSlot | 0);
+      // Ratchet #6 (Grok r06): NEVER upload VideoFrames inside the XR RAF.
+      // 3-slot ring guarantees a free non-active, non-queued slot: while
+      // activeTexSlot is displayed and pairQueue holds <=2 pre-uploaded
+      // entries, at least... (3 total - 1 active - <=2 queued) — with the
+      // evict-oldest bound below there is ALWAYS a free slot to pre-upload
+      // into immediately here in retainPair (decode task, outside the RAF).
+      // Frames are closed immediately (zero VideoFrame backlog); only
+      // lightweight metadata enters pairQueue, so drawTrackedPair only flips
+      // the active slot (ZERO texSubImage2D inside the XR RAF).
+      if (this.glReady && this.rtexRing) {
+        // Bound the queue first: evict oldest, reuse its slot when full.
+        let reuseSlot = -1;
+        if (this.pairQueue.length >= 2) {
+          const evicted = this.pairQueue.shift();
+          if (evicted && Number.isInteger(evicted.preUploadedSlot)) reuseSlot = evicted.preUploadedSlot;
+          try { evicted?.L?.close(); } catch { /* noop */ }
+          try { evicted?.R?.close(); } catch { /* noop */ }
+        }
+        // Find a free slot: !== active AND not referenced by a queued entry.
+        const queued = new Set();
+        for (const e of this.pairQueue) {
+          if (e && Number.isInteger(e.preUploadedSlot)) queued.add(e.preUploadedSlot);
+          // Legacy raw entries (pre-GL-ready) pin the active slot only; they
+          // hold no slot reservation beyond backpressure already applied.
+        }
+        let slot = reuseSlot;
+        if (!Number.isInteger(slot) || slot < 0 || slot > 2 ||
+            slot === (this.activeTexSlot | 0) || queued.has(slot)) {
+          slot = -1;
+          for (let s = 0; s < 3; s++) {
+            if (s !== (this.activeTexSlot | 0) && !queued.has(s)) { slot = s; break; }
+          }
+          // Defensive: if somehow all pinned (stale raw entries), evict the
+          // oldest again and reuse the front entry's slot.
+          if (slot < 0) {
+            const evicted = this.pairQueue.shift();
+            if (evicted && Number.isInteger(evicted.preUploadedSlot)) slot = evicted.preUploadedSlot;
+            try { evicted?.L?.close(); } catch { /* noop */ }
+            try { evicted?.R?.close(); } catch { /* noop */ }
+            if (!Number.isInteger(slot) || slot < 0 || slot > 2) {
+              slot = (1 - (this.activeTexSlot | 0) + 3) % 3;
+              if (queued.has(slot) || slot === (this.activeTexSlot | 0)) {
+                for (let s = 0; s < 3; s++) {
+                  if (s !== (this.activeTexSlot | 0)) { slot = s; break; }
+                }
+              }
+            }
+          }
+        }
         let uploaded = false;
         try {
-          this.uploadEyeTextureToSlot(0, pair.L, nextSlot);
-          this.uploadEyeTextureToSlot(1, pair.R, nextSlot);
+          this.uploadEyeTextureToSlot(0, pair.L, slot);
+          this.uploadEyeTextureToSlot(1, pair.R, slot);
           uploaded = true;
         } catch { uploaded = false; }
+        try { pair.L.close(); } catch { /* noop */ }
+        try { pair.R.close(); } catch { /* noop */ }
         if (uploaded) {
           const meta = {
-            preUploadedSlot: nextSlot,
+            preUploadedSlot: slot,
             poseSeq: pair.poseSeq, epoch: pair.epoch,
             sampleMs: pair.L?._sampleMs || 0, recvMs: pair.L?._recvMs || 0,
             ringIdxL: pair.L?._ringIdx, ringIdxR: pair.R?._ringIdx,
@@ -658,30 +698,22 @@ export class Q72Viewer {
             capProj_R: pair.R?._capProj?.slice() ?? null,
             topDownL: !!pair.L?._topDown, topDownR: !!pair.R?._topDown,
           };
-          try { pair.L.close(); } catch { /* noop */ }
-          try { pair.R.close(); } catch { /* noop */ }
           this.pairQueue.push(meta);
           while (this.pairQueue.length > 2) {
             const dropped = this.pairQueue.shift();
             try { dropped?.L?.close(); } catch { /* noop */ }
             try { dropped?.R?.close(); } catch { /* noop */ }
           }
-          // Draw happens ONLY inside the XR RAF (drawTrackedPair), never here.
-        } else {
-          this.pairQueue.push(pair);
-          while (this.pairQueue.length > 2) {
-            const dropped = this.pairQueue.shift();
-            try { dropped?.L?.close(); } catch { /* noop */ }
-            try { dropped?.R?.close(); } catch { /* noop */ }
-          }
         }
+        // Upload failed: frames already closed above, pair dropped (never
+        // queue raw VideoFrames while glReady, so the XR RAF stays upload-free).
+        // Draw happens ONLY inside the XR RAF (drawTrackedPair), never here.
       } else {
-        this.pairQueue.push(pair);
-        while (this.pairQueue.length > 2) {
-          const dropped = this.pairQueue.shift();
-          try { dropped?.L?.close(); } catch { /* noop */ }
-          try { dropped?.R?.close(); } catch { /* noop */ }
-        }
+        // Pre-GL-init fallback (before XR GL completes): no textures exist,
+        // so close immediately to stay leak-free; drawTrackedPair shows the
+        // loading state until pre-uploads begin. NEVER queues raw frames.
+        try { pair.L.close(); } catch { /* noop */ }
+        try { pair.R.close(); } catch { /* noop */ }
       }
       // Draw happens ONLY inside the XR RAF (drawTrackedPair), never here.
     } else {
@@ -1275,7 +1307,7 @@ export class Q72Viewer {
     gl.bindBuffer(gl.ARRAY_BUFFER, quad);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
     this.rquad = quad;
-    this.rtexRing = [[gl.createTexture(), gl.createTexture()], [gl.createTexture(), gl.createTexture()]];
+    this.rtexRing = [[gl.createTexture(), gl.createTexture()], [gl.createTexture(), gl.createTexture()], [gl.createTexture(), gl.createTexture()]];
     for (const slot of this.rtexRing) {
       for (const tx of slot) {
         gl.bindTexture(gl.TEXTURE_2D, tx);
@@ -1287,9 +1319,9 @@ export class Q72Viewer {
     }
     this.activeTexSlot = 0;
     this.rtex = this.rtexRing[0]; // legacy alias: active slot
-    this.texAllocatedRing = [[[0, 0], [0, 0]], [[0, 0], [0, 0]]];
+    this.texAllocatedRing = [[[0, 0], [0, 0]], [[0, 0], [0, 0]], [[0, 0], [0, 0]]];
     this.texAllocated = this.texAllocatedRing[0]; // legacy alias: active slot
-    this.texTopDownRing = [[false, false], [false, false]];
+    this.texTopDownRing = [[false, false], [false, false], [false, false]];
     this.texTopDown = this.texTopDownRing[0]; // legacy alias: active slot
     try {
       if ('unpackColorSpace' in gl) gl.unpackColorSpace = 'srgb'; // decode once
@@ -1645,7 +1677,7 @@ export class Q72Viewer {
   uploadEyeTextureToSlot(eye, frame, slot) {
     const gl = this.gl;
     if (!gl || !this.rtexRing) throw new Error('GL textures not ready');
-    if (slot !== 0 && slot !== 1) throw new Error('slot 0/1');
+    if (slot !== 0 && slot !== 1 && slot !== 2) throw new Error('slot 0/1/2');
     const fw = (frame && frame.displayWidth > 0) ? frame.displayWidth : this.texDims[eye][0];
     const fh = (frame && frame.displayHeight > 0) ? frame.displayHeight : this.texDims[eye][1];
     this.texDims[eye][0] = fw;

@@ -160,10 +160,10 @@ func TestCaptureLawRTTHorizonAndAsymmetricProjInvariance(t *testing.T) {
 	if math.Abs(float64(scaled[8]-proj[8])) > 1e-6 || math.Abs(float64(scaled[9]-proj[9])) > 1e-6 {
 		t.Fatalf("expected asymmetric P[8]/P[9] invariant at shift=0, got P[8]=%.4f P[9]=%.4f", scaled[8], scaled[9])
 	}
-	// Extreme shift must be bounded to +/-0.78 * (os-1)/os.
+	// Extreme shift must be bounded to +/-0.45 * (os-1)/os.
 	clamped := ApplyOverscanShifted(proj, 1.50, 1.40, 9.9, -9.9)
-	wantMaxX := 0.78 * (1.50 - 1.0) / 1.50
-	wantMaxY := 0.78 * (1.40 - 1.0) / 1.40
+	wantMaxX := 0.45 * (1.50 - 1.0) / 1.50
+	wantMaxY := 0.45 * (1.40 - 1.0) / 1.40
 	if math.Abs(float64(clamped[8]-proj[8])-wantMaxX) > 1e-4 {
 		t.Fatalf("shiftX clamp mismatch: got %.5f want %.5f", clamped[8]-proj[8], wantMaxX)
 	}

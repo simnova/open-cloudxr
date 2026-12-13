@@ -880,25 +880,21 @@ func (s *Server) pairSendLoop() {
 	}
 
 	// handleNew parks or pairs a freshly arrived frame against pending.
-	// It sends completed solos/pairs via writePairPersistent and maintains pending.
+	// r07: eye-0-first frames send immediately with ZERO park on the SAME
+	// single persistent Q72S uni-stream; only eye-1-first arrivals park with
+	// the 4 ms timer. Matched pairs send L then R together as before.
 	handleNew := func(nf encoder.EncodedFrame) {
 		if pending == nil {
+			if nf.Eye == 0 {
+				s.writePairPersistent([]encoder.EncodedFrame{nf}, &curSess, &curStream, &pktBuf)
+				return
+			}
 			cp := nf
 			pending = &cp
 			armTimer()
 			return
 		}
-		if nf.Eye == pending.Eye {
-			// Same eye advanced while sibling missing: flush old solo now
-			// to preserve order, then park the newer frame with a fresh window.
-			old := *pending
-			s.writePairPersistent([]encoder.EncodedFrame{old}, &curSess, &curStream, &pktBuf)
-			cp := nf
-			pending = &cp
-			armTimer()
-			return
-		}
-		if nf.PairID == pending.PairID {
+		if nf.Eye != pending.Eye && nf.PairID == pending.PairID {
 			// Matched stereo pair: L then R in ONE contiguous write.
 			var batch []encoder.EncodedFrame
 			if pending.Eye == 0 {
@@ -911,10 +907,16 @@ func (s *Server) pairSendLoop() {
 			disarmTimer()
 			return
 		}
-		// Different pair IDs: sibling for pending never arrived; flush pending
-		// solo, then park the new frame.
+		// Mismatch (same-eye advance or different PairID): flush old pending
+		// solo to preserve order, then handle nf cleanly as a fresh arrival.
 		old := *pending
 		s.writePairPersistent([]encoder.EncodedFrame{old}, &curSess, &curStream, &pktBuf)
+		pending = nil
+		disarmTimer()
+		if nf.Eye == 0 {
+			s.writePairPersistent([]encoder.EncodedFrame{nf}, &curSess, &curStream, &pktBuf)
+			return
+		}
 		cp := nf
 		pending = &cp
 		armTimer()
@@ -1011,6 +1013,10 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 	}
 	var admitted []admittedFrame
 	var rejected []rejectedFrame
+	// r07 split-key guard: paired recovery must reset the persistent Q72S
+	// stream ONCE (on the first half, when both eyes are still dirty), so an
+	// eye-0-immediate L key followed by its parked R mate stays on ONE stream.
+	bothDirty := s.eyeNeedsIDR[0] && s.eyeNeedsIDR[1]
 	for _, f := range frames {
 		wasDirty := s.eyeNeedsIDR[f.Eye]
 		genBefore := s.lossGen[f.Eye]
@@ -1121,12 +1127,15 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 	// On paired recovery IDR after a drop/stall, gracefully close the old stream
 	// ONCE at the record boundary (clean EOF in consumeEyeStream, zero false
 	// needKey storm!) and open a single fresh Q72S stream so the new IDRs bypass
-	// any stale retransmits.
+	// any stale retransmits. Gated on bothDirty so r07 split L/R key solos
+	// (eye-0 immediate + parked eye-1) reset only on the first half.
 	needReset := false
-	for _, a := range admitted {
-		if a.f.IsKey && a.wasDirty {
-			needReset = true
-			break
+	if bothDirty {
+		for _, a := range admitted {
+			if a.f.IsKey && a.wasDirty {
+				needReset = true
+				break
+			}
 		}
 	}
 	if needReset && *curStream != nil {

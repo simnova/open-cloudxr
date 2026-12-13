@@ -293,6 +293,13 @@ func (l *CaptureLaw) Apply(leftC2W, leftProj, rightC2W, rightProj [16]float32, p
 	// Full motion-to-photon horizon: max(RTT + 42 ms, measured Quest age-at-draw), bounded to [60, 145] ms.
 	latS := clampFloat64(math.Max(0.042+rttS, l.photonAgeS), 0.060, 0.145)
 	yawAbs := math.Max(math.Abs(l.smoothedYawDps), l.smoothedRateDps)
+	pitchAbsEarly := math.Abs(l.smoothedPitchDps)
+	// r08: +11 ms rotational overscan horizon only during fast turns so the
+	// trailing edge retains coverage; stationary overscan untouched.
+	rotLatS := latS
+	if yawAbs > 40.0 || pitchAbsEarly > 40.0 {
+		rotLatS = latS + 0.011
+	}
 	rollRad := math.Min(0.32, l.smoothedRollDps*(math.Pi/180.0)*latS)
 	rollScale := 1.0 + 0.75*(math.Cos(rollRad)+math.Sin(rollRad)-1.0)
 
@@ -301,7 +308,7 @@ func (l *CaptureLaw) Apply(leftC2W, leftProj, rightC2W, rightProj [16]float32, p
 	// only (0% when stationary) so oor drops toward <1% without widening
 	// stationary overscan; translational predShift/baseLead/predMaxShiftM untouched.
 	yawBoost := clampFloat64((yawAbs-25.0)/75.0, 0, 1)
-	rotNeedX := controller.OverscanNeedXRad(yawAbs, l.smoothedYawAcc*0.50, 0, latS)
+	rotNeedX := controller.OverscanNeedXRad(yawAbs, l.smoothedYawAcc*0.50, 0, rotLatS)
 	rotNeedX *= 1.0 + 0.11*yawBoost
 	transNeedX := math.Atan2(math.Abs(l.smoothedLatMps*0.35)*latS, controller.ParallaxDepthM)
 	needX := rotNeedX + transNeedX
@@ -309,7 +316,7 @@ func (l *CaptureLaw) Apply(leftC2W, leftProj, rightC2W, rightProj [16]float32, p
 
 	pitchAbs := math.Abs(l.smoothedPitchDps)
 	pitchBoost := clampFloat64((pitchAbs-25.0)/75.0, 0, 1)
-	rotNeedY := controller.OverscanNeedYRad(pitchAbs, l.smoothedPitchAcc*0.50, latS)
+	rotNeedY := controller.OverscanNeedYRad(pitchAbs, l.smoothedPitchAcc*0.50, rotLatS)
 	rotNeedY *= 1.0 + 0.11*pitchBoost
 	needY := rotNeedY + math.Atan2(math.Min(0.06, l.smoothedLatMps*latS*0.35), 1.4)
 	oyPitch := controller.OverscanFeedforward(projBaseY, needY, controller.OYFloor, 1.75) * rollScale
@@ -376,7 +383,7 @@ func ApplyOverscanShifted(p [16]float32, osX, osY, shiftX, shiftY float32) [16]f
 	if osX > 1.0 {
 		p[0] /= osX
 		mx := (osX - 1.0) / osX
-		maxShiftX := 0.78 * mx
+		maxShiftX := 0.45 * mx
 		if shiftX > maxShiftX {
 			shiftX = maxShiftX
 		} else if shiftX < -maxShiftX {
@@ -387,7 +394,7 @@ func ApplyOverscanShifted(p [16]float32, osX, osY, shiftX, shiftY float32) [16]f
 	if osY > 1.0 {
 		p[5] /= osY
 		my := (osY - 1.0) / osY
-		maxShiftY := 0.78 * my
+		maxShiftY := 0.45 * my
 		if shiftY > maxShiftY {
 			shiftY = maxShiftY
 		} else if shiftY < -maxShiftY {

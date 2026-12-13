@@ -494,7 +494,56 @@ func runSpatialAudioLoop(ctx context.Context, srv *transport.Server, eng *audio.
 			if ctx.Err() != nil {
 				return
 			}
-			if -wait > 30*time.Millisecond {
+			// r10: late wake catch-up — send missed 10 ms packets back-to-back
+			// before re-anchoring, so 10-40 ms Wi-Fi stalls never gap audio.
+			if -wait >= 10*time.Millisecond {
+				missed := int((-wait)/(10*time.Millisecond)) + 1
+				if missed > 4 {
+					missed = 4
+				}
+				if c2w, ok := srv.LatestHeadC2W(); ok {
+					eng.SetListenerFromC2W(c2w)
+				}
+				scene := srv.DemoSceneParams(0)
+				if scene.TeleActive && !prevTele {
+					eng.TriggerChime([3]float32{scene.TeleX, 0.2, scene.TeleZ}, 0)
+					hapSeq++
+					srv.SendHaptic(transport.HapticDatagram{Hand: 1, Intensity: 140, Flags: 2, DurationMs: 30, Seq: hapSeq})
+				}
+				prevTele = scene.TeleActive
+				for i := 0; i < 2; i++ {
+					down := scene.Hands[i].Trigger > 0.5
+					if down && !prevTrig[i] {
+						eng.TriggerChime(scene.Hands[i].Grip, 1)
+						hapSeq++
+						srv.SendHaptic(transport.HapticDatagram{Hand: uint8(i), Intensity: 110, Flags: 1, DurationMs: 22, Seq: hapSeq})
+					}
+					prevTrig[i] = down
+				}
+				for i := 0; i < missed; i++ {
+					eng.MixStereo10ms(&pcm)
+					transport.EncodeMuLawStereo(ulaw[:], pcm[:])
+					seq++
+					if seq == 0 {
+						seq = 1
+					}
+					srv.SendAudioDownlink(transport.AudioHeader{
+						Seq:          seq,
+						RTPTs:        rtpTs,
+						Codec:        transport.AudioCodecMuLaw,
+						Flags:        transport.AudioFlagStereo | transport.AudioFlagPLCOK,
+						SamplesPerCh: audio.FrameSamples10ms,
+					}, ulaw[:])
+					rtpTs += audio.FrameSamples10ms
+				}
+				tickIdx += uint64(missed - 1)
+				if -wait > 40*time.Millisecond {
+					start = time.Now()
+					tickIdx = 0
+				}
+				continue
+			}
+			if -wait > 40*time.Millisecond {
 				start = time.Now()
 				tickIdx = 0
 			}

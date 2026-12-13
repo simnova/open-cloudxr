@@ -208,7 +208,7 @@ export class FrameSlot {
 // the encoded chain sets needKey (viewer raises IDR flag on pose datagrams).
 // Bounded resequence: hold the first-arriving eye up to holdMs for its partner.
 export class StereoAssembler {
-  constructor({ holdMs = 25, encodeHoldMs = 100 } = {}) {
+  constructor({ holdMs = 45, encodeHoldMs = 100 } = {}) {
     this.holdMs = holdMs;
     this.encodeHoldMs = encodeHoldMs;
     this.encodeCap = 16; // bounded reorder map per eye

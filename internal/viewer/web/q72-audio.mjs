@@ -259,6 +259,7 @@ export class PlayoutRing {
         this.inUnderrun = true;
         this.started = false;
         this.cleanTicks = 0;
+        this.frac = 0;
         this.targetFill = Math.min(this.maxTarget, this.targetFill + 480);
       }
       for (let i = 0; i < n; i++) {
@@ -286,6 +287,7 @@ export class PlayoutRing {
           this.inUnderrun = true;
           this.started = false;
           this.cleanTicks = 0;
+          this.frac = 0;
           this.targetFill = Math.min(this.maxTarget, this.targetFill + 480);
         }
         this.lastL *= 0.92;
@@ -421,6 +423,7 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
         this.inUnderrun = true;
         this.started = false;
         this.cleanTicks = 0;
+        this.frac = 0;
         this.targetFill = Math.min(this.maxTarget, this.targetFill + 480);
       }
       for (let i = 0; i < n; i++) {
@@ -444,6 +447,7 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
           this.inUnderrun = true;
           this.started = false;
           this.cleanTicks = 0;
+          this.frac = 0;
           this.targetFill = Math.min(this.maxTarget, this.targetFill + 480);
         }
         this.lastL *= 0.92;
