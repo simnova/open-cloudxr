@@ -154,6 +154,12 @@ struct cloudxr_scene {
     CVPixelBufferRef       pool[2][SCENE_POOL_N];
     uint32_t               slotIdx;
     int                    shadowBuilt;
+    uint32_t               hoverFrame;
+    int                    hoverCacheInit;
+    simd_float4            cachedSelPos[2];
+    simd_float4            cachedSelMisc[2];
+    float                  lastHoverTrigger[2];
+    float                  lastHoverSqueeze[2];
 };
 
 static CVPixelBufferRef scene_make_nv12(int w, int h) {
@@ -790,9 +796,26 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
         };
 
         // CPU ray-AABB hover/grab selection for interactive 6-DoF hands/controllers (once per pair)
+        // Ratchet #43: 30 Hz throttle — run the numDraws ray-AABB check only every
+        // 3rd frame unless trigger/squeeze moved > 0.02 since the last check;
+        // skipped frames reuse the cached selection verbatim.
         simd_float4 selPos[2]  = { simd_make_float4(0, 0, 0, 0), simd_make_float4(0, 0, 0, 0) };
         simd_float4 selMisc[2] = { simd_make_float4(0, 0, 0, 0), simd_make_float4(0, 0, 0, 0) };
-        if (scene) {
+        uint32_t hoverTick = sc->hoverFrame++;
+        BOOL hoverBypass = NO;
+        if (scene && sc->hoverCacheInit) {
+            for (int h = 0; h < 2; h++) {
+                if (fabsf(scene->hands[h].trigger - sc->lastHoverTrigger[h]) > 0.02f ||
+                    fabsf(scene->hands[h].squeeze - sc->lastHoverSqueeze[h]) > 0.02f) {
+                    hoverBypass = YES;
+                }
+            }
+        }
+        BOOL runHover = !sc->hoverCacheInit || hoverBypass || (hoverTick % 3u == 0u);
+        if (scene && sc->hoverCacheInit && !runHover) {
+            selPos[0] = sc->cachedSelPos[0];   selPos[1] = sc->cachedSelPos[1];
+            selMisc[0] = sc->cachedSelMisc[0]; selMisc[1] = sc->cachedSelMisc[1];
+        } else if (scene) {
             for (int h = 0; h < 2; h++) {
                 const cloudxr_hand_state_t *hs = &scene->hands[h];
                 if (hs->mode <= 0) continue;
@@ -833,6 +856,13 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
                     selMisc[h] = simd_make_float4(1.0f, grabK, 0.0f, 0.0f);
                 }
             }
+            sc->cachedSelPos[0] = selPos[0];   sc->cachedSelPos[1] = selPos[1];
+            sc->cachedSelMisc[0] = selMisc[0]; sc->cachedSelMisc[1] = selMisc[1];
+            for (int h = 0; h < 2; h++) {
+                sc->lastHoverTrigger[h] = scene->hands[h].trigger;
+                sc->lastHoverSqueeze[h] = scene->hands[h].squeeze;
+            }
+            sc->hoverCacheInit = 1;
         }
 
         // Pass 2: Left & Right 4x MSAA HDR Stereo Render (opaque Early-Z HSR -> masked A2C -> sky -> hands)
@@ -934,17 +964,26 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
             [re setDepthStencilState:sc->depthWriteState];
             encode_hands(sc, re, VP, sunDir, scene);
             [re endEncoding];
+
+            // Ratchet #43: commit Eye 0 immediately after its render pass +
+            // resolve finish, before encoding Eye 1 into cb[1], so the GPU
+            // starts Eye 0 while the CPU encodes Eye 1's draws.
+            if (eye == 0) {
+                if (encode_eye_resolve(sc, cb[0], 0, pbL, scene, invVPs[0], lightVP, camPositions[0], sunDir) != 0) {
+                    return -3;
+                }
+                [cb[0] commit];
+            }
         }
 
         // Pass 3: Eye-staggered Resolve + Metal->VideoToolbox kick!
-        // Both cb[0] and cb[1] are committed back-to-back with zero GPU idle bubble;
-        // as soon as Eye 0 GPU finishes (~4 ms), Eye 0 immediately kicks hevc.rtvc
+        // cb[0] was already committed above right after Eye 0's render+resolve
+        // (before Eye 1 encoding); commit cb[1] now that Eye 1 is encoded.
+        // As soon as Eye 0 GPU finishes (~4 ms), Eye 0 immediately kicks hevc.rtvc
         // on Media Engine 0 while Metal simultaneously renders Eye 1 (cb[1]).
-        if (encode_eye_resolve(sc, cb[0], 0, pbL, scene, invVPs[0], lightVP, camPositions[0], sunDir) != 0 ||
-            encode_eye_resolve(sc, cb[1], 1, pbR, scene, invVPs[1], lightVP, camPositions[1], sunDir) != 0) {
+        if (encode_eye_resolve(sc, cb[1], 1, pbR, scene, invVPs[1], lightVP, camPositions[1], sunDir) != 0) {
             return -3;
         }
-        [cb[0] commit];
         [cb[1] commit];
 
         [cb[0] waitUntilCompleted];
