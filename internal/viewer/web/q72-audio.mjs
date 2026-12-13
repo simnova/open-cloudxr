@@ -550,6 +550,22 @@ export class Q72AudioEngine {
     this.lastDownlinkCodec = -1;
     this.workletUrl = null;
     this._lastResumeTryMs = 0;
+    // Raw Q72A packets held while AudioContext is not running (max 60 ms).
+    this._preRoll = [];
+  }
+
+  _queuePreRoll(u8) {
+    const copy = new Uint8Array(u8.byteLength);
+    copy.set(u8);
+    this._preRoll.push(copy);
+    if (this._preRoll.length > 6) this._preRoll.shift();
+  }
+
+  _flushPreRoll() {
+    if (!this._preRoll.length || !this.ctx || this.ctx.state !== 'running' || !this.playNode) return;
+    const q = this._preRoll;
+    this._preRoll = [];
+    for (let i = 0; i < q.length; i++) this._playDownlink(q[i]);
   }
 
   // Call synchronously inside user click gesture so Quest Browser unlocks AudioContext.
@@ -641,16 +657,23 @@ export class Q72AudioEngine {
 
   onDownlinkDatagram(u8) {
     if (!this.running || !this.playNode || this.muted) return;
-    // Never flood AudioWorklet port while AudioContext is suspended (e.g. pre-XR or Quest OS overlay):
-    // doing so fills the 341 ms ring and causes stale backlog + overruns.
+    // Hold at most 60 ms while AudioContext is suspended (pre-XR / Quest overlay)
+    // and flush into the worklet as soon as it is running. Dropping here used to
+    // throw away the pre-roll the 40 ms targetFill is supposed to start from.
     if (this.ctx && this.ctx.state !== 'running') {
+      this._queuePreRoll(u8);
       const now = performance.now();
       if (now - this._lastResumeTryMs > 1000) {
         this._lastResumeTryMs = now;
-        this.ctx.resume().catch(() => {});
+        this.ctx.resume().then(() => this._flushPreRoll()).catch(() => {});
       }
       return;
     }
+    this._flushPreRoll();
+    this._playDownlink(u8);
+  }
+
+  _playDownlink(u8) {
     let pkt;
     try {
       pkt = decodeQ72A(u8);
@@ -665,7 +688,7 @@ export class Q72AudioEngine {
         this.rxReordered++;
         return;
       }
-      if (diff === 2 && pkt.samplesPerCh <= 480) {
+      if ((diff === 2 || diff === 3) && pkt.samplesPerCh <= 480) {
         const plcL = new Float32Array(pkt.samplesPerCh);
         const plcR = new Float32Array(pkt.samplesPerCh);
         let vL = this.lastTailL;

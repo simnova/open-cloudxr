@@ -194,3 +194,48 @@ func TestCaptureLawPhotonAgeDrivenWalkPrediction(t *testing.T) {
 		t.Fatalf("expected smooth 2.2 m/s walk shift in [6.5, 11.5] cm, got %.2f cm", -dec.PredShift[2]*100)
 	}
 }
+
+func TestCaptureLawTurnaroundAndSameSignDecel(t *testing.T) {
+	var law CaptureLaw
+	t0 := time.Unix(2000, 0)
+	const dtMs = 1000.0 / 90.0
+	// Steady +180 deg/s yaw so the smoothed rate settles on the fast path.
+	for i := 0; i < 24; i++ {
+		ts := float64(i) * dtMs
+		yaw := (180.0 * (ts / 1000.0)) * (math.Pi / 180.0)
+		law.ObservePose(makePoseMatrix(0, 1.6, 0, yaw, 0, 0), ts, t0.Add(time.Duration(ts*float64(time.Millisecond))))
+	}
+	settled := law.smoothedYawDps
+	// atan2(fRight, fFwd) reports +matrix-yaw as a negative rate.
+	if settled > -150 || settled < -190 {
+		t.Fatalf("expected settled yaw near -180 dps, got %.2f", settled)
+	}
+
+	// Same-sign deceleration to ~-90 deg/s: 0.62*new + 0.38*old.
+	iSlow := 24
+	tsSlow := float64(iSlow) * dtMs
+	yawSlow := (180.0*((float64(iSlow-1)*dtMs)/1000.0) + 90.0*(dtMs/1000.0)) * (math.Pi / 180.0)
+	before := law.smoothedYawDps
+	law.ObservePose(makePoseMatrix(0, 1.6, 0, yawSlow, 0, 0), tsSlow, t0.Add(time.Duration(tsSlow*float64(time.Millisecond))))
+	gotSlow := law.smoothedYawDps
+	implied := (gotSlow - 0.38*before) / 0.62
+	if implied > -70 || implied < -110 {
+		t.Fatalf("expected ~-90 dps same-sign step, implied %.2f (smoothed %.2f -> %.2f)", implied, before, gotSlow)
+	}
+	oldBlend := 0.28*implied + 0.72*before
+	if math.Abs(gotSlow-oldBlend) < 1.0 {
+		t.Fatalf("decel still matches retired 0.28/0.72 blend: got %.3f old %.3f", gotSlow, oldBlend)
+	}
+
+	// Reverse through zero: smoothed must be 0.85 * the new positive rate (~+153).
+	tsRev := tsSlow + dtMs
+	yawRev := yawSlow - (180.0*(dtMs/1000.0))*(math.Pi/180.0)
+	law.ObservePose(makePoseMatrix(0, 1.6, 0, yawRev, 0, 0), tsRev, t0.Add(time.Duration(tsRev*float64(time.Millisecond))))
+	if law.smoothedYawDps <= 0 {
+		t.Fatalf("expected yaw reversal to go positive, got %.3f", law.smoothedYawDps)
+	}
+	// 0.85 * ~+180 = ~+153. The retired 0.55 brake would land near +99.
+	if law.smoothedYawDps < 130 || law.smoothedYawDps > 170 {
+		t.Fatalf("expected 0.85*newRate yaw reversal near +153 dps, got %.2f", law.smoothedYawDps)
+	}
+}

@@ -148,21 +148,22 @@ func (l *CaptureLaw) ObservePose(c2wL [16]float32, sampleMs float64, now time.Ti
 				prevYaw, prevPitch := l.smoothedYawDps, l.smoothedPitchDps
 				switch {
 				case yawDps*l.smoothedYawDps < 0 && math.Abs(yawDps) > 8.0:
-					// Head yaw reversal brake: immediately kill stale opposite-sign shift so frustum never leads backward.
-					l.smoothedYawDps = 0.55 * yawDps
+					// Yaw turnaround: follow 85% of the new rate so the frustum
+					// reverses with the head instead of braking to a stall.
+					l.smoothedYawDps = 0.85 * yawDps
 				case math.Abs(yawDps) > math.Abs(l.smoothedYawDps):
 					l.smoothedYawDps = 0.80*yawDps + 0.20*l.smoothedYawDps
 				default:
-					l.smoothedYawDps = 0.28*yawDps + 0.72*l.smoothedYawDps
+					// Same-sign deceleration only.
+					l.smoothedYawDps = 0.62*yawDps + 0.38*l.smoothedYawDps
 				}
 				switch {
 				case pitchDps*l.smoothedPitchDps < 0 && math.Abs(pitchDps) > 8.0:
-					// Head pitch reversal brake: immediately re-center frustum when nodding reverses.
-					l.smoothedPitchDps = 0.55 * pitchDps
+					l.smoothedPitchDps = 0.85 * pitchDps
 				case math.Abs(pitchDps) > math.Abs(l.smoothedPitchDps):
 					l.smoothedPitchDps = 0.80*pitchDps + 0.20*l.smoothedPitchDps
 				default:
-					l.smoothedPitchDps = 0.28*pitchDps + 0.72*l.smoothedPitchDps
+					l.smoothedPitchDps = 0.62*pitchDps + 0.38*l.smoothedPitchDps
 				}
 				if rollDps > l.smoothedRollDps {
 					l.smoothedRollDps = 0.80*rollDps + 0.20*l.smoothedRollDps

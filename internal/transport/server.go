@@ -879,14 +879,38 @@ func (s *Server) pairSendLoop() {
 		}
 	}
 
+	// Eye 0 written immediately (not as half of a still-open pair). When Eye 1
+	// of that same PairID arrives later, the 4 ms park cannot coalesce anything.
+	var lastSentEye0PairID uint64
+	var haveSentEye0 bool
+	var boundSess *webtransport.Session
+	noteSess := func(sess *webtransport.Session) {
+		if sess == boundSess {
+			return
+		}
+		boundSess = sess
+		lastSentEye0PairID = 0
+		haveSentEye0 = false
+	}
+	markEye0Immediate := func(pairID uint64) {
+		lastSentEye0PairID = pairID
+		haveSentEye0 = true
+	}
+
 	// handleNew parks or pairs a freshly arrived frame against pending.
-	// r07: eye-0-first frames send immediately with ZERO park on the SAME
-	// single persistent Q72S uni-stream; only eye-1-first arrivals park with
-	// the 4 ms timer. Matched pairs send L then R together as before.
+	// Eye-0-first frames send immediately with ZERO park on the SAME single
+	// persistent Q72S uni-stream. Eye 1 sends immediately only when Eye 0 of
+	// this PairID was already written; a true Eye-1-first arrival still parks
+	// 4 ms so the mate can coalesce into one write.
 	handleNew := func(nf encoder.EncodedFrame) {
 		if pending == nil {
 			if nf.Eye == 0 {
-				s.writePairPersistent([]encoder.EncodedFrame{nf}, &curSess, &curStream, &pktBuf)
+				s.writePairPersistent([]encoder.EncodedFrame{nf}, &curSess, &curStream, &pktBuf, noteSess)
+				markEye0Immediate(nf.PairID)
+				return
+			}
+			if haveSentEye0 && nf.PairID == lastSentEye0PairID {
+				s.writePairPersistent([]encoder.EncodedFrame{nf}, &curSess, &curStream, &pktBuf, noteSess)
 				return
 			}
 			cp := nf
@@ -902,7 +926,7 @@ func (s *Server) pairSendLoop() {
 			} else {
 				batch = []encoder.EncodedFrame{nf, *pending}
 			}
-			s.writePairPersistent(batch, &curSess, &curStream, &pktBuf)
+			s.writePairPersistent(batch, &curSess, &curStream, &pktBuf, noteSess)
 			pending = nil
 			disarmTimer()
 			return
@@ -910,11 +934,16 @@ func (s *Server) pairSendLoop() {
 		// Mismatch (same-eye advance or different PairID): flush old pending
 		// solo to preserve order, then handle nf cleanly as a fresh arrival.
 		old := *pending
-		s.writePairPersistent([]encoder.EncodedFrame{old}, &curSess, &curStream, &pktBuf)
+		s.writePairPersistent([]encoder.EncodedFrame{old}, &curSess, &curStream, &pktBuf, noteSess)
 		pending = nil
 		disarmTimer()
 		if nf.Eye == 0 {
-			s.writePairPersistent([]encoder.EncodedFrame{nf}, &curSess, &curStream, &pktBuf)
+			s.writePairPersistent([]encoder.EncodedFrame{nf}, &curSess, &curStream, &pktBuf, noteSess)
+			markEye0Immediate(nf.PairID)
+			return
+		}
+		if haveSentEye0 && nf.PairID == lastSentEye0PairID {
+			s.writePairPersistent([]encoder.EncodedFrame{nf}, &curSess, &curStream, &pktBuf, noteSess)
 			return
 		}
 		cp := nf
@@ -963,12 +992,12 @@ func (s *Server) pairSendLoop() {
 			old := *pending
 			pending = nil
 			timerC = nil
-			s.writePairPersistent([]encoder.EncodedFrame{old}, &curSess, &curStream, &pktBuf)
+			s.writePairPersistent([]encoder.EncodedFrame{old}, &curSess, &curStream, &pktBuf, noteSess)
 		}
 	}
 }
 
-func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **webtransport.Session, curStream **webtransport.SendStream, pktBuf *[]byte) {
+func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **webtransport.Session, curStream **webtransport.SendStream, pktBuf *[]byte, noteSess func(*webtransport.Session)) {
 	if len(frames) == 0 {
 		return
 	}
@@ -995,6 +1024,9 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 
 	s.mu.Lock()
 	sess := s.sess
+	if noteSess != nil {
+		noteSess(sess)
+	}
 	if sess == nil {
 		s.mu.Unlock()
 		if *curStream != nil {

@@ -550,12 +550,22 @@ func runSpatialAudioLoop(ctx context.Context, srv *transport.Server, eng *audio.
 				if -wait > 40*time.Millisecond {
 					start = time.Now()
 					tickIdx = 0
+					// One skipped seq so client PLC sees the stall the 4-packet
+					// catch-up cap could not cover.
+					seq++
+					if seq == 0 {
+						seq = 1
+					}
 				}
 				continue
 			}
 			if -wait > 40*time.Millisecond {
 				start = time.Now()
 				tickIdx = 0
+				seq++
+				if seq == 0 {
+					seq = 1
+				}
 			}
 		}
 		if c2w, ok := srv.LatestHeadC2W(); ok {
