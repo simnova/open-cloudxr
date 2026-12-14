@@ -1811,10 +1811,16 @@ export class Q72Viewer {
     const dur = Math.max(1, Math.min(4000, h.durationMs || 25));
     for (const src of this.xrSession.inputSources || []) {
       if (src.handedness !== want || !src.gamepad) continue;
+      // XRHand sources expose a gamepad too, but no rumble hardware: never let a
+      // hand source shadow the real controller (or attempt a bogus pulse).
+      if (src.hand) continue;
       const gp = src.gamepad;
+      const actuators = gp.hapticActuators;
+      if (!actuators || actuators.length === 0) continue;
       try {
-        if (gp.hapticActuators && gp.hapticActuators[0] && typeof gp.hapticActuators[0].pulse === 'function') {
-          gp.hapticActuators[0].pulse(strength, dur).catch(() => {});
+        const actuator = actuators.find((a) => a && typeof a.pulse === 'function');
+        if (actuator) {
+          actuator.pulse(strength, dur).catch(() => {});
           this.hapticsPlayed++;
           return;
         }

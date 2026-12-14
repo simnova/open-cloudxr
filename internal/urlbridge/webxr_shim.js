@@ -116,19 +116,47 @@
     return out;
   }
 
-  function lookMat4(pos, dir) {
-    const dl = Math.hypot(dir[0], dir[1], dir[2]) || 1;
-    const zx = -dir[0] / dl, zy = -dir[1] / dl, zz = -dir[2] / dl;
-    const upY = Math.abs(zy) > 0.92 ? 0 : 1;
-    const upX = Math.abs(zy) > 0.92 ? 1 : 0;
-    let rx = upY * zz - 0 * zy;
-    let ry = 0 * zx - upX * zz;
-    let rz = upX * zy - upY * zx;
-    const rl = Math.hypot(rx, ry, rz) || 1;
-    rx /= rl; ry /= rl; rz /= rl;
+  // Per-space previous basis, so roll is parallel-transported frame to frame.
+  // No globally continuous perpendicular field exists on a sphere (hairy-ball),
+  // so a stateless blend always flips somewhere; carrying the previous right/up
+  // keeps the basis continuous through straight up (0,1,0) and down (0,-1,0).
+  const lastPoseBasis = new Map();
+
+  // Build a right-handed orthonormal basis from a position and aim direction.
+  // key (e.g. 'ray-0', 'joint-1-tip-2') selects the continuity cache; without a
+  // previous basis we seed from world +Y, or +Z near the poles (never collinear).
+  function lookMat4(pos, dir, key) {
+    let dx = dir[0], dy = dir[1], dz = dir[2];
+    let dl = Math.hypot(dx, dy, dz);
+    if (!(dl > 1e-8)) { dx = 0; dy = 0; dz = -1; dl = 1; }
+    dx /= dl; dy /= dl; dz /= dl;
+    // Camera-style Z column points backwards along the aim ray.
+    const zx = -dx, zy = -dy, zz = -dz;
+
+    const project = (v) => {
+      const d = v[0] * zx + v[1] * zy + v[2] * zz;
+      const px = v[0] - d * zx, py = v[1] - d * zy, pz = v[2] - d * zz;
+      const pl = Math.hypot(px, py, pz);
+      return pl > 1e-5 ? [px / pl, py / pl, pz / pl] : null;
+    };
+
+    let right = null;
+    const prev = key ? lastPoseBasis.get(key) : null;
+    if (prev) {
+      right = project(prev.r) || project(prev.u);
+    }
+    if (!right) {
+      // Seed: +Y is fine except when aim is near vertical; then use +Z.
+      const ref = Math.abs(zy) > 0.9 ? [0, 0, 1] : [0, 1, 0];
+      right = project(ref);
+      if (!right) right = [1, 0, 0]; // mathematically unreachable
+    }
+    const [rx, ry, rz] = right;
+    // up = z x right guarantees a strictly right-handed basis (det = +1).
     const ux = zy * rz - zz * ry;
     const uy = zz * rx - zx * rz;
     const uz = zx * ry - zy * rx;
+    if (key) lastPoseBasis.set(key, { r: right, u: [ux, uy, uz] });
     return new Float32Array([
       rx, ry, rz, 0,
       ux, uy, uz, 0,
@@ -218,6 +246,7 @@
       { mode: 0, grip: [0.25, 1.2, -0.4], aim: [0, 0, -1], trigger: 0, squeeze: 0, stick: [0, 0], buttons: 0, tips: [[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]] },
     ],
     prevTrigger: [false, false],
+    prevSqueeze: [false, false],
   };
 
   let currentBitrateBps = BITRATE_BPS;
@@ -726,15 +755,59 @@
       this._rafQueue = new Map();
       this._ended = false;
       this._inputs = [makeInputSource(0), makeInputSource(1)];
+      // Last announced per-hand source/mode, so 'inputsourceschange' fires on
+      // connect, disconnect, and controller<->hand transitions exactly once.
+      this._announcedInputs = [null, null];
+      this._announcedModes = [0, 0];
       this.onend = null;
       this.onselect = null;
       this.onselectstart = null;
       this.onselectend = null;
+      this.onsqueeze = null;
+      this.onsqueezestart = null;
+      this.onsqueezeend = null;
       this.oninputsourceschange = null;
       activeSession = this;
       connectBridge();
     }
-    get inputSources() { return this._inputs; }
+    get inputSources() {
+      const out = [];
+      for (let i = 0; i < 2; i++) if (state.hands[i].mode !== 0) out.push(this._inputs[i]);
+      return out;
+    }
+    _fireXR(type, frame, inputSource) {
+      const ev = Object.assign(new Event(type), { frame, inputSource });
+      this.dispatchEvent(ev);
+      const handler = this['on' + type];
+      if (typeof handler === 'function') {
+        try { handler.call(this, ev); } catch (e) { console.error('[opencloudxr-urlbridge] ' + type + ' handler:', e); }
+      }
+    }
+    _syncInputSources(frame) {
+      const added = [];
+      const removed = [];
+      for (let i = 0; i < 2; i++) {
+        const mode = state.hands[i].mode | 0;
+        const prev = this._announcedInputs[i];
+        if (mode === 0) {
+          if (prev) { removed.push(prev); this._announcedInputs[i] = null; }
+        } else if (!prev || mode !== this._announcedModes[i]) {
+          // First activation, or a controller<->hand switch on the same slot:
+          // frameworks rebuild their controller model from removed+added.
+          if (prev) removed.push(prev);
+          added.push(this._inputs[i]);
+          this._announcedInputs[i] = this._inputs[i];
+        }
+        this._announcedModes[i] = mode;
+      }
+      if (added.length === 0 && removed.length === 0) return;
+      const ev = Object.assign(new Event('inputsourceschange'), { session: this, added, removed });
+      this.dispatchEvent(ev);
+      const handler = this.oninputsourceschange;
+      if (typeof handler === 'function') {
+        try { handler.call(this, ev); } catch (e) { console.error('[opencloudxr-urlbridge] inputsourceschange handler:', e); }
+      }
+    }
     updateTargetFrameRate() { return Promise.resolve(); }
     updateRenderState(next) {
       this.renderState = Object.assign({}, this.renderState, next || {});
@@ -801,10 +874,10 @@
           let m = null;
           if (space._kind === 'grip-0' || space._kind === 'ray-0') {
             if (state.hands[0].mode === 0) return null;
-            m = lookMat4(state.hands[0].grip, state.hands[0].aim);
+            m = lookMat4(state.hands[0].grip, state.hands[0].aim, space._kind);
           } else if (space._kind === 'grip-1' || space._kind === 'ray-1') {
             if (state.hands[1].mode === 0) return null;
-            m = lookMat4(state.hands[1].grip, state.hands[1].aim);
+            m = lookMat4(state.hands[1].grip, state.hands[1].aim, space._kind);
           } else {
             m = midC2W;
           }
@@ -823,7 +896,7 @@
             if (!tip || tip[3] < 0.5) return null;
             pos = [tip[0], tip[1], tip[2]];
           }
-          let m = lookMat4(pos, h.aim);
+          let m = lookMat4(pos, h.aim, jointSpace._kind);
           if (baseSpace?._offsetMat) m = mulMat4(invertRigidMat4(baseSpace._offsetMat), m);
           return { transform: new VirtualXRRigidTransform(m), radius: 0.008, emulatedPosition: false };
         },
@@ -832,20 +905,27 @@
       // Sync stable gamepad axes/buttons in place before rAF callbacks read cached refs
       for (let i = 0; i < 2; i++) this._inputs[i]._syncGamepad();
 
-      // Dispatch select events on trigger edge transitions
+      // Announce connected/disconnected controllers and hands. Three.js
+      // XRControllerModelFactory and A-Frame attach their models from this event,
+      // so it must fire on the first active Q72I input, not only on later changes.
+      this._syncInputSources(frame);
+
+      // Dispatch select (trigger) and squeeze (grip) events on edge transitions,
+      // matching the WebXR spec event names for both primary and squeeze actions.
       for (let i = 0; i < 2; i++) {
-        const down = state.hands[i].trigger > 0.5;
-        if (down !== state.prevTrigger[i]) {
-          state.prevTrigger[i] = down;
-          const ev = Object.assign(new Event(down ? 'selectstart' : 'selectend'), {
-            frame,
-            inputSource: this._inputs[i],
-          });
-          this.dispatchEvent(ev);
-          if (!down) {
-            const sel = Object.assign(new Event('select'), { frame, inputSource: this._inputs[i] });
-            this.dispatchEvent(sel);
-          }
+        const active = state.hands[i].mode !== 0;
+        const src = this._inputs[i];
+        const triggerDown = active && state.hands[i].trigger > 0.5;
+        if (triggerDown !== state.prevTrigger[i]) {
+          state.prevTrigger[i] = triggerDown;
+          this._fireXR(triggerDown ? 'selectstart' : 'selectend', frame, src);
+          if (!triggerDown && active) this._fireXR('select', frame, src);
+        }
+        const squeezeDown = active && state.hands[i].squeeze > 0.5;
+        if (squeezeDown !== state.prevSqueeze[i]) {
+          state.prevSqueeze[i] = squeezeDown;
+          this._fireXR(squeezeDown ? 'squeezestart' : 'squeezeend', frame, src);
+          if (!squeezeDown && active) this._fireXR('squeeze', frame, src);
         }
       }
 
@@ -1400,6 +1480,16 @@
   let micDst = null;
   let micDec = null;
   let micSchedTime = 0;
+  // ~200 ms pre-roll (20 x 10 ms Q72M packets) captured before the page calls
+  // getUserMedia(), so the first spoken utterance is never clipped. FIFO,
+  // drop-oldest: bounded memory and the freshest audio wins.
+  const MIC_PREROLL_MAX = 20;
+  const micPreRoll = [];
+
+  function pushMicPreRoll(codec, sp, rtpTs, payload) {
+    micPreRoll.push({ codec, sp, rtpTs, payload: payload.slice() });
+    while (micPreRoll.length > MIC_PREROLL_MAX) micPreRoll.shift();
+  }
 
   function ensureMicInjector() {
     if (micDst) return micDst;
@@ -1423,6 +1513,8 @@
         micDec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 1 });
       } catch { micDec = null; }
     }
+    // The virtual mic source is now attached: drain the pre-roll in arrival order.
+    flushMicPreRoll();
     return micDst;
   }
 
@@ -1441,15 +1533,8 @@
     micSchedTime += f32.length / 48000;
   }
 
-  function handleMicAudioMessage(buf) {
-    if (buf.byteLength <= 12) return;
-    const dv = new DataView(buf);
-    const codec = dv.getUint8(1);
-    const sp = dv.getUint16(4, true);
-    const rtpTs = dv.getUint32(8, true);
-    const payload = new Uint8Array(buf, 12);
-    audioMicRxPackets++;
-    if (!micDst) return; // lazy: only decode once page requests mic via getUserMedia
+  function decodeMicPacket(codec, sp, rtpTs, payload) {
+    if (!micDst) return;
     if (codec === 1) {
       const f = new Float32Array(payload.length);
       for (let i = 0; i < payload.length; i++) f[i] = ulawToLin[payload[i]] * (1 / 32768);
@@ -1457,7 +1542,7 @@
     } else if (codec === 0) {
       const n = payload.byteLength >> 1;
       const f = new Float32Array(n);
-      const pdv = new DataView(buf, 12);
+      const pdv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
       for (let i = 0; i < n; i++) f[i] = pdv.getInt16(i * 2, true) * (1 / 32768);
       scheduleMicPCM(f);
     } else if (codec === 3 && micDec && micDec.state === 'configured') {
@@ -1470,6 +1555,26 @@
         }));
       } catch { /* ignore */ }
     }
+  }
+
+  function flushMicPreRoll() {
+    if (!micDst || micPreRoll.length === 0) return;
+    const pending = micPreRoll.splice(0, micPreRoll.length);
+    for (const p of pending) decodeMicPacket(p.codec, p.sp, p.rtpTs, p.payload);
+  }
+
+  function handleMicAudioMessage(buf) {
+    if (buf.byteLength <= 12) return;
+    const dv = new DataView(buf);
+    const codec = dv.getUint8(1);
+    const sp = dv.getUint16(4, true);
+    const rtpTs = dv.getUint32(8, true);
+    const payload = new Uint8Array(buf, 12);
+    audioMicRxPackets++;
+    // Lazy: hold the last ~200 ms until the page requests mic via getUserMedia,
+    // then flush it into the virtual source instead of discarding it.
+    if (!micDst) { pushMicPreRoll(codec, sp, rtpTs, payload); return; }
+    decodeMicPacket(codec, sp, rtpTs, payload);
   }
 
   if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function') {
