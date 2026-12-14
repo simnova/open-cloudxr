@@ -30,6 +30,8 @@ func main() {
 		err = runEncodeCheck(os.Args[2:])
 	case "doctor":
 		err = runDoctor(os.Args[2:])
+	case "init-clinic":
+		err = runInitClinic(os.Args[2:])
 	case "bench":
 		err = runBench(os.Args[2:])
 	case "replay":
@@ -64,6 +66,7 @@ Commands:
   probe         Probe Apple Silicon Metal, VideoToolbox, and dual-engine topology
   encode-check  Run a live hardware hevc.rtvc dual-eye encode sanity check
   doctor        Preflight checklist: hardware, LAN, ports, Chrome, macOS, ADB
+  init-clinic   Provision clinic TLS CA/leaf certs and 0600 tokens (pure Go, no openssl)
   bench         Run an end-to-end Metal, VideoToolbox, Audio & Q72 wire benchmark
   replay        Replay a recorded 90 Hz 6-DoF trace to validate motion comfort & GPU/HEVC quality
   version       Print version and platform metadata
