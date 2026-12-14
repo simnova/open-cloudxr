@@ -55,13 +55,17 @@ type ServerConfig struct {
 	RedactTokenInBanner bool
 	MetricsToken        string // optional read-only token that alone authorizes /api/metrics; empty falls back to Token
 	BridgeToken         string // optional loopback-only /api/url-bridge nonce; generated when empty (never the session Token)
-	DisableTrace        bool   // clinical privacy: no flight-recorder ring, no /api/trace/save, no pose logging
-	Logger              *slog.Logger
-	OnIDRRequest        func()                              // invoked when a viewer requests an immediate paired keyframe
-	OnEyeIDR            func(eye int)                       // optional single-eye IDR recovery hook (falls back to OnIDRRequest)
-	OnBitrateUpdate     func(bpsPerEye uint32)              // optional 10 Hz AIMD bitrate update hook
-	OnMicAudio          func(AudioHeader, []byte)           // invoked on incoming Q72M Quest microphone datagrams
-	OnSwitchURL         func(rawURL string) (string, error) // optional live --url hot-switch hook for /api/switch-url
+	// AuthSource is the redacted origin of the session credential:
+	// "none" | "token-file" | "env" | "flag". It is surfaced read-only as
+	// /api/status authMode; the credential itself is never exposed.
+	AuthSource      string
+	DisableTrace    bool // clinical privacy: no flight-recorder ring, no /api/trace/save, no pose logging
+	Logger          *slog.Logger
+	OnIDRRequest    func()                              // invoked when a viewer requests an immediate paired keyframe
+	OnEyeIDR        func(eye int)                       // optional single-eye IDR recovery hook (falls back to OnIDRRequest)
+	OnBitrateUpdate func(bpsPerEye uint32)              // optional 10 Hz AIMD bitrate update hook
+	OnMicAudio      func(AudioHeader, []byte)           // invoked on incoming Q72M Quest microphone datagrams
+	OnSwitchURL     func(rawURL string) (string, error) // optional live --url hot-switch hook for /api/switch-url
 	// OnRenderScale pushes a --url DRS command. setScale applies scalePct
 	// (50..125). autoMode < 0 leaves Auto-DRS unchanged; 0=off, 1=on,
 	// 2=paused (manual latch). Nil unless --url mode is active.
@@ -86,6 +90,9 @@ type StatusSnapshot struct {
 	HostGpuMsP50     float64   `json:"hostGpuMsP50,omitempty"`
 	HostGpuMsP90     float64   `json:"hostGpuMsP90,omitempty"`
 	Connected        bool      `json:"connected"`
+	SessionUptimeSec int64     `json:"sessionUptimeSec"` // whole seconds; 0 when no headset is connected
+	AuthMode         string    `json:"authMode"`         // none | token-file | env | flag
+	WiFiHealth       string    `json:"wifiHealth"`       // healthy | congested (hysteresis, read-only)
 	PosesReceived    uint64    `json:"posesReceived"`
 	InputsReceived   uint64    `json:"inputsReceived"`
 	FeedbackPackets  uint64    `json:"feedbackPackets"`
@@ -154,6 +161,7 @@ type Server struct {
 	mu               sync.RWMutex
 	sess             *webtransport.Session
 	sessGen          uint64
+	sessStartedAt    atomic.Int64 // unix ms when the active headset connected; 0 = none
 	latestPose       PoseDatagram
 	hasPose          bool
 	replayPoseActive atomic.Bool
@@ -204,6 +212,9 @@ type Server struct {
 	// 90 Hz video hot path is untouched.
 	audioMicMuted   atomic.Bool
 	audioMicRmsBits atomic.Uint32
+	// wifiHealth derives healthy/congested from the 10 Hz AIMD state with
+	// hysteresis. It is updated off the 90 Hz media hot path only.
+	wifiHealth *wifiHealthTracker
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -230,6 +241,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
+	}
+	if cfg.AuthSource == "" {
+		cfg.AuthSource = "none"
 	}
 
 	var cert *EphemeralCert
@@ -324,6 +338,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		lastFovK:      initFovK,
 		bridgeToken:   cfg.BridgeToken,
 		authLimiter:   newAuthFailureLimiter(),
+		wifiHealth:    newWiFiHealthTracker(),
 		sendCh: [2]chan encoder.EncodedFrame{
 			make(chan encoder.EncodedFrame, 16),
 			make(chan encoder.EncodedFrame, 16),
@@ -521,9 +536,20 @@ func (s *Server) allowedViewerHost(host string) bool {
 	return false
 }
 
+// checkViewerOrigin reports whether r's Origin header is acceptable for a
+// state-changing viewer API. Requests without an Origin (CLI, native tests)
+// are always allowed; browser requests must match the viewer allowlist.
+func (s *Server) checkViewerOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if strings.TrimSpace(origin) == "" {
+		return true
+	}
+	return s.originAllowed(origin)
+}
+
 // checkOrigin adapts originAllowed to webtransport.Server.CheckOrigin.
 func (s *Server) checkOrigin(r *http.Request) bool {
-	return s.originAllowed(r.Header.Get("Origin"))
+	return s.checkViewerOrigin(r)
 }
 
 // withSecurityHeaders adds hardening headers to API/dashboard/HTML responses
@@ -601,6 +627,37 @@ func (s *Server) SetMicRMS(rms float32) {
 
 // MicRMS returns the last published 0..1 microphone RMS level.
 func (s *Server) MicRMS() float32 { return math.Float32frombits(s.audioMicRmsBits.Load()) }
+
+// KickSession disconnects the active headset, if any, and returns the new
+// session generation. The generation is bumped (and s.sess cleared) under
+// s.mu BEFORE CloseWithError, so every in-flight Q72M/Q72P datagram from the
+// kicked client is dropped by the existing sessGen guards and can never reach
+// the mic sink or pose state. CloseWithError runs outside the lock because it
+// may block on QUIC bookkeeping.
+//
+// Close code 1 is treated as fatal ("replaced"/takeover) by the viewer
+// watchdog: the kicked headset does NOT auto-reconnect and cleanly shows the
+// one-tap "Resume VR" affordance.
+func (s *Server) KickSession() (uint64, bool) {
+	s.mu.Lock()
+	sess := s.sess
+	if sess == nil {
+		s.mu.Unlock()
+		return 0, false
+	}
+	s.sess = nil
+	s.sessGen++
+	gen := s.sessGen
+	s.sessStartedAt.Store(0)
+	s.mu.Unlock()
+
+	_ = sess.CloseWithError(1, "kicked by clinician")
+	// Clear the live meter so no ghost level survives the disconnect. The mute
+	// latch is intentionally kept: a clinician mute applies to the next headset.
+	s.SetMicRMS(0)
+	s.wifiHealth.reset()
+	return gen, true
+}
 
 // HTTPAddr returns the concrete bound TCP address once Start has succeeded.
 func (s *Server) HTTPAddr() string {
@@ -695,6 +752,7 @@ func (s *Server) Start(parent context.Context) error {
 	httpMux.Handle("/api/switch-url", s.requireToken(http.HandlerFunc(s.handleSwitchURL)))
 	httpMux.Handle("/api/bitrate", s.requireToken(http.HandlerFunc(s.handleBitrate)))
 	httpMux.Handle("/api/mic", s.requireToken(http.HandlerFunc(s.handleMic)))
+	httpMux.Handle("/api/session/kick", s.requireToken(http.HandlerFunc(s.handleKick)))
 	httpMux.Handle("/api/render-scale", s.requireToken(http.HandlerFunc(s.handleRenderScale)))
 	httpMux.Handle("/api/test-haptic", s.requireToken(http.HandlerFunc(s.handleTestHaptic)))
 	httpMux.Handle("/api/trace/status", s.requireToken(http.HandlerFunc(s.handleTraceStatus)))
@@ -805,10 +863,20 @@ func (s *Server) Start(parent context.Context) error {
 func (s *Server) Status() StatusSnapshot {
 	s.mu.RLock()
 	connected := s.sess != nil
+	startedAt := s.sessStartedAt.Load()
 	ctrlState := s.lastCtrlState
 	fovTier := s.lastFovTier
 	fovK := s.lastFovK
 	s.mu.RUnlock()
+
+	// Uptime is derived read-only from the connect timestamp; a disconnected
+	// server always reports 0 (the timestamp is cleared on kick/takeover/exit).
+	var uptimeSec int64
+	if connected && startedAt > 0 {
+		if ms := time.Now().UnixMilli() - startedAt; ms > 0 {
+			uptimeSec = ms / 1000
+		}
+	}
 
 	wtPort := 0
 	if s.udpConn != nil {
@@ -854,6 +922,9 @@ func (s *Server) Status() StatusSnapshot {
 		HostGpuMsP50:          float64(s.hostP50X10.Load()) / 10,
 		HostGpuMsP90:          float64(s.hostP90X10.Load()) / 10,
 		Connected:             connected,
+		SessionUptimeSec:      uptimeSec,
+		AuthMode:              s.cfg.AuthSource,
+		WiFiHealth:            s.wifiHealth.get(),
 		PosesReceived:         s.posesReceived.Load(),
 		InputsReceived:        s.inputsReceived.Load(),
 		FeedbackPackets:       s.feedbackPackets.Load(),
@@ -1046,6 +1117,7 @@ func (s *Server) aimdLoop() {
 			cleanTicks++
 		}
 
+		aimdBackoff := false
 		s.mu.Lock()
 		connected := s.sess != nil
 		if s.sessGen != lastSessGen {
@@ -1080,6 +1152,9 @@ func (s *Server) aimdLoop() {
 				}
 				loss := fb.LossFlags&(controller.LossDecoderError|controller.LossIncompleteAU) != 0 ||
 					netDrop
+				// Mirror the controller's own backoff predicate (loss or
+				// queuing age > 16 ms) for the read-only Wi-Fi badge.
+				aimdBackoff = loss || congestionAgeMs > 16
 				s.ctrl.Tick10Hz(nowMs, gHat, congestionAgeMs, 0, loss)
 				s.lastCtrlState = s.ctrl.State().String()
 				nextBps = uint32(s.ctrl.BEye())
@@ -1087,6 +1162,7 @@ func (s *Server) aimdLoop() {
 				// Without 48B feedback datagrams, pace cleanly from live QUIC stream drops:
 				// multiplicative 0.85x backoff on loss, gentle +5%/s recovery after 2s drop-free.
 				if netDrop {
+					aimdBackoff = true
 					curBps = max(floorBps, uint32(float64(curBps)*0.85))
 					s.lastCtrlState = "RECOVERY"
 				} else {
@@ -1105,6 +1181,9 @@ func (s *Server) aimdLoop() {
 			continue
 		}
 		s.targetBitrateBps.Store(nextBps)
+		// Read-only clinical Wi-Fi badge: hysteresis over the same 10 Hz AIMD
+		// signal. Runs on the rate-control goroutine, never the 90 Hz path.
+		s.wifiHealth.observe(time.Now(), nextBps, aimdBackoff)
 		if s.cfg.OnBitrateUpdate != nil {
 			diff := int64(nextBps) - int64(lastSentBps)
 			if diff < 0 {
@@ -1701,13 +1780,17 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.httpSrv != nil {
 		_ = s.httpSrv.Shutdown(ctx)
 	}
-	if s.wtSrv != nil {
-		_ = s.wtSrv.Close()
-	}
+	// Stop the WebTransport serve loop BEFORE closing the server: closing the
+	// packet conn makes Serve return, so wtSrv.Close can never race Serve's
+	// startup reference-count bookkeeping (a shutdown that wins the race
+	// otherwise trips -race). The active session was already closed above.
 	if s.udpConn != nil {
 		_ = s.udpConn.Close()
 	}
 	s.wg.Wait()
+	if s.wtSrv != nil {
+		_ = s.wtSrv.Close()
+	}
 	if s.trace != nil {
 		s.trace.Close()
 	}
@@ -1836,6 +1919,29 @@ func (s *Server) handleMic(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "muted": req.Muted})
+}
+
+// handleKick disconnects the active headset for POST /api/session/kick. It is
+// gated by the session token (never the read-only metrics token) and by the
+// viewer Origin allowlist when a browser sends an Origin header. A kick with
+// no active session is 409 Conflict, so a double-kick is idempotent-safe.
+func (s *Server) handleKick(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.checkViewerOrigin(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	gen, kicked := s.KickSession()
+	w.Header().Set("Content-Type", "application/json")
+	if !kicked {
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]any{"kicked": false, "error": "no active session"})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"kicked": true, "sessGen": gen})
 }
 
 func (s *Server) handleTestHaptic(w http.ResponseWriter, r *http.Request) {
@@ -2074,6 +2180,7 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	s.sess = sess
 	s.sessGen++
 	sessGen := s.sessGen
+	s.sessStartedAt.Store(time.Now().UnixMilli())
 	s.sessFirstPose = false
 	s.hasPose = false
 	s.hasInput = false
@@ -2101,6 +2208,10 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 
+	// Fresh headset session: the previous link's congestion verdict must not
+	// color the new one.
+	s.wifiHealth.reset()
+
 	// Close the replaced session OUTSIDE s.mu: CloseWithError may block on
 	// QUIC bookkeeping and must never stall the 90 Hz pose/input paths that
 	// need s.mu. The new session is already installed above.
@@ -2123,10 +2234,17 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 
 	defer func() {
 		s.mu.Lock()
-		if s.sess == sess {
+		current := s.sess == sess
+		if current {
 			s.sess = nil
+			s.sessStartedAt.Store(0)
 		}
 		s.mu.Unlock()
+		if current {
+			// No link: clear the derived Wi-Fi badge so it cannot stay amber
+			// after the headset is gone. A takeover keeps the new session's state.
+			s.wifiHealth.reset()
+		}
 		s.log.Info("viewer disconnected", "remote", s.remoteForLog(sess.RemoteAddr().String()))
 	}()
 

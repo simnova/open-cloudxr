@@ -260,6 +260,7 @@ func runServe(args []string) error {
 		Token:               sessionToken,
 		RedactTokenInBanner: redactPairingToken,
 		MetricsToken:        metricsToken,
+		AuthSource:          authSource,
 		DisableTrace:        *noTrace,
 		Logger:              logger,
 		URLBridgeHandler:    bridgeHandler,

@@ -10,8 +10,14 @@
   body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); padding: 20px; max-width: 1120px; margin-inline: auto; }
   header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; border-bottom: 1px solid var(--border); padding-bottom: 14px; }
   h1 { margin: 0; font-size: 1.35rem; display: flex; align-items: center; gap: 10px; }
-  .pill { font-size: 0.78rem; padding: 3px 10px; border-radius: 99px; font-weight: 600; background: #1e2636; color: var(--muted); }
+  .pill { font-size: 0.78rem; padding: 3px 10px; border-radius: 99px; font-weight: 600; background: #1e2636; color: var(--muted); white-space: nowrap; }
   .pill.live { background: rgba(63, 185, 80, 0.16); color: var(--green); border: 1px solid rgba(63, 185, 80, 0.4); }
+  .pill.good { background: rgba(63, 185, 80, 0.16); color: var(--green); border: 1px solid rgba(63, 185, 80, 0.4); }
+  .pill.warn { background: rgba(210, 153, 34, 0.18); color: var(--amber); border: 1px solid rgba(210, 153, 34, 0.45); }
+  .pill.bad { background: rgba(248, 81, 73, 0.16); color: #f85149; border: 1px solid rgba(248, 81, 73, 0.4); }
+  button.danger { background: #5a1e1e; border-color: #f85149; color: #ffdcd7; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button:disabled:hover { border-color: var(--border); }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-bottom: 18px; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
   .k { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 6px; }
@@ -42,8 +48,12 @@
     <span>opencloudxr</span>
     <span id="connPill" class="pill">Waiting for Headset</span>
     <span id="ctrlPill" class="pill">WARMUP</span>
+    <span id="uptimePill" class="pill" title="Session uptime since the headset connected">Offline</span>
+    <span id="authPill" class="pill" title="TLS trust + credential source (read-only)">Self-signed + open</span>
+    <span id="wifiPill" class="pill good" title="Wi-Fi health from AIMD bitrate state (read-only)">Wi-Fi: Healthy</span>
   </h1>
   <div class="row">
+    <button id="kickBtn" type="button" disabled title="Disconnect the active headset (2 s undo)">Disconnect Headset</button>
     <button id="rumbleL" type="button" title="Pulse Quest 3 left controller (Q72H)">Rumble L</button>
     <button id="rumbleR" type="button" title="Pulse Quest 3 right controller (Q72H)">Rumble R</button>
     <button id="saveTraceBtn" type="button" title="Save rolling 3-min 90 Hz 6-DoF motion trace (.jsonl.gz) for offline replay">Save Trace</button>
@@ -51,6 +61,7 @@
     <a href="/api/metrics" target="_blank" rel="noopener" style="font-size:0.86rem;">/api/metrics</a>
     <a href="/" style="font-size:0.86rem;">&larr; WebXR Viewer</a>
   </div>
+  <div id="kickMsg" class="msg" style="flex-basis:100%;"></div>
 </header>
 
 <div class="grid">
@@ -152,6 +163,7 @@
 
 <script type="module">
 import { renderQRSVG } from './qr-svg.mjs';
+import { authBadgeText, formatUptime, wifiBadge } from './dashboard-helpers.mjs';
 const $ = (id) => document.getElementById(id);
 const authToken = new URLSearchParams(location.search).get('token') || '';
 const authHeaders = (extra = {}) => (authToken ? { ...extra, 'X-OpenCloudXR-Token': authToken } : extra);
@@ -205,6 +217,13 @@ async function poll() {
     pill.textContent = s.connected ? 'Headset Connected' : 'Waiting for Headset';
     pill.className = s.connected ? 'pill live' : 'pill';
     $('ctrlPill').textContent = s.controllerState || 'WARMUP';
+    // Read-only clinical health badges (server-computed; poll stays <= 1 Hz).
+    $('uptimePill').textContent = s.connected ? formatUptime(s.sessionUptimeSec) : 'Offline';
+    $('authPill').textContent = authBadgeText(s);
+    const wifi = wifiBadge(s);
+    $('wifiPill').textContent = wifi.text;
+    $('wifiPill').className = 'pill ' + wifi.level;
+    reconcileKickButton(s.connected === true);
 
     $('fpsVal').textContent = fps.toFixed(1) + ' FPS';
     $('framesSub').textContent = `L: ${s.framesSent?.[0] || 0} · R: ${s.framesSent?.[1] || 0}`;
@@ -330,6 +349,74 @@ $('micMuteBtn').onclick = async () => {
   }
 };
 
+// --- Clinician disconnect: non-blocking 2 s undo window (never window.confirm) ---
+let kickTimer = null;
+let kickDeadline = 0;
+let kickSending = false;
+
+function clearKickCountdown() {
+  if (kickTimer) {
+    clearInterval(kickTimer);
+    kickTimer = null;
+  }
+  const btn = $('kickBtn');
+  btn.textContent = 'Disconnect Headset';
+  btn.classList.remove('danger');
+}
+
+function reconcileKickButton(connected) {
+  const btn = $('kickBtn');
+  if (!connected) {
+    if (kickTimer) clearKickCountdown();
+    btn.disabled = true;
+  } else {
+    btn.disabled = false;
+  }
+}
+
+async function sendKick() {
+  if (kickSending) return;
+  kickSending = true;
+  try {
+    const r = await fetch('/api/session/kick', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: '{}',
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    $('kickMsg').textContent = `Headset disconnected (session gen ${j.sessGen}).`;
+    $('kickBtn').disabled = true;
+  } catch (e) {
+    $('kickMsg').textContent = 'Disconnect failed: ' + e.message;
+  } finally {
+    kickSending = false;
+  }
+}
+
+$('kickBtn').onclick = () => {
+  const btn = $('kickBtn');
+  if (kickTimer) {
+    // Second click within the undo window: cancel, nothing is sent.
+    clearKickCountdown();
+    $('kickMsg').textContent = 'Disconnect cancelled.';
+    return;
+  }
+  kickDeadline = Date.now() + 2000;
+  btn.classList.add('danger');
+  btn.textContent = 'Cancel (2s)...';
+  kickTimer = setInterval(() => {
+    const remaining = Math.ceil((kickDeadline - Date.now()) / 1000);
+    if (remaining <= 0) {
+      clearKickCountdown();
+      $('kickMsg').textContent = 'Disconnecting headset...';
+      sendKick();
+    } else {
+      btn.textContent = `Cancel (${remaining}s)...`;
+    }
+  }, 100);
+};
+
 let scaleDebounce = null;
 let scaleInteracting = false;
 let scaleHoldUntil = 0;
@@ -448,7 +535,8 @@ $('exportBtn').onclick = () => {
 };
 
 poll();
-setInterval(poll, 500);
+// <= 1 Hz: badges and the kick button state never need faster polling.
+setInterval(poll, 1000);
 </script>
 </body>
 </html>
