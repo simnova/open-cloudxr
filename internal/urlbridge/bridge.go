@@ -96,6 +96,53 @@ func RewriteTargetURL(rawURL string) string {
 	return rawURL
 }
 
+// isLoopbackTargetHost reports whether host is one of the loopback names
+// permitted for plaintext http:// --url targets (local dev servers only).
+func isLoopbackTargetHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return false
+}
+
+// ValidateTargetURL enforces the fail-closed --url policy: https:// is allowed
+// for any non-empty hostname, plaintext http:// only for loopback hosts, and
+// every other scheme (file://, javascript:, data:, chrome://, empty, ...) is
+// rejected. Remote http:// is refused because the external app renders in a
+// host browser that must not fetch an untrusted page in the clear.
+func ValidateTargetURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return errors.New("urlbridge: target URL is empty")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("urlbridge: invalid target URL %q: %w", trimmed, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := u.Hostname()
+	switch scheme {
+	case "https":
+		if host == "" {
+			return fmt.Errorf("urlbridge: target URL %q is missing a hostname", trimmed)
+		}
+		return nil
+	case "http":
+		if host == "" {
+			return fmt.Errorf("urlbridge: target URL %q is missing a hostname", trimmed)
+		}
+		if !isLoopbackTargetHost(host) {
+			return fmt.Errorf("urlbridge: remote plaintext http:// target %q is not allowed: remote --url apps require https:// (loopback http://localhost or http://127.0.0.1 is allowed for local development)", trimmed)
+		}
+		return nil
+	case "":
+		return fmt.Errorf("urlbridge: target URL %q has no scheme: use https:// (or http:// on loopback for local development)", trimmed)
+	default:
+		return fmt.Errorf("urlbridge: unsupported target URL scheme %q: only https:// (or http:// on loopback) is allowed", u.Scheme)
+	}
+}
+
 // BridgeTokenQueryParam is the loopback-only credential query parameter the
 // host Chromium shim presents on /api/url-bridge. It is deliberately separate
 // from the session token so an untrusted --url page cannot reach the headset
@@ -120,10 +167,14 @@ func WithBridgeToken(wsURL, token string) string {
 
 // New creates a Bridge (call Handler() to mount /api/url-bridge, then Start()).
 func New(cfg Config) (*Bridge, error) {
-	if strings.TrimSpace(cfg.TargetURL) == "" {
+	trimmed := strings.TrimSpace(cfg.TargetURL)
+	if trimmed == "" {
 		return nil, errors.New("urlbridge: TargetURL is required")
 	}
-	cfg.TargetURL = RewriteTargetURL(cfg.TargetURL)
+	if err := ValidateTargetURL(trimmed); err != nil {
+		return nil, err
+	}
+	cfg.TargetURL = RewriteTargetURL(trimmed)
 	if cfg.EyeWidth <= 0 {
 		cfg.EyeWidth = 1792
 	}
@@ -150,11 +201,11 @@ func (b *Bridge) CurrentURL() string {
 // Navigate hot-switches the host Chromium tab to a new external WebXR URL
 // without restarting the server or dropping the Quest 3 WebTransport session.
 func (b *Bridge) Navigate(ctx context.Context, rawURL string) (string, error) {
-	rewritten := RewriteTargetURL(rawURL)
-	u, err := url.Parse(rewritten)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", errors.New("urlbridge: invalid http/https URL")
+	trimmed := strings.TrimSpace(rawURL)
+	if err := ValidateTargetURL(trimmed); err != nil {
+		return "", err
 	}
+	rewritten := RewriteTargetURL(trimmed)
 	b.mu.Lock()
 	b.targetURL = rewritten
 	b.mu.Unlock()

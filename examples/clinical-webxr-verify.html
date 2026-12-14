@@ -1,0 +1,585 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>opencloudxr external WebXR verification</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden; background: #05070c; color: #e8edf6;
+    font: 14px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  #gl { display: block; width: 100vw; height: 100vh; }
+  #hud {
+    position: fixed; left: 12px; top: 12px; right: 12px; padding: 10px 12px;
+    border-radius: 10px; background: rgba(5, 9, 16, 0.72);
+    border: 1px solid rgba(120, 160, 220, 0.25); pointer-events: none;
+    white-space: pre-wrap; font-size: 12px;
+  }
+  #hud .k { color: #8fd3ff; }
+  #hud .bad { color: #ff8f8f; }
+  #hud .good { color: #8fffb0; }
+  #enter-vr {
+    position: fixed; left: 50%; bottom: 30px; transform: translateX(-50%);
+    padding: 16px 36px; font: 600 18px/1 ui-monospace, monospace; letter-spacing: 0.04em;
+    color: #04121f; background: linear-gradient(180deg, #9fe6ff, #48b6f0);
+    border: 0; border-radius: 999px; box-shadow: 0 8px 28px rgba(72, 182, 240, 0.45);
+    cursor: pointer;
+  }
+  #enter-vr:disabled { opacity: 0.45; cursor: default; }
+  #enter-vr[hidden] { display: none; }
+  #help {
+    position: fixed; left: 12px; bottom: 12px; right: 12px; color: #8a99ad;
+    font-size: 11px; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hud"></div>
+<button id="enter-vr" type="button">Enter VR</button>
+<div id="help">Self-contained WebGL2 + WebXR check (sky gradient, checkerboard floor, rotating cube). No CDN and no network. Inspect window.__ocxrVerify for counters.</div>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('gl');
+  const button = document.getElementById('enter-vr');
+  const hud = document.getElementById('hud');
+
+  // Verification telemetry, readable from the console or a CDP evaluation.
+  const verify = window.__ocxrVerify = {
+    active: false,
+    frames: 0,
+    finiteViews: 0,
+    nonFiniteViews: 0,
+    inputSources: 0,
+    inputSourcesChanges: 0,
+    selectEvents: 0,
+    squeezeEvents: 0,
+    lastError: null,
+  };
+
+  let gl = null;
+  let webglOK = false;
+  let xrSupport = 'checking';
+  let currentSession = null;
+  let refSpace = null;
+
+  let skyProg, floorProg, cubeProg;
+  let skyVAO, floorVAO, cubeVAO;
+  let floorViewProjLoc, cubeViewProjLoc, cubeModelLoc;
+
+  // ---------------------------------------------------------------- HUD/error
+
+  function syncHud() {
+    const xr = verify.active ? 'active' : xrSupport;
+    const bad = verify.nonFiniteViews > 0 || verify.lastError;
+    const lines = [
+      'opencloudxr external WebXR verification',
+      'XR: ' + xr + '   WebGL2: ' + (webglOK ? 'yes' : 'no'),
+      'frames: ' + verify.frames + '   finite views: ' + verify.finiteViews + '   non-finite views: ' + verify.nonFiniteViews,
+      'input sources: ' + verify.inputSources + '   input changes: ' + verify.inputSourcesChanges +
+        '   select: ' + verify.selectEvents + '   squeeze: ' + verify.squeezeEvents,
+      'last error: ' + (verify.lastError ? verify.lastError : 'none'),
+    ];
+    hud.textContent = '';
+    for (const line of lines) {
+      const div = document.createElement('div');
+      if (line.startsWith('last error:') && bad) {
+        div.className = 'bad';
+      } else if (line.startsWith('XR:')) {
+        div.className = verify.active ? 'good' : '';
+      }
+      div.textContent = line;
+      hud.appendChild(div);
+    }
+  }
+
+  function describeError(err) {
+    if (!err) return 'unknown error';
+    return err.message ? err.message : String(err);
+  }
+
+  function setError(err) {
+    verify.lastError = describeError(err);
+    console.error('[ocxr-verify]', err);
+    syncHud();
+  }
+
+  // ------------------------------------------------------------------ matrices
+  // Column-major Float32Array(16), matching gl-matrix / GLSL uniformMatrix4fv.
+
+  function translation(x, y, z) {
+    return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1]);
+  }
+
+  function scale(s) {
+    return new Float32Array([s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, 0, 0, 0, 1]);
+  }
+
+  function rotationX(a) {
+    const c = Math.cos(a), s = Math.sin(a);
+    return new Float32Array([1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, 0, 0, 1]);
+  }
+
+  function rotationY(a) {
+    const c = Math.cos(a), s = Math.sin(a);
+    return new Float32Array([c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1]);
+  }
+
+  // out = a * b (column-major).
+  function multiply(a, b) {
+    const out = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      const bc = c * 4;
+      for (let r = 0; r < 4; r++) {
+        out[bc + r] =
+          a[r] * b[bc] +
+          a[4 + r] * b[bc + 1] +
+          a[8 + r] * b[bc + 2] +
+          a[12 + r] * b[bc + 3];
+      }
+    }
+    return out;
+  }
+
+  // General 4x4 inverse (gl-matrix algorithm, column-major).
+  function invert(m) {
+    const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3];
+    const a10 = m[4], a11 = m[5], a12 = m[6], a13 = m[7];
+    const a20 = m[8], a21 = m[9], a22 = m[10], a23 = m[11];
+    const a30 = m[12], a31 = m[13], a32 = m[14], a33 = m[15];
+
+    const b00 = a00 * a11 - a01 * a10;
+    const b01 = a00 * a12 - a02 * a10;
+    const b02 = a00 * a13 - a03 * a10;
+    const b03 = a01 * a12 - a02 * a11;
+    const b04 = a01 * a13 - a03 * a11;
+    const b05 = a02 * a13 - a03 * a12;
+    const b06 = a20 * a31 - a21 * a30;
+    const b07 = a20 * a32 - a22 * a30;
+    const b08 = a20 * a33 - a23 * a30;
+    const b09 = a21 * a32 - a22 * a31;
+    const b10 = a21 * a33 - a23 * a31;
+    const b11 = a22 * a33 - a23 * a32;
+
+    let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+    const out = new Float32Array(16);
+    if (!det) return out;
+    det = 1.0 / det;
+
+    out[0] = (a11 * b11 - a12 * b10 + a13 * b09) * det;
+    out[1] = (a02 * b10 - a01 * b11 - a03 * b09) * det;
+    out[2] = (a31 * b05 - a32 * b04 + a33 * b03) * det;
+    out[3] = (a22 * b04 - a21 * b05 - a23 * b03) * det;
+    out[4] = (a12 * b08 - a10 * b11 - a13 * b07) * det;
+    out[5] = (a00 * b11 - a02 * b08 + a03 * b07) * det;
+    out[6] = (a32 * b02 - a30 * b05 - a33 * b01) * det;
+    out[7] = (a20 * b05 - a22 * b02 + a23 * b01) * det;
+    out[8] = (a10 * b10 - a11 * b08 + a13 * b06) * det;
+    out[9] = (a01 * b08 - a00 * b10 - a03 * b06) * det;
+    out[10] = (a30 * b04 - a31 * b02 + a33 * b00) * det;
+    out[11] = (a21 * b02 - a20 * b04 - a23 * b00) * det;
+    out[12] = (a11 * b07 - a10 * b09 - a12 * b06) * det;
+    out[13] = (a00 * b09 - a01 * b07 + a02 * b06) * det;
+    out[14] = (a31 * b01 - a30 * b03 - a32 * b00) * det;
+    out[15] = (a20 * b03 - a21 * b01 + a22 * b00) * det;
+    return out;
+  }
+
+  // Finite check is pose-independent: looking straight up/down at the poles
+  // produces no special case here, so a NaN/Infinity can never slip through.
+  function matrixFinite(m) {
+    if (!m || m.length < 16) return false;
+    for (let i = 0; i < 16; i++) {
+      if (!Number.isFinite(m[i])) return false;
+    }
+    return true;
+  }
+
+  // ------------------------------------------------------------------- shaders
+
+  const SKY_VS = `#version 300 es
+in vec2 aPos;
+out vec2 vNdc;
+void main() {
+  vNdc = aPos;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}`;
+
+  const SKY_FS = `#version 300 es
+precision highp float;
+in vec2 vNdc;
+out vec4 outColor;
+void main() {
+  float t = clamp(vNdc.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 horizon = vec3(0.99, 0.74, 0.48);
+  vec3 zenith  = vec3(0.08, 0.27, 0.68);
+  vec3 col = mix(horizon, zenith, smoothstep(0.0, 0.9, t));
+  col += 0.025 * sin(vNdc.x * 8.0);
+  outColor = vec4(col, 1.0);
+}`;
+
+  const FLOOR_VS = `#version 300 es
+in vec3 aPos;
+uniform mat4 uViewProj;
+out vec3 vWorld;
+void main() {
+  vWorld = aPos;
+  gl_Position = uViewProj * vec4(aPos, 1.0);
+}`;
+
+  const FLOOR_FS = `#version 300 es
+precision highp float;
+in vec3 vWorld;
+out vec4 outColor;
+void main() {
+  vec2 cell = floor(vWorld.xz);
+  float checker = mod(cell.x + cell.y, 2.0);
+  vec3 a = vec3(0.13, 0.15, 0.19);
+  vec3 b = vec3(0.78, 0.81, 0.85);
+  vec3 col = mix(a, b, checker);
+  float d = length(vWorld.xz);
+  col = mix(col, vec3(0.70, 0.78, 0.90), smoothstep(10.0, 38.0, d));
+  outColor = vec4(col, 1.0);
+}`;
+
+  const CUBE_VS = `#version 300 es
+in vec3 aPos;
+in vec3 aNormal;
+uniform mat4 uModel;
+uniform mat4 uViewProj;
+out vec3 vNormal;
+void main() {
+  vec4 world = uModel * vec4(aPos, 1.0);
+  vNormal = mat3(uModel) * aNormal;
+  gl_Position = uViewProj * world;
+}`;
+
+  const CUBE_FS = `#version 300 es
+precision highp float;
+in vec3 vNormal;
+out vec4 outColor;
+void main() {
+  vec3 n = normalize(vNormal);
+  vec3 lightDir = normalize(vec3(0.4, 0.9, 0.35));
+  float diff = max(dot(n, lightDir), 0.0);
+  vec3 base = 0.5 + 0.5 * n;
+  vec3 col = base * (0.35 + 0.65 * diff);
+  col += 0.15 * pow(1.0 - abs(n.z), 2.0);
+  outColor = vec4(col, 1.0);
+}`;
+
+  // ------------------------------------------------------------- GL utilities
+
+  function compileShader(type, source) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, source);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(sh);
+      gl.deleteShader(sh);
+      throw new Error('shader compile failed: ' + log);
+    }
+    return sh;
+  }
+
+  function makeProgram(vsSource, fsSource) {
+    const vs = compileShader(gl.VERTEX_SHADER, vsSource);
+    const fs = compileShader(gl.FRAGMENT_SHADER, fsSource);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      const log = gl.getProgramInfoLog(prog);
+      gl.deleteProgram(prog);
+      throw new Error('program link failed: ' + log);
+    }
+    return prog;
+  }
+
+  function makeVAO(program, attribs, indices) {
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const buffers = [];
+    for (const attrib of attribs) {
+      const buffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, attrib.data, gl.STATIC_DRAW);
+      const loc = gl.getAttribLocation(program, attrib.name);
+      if (loc >= 0) {
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, attrib.size, gl.FLOAT, false, 0, 0);
+      }
+      buffers.push(buffer);
+    }
+    let indexBuffer = null;
+    let indexCount = 0;
+    if (indices) {
+      indexBuffer = gl.createBuffer();
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+      indexCount = indices.length;
+    }
+    gl.bindVertexArray(null);
+    return { vao, buffers, indexBuffer, indexCount };
+  }
+
+  function initScene() {
+    skyProg = makeProgram(SKY_VS, SKY_FS);
+    floorProg = makeProgram(FLOOR_VS, FLOOR_FS);
+    cubeProg = makeProgram(CUBE_VS, CUBE_FS);
+
+    floorViewProjLoc = gl.getUniformLocation(floorProg, 'uViewProj');
+    cubeViewProjLoc = gl.getUniformLocation(cubeProg, 'uViewProj');
+    cubeModelLoc = gl.getUniformLocation(cubeProg, 'uModel');
+
+    skyVAO = makeVAO(skyProg, [
+      { name: 'aPos', size: 2, data: new Float32Array([-1, -1, 3, -1, -1, 3]) },
+    ]);
+
+    const S = 40;
+    floorVAO = makeVAO(floorProg, [
+      {
+        name: 'aPos',
+        size: 3,
+        data: new Float32Array([
+          -S, 0, -S, S, 0, -S, S, 0, S,
+          -S, 0, -S, S, 0, S, -S, 0, S,
+        ]),
+      },
+    ]);
+
+    // Unit cube, 6 faces x 4 vertices, normals per face.
+    const faces = [
+      { n: [1, 0, 0], v: [[1, -1, -1], [1, 1, -1], [1, 1, 1], [1, -1, 1]] },
+      { n: [-1, 0, 0], v: [[-1, -1, 1], [-1, 1, 1], [-1, 1, -1], [-1, -1, -1]] },
+      { n: [0, 1, 0], v: [[-1, 1, -1], [-1, 1, 1], [1, 1, 1], [1, 1, -1]] },
+      { n: [0, -1, 0], v: [[-1, -1, 1], [-1, -1, -1], [1, -1, -1], [1, -1, 1]] },
+      { n: [0, 0, 1], v: [[-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]] },
+      { n: [0, 0, -1], v: [[1, -1, -1], [-1, -1, -1], [-1, 1, -1], [1, 1, -1]] },
+    ];
+    const positions = [];
+    const normals = [];
+    const indices = [];
+    faces.forEach((face, f) => {
+      const base = f * 4;
+      for (const v of face.v) {
+        positions.push(v[0], v[1], v[2]);
+        normals.push(face.n[0], face.n[1], face.n[2]);
+      }
+      indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    });
+    cubeVAO = makeVAO(
+      cubeProg,
+      [
+        { name: 'aPos', size: 3, data: new Float32Array(positions) },
+        { name: 'aNormal', size: 3, data: new Float32Array(normals) },
+      ],
+      new Uint16Array(indices),
+    );
+
+    gl.disable(gl.CULL_FACE);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+  }
+
+  // -------------------------------------------------------------- XR drawing
+
+  function drawSky() {
+    gl.useProgram(skyProg);
+    gl.bindVertexArray(skyVAO.vao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  function drawFloor(viewProj) {
+    gl.useProgram(floorProg);
+    gl.uniformMatrix4fv(floorViewProjLoc, false, viewProj);
+    gl.bindVertexArray(floorVAO.vao);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  }
+
+  function drawCube(viewProj, model) {
+    gl.useProgram(cubeProg);
+    gl.uniformMatrix4fv(cubeViewProjLoc, false, viewProj);
+    gl.uniformMatrix4fv(cubeModelLoc, false, model);
+    gl.bindVertexArray(cubeVAO.vao);
+    gl.drawElements(gl.TRIANGLES, cubeVAO.indexCount, gl.UNSIGNED_SHORT, 0);
+  }
+
+  function renderPose(pose, timeMs) {
+    const session = currentSession;
+    const layer = session && session.renderState ? session.renderState.baseLayer : null;
+    if (!layer) return;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.depthMask(true);
+
+    const t = timeMs / 1000;
+    const model = multiply(
+      translation(0, 1.45, -2.4),
+      multiply(rotationY(t * 0.9), multiply(rotationX(t * 0.55), scale(0.42))),
+    );
+
+    for (const view of pose.views) {
+      const viewport = (layer.getViewport && layer.getViewport(view)) || view.viewport;
+      if (!viewport) continue;
+
+      gl.viewport(viewport.x, viewport.y, viewport.width, viewport.height);
+      gl.scissor(viewport.x, viewport.y, viewport.width, viewport.height);
+      gl.enable(gl.SCISSOR_TEST);
+
+      // Clear inside this eye's scissor so it is correct for any framebuffer size.
+      gl.clearColor(0.02, 0.03, 0.06, 1.0);
+      gl.clearDepth(1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+      // XRView.transform.matrix is eye-to-world; invert for the view matrix.
+      const viewMatrix = invert(view.transform.matrix);
+      const viewProj = multiply(view.projectionMatrix, viewMatrix);
+
+      // Sky gradient fills the eye first, with no depth interaction.
+      gl.disable(gl.DEPTH_TEST);
+      gl.depthMask(false);
+      drawSky();
+      gl.depthMask(true);
+      gl.enable(gl.DEPTH_TEST);
+
+      drawFloor(viewProj);
+      drawCube(viewProj, model);
+    }
+    gl.disable(gl.SCISSOR_TEST);
+  }
+
+  function onXRFrame(time, frame) {
+    const session = frame.session;
+    verify.frames++;
+
+    const pose = frame.getViewerPose(refSpace);
+    if (pose) {
+      const views = pose.views || [];
+      for (let i = 0; i < Math.min(2, views.length); i++) {
+        const view = views[i];
+        const transformMatrix = view.transform ? view.transform.matrix : null;
+        const projectionMatrix = view.projectionMatrix;
+        if (matrixFinite(transformMatrix) && matrixFinite(projectionMatrix)) {
+          verify.finiteViews++;
+        } else {
+          verify.nonFiniteViews++;
+          verify.lastError = 'non-finite view/projection matrix in view ' + i +
+            ' (' + (view.eye || '?') + ') at frame ' + verify.frames;
+        }
+      }
+      renderPose(pose, time);
+    }
+
+    if (verify.frames % 30 === 0) {
+      verify.inputSources = session.inputSources ? session.inputSources.length : 0;
+      syncHud();
+    }
+    session.requestAnimationFrame(onXRFrame);
+  }
+
+  // ------------------------------------------------------------- XR lifecycle
+
+  function bindSessionEvents(session) {
+    session.addEventListener('end', () => {
+      verify.active = false;
+      currentSession = null;
+      refSpace = null;
+      button.hidden = false;
+      button.disabled = false;
+      syncHud();
+    });
+
+    session.addEventListener('inputsourceschange', () => {
+      verify.inputSourcesChanges++;
+      verify.inputSources = session.inputSources ? session.inputSources.length : 0;
+      syncHud();
+    });
+
+    for (const type of ['selectstart', 'select', 'selectend']) {
+      session.addEventListener(type, () => { verify.selectEvents++; });
+    }
+    for (const type of ['squeezestart', 'squeeze', 'squeezeend']) {
+      session.addEventListener(type, () => { verify.squeezeEvents++; });
+    }
+
+    verify.inputSources = session.inputSources ? session.inputSources.length : 0;
+  }
+
+  async function startSession(session) {
+    currentSession = session;
+    verify.active = true;
+    button.hidden = true;
+    bindSessionEvents(session);
+    session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+    try {
+      try {
+        refSpace = await session.requestReferenceSpace('local-floor');
+      } catch (err) {
+        refSpace = await session.requestReferenceSpace('local');
+      }
+    } catch (err) {
+      try { await session.end(); } catch (_) { /* best effort */ }
+      throw err;
+    }
+    syncHud();
+    session.requestAnimationFrame(onXRFrame);
+  }
+
+  async function enterVR() {
+    button.disabled = true;
+    try {
+      if (!navigator.xr) throw new Error('WebXR not available (navigator.xr is undefined)');
+      const supported = await navigator.xr.isSessionSupported('immersive-vr');
+      if (!supported) throw new Error("XR session mode 'immersive-vr' is not supported");
+      if (typeof gl.makeXRCompatible === 'function') await gl.makeXRCompatible();
+      const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor'] });
+      await startSession(session);
+    } catch (err) {
+      setError(err);
+      button.disabled = false;
+    }
+  }
+
+  // ------------------------------------------------------------------- start
+
+  try {
+    gl = canvas.getContext('webgl2', { antialias: true, alpha: false, depth: true, xrCompatible: true });
+    if (!gl) throw new Error('WebGL2 is not available');
+    webglOK = true;
+    initScene();
+  } catch (err) {
+    setError(err);
+    button.disabled = true;
+  }
+
+  if (!navigator.xr) {
+    xrSupport = 'unavailable';
+    button.disabled = true;
+    setError(new Error('WebXR is not available (navigator.xr is undefined)'));
+  } else {
+    navigator.xr.isSessionSupported('immersive-vr').then((supported) => {
+      xrSupport = supported ? 'supported' : 'unsupported';
+      button.disabled = !supported || !webglOK;
+      syncHud();
+    }).catch((err) => {
+      xrSupport = 'error';
+      setError(err);
+    });
+  }
+
+  button.addEventListener('click', enterVR);
+  syncHud();
+})();
+</script>
+</body>
+</html>
