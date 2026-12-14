@@ -14,6 +14,9 @@ All notable changes to `opencloudxr` are documented here. The format follows
 - Discomfort/quality scores `D=53.32 / 56.38`, `7/7` Quest 3 certification runs passed.
 - 5-minute Quest 3 soak: **PASS at `86.66 Hz`** with `0 drawErrors`, `0 expiredDrops`, and
   `+0.14 MB/min` RSS growth.
+- 10-minute live Quest 3 90 Hz soak: **601 s**, **52,561** stereo uploads, **87.20 Hz** average,
+  Mac RSS **+0.15 MB/min**, Quest heap **0.00 MB/min**, `0` drawErrors, `0` expiredDrops, and
+  `0` audio underruns.
 
 ### Clinical Security & Privacy
 
@@ -31,6 +34,14 @@ All notable changes to `opencloudxr` are documented here. The format follows
   and the startup banner, disables the flight recorder and pose logging, returns `503` on
   `POST /api/trace/save`, and strips query strings from status output.
 - Pairing-banner secret hygiene: tokens loaded from a file or environment are never printed.
+- **Phase 14 zero-URL-leak auth:** the long-lived token is exchanged once for a host-only
+  `HttpOnly`, `SameSite=Strict`, `Secure` `ocx_session` cookie (fixed 8-hour shift TTL, in memory
+  only, no sliding renewal). Headsets pair with a single-use 8-character Crockford base32 code
+  (120 s TTL) minted by `POST /api/pair/mint` and consumed by `POST /api/auth/pair`, so the Quest
+  never sees the long-lived token. The pairing endpoint has its own 5-failure 429 limiter, the
+  same cookie authenticates `/api/*` and the WebTransport `/q72b` upgrade, and
+  `POST /api/auth/logout` invalidates it. A server restart wipes all sessions and pairing codes.
+  Clinician workflow: [`docs/clinic-runbook.md`](docs/clinic-runbook.md).
 - Fail-closed `--url` scheme validation: remote plaintext `http://` is rejected; loopback
   `http://localhost` / `http://127.0.0.1` remains available for development.
 

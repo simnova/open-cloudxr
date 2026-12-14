@@ -1,0 +1,174 @@
+# Clinic Runbook — `opencloudxr` Shift Operations
+
+**Audience:** clinicians and onsite technicians running one Mac host + one Meta Quest 3.
+**Scope:** a single shift, from preflight through handoff.
+**Core invariant:** the long-lived session token never enters a URL, browser history, the
+headset, stdout, or a log file. The Quest only ever sees a short-lived, single-use pairing code.
+
+> All session and pairing state lives in memory. Restarting the server wipes every unlocked
+> browser session and every unused pairing code; nobody has to revoke anything by hand.
+
+---
+
+## 1. Shift start: preflight, then serve
+
+### 1.1 Prepare the token file (once per host)
+
+```sh
+umask 077
+openssl rand -hex 24 > ./opencloudxr.token
+chmod 600 ./opencloudxr.token
+```
+
+`--token-file` must be **`chmod 0600`**. `opencloudxr` refuses group/world-accessible token
+files instead of silently weakening auth.
+
+### 1.2 Preflight
+
+```sh
+opencloudxr doctor --cert ./cert.pem --key ./key.pem --token-file ./opencloudxr.token
+```
+
+`doctor` checks cert/key match, expiry (warns inside 7 days), SAN coverage of the LAN IP,
+token-file permissions, and the missing-auth risk. Fix every `[FAIL]` before continuing; review
+every `[WARN]`.
+
+### 1.3 Start the server
+
+```sh
+opencloudxr serve --cert ./cert.pem --key ./key.pem --token-file ./opencloudxr.token --no-trace
+```
+
+Optional additions:
+
+```sh
+# Capture the Quest 3 microphone uplink to a RIFF/WAVE file:
+opencloudxr serve --cert ./cert.pem --key ./key.pem --token-file ./opencloudxr.token \
+  --no-trace --mic-out ./quest-mic.wav
+
+# Stream an external WebXR app (https only for remote hosts):
+opencloudxr serve --cert ./cert.pem --key ./key.pem --token-file ./opencloudxr.token \
+  --no-trace --url https://your-clinic-app.example
+```
+
+Expected banner: the viewer URL is printed **without** any credential. With `--token-file` (and
+`--no-trace`) the token is never printed, and the `--mic-out` path is shown as
+`(redacted by --no-trace)`.
+
+> **Stop the server at the end of the shift (Ctrl-C).** A restart is the fastest full reset:
+> in-memory sessions and pairing codes are wiped.
+
+---
+
+## 2. Desktop dashboard unlock
+
+1. On the Mac (or a clinician workstation on the same network), open
+   **`https://<host>/dashboard`**.
+2. Paste the session token from `./opencloudxr.token` into the **unlock** shell and submit.
+
+This sends `POST /api/auth/unlock` and mints an **8-hour**, **host-only**, **HttpOnly**,
+**`SameSite=Strict`**, **`Secure`** cookie named **`ocx_session`**. The cookie is never readable
+by page JavaScript and never appears in the URL or browser history.
+
+> If the certificate is not yet trusted by the workstation browser, accept the self-signed /
+> internal-CA warning once for this host, then reload the dashboard.
+
+---
+
+## 3. Pair the headset
+
+1. On `/dashboard`, click **Pair Headset**.
+
+This sends `POST /api/pair/mint` and displays a **single-use, 8-character Crockford base32**
+code (for example `AB12-CD34`; the alphabet omits `I`, `L`, `O`, and `U` to avoid misreads).
+
+- **TTL:** 120 seconds.
+- **Brute-force cap:** 5 failed entries per minute from one IP, then `429 Too Many Requests`.
+- **The Quest never sees the long-lived token.**
+
+If the code expires, click **Pair Headset** again for a fresh one.
+
+---
+
+## 4. Enter VR on Meta Quest 3
+
+1. Put on the Quest 3 and open **Meta Quest Browser**.
+2. Navigate to **`https://<host>/`**.
+3. Enter the 8-character code (hyphen optional) and confirm.
+
+This sends `POST /api/auth/pair`, which sets the **same HttpOnly `ocx_session` cookie** in the
+headset browser, unlocks the **Enter VR** button, and authenticates both **`/api/*`** and the
+**WebTransport `/q72b`** upgrade. There is no token in the headset URL.
+
+4. Press **Enter VR**.
+
+---
+
+## 5. During the session: clinician controls
+
+Keep `/dashboard` open on the desktop. It is the single control surface for the shift.
+
+| Control | What to watch / do | Backing endpoint |
+|---|---|---|
+| **Session uptime** | Live timer since the headset connected. Use it to pace the visit. | `/api/status` |
+| **Auth / TLS badge** | Confirms the session is authenticated and the HTTPS posture is active. | `/api/status` |
+| **Wi-Fi badge** | **Healthy** = at least 8 Mbps/eye. **Congested** = AIMD backs off to a **4 Mbps/eye floor** so the link converges instead of failing. | `/api/status` |
+| **Quest Mic RMS** | Live input-level bar from the headset microphone. | `/api/status` |
+| **Mute (1 click)** | Silences the Quest mic. Muted samples are dropped before the host mic sink. | `POST /api/mic` |
+| **Disconnect Headset (1 click)** | Kicks the headset with a **2-second, non-blocking undo countdown**. After it fires the headset gets a fatal close code `1` and shows **Resume VR** instead of auto-reconnecting. | `POST /api/session/kick` |
+
+`POST /api/session/kick` returns **`409 Conflict`** when no headset is connected, so a second
+click (or a double-kick) is harmless.
+
+---
+
+## 6. End of shift / handoff
+
+Choose one:
+
+- **Logout (preferred for handoff):** click **Logout** on `/dashboard`.
+  This sends `POST /api/auth/logout`, invalidates the `ocx_session` cookie server-side, and
+  clears it from the browser.
+- **Stop the server:** press **Ctrl-C** in the terminal. All in-memory sessions and pairing
+  codes are wiped on restart, so a fresh shift starts from a clean slate.
+
+Then:
+
+1. Confirm the headset shows the disconnected / **Resume VR** state.
+2. Stop the server if you have not already.
+3. If `--mic-out` was used, the `.wav` file is finalized (RIFF/WAVE sizes patched) on clean
+   shutdown. Store or delete it per clinic policy.
+4. Hand over the token file only through your clinic's approved secret channel.
+
+---
+
+## Troubleshooting & Verification
+
+| Symptom | Cause | Action / verification |
+|---|---|---|
+| **`429 Too Many Requests`** on unlock or pairing | Per-IP auth limiter tripped. Pairing allows 5 failures per 60 s; unlock follows the general auth budget. | Wait for the `Retry-After` window (about 60 s), then retry. Mint a fresh pairing code. |
+| **`409 Conflict`** on **Disconnect Headset** | No active headset session (already kicked, disconnected, or asleep). Double-kick is intentionally idempotent-safe. | Verify the headset is connected before kicking; otherwise treat 409 as "already disconnected". |
+| **`503`** on `POST /api/trace/save` | Expected under `--no-trace`: the flight recorder is disabled in clinical privacy mode. | Nothing to fix. Do not run with `--record-trace` in a privacy session. |
+| **`401`** when entering a pairing code | Code expired (120 s) or was already used (single use). | Click **Pair Headset** again and enter the new code. |
+| **`401`** after **Logout** | Expected: the session cookie was invalidated. | Unlock again with the session token if you need the dashboard. |
+| `--url http://<remote-host>` rejected | Fail-closed scheme validation: remote plaintext is refused. | Use `https://`. Plain `http://localhost` / `http://127.0.0.1` is allowed for development only. |
+| Dashboard shows the unlock shell after a server restart | In-memory sessions were wiped by design. | Paste the session token again (step 2), then re-pair the headset. |
+| Headset shows **Resume VR** | The clinician kicked it (fatal close code `1`), or Quest slept. | Tap **Resume VR** on the headset to re-enter, or re-pair if the code expired. |
+
+### Quick verification (no token in any URL)
+
+```sh
+# TLS + auth posture before the shift:
+opencloudxr doctor --cert ./cert.pem --key ./key.pem --token-file ./opencloudxr.token
+
+# Confirm the server is up and the dashboard is reachable:
+curl -sk https://<host>/healthz
+```
+
+For repository-level verification, `make clinic-gate` runs the full offline clinical smoke
+check (HTTPS unlock → pair → replay rejection → logout → trace/metrics/kick checks → clean
+RIFF/WAVE flush) plus documentation hygiene, with no Quest hardware required.
+
+---
+
+*`opencloudxr` is MIT-licensed by Simnova. Source: <https://github.com/simnova/open-cloudxr>.*

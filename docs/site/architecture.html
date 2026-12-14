@@ -39,6 +39,7 @@
         <a href="#wire-protocol">Wire Protocol</a>
         <a href="#silicon">Apple Silicon Quirks</a>
         <a href="#benchmarks">Verified Benchmarks</a>
+        <a href="#clinical-auth">Clinical Auth &amp; Runbook</a>
       </div>
       <div class="sidebar-group">
         <div class="sidebar-title">Context</div>
@@ -576,6 +577,73 @@
           </tbody>
         </table>
       </div>
+
+      <h2 id="clinical-auth">7. Clinical Zero-URL-Leak Auth &amp; Shift Runbook</h2>
+      <p>
+        In a clinical deployment the long-lived session token never appears in a URL, browser
+        history, or the headset. It is exchanged once for an in-memory browser session, and the
+        Quest pairs with a short single-use code. Nothing is persisted: a restart wipes every
+        session and every unused pairing code.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Step</th>
+              <th>Endpoint</th>
+              <th>Credential presented</th>
+              <th>Result</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Desktop unlock</td>
+              <td><code>POST /api/auth/unlock</code></td>
+              <td>Session token (JSON body)</td>
+              <td>Host-only <code>HttpOnly</code>, <code>SameSite=Strict</code>, <code>Secure</code> cookie <code>ocx_session</code></td>
+            </tr>
+            <tr>
+              <td>Mint headset code</td>
+              <td><code>POST /api/pair/mint</code></td>
+              <td><code>ocx_session</code> cookie (or session token)</td>
+              <td>Single-use 8-character Crockford base32 code, 120 s TTL</td>
+            </tr>
+            <tr>
+              <td>Headset pair</td>
+              <td><code>POST /api/auth/pair</code></td>
+              <td>Pairing code (JSON body)</td>
+              <td>Same <code>ocx_session</code> cookie in Quest Browser</td>
+            </tr>
+            <tr>
+              <td>Stream</td>
+              <td>WebTransport <code>/q72b</code>, <code>/api/*</code></td>
+              <td><code>ocx_session</code> cookie, <code>X-OpenCloudXR-Token</code>, or Bearer</td>
+              <td>Authorized</td>
+            </tr>
+            <tr>
+              <td>Handoff</td>
+              <td><code>POST /api/auth/logout</code></td>
+              <td><code>ocx_session</code> cookie</td>
+              <td>Server-side session deleted, cookie expired</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        The cookie carries a fixed <strong>8-hour shift TTL</strong> with no sliding renewal and is
+        never readable by page JavaScript. The pairing code is <strong>single use</strong>
+        (8 Crockford base32 characters, 40 bits, alphabet omits <code>I</code>, <code>L</code>,
+        <code>O</code>, <code>U</code>, 120 s TTL); a replay returns <code>401</code>, and a
+        dedicated per-IP limiter returns <code>429</code> after <strong>5 failures in 60 s</strong>.
+        The same cookie authenticates <code>/api/*</code> and the WebTransport
+        <code>/q72b</code> upgrade exactly like the header or Bearer carriers.
+      </p>
+      <p>
+        Full clinician shift workflow (preflight, unlock, pairing, in-session controls, handoff,
+        and troubleshooting):
+        <a href="https://github.com/simnova/open-cloudxr/blob/main/docs/clinic-runbook.md">docs/clinic-runbook.md</a>.
+        The offline, Quest-free CI check is <code>make clinic-gate</code>.
+      </p>
 
       <footer class="footer">
         <span>opencloudxr by Simnova · Next: <a href="./cloudxr-js.html">CloudXR.js Inspiration &amp; Clean-Room Differences &rarr;</a></span>

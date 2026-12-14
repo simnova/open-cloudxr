@@ -107,3 +107,28 @@ All real-time audio, input, and haptic packets ride over the existing HTTP/3 Web
   - `0x07` (Chrome → Go, `12 B`): live DRS telemetry echo (`scalePct`, `autoDRS`, sliding 1 s `hostFPS`, GPU submit p50/p90) back to `/api/status`, `/api/metrics` (Prometheus text), and `/dashboard`.
   - Runtime companion dashboard at `/dashboard` provides scannable ISO/IEC 18004 QR pairing (`?hud=1` toggle), live world hot-switching (`POST /api/switch-url`), live bitrate (`POST /api/bitrate`), manual + Closed-Loop Auto-DRS (`POST /api/render-scale`), Prometheus `/api/metrics`, and 1-click JSON diagnostics export.
   - Native macOS 14.2+ CoreAudio Process Tap (`--system-audio`) captures desktop stereo audio with zero virtual audio drivers and a bounded 2 s TCC timeout guard that fails open cleanly to spatial audio.
+
+---
+
+## 7. Clinical Zero-URL-Leak Auth (Phase 14)
+
+The long-lived session token never rides in a URL, browser history, or the headset. It is
+exchanged once for an in-memory browser session, and headsets pair with a short single-use code.
+
+| Step | Endpoint | Credential presented | Result |
+|---|---|---|---|
+| Desktop unlock | `POST /api/auth/unlock` | Session token (JSON body) | Host-only `HttpOnly`, `SameSite=Strict`, `Secure` cookie `ocx_session` |
+| Mint headset code | `POST /api/pair/mint` | `ocx_session` cookie (or session token) | Single-use 8-character Crockford base32 code, 120 s TTL |
+| Headset pair | `POST /api/auth/pair` | Pairing code (JSON body) | Same `ocx_session` cookie in Quest Browser |
+| Stream | WebTransport `/q72b`, `/api/*` | `ocx_session` cookie, `X-OpenCloudXR-Token`, or Bearer | Authorized |
+| Handoff | `POST /api/auth/logout` | `ocx_session` cookie | Server-side session deleted, cookie expired |
+
+- **8-hour shift TTL, memory only:** sessions have a fixed 8-hour expiry with no sliding renewal.
+  Nothing is persisted; a restart wipes every session and every unused pairing code.
+- **Single-use pairing code:** 8 Crockford base32 characters (40 bits, alphabet omits `I`, `L`,
+  `O`, `U`), 120 s TTL, consumed on first success. A replay always returns `401`.
+- **5-failure 429 limiter:** the pairing endpoint has its own per-IP budget (5 failures / 60 s),
+  so a 40-bit code cannot be brute-forced even if a session token leaks.
+- **Cookie, not a URL:** the `Secure` flag is set on TLS requests, the cookie is host-only
+  (no `Domain`), and page JavaScript cannot read it. `--no-trace` also strips query strings.
+- **Operational runbook:** [docs/clinic-runbook.md](clinic-runbook.md).

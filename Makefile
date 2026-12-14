@@ -5,7 +5,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
 NODE ?= node
 STRICT_LINT ?= 0
 
-.PHONY: all build test test-go test-js lint lint-go lint-metal lint-js bench-go docs probe encode-check serve bench clean
+.PHONY: all build test test-go test-js lint lint-go lint-metal lint-js bench-go docs probe encode-check serve bench clean clinic-gate
 
 all: build test
 
@@ -16,6 +16,11 @@ build:
 
 test: test-go test-js
 	@echo "ALL opencloudxr TESTS PASSED"
+
+# Offline, Quest-free clinical gate: full test suite + build + live HTTPS
+# auth/pairing/trace/metrics/kick smoke + RIFF/WAVE flush + doc hygiene.
+clinic-gate: test build
+	./scripts/clinic-gate.sh
 
 test-go:
 	go vet ./...
