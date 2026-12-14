@@ -24,6 +24,7 @@ test-go:
 test-js:
 	$(NODE) --test internal/viewer/test/*.test.mjs
 	$(NODE) --check internal/viewer/web/q72-viewer.mjs
+	$(NODE) --check internal/viewer/web/dashboard-helpers.mjs
 	$(NODE) --check internal/viewer/web/q72-reproject.mjs
 	$(NODE) --check internal/viewer/web/q72-wire.mjs
 	$(NODE) --check internal/viewer/web/iwsdk-input-locomotion.mjs

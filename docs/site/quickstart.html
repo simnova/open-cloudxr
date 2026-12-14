@@ -226,7 +226,11 @@ make build
               <p style="color: var(--text-muted); font-size: 0.88rem; margin-top: -8px;">
                 Launches headless Chromium on Apple Silicon Metal, injects a Virtual WebXR 1.0 runtime (<code>navigator.xr</code>),
                 hardware-encodes dual HEVC eyes via VideoToolbox (<strong>zero macOS Screen Recording permissions</strong>),
-                and reprojects at 90 Hz on Meta Quest 3.
+                and reprojects at 90 Hz on Meta Quest 3. Target validation is fail-closed: remote apps must be
+                <code>https://</code>; plaintext <code>http://</code> is accepted only on <code>localhost</code>/<code>127.0.0.1</code>
+                for development. A zero-CDN clinical verification app ships at
+                <code>examples/clinical-webxr-verify.html</code> (serve it locally and pass
+                <code>--url http://localhost:8090/clinical-webxr-verify.html</code>).
               </p>
             </li>
             <li>
@@ -269,14 +273,23 @@ make build
         <code>opencloudxr doctor</code> validates the certificate and auth posture before you serve.
       </p>
       <div class="code-wrap">
-        <div class="code-head"><span>shell · CA HTTPS, token auth, privacy mode, host mic sink</span><button class="copy-btn" type="button">Copy</button></div>
-        <pre><code>TOKEN=$(openssl rand -hex 24)
+        <div class="code-head"><span>shell · CA HTTPS, token-file auth, privacy mode, host mic sink</span><button class="copy-btn" type="button">Copy</button></div>
+        <pre><code># Recommended: a private token file, never a secret in argv or a URL.
+umask 077
+openssl rand -hex 24 > ./opencloudxr.token
+chmod 600 ./opencloudxr.token
 
-# Pre-flight: cert/key match, expiry (WARN inside 7 days), SANs vs. LAN IPs, missing-token risk
-./opencloudxr doctor --cert ./cert.pem --key ./key.pem --token "$TOKEN"
+# Pre-flight: cert/key match, expiry (WARN inside 7 days), SANs vs. LAN IPs,
+# token-file permissions, and missing-auth risk.
+./opencloudxr doctor --cert ./cert.pem --key ./key.pem --token-file ./opencloudxr.token
 
 # CA-signed HTTPS viewer + WebTransport, constant-time token auth, no pose trace
-./opencloudxr serve --test-pattern --cert ./cert.pem --key ./key.pem --token "$TOKEN" --no-trace
+./opencloudxr serve --test-pattern --cert ./cert.pem --key ./key.pem \
+  --token-file ./opencloudxr.token --no-trace
+
+# Optional: a separate read-only credential that alone authorizes /api/metrics
+./opencloudxr serve --test-pattern --token-file ./opencloudxr.token \
+  --metrics-token "$(openssl rand -hex 24)"
 
 # Host-side Quest 3 mic capture: .wav = RIFF/WAVE, anything else = raw PCM16LE
 ./opencloudxr serve --test-pattern --mic-out ./quest-mic.wav</code></pre>
@@ -292,45 +305,74 @@ make build
           </p>
         </div>
         <div class="card">
-          <h3><code>--token</code> · constant-time auth</h3>
+          <h3><code>--token-file</code> · constant-time auth (recommended)</h3>
           <p>
             Shared secret checked in constant time for <code>/q72b</code>, <code>/api/*</code>, and
-            <code>/dashboard</code> via <code>X-OpenCloudXR-Token</code>, <code>Authorization: Bearer</code>, or
-            <code>?token=</code>. With CA-trusted HTTPS, <code>doctor</code> warns when no token is set: any page
-            on the network could otherwise open a WebTransport session.
+            <code>/dashboard</code>. Prefer <code>--token-file &lt;path&gt;</code> (<code>chmod 600</code>; group/world
+            access is rejected) or <code>OPENCLOUDXR_TOKEN</code> over <code>--token</code>, which is visible in
+            <code>ps</code> and shell history. Clients send <code>X-OpenCloudXR-Token</code> (or
+            <code>Authorization: Bearer</code>); <strong>never paste a raw token into a browser URL</strong> or
+            share it in logs/chat. Precedence: <code>--token-file</code> &gt; <code>--token</code> &gt;
+            <code>OPENCLOUDXR_TOKEN</code>. With CA-trusted HTTPS, <code>doctor</code> warns when no token is set:
+            any page on the network could otherwise open a WebTransport session.
+          </p>
+        </div>
+        <div class="card">
+          <h3><code>--metrics-token</code> · read-only metrics</h3>
+          <p>
+            Optional credential (or <code>OPENCLOUDXR_METRICS_TOKEN</code>) that <em>alone</em> authorizes
+            <code>/api/metrics</code>. When set, the session token is deliberately not accepted there, so a
+            monitoring scraper can read Prometheus metrics without being able to change bitrate, switch
+            worlds, mute the mic, or disconnect the headset.
           </p>
         </div>
         <div class="card">
           <h3><code>--no-trace</code> · clinical privacy</h3>
           <p>
-            Disables the 3-minute 90 Hz flight recorder and <code>POST /api/trace/save</code>, stops pose
-            logging, and strips query strings from the active URL reported by <code>/api/status</code>.
-            Cannot be combined with <code>--record-trace</code>.
+            Disables the 3-minute 90 Hz flight recorder, returns <strong>503</strong> on
+            <code>POST /api/trace/save</code>, stops pose logging, redacts client IPs, the token, and the
+            <code>--mic-out</code> path from logs and the startup banner, and strips query strings from the active
+            URL reported by <code>/api/status</code>. Cannot be combined with <code>--record-trace</code>.
           </p>
         </div>
         <div class="card">
           <h3><code>--mic-out</code> · 48 kHz host mic sink</h3>
           <p>
-            Writes the mono Quest 3 microphone uplink to a file or FIFO as 48 kHz PCM16LE. A <code>.wav</code>
-            path produces RIFF/WAVE; any other path is raw PCM16LE. Works independently of
-            <code>--audio</code>, <code>--url</code>, and spatial routing.
+            Writes the mono Quest 3 microphone uplink to a file or FIFO as <strong>48 kHz mono PCM16LE</strong>;
+            a <code>.wav</code> path produces <strong>RIFF/WAVE</strong>. Works independently of
+            <code>--audio</code>, <code>--url</code>, and spatial routing, and the clinician mute gate drops
+            samples before they reach the sink.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Clinician dashboard controls</h3>
+          <p>
+            <code>/dashboard</code> exposes POST <code>/api/mic</code> live mute with a live Quest Mic RMS
+            meter, POST <code>/api/session/kick</code> 1-click <strong>Disconnect Headset</strong> with a
+            <strong>2 s undo countdown</strong>, live session uptime, and Auth/TLS plus Healthy/Congested
+            Wi-Fi badges. On congested hospital Wi-Fi the AIMD floor drops to <strong>4 Mbps/eye</strong> so
+            the link converges instead of failing. A verified <strong>5-minute Quest 3 90 Hz soak</strong>
+            passed at <strong>86.66 Hz</strong> with 0 drops/errors.
           </p>
         </div>
         <div class="card">
           <h3>Transport-only auto-reconnect</h3>
           <p>
             The viewer watchdog probes an IDR after a 2.5 s ingress freeze, then rebinds WebTransport with
-            250 ms–5 s backoff without restarting WebXR. A close-code-1 takeover guard disables reconnect when
-            a newer client replaces the session.
+            250 ms–5 s backoff (<strong>434 ms</strong> measured recovery) without restarting WebXR. A
+            close-code-1 takeover guard disables reconnect when a newer client replaces the session, and
+            one-tap <strong>Resume VR</strong> recovers after Quest sleep or the Oculus button.
           </p>
         </div>
         <div class="card">
           <h3>Hardened <code>--url</code> bridge</h3>
           <p>
-            The injected WebXR runtime fires <code>inputsourceschange</code> and
-            <code>squeeze</code>/<code>squeezestart</code>/<code>squeezeend</code>, uses a singularity-free pose
-            basis, pre-rolls 200 ms of <code>Q72M</code> mic audio before <code>getUserMedia</code>, and routes
-            haptics only to controller actuators.
+            Fail-closed validation accepts <code>https://</code> for remote apps and plaintext
+            <code>http://</code> only on <code>localhost</code>/<code>127.0.0.1</code> for development. The
+            injected WebXR runtime fires <code>inputsourceschange</code> and
+            <code>squeeze</code>/<code>squeezestart</code>/<code>squeezeend</code>, uses a singularity-free
+            pose basis, pre-rolls <code>Q72M</code> mic audio before <code>getUserMedia</code>, and routes
+            haptics only to controller actuators. Try <code>examples/clinical-webxr-verify.html</code>.
           </p>
         </div>
       </div>
@@ -348,8 +390,8 @@ make build
           <tbody>
             <tr>
               <td><code>opencloudxr serve</code></td>
-              <td><code>--url https://...</code>, <code>--scene world.cxrscene</code>, <code>--raster 1680|1792|2048|2176</code>, <code>--bitrate 8..60</code>, <code>--audio</code>, <code>--system-audio</code>, <code>--audio-loopback</code>, <code>--mic-out quest-mic.wav</code>, <code>--foveation auto|fixed|eye|off</code>, <code>--test-pattern</code>, <code>--cert cert.pem --key key.pem</code>, <code>--token secret</code>, <code>--no-trace</code>, <code>--record-trace file.jsonl.gz</code>, <code>--replay-trace file.jsonl.gz</code>, <code>--visible</code></td>
-              <td>Runs HTTP/3 WebTransport server with persistent <code>Q72S</code> per-eye streams + embedded WebXR viewer with transport-only auto-reconnect watchdog (<code>?hud=1</code>, <code>?mic=1</code>) + <code>/dashboard</code> (ISO QR, <code>/api/switch-url</code>, Auto-DRS <code>/api/render-scale</code>, <code>/api/trace/save</code>, Prometheus <code>/api/metrics</code>) + 48 kHz bidirectional audio, host mic sink, optional CA HTTPS/token auth/privacy mode, and <code>Q72H</code> haptics.</td>
+              <td><code>--url https://...</code>, <code>--scene world.cxrscene</code>, <code>--raster 1680|1792|2048|2176</code>, <code>--bitrate 8..60</code>, <code>--audio</code>, <code>--system-audio</code>, <code>--audio-loopback</code>, <code>--mic-out quest-mic.wav</code>, <code>--foveation auto|fixed|eye|off</code>, <code>--test-pattern</code>, <code>--cert cert.pem --key key.pem</code>, <code>--token-file token</code>, <code>--metrics-token secret</code>, <code>--token secret</code> (discouraged), <code>--no-trace</code>, <code>--record-trace file.jsonl.gz</code>, <code>--replay-trace file.jsonl.gz</code>, <code>--visible</code></td>
+              <td>Runs HTTP/3 WebTransport server with persistent <code>Q72S</code> per-eye streams + embedded WebXR viewer with transport-only auto-reconnect watchdog (<code>?hud=1</code>, <code>?mic=1</code>) + <code>/dashboard</code> (ISO QR, clinician mic mute/RMS + 1-click kick, uptime/auth/Wi-Fi badges, <code>/api/switch-url</code>, Auto-DRS <code>/api/render-scale</code>, <code>/api/trace/save</code>, Prometheus <code>/api/metrics</code>) + 48 kHz bidirectional audio, host mic sink, optional CA HTTPS/token-file auth/privacy mode, and <code>Q72H</code> haptics.</td>
             </tr>
             <tr>
               <td><code>opencloudxr replay</code></td>
@@ -363,8 +405,8 @@ make build
             </tr>
             <tr>
               <td><code>opencloudxr doctor</code></td>
-              <td><code>--json</code>, <code>--http :8080</code>, <code>--wt :4433</code>, <code>--chrome-bin</code>, <code>--cert cert.pem --key key.pem</code>, <code>--token secret</code></td>
-              <td>Runs a concurrent pre-flight check across Apple Silicon Metal/VideoToolbox, LAN IPs, TCP/UDP port availability, Chromium, macOS 14.2+ CoreAudio tap support, optional ADB headset detection, and TLS/auth posture: cert/key match, expiry (7-day warning), SAN coverage, and a missing-<code>--token</code> warning for CA-trusted HTTPS.</td>
+              <td><code>--json</code>, <code>--http :8080</code>, <code>--wt :4433</code>, <code>--chrome-bin</code>, <code>--cert cert.pem --key key.pem</code>, <code>--token-file token</code>, <code>--token secret</code> (discouraged)</td>
+              <td>Runs a concurrent pre-flight check across Apple Silicon Metal/VideoToolbox, LAN IPs, TCP/UDP port availability, Chromium, macOS 14.2+ CoreAudio tap support, optional ADB headset detection, and TLS/auth posture: cert/key match, expiry (7-day warning), SAN coverage, token-file permission mode, and a missing-auth warning for CA-trusted HTTPS.</td>
             </tr>
             <tr>
               <td><code>opencloudxr probe</code></td>

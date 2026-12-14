@@ -1,0 +1,65 @@
+# Changelog
+
+All notable changes to `opencloudxr` are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [0.2.0] - 2026-12-14
+
+### 90 Hz Pareto-Frontier Streaming
+
+- 90 Hz Pareto-frontier streaming engine: `4.76M`-triangle PBR scene at `1792^2` with `4x MSAA`,
+  Möbius-foveated to `1536^2` NV12 at `fovK=0.40`, encoded by dual `hevc.rtvc` sessions at
+  `18 Mbps/eye`, and delivered over WebTransport/QUIC.
+- Discomfort/quality scores `D=53.32 / 56.38`, `7/7` Quest 3 certification runs passed.
+- 5-minute Quest 3 soak: **PASS at `86.66 Hz`** with `0 drawErrors`, `0 expiredDrops`, and
+  `+0.14 MB/min` RSS growth.
+
+### Clinical Security & Privacy
+
+- `--cert` / `--key` CA-signed HTTPS + WebTransport with no certificate pinning; the headset
+  validates the CA chain from its own trust store.
+- `--token-file` (recommended, `chmod 0600`) and `OPENCLOUDXR_TOKEN` auth sources, with constant-time
+  comparison and `X-OpenCloudXR-Token` / Bearer carriers. `--token` remains supported but warns
+  because argv is visible in process listings and shell history.
+- `--metrics-token` / `OPENCLOUDXR_METRICS_TOKEN` isolates `/api/metrics` behind a read-only
+  credential; the session token is deliberately rejected there when it is set.
+- `CheckOrigin` viewer allowlist, per-IP `429` auth failure rate limiter, and five security headers
+  (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
+  `Content-Security-Policy: frame-ancestors 'none'`, HSTS on CA HTTPS, `Referrer-Policy: no-referrer`).
+- `--no-trace` clinical privacy mode redacts client IPs, the token, and the mic-out path from logs
+  and the startup banner, disables the flight recorder and pose logging, returns `503` on
+  `POST /api/trace/save`, and strips query strings from status output.
+- Pairing-banner secret hygiene: tokens loaded from a file or environment are never printed.
+- Fail-closed `--url` scheme validation: remote plaintext `http://` is rejected; loopback
+  `http://localhost` / `http://127.0.0.1` remains available for development.
+
+### Audio & External WebXR
+
+- `--mic-out` 48 kHz mono PCM16LE host mic sink (`RIFF/WAVE` for `.wav`, raw PCM16LE otherwise),
+  independent of speaker/spatial routing.
+- Pre-XR `getUserMedia` acquisition inside the user gesture, plus `mulaw`/Opus negotiation for the
+  Quest 3 microphone uplink.
+- `POST /api/mic` clinician mute and live Quest Mic RMS metering on the dashboard; muted samples are
+  dropped before every host consumer.
+- `--url` bridge (`webxr_shim.js`): `inputsourceschange`, `squeeze`/`squeezestart`/`squeezeend`,
+  singularity-free `lookMat4` controller basis, and a pre-roll ring buffering mic audio before
+  `getUserMedia` attaches.
+- `examples/clinical-webxr-verify.html`: zero-CDN clinical WebXR verification app.
+
+### Reliability & Clinician Dashboard
+
+- `434 ms` transport-only auto-reconnect watchdog with one-tap **Resume VR** after Quest sleep.
+- `4 Mbps/eye` AIMD floor on congested hospital Wi-Fi so the link converges instead of failing;
+  dashboard Wi-Fi health badge with hysteresis.
+- `POST /api/session/kick` 1-click **Disconnect Headset** with a 2 s undo countdown.
+- Live session uptime plus Auth/TLS and Healthy/Congested Wi-Fi health badges.
+- Shutdown race fix for clean teardown.
+- `opencloudxr doctor --cert --key --token-file` preflight: cert/key match, expiry warning, SAN
+  coverage, token-file permissions, and missing-auth risk.
+- CI runs `go vet ./...`, `go test -race -count=1 ./...`, and the 91-test Node viewer suite with
+  zero Quest hardware required.
+
+### License
+
+- MIT license, Simnova.

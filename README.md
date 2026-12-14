@@ -50,21 +50,40 @@ opencloudxr serve --url https://superspl.at/scene/86dd66c1 --raster 1792 --bitra
 Production TLS, auth, privacy, and host mic capture (all optional):
 
 ```sh
-TOKEN=$(openssl rand -hex 24)
+# Recommended: keep the secret in a private file, never in argv or a URL.
+umask 077
+openssl rand -hex 24 > ./opencloudxr.token
+chmod 600 ./opencloudxr.token
 
-# Pre-flight: validates cert/key match, expiry (warns inside 7 days), SANs vs. LAN IPs,
-# and warns when CA-trusted HTTPS is running without --token.
-opencloudxr doctor --cert ./cert.pem --key ./key.pem --token "$TOKEN"
+# Pre-flight: cert/key match, expiry (warns inside 7 days), SANs vs. LAN IPs,
+# token-file permissions, and missing-auth risk.
+opencloudxr doctor --cert ./cert.pem --key ./key.pem --token-file ./opencloudxr.token
 
 # CA-signed HTTPS viewer + WebTransport (no SHA-256 pin), constant-time token auth,
-# and clinical privacy mode (no flight recorder, no pose logging).
-opencloudxr serve --test-pattern --cert ./cert.pem --key ./key.pem --token "$TOKEN" --no-trace
+# and clinical privacy mode (no flight recorder, no pose logging, redacted logs).
+opencloudxr serve --test-pattern --cert ./cert.pem --key ./key.pem \
+  --token-file ./opencloudxr.token --no-trace
+
+# Optional: a separate read-only credential that alone authorizes /api/metrics.
+opencloudxr serve --test-pattern --token-file ./opencloudxr.token \
+  --metrics-token "$(openssl rand -hex 24)"
 
 # Host-side Quest 3 microphone capture: .wav = RIFF/WAVE, anything else = raw PCM16LE.
 opencloudxr serve --test-pattern --mic-out ./quest-mic.wav
 ```
 
-Without `--cert`/`--key`, `opencloudxr` keeps minting a fresh **7-day ECDSA P-256** certificate pinned by SHA-256 (inside Chromium's 14-day WebTransport pin limit). With `--cert`/`--key`, Quest Browser validates your CA chain from its trust store instead, so add `--token` to stop unauthorized pages on the same network from opening WebTransport sessions.
+| Flag / environment variable | What it does |
+|---|---|
+| `--cert` / `--key` | Serve the viewer and WebTransport over **CA-signed HTTPS**; the headset validates your chain from its trust store, so there is **no certificate pinning**. `doctor` reports `[FAIL]` for an invalid, mismatched, or expired leaf and `[WARN]` inside 7 days or when SANs do not cover your LAN IP. |
+| `--token-file <path>` (recommended) / `OPENCLOUDXR_TOKEN` / `--token` | Shared secret checked in constant time for `/q72b`, `/api/*`, and `/dashboard`. Clients send **`X-OpenCloudXR-Token`** (or `Authorization: Bearer`). A token file must be **`chmod 600`** (group/world access is rejected); precedence is `--token-file` > `--token` > `OPENCLOUDXR_TOKEN`. **`--token` is visible in `ps` and shell history — prefer the file or environment.** |
+| `--metrics-token` / `OPENCLOUDXR_METRICS_TOKEN` | Optional **read-only** credential that alone authorizes `/api/metrics`; when set, the session token is deliberately not accepted there, so a monitoring scraper cannot control the stream. |
+| `--no-trace` | **Clinical privacy:** disables the 3-minute flight recorder ring, returns **503** on `POST /api/trace/save`, stops pose logging, redacts client IPs, the token, and the `--mic-out` path from logs/banner output, and strips query strings from the active URL. Cannot be combined with `--record-trace`. |
+| `--mic-out <path>` | Writes the Quest 3 mic uplink as **48 kHz mono PCM16LE**; a `.wav` path produces **RIFF/WAVE**. Works independently of `--audio`; the clinician mute gate drops samples before the sink. |
+| `--url <https://...>` | Host an external WebXR app on the Mac GPU. **Fail-closed scheme validation:** remote plaintext `http://` is rejected; loopback `http://localhost` / `http://127.0.0.1` is allowed for development. A zero-CDN clinical check app ships at [`examples/clinical-webxr-verify.html`](examples/clinical-webxr-verify.html). |
+
+**Clinician dashboard (`/dashboard`):** POST `/api/mic` live mute plus a Quest Mic RMS meter, POST `/api/session/kick` 1-click **Disconnect Headset** with a **2 s undo countdown**, live session uptime, and Auth/TLS plus Healthy/Congested Wi-Fi badges. Under congestion the AIMD floor drops to **4 Mbps/eye** so a congested hospital Wi-Fi link converges instead of failing; `opencloudxr doctor --cert --key --token-file` pre-flights the whole posture.
+
+Without `--cert`/`--key`, `opencloudxr` keeps minting a fresh **7-day ECDSA P-256** certificate pinned by SHA-256 (inside Chromium's 14-day WebTransport pin limit). With `--cert`/`--key`, Quest Browser validates your CA chain from its trust store instead, so add `--token-file` (or `OPENCLOUDXR_TOKEN`) to stop unauthorized pages on the same network from opening WebTransport sessions.
 
 Open `http://<mac-ip>:8080/dashboard` on your Mac or phone to scan the **QR code** (optionally tick **Include In-VR Telemetry HUD (`?hud=1`)**), or open the printed LAN pairing URL directly in **Meta Quest Browser** — the WebTransport endpoint and either the SHA-256 certificate pin (default) or CA-trusted HTTPS (`--cert`/`--key`) auto-fill automatically (zero ADB, zero sideloaded APK).
 
@@ -97,14 +116,15 @@ NVIDIA CloudXR excels on Windows/Linux RTX servers, but Apple Silicon's hardware
 - **Dual-Engine Low-Latency HEVC (`hevc.rtvc` + `BaseFrameQP`):** Solves persistent still-hold compression artifacts (`+10 to +15.5 dB` PSNR, `0.998–0.9998` SSIM across 4 scenes) via Apple's `EnableLowLatencyRateControl` encoder + alternating-eye 2-frame `BaseFrameQP` pulses, dispatched concurrently across independent per-eye queues (`|L-R| p50 = 0.08 ms`).
 - **48 kHz Bidirectional WebXR Audio (`Q72A` Speaker + `Q72M` Microphone) & macOS System Audio Tap:** Zero-dependency, zero-alloc (`28 ns/op`, `0 B/op`) 48 kHz stereo speaker downlink + mono Quest 3 mic uplink over WebTransport datagrams — featuring a pure-Go 6-torch binaural ITD/ILD spatial audio engine (`50.0 µs` mean / `99.3%` real-time headroom, `99.78%` delivery over 18,550 packets, `0` overruns / `0` trims via proportional PLL + 64-sample raised-cosine anti-bloat trim + sequence PLC), optional macOS 14.2+ CoreAudio Process Tap (`--system-audio`) with zero virtual audio drivers, AND hardened `--url` page speaker tap + `getUserMedia` Quest 3 mic injection.
 - **Full Touch v3 Controllers, Hand Tracking & `Q72H` Haptics:** Packs thumbsticks, A/B/X/Y/menu buttons, triggers, grip, and 5 articulated fingertips into the sealed 252B `Q72I` / 536B `Q72X` wire contract, with 20B `Q72H` haptic rumble pulses back to Quest 3 controllers, plus Metal PBR analytical contact AO and 6-DoF interactive grab/lift.
-- **Live Companion Dashboard (`/dashboard`), ISO QR Pairing, Zero-Reconnect World Switcher & Closed-Loop Auto-DRS:** Open `http://<mac>:8080/dashboard` for scannable ISO/IEC 18004 QR pairing, live FPS/bitrate/audio/DRS telemetry, Prometheus `/api/metrics` + JSON diagnostics export, live bitrate slider (`/api/bitrate`), zero-IDR live Dynamic Resolution Scaling (`50%–125%` + oscillation-free Closed-Loop Auto-DRS via `/api/render-scale`), and 1-click hot-switching between external WebXR worlds (`/api/switch-url`) without disconnecting Quest 3.
+- **Live Companion Dashboard (`/dashboard`), ISO QR Pairing, Zero-Reconnect World Switcher & Closed-Loop Auto-DRS:** Open `http://<mac>:8080/dashboard` for scannable ISO/IEC 18004 QR pairing, live FPS/bitrate/audio/DRS telemetry, Prometheus `/api/metrics` + JSON diagnostics export, live bitrate slider (`/api/bitrate`), zero-IDR live Dynamic Resolution Scaling (`50%–125%` + oscillation-free Closed-Loop Auto-DRS via `/api/render-scale`), and 1-click hot-switching between external WebXR worlds (`/api/switch-url`) without disconnecting Quest 3. Clinician controls add POST `/api/mic` live mute with a Quest Mic RMS meter, POST `/api/session/kick` 1-click **Disconnect Headset** with a **2 s undo countdown**, live session uptime, and Auth/TLS plus Healthy/Congested Wi-Fi badges; the AIMD floor drops to **4 Mbps/eye** on congested hospital Wi-Fi so the link converges instead of failing.
 - **Zero-Overhead In-VR Stereo Telemetry HUD (`?hud=1`):** Opt-in `<0.05 ms` WebGL2 premultiplied overlay converged at 2.5 m optical depth showing live FPS, RTT, Mbps, audio buffer, and Möbius foveation `k` directly inside Quest 3.
 - **`opencloudxr bench` Hardware Scorecard:** One-command 4-second benchmark measuring real Apple Silicon Metal PBR + dual VideoToolbox `hevc.rtvc` stereo FPS/latency, 48 kHz binaural audio headroom, and Q72 wire codec speed in table, `--json`, or `--markdown` format.
 - **Unified 6-DoF `CaptureLaw`, Planar-Parallax Reprojection & Continuous `refSpace.reset` Absorption:** Single canonical motion engine shared by live streaming and `opencloudxr replay` — combines sensor-clock damped 6-DoF translational lead with hard sway/angular reversal brakes (`0.0–0.1 mm` p95 overshoot), roll + yaw/pitch keystone overscan (`1.12–1.80×`), directional `P[8]/P[9]` frustum shift, 90 Hz planar-parallax homography (`-100%` VOR error at `2.2 m`, `-60–83%` across `0.8–1.4 m`), and exact WebXR `XRReferenceSpaceEvent('reset')` transform absorption (`rig * absorb * local`) for zero-jump sitting↔standing transitions.
 - **Persistent `Q72S` Per-Eye QUIC Streams & Flight Recorder (`opencloudxr replay`):** Long-lived per-eye WebTransport uni-streams (`inflight == 2`) eliminate per-frame `OpenUniStreamSync` / `MAX_STREAMS` churn over Wi-Fi (`0` dependency breaks across 31,703 live HEVC frames). Built-in 3-minute 90 Hz 6-DoF flight recorder (`--record-trace`, `POST /api/trace/save`, `--replay-trace`, and `opencloudxr replay --recorded-rtt --scene/--demo/--url`) validates real human movement fluidity identically across native Metal and external WebXR worlds.
-- **Production TLS, Auth, Privacy & Host Mic Capture:** `--cert`/`--key` CA-signed HTTPS + WebTransport (the browser validates the OS/Quest trust store instead of a pin), constant-time `--token` auth across `/q72b`, `/api/*`, and `/dashboard`, `--no-trace` clinical privacy (no 3-minute flight recorder, no pose logging, query strings stripped from status), and `--mic-out` 48 kHz mono Quest 3 mic capture to raw PCM16LE or RIFF/WAVE. `opencloudxr doctor --cert ... --key ... --token ...` pre-flights cert/key match, expiry (7-day warning), SAN coverage, and the missing-token risk.
-- **Bulletproof Viewer Reconnect:** A transport-only auto-reconnect watchdog (2-strike 2.5 s ingress-freeze probe → cheap IDR probe → deterministic 250 ms–5 s backoff) rebinds WebTransport without restarting WebXR, with a close-code-1 session-takeover guard so a newer client wins cleanly.
-- **Hardened `--url` WebXR Bridge:** Injected virtual WebXR runtime now dispatches `inputsourceschange` and `squeeze`/`squeezestart`/`squeezeend`, uses a singularity-free controller pose basis, buffers 200 ms of `Q72M` mic audio before `getUserMedia` attaches, and filters haptics to real controller actuators.
+- **Clinical & Production Security:** `--cert`/`--key` CA-signed HTTPS + WebTransport (no certificate pinning; the headset validates its own trust store), `--token-file`/`OPENCLOUDXR_TOKEN`/`--token` constant-time auth across `/q72b`, `/api/*`, and `/dashboard` via `X-OpenCloudXR-Token` or Bearer, `--metrics-token` read-only `/api/metrics` isolation, an Origin allowlist, a per-IP 429 auth rate limiter, and five security headers (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: frame-ancestors 'none'`, HSTS on CA HTTPS, `Referrer-Policy: no-referrer`). `--no-trace` clinical privacy disables the 3-minute flight recorder, returns **503** on `/api/trace/save`, stops pose logging, redacts client IPs, the token, and the `--mic-out` path from logs/banner output, and strips query strings. Banner secret hygiene never prints file/env tokens, and `--url` is fail-closed (remote plaintext `http://` rejected; loopback allowed for development). `opencloudxr doctor --cert ... --key ... --token-file ...` pre-flights cert/key match, expiry (7-day warning), SAN coverage, token-file permissions, and the missing-auth risk.
+- **Host Mic Capture & Clinical Audio Controls:** `--mic-out` writes the Quest 3 microphone uplink as 48 kHz mono PCM16LE (or RIFF/WAVE for `.wav`), independent of `--audio`; the dashboard mute gate drops Q72M samples before the sink, and the Quest Mic RMS meter shows live input level.
+- **Bulletproof Viewer Reconnect & One-Tap Resume:** A transport-only auto-reconnect watchdog (2-strike 2.5 s ingress-freeze probe → cheap IDR probe → deterministic 250 ms–5 s backoff, `434 ms` measured recovery) rebinds WebTransport without restarting WebXR, with a close-code-1 session-takeover guard so a newer client wins cleanly. After Quest sleep or the Oculus button, one tap on **Resume VR** re-runs the same synchronous gesture sequence as a first start.
+- **Hardened `--url` WebXR Bridge:** Fail-closed target validation (`https://` only for remote hosts; plaintext `http://` is allowed solely on `localhost`/`127.0.0.1` for development). The injected virtual WebXR runtime dispatches `inputsourceschange` and `squeeze`/`squeezestart`/`squeezeend`, uses a singularity-free controller pose basis (`lookMat4`), pre-rolls a ring of `Q72M` mic audio before `getUserMedia` attaches, and filters haptics to real controller actuators. A zero-CDN, dependency-free clinical verification page ships at `examples/clinical-webxr-verify.html`.
 - **Adaptive 3-Tier Foveated Encoding (`OPENCLOUDXR-FOV-v1`):** Single-pass fused Metal Möbius warp → `1792 × 1792` NV12 (`1.03–1.14 ms` on M1 Max) paired with zero-extra-pass WebGL2 unwarp inside the Quest reprojection shader:
   - **Tier 0:** Uniform (`k = 0`)
   - **Tier 1 (Quest 3 today):** Adaptive fixed supersampled (`2304 → 1792`, `k = 0.30–0.45`, `+1.43 dB` / `+0.093` SSIM / `+15.6%` foveal edge retention at identical `9.16 ms` encode time)
@@ -182,6 +202,8 @@ Point `opencloudxr serve --url <https://...>` at **any unmodified public WebXR U
 | `dark_still` — dark gradients (`32 s`) | **85.33 Hz** | 89.84 Hz | 58.5 / 64.4 ms | **0** | **10.7 ms** | **0.20 Mbps** |
 | **8-minute endurance soak (`480 s`, `1.62 GB`)** | **83.12 Hz** | 88.97 Hz | 60.3 / 73.4 ms | 12 | 11.4 ms | 13.50 Mbps |
 
+*(Verified 5-minute Quest 3 90 Hz soak: **PASS at 86.66 Hz** with `0` drawErrors, `0` expiredDrops, and `+0.14 MB/min` RSS growth.)*
+
 ### 4. Multi-Raster Apple M1 Max Hardware Scorecard (`opencloudxr bench --bitrate 24`)
 
 | Per-Eye Raster (`opencloudxr bench`) | Pixels / Stereo Pair | Pipelined Stereo FPS | Pipeline Latency (p50 / p95) | Spatial Audio (10 ms budget) | Q72 Wire Codecs (`0 B/op`) |
@@ -219,7 +241,7 @@ opencloudxr/
 │   ├── encoder/          # CGO bridge to Apple Silicon dual-engine VideoToolbox + Metal PBR (Contact AO + 6-DoF grab)
 │   ├── transport/        # HTTP/3 WebTransport server, persistent Q72S streams, unified CaptureLaw, flight recorder, /dashboard
 │   ├── urlbridge/        # External --url WebXR host Chromium bridge (stdlib WS, CDP, Touch v3/Hands, Audio/Mic, AIMD/DRS 0x05/0x07)
-│   └── viewer/           # Embedded WebXR/WebCodecs viewer, 6-DoF planar-parallax warp, AudioWorklet PLL, ISO QR Dashboard + 50 Node tests
+│   └── viewer/           # Embedded WebXR/WebCodecs viewer, 6-DoF planar-parallax warp, AudioWorklet PLL, ISO QR Dashboard + 91 Node tests
 ├── examples/             # Standalone WebGL2 stereo stress scenes + custom scene template
 ├── bench/                # No-headset-required real Metal + hevc.rtvc optical foveation benchmark
 ├── docs/
@@ -234,7 +256,7 @@ opencloudxr/
 ## Testing & Benchmarks
 
 ```sh
-make test          # Go vet + race tests (including Q72S WebTransport loopback & CaptureLaw) + 50 Node viewer/wire/reproject/audio tests
+make test          # Go vet + race tests (including Q72S WebTransport loopback & CaptureLaw) + 91 Node viewer/wire/reproject/audio/dashboard tests
 ./bin/opencloudxr bench --markdown            # Real Apple Silicon Metal + VideoToolbox + Audio + Q72 wire hardware scorecard
 ./bin/opencloudxr replay trace.jsonl.gz --recorded-rtt --demo  # 6-DoF motion comfort + live GPU/HEVC cross-scene replay scorecard
 make bench         # Real Apple Silicon Metal + hevc.rtvc 4-arm optical foveation benchmark (no headset needed)
