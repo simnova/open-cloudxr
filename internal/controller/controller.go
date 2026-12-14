@@ -8,6 +8,9 @@
 // Exact control laws (bounds in parentheses; Grok R2 refinement):
 //
 //	Rate/DRL AIMD (10 Hz): B_eye in [8e6, min(25e6[, 35e6 dedicated], 0.33*G_hat)];
+//	  while the backoff predicate is actively firing the floor drops to
+//	  4e6 (congested hospital Wi-Fi; Phase 7), returning to 8e6 as soon as
+//	  the link recovers;
 //	  backoff beta=0.85 on loss event / ageAtDraw p95 > 16 ms / gap > 50 ms;
 //	  decrease <= 15%/s; increase <= 5%/s; 2 s hold after any decrease;
 //	  10 s OSCILLATION_LOCK on >= 3 sign flips in 10 s.
@@ -146,7 +149,8 @@ func RefreshArm(cap Capability) string {
 
 // Control-law constants.
 const (
-	BFloorDefault     = 8e6  // B_eye floor bit/s/eye
+	BFloorDefault     = 8e6  // B_eye floor bit/s/eye (healthy link)
+	BFloorCongested   = 4e6  // B_eye floor bit/s/eye while congestion is actively firing
 	BCeilDefault      = 25e6 // B_eye ceiling bit/s/eye (shared link)
 	BCeilDedicated    = 35e6 // B_eye ceiling bit/s/eye (dedicated link)
 	BCeilGoodputRatio = 0.33 // B_ceil <= 0.33 * G_hat
@@ -359,7 +363,7 @@ func NewController(cap Capability, cfg CtrlConfig) *Controller {
 	if bInit <= 0 {
 		bInit = 15e6
 	}
-	bInit = clamp(bInit, cfg.BFloor, cfg.BCeilMax)
+	bInit = clamp(bInit, math.Min(cfg.BFloor, BFloorCongested), cfg.BCeilMax)
 	cfg.BInit = bInit
 	return &Controller{
 		cfg:             cfg,
@@ -559,7 +563,7 @@ func (c *Controller) enterWarmup(nowMs float64) {
 	c.state = StateWarmup
 	c.stateMs = nowMs
 	c.warmupMs = nowMs
-	c.bEye = clamp(c.cfg.BInit, c.cfg.BFloor, c.cfg.BCeilMax)
+	c.bEye = clamp(c.cfg.BInit, math.Min(c.cfg.BFloor, BFloorCongested), c.cfg.BCeilMax)
 	c.oX = OFixed
 	c.oY = OFixed
 	c.lastOMs = nowMs // hold WARMUP o=1.23: zero fall budget on the next sample
@@ -577,15 +581,17 @@ func (c *Controller) NoteAlive(nowMs float64) {
 }
 
 // SetTargetBitrate updates the operator-configured per-eye bitrate ceiling and active target.
+// The lower bound is the congested floor so an operator can select 4 Mbps/eye
+// on a congested hospital Wi-Fi link (POST /api/bitrate min).
 func (c *Controller) SetTargetBitrate(bps float64) {
-	if bps < c.cfg.BFloor {
-		bps = c.cfg.BFloor
+	if bps < BFloorCongested {
+		bps = BFloorCongested
 	}
 	if bps > c.cfg.BCeilMax {
 		c.cfg.BCeilMax = bps
 	}
 	c.cfg.BInit = bps
-	c.bEye = clamp(bps, c.cfg.BFloor, c.cfg.BCeilMax)
+	c.bEye = clamp(bps, math.Min(c.cfg.BFloor, BFloorCongested), c.cfg.BCeilMax)
 }
 
 func (c *Controller) enterState(s CtrlState, nowMs float64) {
@@ -955,6 +961,18 @@ func (c *Controller) Tick10Hz(nowMs, gHat, ageP95Ms, gapMs float64, lossEvent bo
 	old := c.bEye
 	newB := old
 
+	// AIMD floor: the configured healthy floor normally. ONLY while the
+	// backoff/congestion predicate is actively firing may AIMD step down to
+	// BFloorCongested (4 Mbps/eye ~= 8 Mbps stereo + audio), so a congested
+	// hospital Wi-Fi link can reach a stable operating point instead of being
+	// pinned at 8 Mbps/eye where the loss storm only deepens. As soon as the
+	// link recovers this returns to BFloorDefault and healthy operation is
+	// bit-for-bit identical to before.
+	floor := c.cfg.BFloor
+	if backoff && c.state != StateThermal && floor > BFloorCongested {
+		floor = BFloorCongested
+	}
+
 	switch {
 	case locked:
 		// OSCILLATION_LOCK: no B motion for 10 s.
@@ -999,16 +1017,27 @@ func (c *Controller) Tick10Hz(nowMs, gHat, ageP95Ms, gapMs float64, lossEvent bo
 		}
 	}
 
-	// Absolute floor: AIMD never commands below BFloor; only the thermal
-	// ladder may dip toward 6M, tracked against the 10 s budget.
-	if c.state != StateThermal && newB < c.cfg.BFloor {
-		newB = c.cfg.BFloor
+	// Absolute floor: AIMD never commands below the active floor (the
+	// congested floor while backoff fires, the configured floor otherwise);
+	// only the thermal ladder may dip toward 6M, tracked against the 10 s
+	// budget. Only decreases are clamped: when B is still below a recovered
+	// floor, AIMD ramps up at the normal 5%/s slope instead of snapping.
+	if c.state != StateThermal && newB < floor && newB < old {
+		newB = floor
 	}
 
 	c.applyB(old, newB, dt, nowMs)
 
-	// Invariant 2 accounting: below-floor time is capped at 10 s.
-	if c.bEye < c.cfg.BFloor-1e-9 {
+	// Invariant 2 accounting: below-floor time is capped at 10 s. Outside
+	// THERMAL the Phase 7 congested floor is a legitimate operating point
+	// (the clamp above already bounds B), so only thermal excursions below
+	// the configured floor count toward the budget; otherwise a link that
+	// legitimately backed off to 4M would "fail" while AIMD ramps back up.
+	acctFloor := c.cfg.BFloor
+	if c.state != StateThermal {
+		acctFloor = math.Min(acctFloor, BFloorCongested)
+	}
+	if c.bEye < acctFloor-1e-9 {
 		if c.belowFloorSince < 0 {
 			c.belowFloorSince = nowMs
 		} else if nowMs-c.belowFloorSince > BelowFloorMaxMs {

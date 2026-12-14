@@ -1760,8 +1760,8 @@ func (s *Server) handleBitrate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
-	if req.Mbps < 8 || req.Mbps > 80 {
-		http.Error(w, "mbps must be in 8..80", http.StatusBadRequest)
+	if req.Mbps < 4 || req.Mbps > 80 {
+		http.Error(w, "mbps must be in 4..80", http.StatusBadRequest)
 		return
 	}
 	bps := uint32(req.Mbps) * 1_000_000
@@ -2222,6 +2222,25 @@ func (s *Server) onDatagram(sess *webtransport.Session, sessGen uint64, dg []byt
 	}
 }
 
+// Pose-flag IDR cooldown (Phase 7). On a healthy link the original 600 ms
+// cooldown is untouched; below 8 Mbps/eye (congested hospital Wi-Fi) pose-flag
+// IDR requests are throttled to one per 2 s so keyframe bursts cannot
+// re-trigger a loss storm.
+const (
+	idrCooldownHealthy   = 600 * time.Millisecond
+	idrCooldownCongested = 2000 * time.Millisecond
+	idrCongestedBelowBps = 8_000_000
+)
+
+// poseIDRCooldown returns the pose-flag IDR cooldown for the current per-eye
+// target bitrate: 600 ms at >= 8 Mbps/eye (healthy), 2000 ms below it.
+func (s *Server) poseIDRCooldown() time.Duration {
+	if s.targetBitrateBps.Load() < idrCongestedBelowBps {
+		return idrCooldownCongested
+	}
+	return idrCooldownHealthy
+}
+
 func (s *Server) handlePose(sessGen uint64, pose PoseDatagram) {
 	now := time.Now()
 	var c2wL [16]float32
@@ -2254,7 +2273,7 @@ func (s *Server) handlePose(sessGen uint64, pose PoseDatagram) {
 			s.drainSendChLocked(1)
 			needIDR = true
 		}
-	} else if pose.Flags&PoseFlagIDRRequest != 0 && s.cfg.OnIDRRequest != nil && now.Sub(s.lastIDRTime) >= 600*time.Millisecond {
+	} else if pose.Flags&PoseFlagIDRRequest != 0 && s.cfg.OnIDRRequest != nil && now.Sub(s.lastIDRTime) >= s.poseIDRCooldown() {
 		s.lastIDRTime = now
 		s.eyeNeedsIDR = [2]bool{true, true}
 		s.lossGen[0]++

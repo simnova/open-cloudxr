@@ -540,14 +540,15 @@ func TestInvariantRecoveryKeyness(t *testing.T) {
 func TestInvariantBitFloor(t *testing.T) {
 	c := NewController(probeCap(), CtrlConfig{})
 	c.ProbeComplete(0)
-	// Starve goodput and hammer losses: AIMD must never cross the floor.
+	// Starve goodput and hammer losses: AIMD may step down to the Phase 7
+	// congested floor (4M/eye) but must never cross it and must not fail.
 	now := 3000.0
 	for i := 0; i < 600; i++ { // 60 s at 10 Hz
 		c.Tick10Hz(now, 10e6, 30, 100, true)
 		now += 100
 	}
-	if c.BEye() < BFloorDefault-1e-9 {
-		t.Errorf("B = %g below floor %g", c.BEye(), BFloorDefault)
+	if c.BEye() < BFloorCongested-1e-9 {
+		t.Errorf("B = %g below congested floor %g", c.BEye(), BFloorCongested)
 	}
 	if c.RunFailed() {
 		t.Error("run failed without any thermal excursion")
@@ -870,7 +871,7 @@ func TestCongestionBackoffAndRecovery(t *testing.T) {
 	if floor >= preWindow {
 		t.Errorf("no backoff under pressure: %g -> min %g", preWindow, floor)
 	}
-	if floor < BFloorDefault-1e-9 {
+	if floor < BFloorCongested-1e-9 {
 		t.Errorf("floor breached: %g", floor)
 	}
 	// Recovery: clean feedback restores upward motion at <= 5%/s.
@@ -881,6 +882,81 @@ func TestCongestionBackoffAndRecovery(t *testing.T) {
 	}
 	if c.BEye() <= rec0 {
 		t.Errorf("no recovery: %g -> %g", rec0, c.BEye())
+	}
+	up, down, _ := c.SlopeAudit()
+	if up > MaxIncreasePerSec+1e-9 || down > MaxDecreasePerSec+1e-9 {
+		t.Errorf("slope breach: up=%g down=%g", up, down)
+	}
+}
+
+// ------------------------------------------------------ 6. full replay ---
+
+// Phase 7 (Wave 2): a clean 15 Mbps/eye stream must behave exactly as before
+// (zero change to healthy-link behavior).
+func TestPhase7HealthyStreamHoldsBitrate(t *testing.T) {
+	c := NewController(probeCap(), CtrlConfig{BInit: 15e6, BCeilMax: 15e6})
+	c.ProbeComplete(0)
+	now := 3000.0
+	for i := 0; i < 300; i++ { // 30 s of clean 10 Hz rate ticks
+		c.Tick10Hz(now, 200e6, 7.2, 0, false)
+		now += 100
+		if got := c.BEye(); math.Abs(got-15e6) > 1e-6 {
+			t.Fatalf("clean tick %d: B = %g, want 15e6 (healthy behavior must be identical)", i, got)
+		}
+	}
+	if c.State() != StateTrack {
+		t.Errorf("state = %s, want TRACK", c.State())
+	}
+	if c.RunFailed() {
+		t.Error("clean stream marked failed")
+	}
+}
+
+// Phase 7 (Wave 2): a persistently congested/lossy stream steps smoothly down
+// to the 4 Mbps/eye congested floor without tripping the below-floor run-fail
+// invariant, then recovers above the 8 Mbps/eye healthy floor once the link
+// clears.
+func TestPhase7CongestedStepsDownToCongestedFloor(t *testing.T) {
+	c := NewController(probeCap(), CtrlConfig{})
+	c.ProbeComplete(0)
+	now := 3000.0
+	for i := 0; i < 100; i++ { // clean prelude: climb on a healthy link
+		c.Tick10Hz(now, 200e6, 7, 0, false)
+		now += 100
+	}
+	if start := c.BEye(); start <= BFloorDefault {
+		t.Fatalf("clean prelude B = %g, want above %g", start, BFloorDefault)
+	}
+	reached := -1
+	for i := 0; i < 600; i++ { // 60 s sustained loss + age p95 > 16 ms
+		c.Tick10Hz(now, 200e6, 18, 0, true)
+		now += 100
+		if c.BEye() < BFloorCongested-1e-9 {
+			t.Fatalf("tick %d: B = %g below congested floor %g", i, c.BEye(), BFloorCongested)
+		}
+		if reached < 0 && c.BEye() <= BFloorCongested+1e-6 {
+			reached = i
+		}
+	}
+	if reached < 0 {
+		t.Fatalf("never reached the congested floor: B = %g", c.BEye())
+	}
+	if reached < 10 {
+		t.Errorf("stepped to the floor in %d ticks, want a smooth multi-second glide", reached)
+	}
+	if c.BEye() < BFloorCongested-1e-9 || c.BEye() > BFloorCongested+1e-6 {
+		t.Errorf("B = %g, want pinned at %g", c.BEye(), BFloorCongested)
+	}
+	if c.RunFailed() {
+		t.Error("congested run failed prematurely (below-floor budget must not trip)")
+	}
+	// Recovery: clean ticks ramp B back above the 8 Mbps healthy floor.
+	for i := 0; i < 200; i++ { // 20 s clean
+		c.Tick10Hz(now, 200e6, 7, 0, false)
+		now += 100
+	}
+	if c.BEye() <= BFloorDefault {
+		t.Errorf("did not recover above %g: B = %g", BFloorDefault, c.BEye())
 	}
 	up, down, _ := c.SlopeAudit()
 	if up > MaxIncreasePerSec+1e-9 || down > MaxDecreasePerSec+1e-9 {
@@ -1080,7 +1156,7 @@ func TestReplay120s(t *testing.T) {
 	if oBoundsBad != 0 {
 		t.Errorf("overscan out of bounds on %d frames", oBoundsBad)
 	}
-	if minB < BFloorDefault-1e-9 {
+	if minB < BFloorCongested-1e-9 {
 		t.Errorf("B floor breached: min %g", minB)
 	}
 	if c.RunFailed() {
@@ -1216,7 +1292,7 @@ func TestBInitHoldAndNoteAlive(t *testing.T) {
 func TestFinalEmitResult(t *testing.T) {
 	emitResult["invariants"] = map[string]any{
 		"1_epochIdentity":           "ObservePair mismatch holds pair, RECOVERY, gap; cooldown 500ms",
-		"2_bitrateFloor":            "B>=8e6 non-thermal; below-floor budget 10s then RunFailed",
+		"2_bitrateFloor":            "B>=8e6 healthy; >=4e6 while congested (Phase 7); below-floor budget 10s then RunFailed (thermal)",
 		"3_overscanBounds":          "R2 trig: oX in [1.12,1.45], oY in [1.12,1.40]; rise immediate, fall <=0.01/200ms on clean long window; LINK_DOWN holds 1.45/1.40",
 		"3b_stillPulse":             "alt-eye still-only MaxAllowedFrameQP pulse: 1 eye, <=3 frames, <=1/500ms, qp 30..26, steady 51; big-AU abort+lock; 320KB pair guard, no pulse sibling fail-fast",
 		"4_recoveryCooldown":        "one action per 500ms per session",
@@ -1232,7 +1308,7 @@ func TestFinalEmitResult(t *testing.T) {
 	emitResult["controller"] = map[string]any{
 		"states": "BOOT_PROBE WARMUP TRACK STILL RECOVERY THERMAL LINK_DOWN",
 		"rateHz": 90, "aimdHz": 10, "beta": BetaBackoff,
-		"bFloor": BFloorDefault, "bCeil": BCeilDefault,
+		"bFloor": BFloorDefault, "bFloorCongested": BFloorCongested, "bCeil": BCeilDefault,
 		"bCeilDedicated": BCeilDedicated, "drlWindowS": DRLWindowS,
 		"overscan": "GrokR2-trig oX[1.12,1.45] oY[1.12,1.40]",
 		"still":    "alt-eye MaxAllowedFrameQP pulse qp30/floor26/steady51 pairCap320KB",
