@@ -64,6 +64,8 @@ const $ = (id) => document.getElementById(id);
 
 // Auto-fill connection parameters from LAN pairing URL (?wt=...&hash=...&mode=...).
 const params = new URLSearchParams(location.search);
+const authToken = params.get('token') || '';
+let certCaTrusted = false;
 if (params.get('wt')) $('url').value = params.get('wt');
 if (params.get('hash')) $('hash').value = params.get('hash');
 if (params.get('mode') === 'noxr' || params.get('mode') === 'xr') $('mode').value = params.get('mode');
@@ -81,12 +83,19 @@ if (fovOverride !== null && Number.isFinite(parseFloat(fovOverride))) {
 const syncStatus = () => {
   const ctrl = new AbortController();
   const tid = setTimeout(() => { try { ctrl.abort(); } catch { /* noop */ } }, 1500);
-  return fetch('/api/status', { signal: ctrl.signal }).then((r) => r.ok ? r.json() : null).then((s) => {
+  const statusHeaders = authToken ? { 'X-OpenCloudXR-Token': authToken } : undefined;
+  return fetch('/api/status', { signal: ctrl.signal, headers: statusHeaders }).then((r) => r.ok ? r.json() : null).then((s) => {
   if (!s) return;
-  // Ratchet #40: the LIVE cert pin always wins over a stale ?hash= pairing pin,
-  // so a Quest Browser tab left open across a server restart never black-screens
-  // on TLS pin mismatch. (Q72Viewer.start() re-checks again before WebTransport.)
-  if (s.certHash) $('hash').value = s.certHash;
+  // CA mode: the browser validates the CA chain, so clear any stale pin.
+  certCaTrusted = s.certMode === 'ca' || s.caTrusted === true;
+  if (certCaTrusted) {
+    $('hash').value = '';
+  } else if (s.certHash) {
+    // Ratchet #40: the LIVE cert pin always wins over a stale ?hash= pairing pin,
+    // so a Quest Browser tab left open across a server restart never black-screens
+    // on TLS pin mismatch. (Q72Viewer.start() re-checks again before WebTransport.)
+    $('hash').value = s.certHash;
+  }
   if (!params.get('wt') && s.webtransportURL) $('url').value = s.webtransportURL;
   if (fovOverride === null && typeof s.foveationK === 'number') {
     window.__q72Fov = { cx: 0.5, cy: 0.5, kx: s.foveationK, ky: s.foveationK };
@@ -116,7 +125,9 @@ $('start').onclick = () => {
     await syncStatus();
     v = new Q72Viewer({
       url: $('url').value,
-      certHashHex: $('hash').value,
+      certHashHex: certCaTrusted ? '' : $('hash').value,
+      caTrusted: certCaTrusted,
+      token: authToken,
       overscan: parseFloat($('os').value),
       mode,
       turnMode: $('turnMode').value,

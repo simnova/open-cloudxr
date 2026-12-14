@@ -43,11 +43,30 @@ func DiscoverLANEndpoints() []LANEndpoint {
 }
 
 // PairingURL builds the zero-ADB Quest Browser URL that auto-fills both the
-// WebTransport endpoint and its pinned SHA-256 certificate hash.
+// WebTransport endpoint and its pinned SHA-256 certificate hash. An empty
+// certHashHex selects CA mode: the viewer is served over https:// and no
+// hash pin is advertised (the browser validates the CA chain instead).
 func PairingURL(ip string, httpPort, wtPort int, certHashHex string) string {
+	return pairingURL(ip, httpPort, wtPort, certHashHex, certHashHex == "" /* caTrusted */, "")
+}
+
+// pairingURL is PairingURL with explicit CA/trust and optional-auth-token
+// control. When token is non-empty it is appended as ?token= so a scanned
+// QR pairing URL authenticates the viewer and WebTransport handshake
+// seamlessly. Callers that must never leak the token (e.g. /api/status)
+// pass token == "".
+func pairingURL(ip string, httpPort, wtPort int, certHashHex string, caTrusted bool, token string) string {
 	wtURL := fmt.Sprintf("https://%s:%d/q72b", ip, wtPort)
 	q := url.Values{}
 	q.Set("wt", wtURL)
-	q.Set("hash", certHashHex)
-	return fmt.Sprintf("http://%s:%d/?%s", ip, httpPort, q.Encode())
+	scheme := "http"
+	if caTrusted {
+		scheme = "https"
+	} else {
+		q.Set("hash", certHashHex)
+	}
+	if token != "" {
+		q.Set("token", token)
+	}
+	return fmt.Sprintf("%s://%s:%d/?%s", scheme, ip, httpPort, q.Encode())
 }

@@ -2,6 +2,8 @@ package transport
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -10,8 +12,10 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,6 +41,10 @@ type ServerConfig struct {
 	SceneLabel        string // optional scene/URL label stamped into trace metadata
 	RecordTracePath   string // optional continuous 90 Hz 6-DoF trace output (.jsonl or .jsonl.gz)
 	TraceSnapshotDir  string // default directory for POST /api/trace/save snapshots
+	CertFile          string // optional CA-signed cert PEM for HTTPS viewer + WebTransport (requires KeyFile)
+	KeyFile           string // optional CA-signed key PEM for HTTPS viewer + WebTransport (requires CertFile)
+	Token             string // optional shared-secret auth token; empty disables auth (backward compatible)
+	DisableTrace      bool   // clinical privacy: no flight-recorder ring, no /api/trace/save, no pose logging
 	Logger            *slog.Logger
 	OnIDRRequest      func()                              // invoked when a viewer requests an immediate paired keyframe
 	OnEyeIDR          func(eye int)                       // optional single-eye IDR recovery hook (falls back to OnIDRRequest)
@@ -54,7 +62,9 @@ type ServerConfig struct {
 // StatusSnapshot is served at GET /api/status for the WebXR viewer and tooling.
 type StatusSnapshot struct {
 	Version          string    `json:"version"`
-	CertHash         string    `json:"certHash"`
+	CertHash         string    `json:"certHash"` // empty in CA mode (no pin advertised); the token is never included here
+	CertMode         string    `json:"certMode"` // "ca" (CA-signed --cert/--key) or "pin" (ephemeral pinning)
+	CaTrusted        bool      `json:"caTrusted"`
 	WebTransportURL  string    `json:"webtransportURL"`
 	PairingURLs      []string  `json:"pairingURLs"`
 	ActiveURL        string    `json:"activeURL,omitempty"`
@@ -99,6 +109,11 @@ type Server struct {
 	httpLn  net.Listener
 	wtSrv   *webtransport.Server
 	udpConn *net.UDPConn
+	// tokenHash is sha256(cfg.Token), precomputed once at startup so the
+	// 90 Hz-adjacent auth checks never hash the configured secret again.
+	// The raw token is never stored beyond cfg and never logged/emitted.
+	tokenHash  [32]byte
+	tokenSet   bool
 
 	ctrl   *controller.Controller
 	fovPol *controller.FovController
@@ -177,12 +192,21 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		cfg.Logger = slog.Default()
 	}
 
-	endpoints := DiscoverLANEndpoints()
-	ips := make([]net.IP, 0, len(endpoints))
-	for _, ep := range endpoints {
-		ips = append(ips, ep.IP)
+	var cert *EphemeralCert
+	if (cfg.CertFile != "") != (cfg.KeyFile != "") {
+		return nil, fmt.Errorf("transport: CertFile and KeyFile must be set together (--cert/--key)")
 	}
-	cert, err := GenerateEphemeralCert(ips, 7)
+	var err error
+	if cfg.CertFile != "" {
+		cert, err = LoadCertFile(cfg.CertFile, cfg.KeyFile)
+	} else {
+		endpoints := DiscoverLANEndpoints()
+		ips := make([]net.IP, 0, len(endpoints))
+		for _, ep := range endpoints {
+			ips = append(ips, ep.IP)
+		}
+		cert, err = GenerateEphemeralCert(ips, 7)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -220,15 +244,20 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		initFovK = 0.40
 	}
 
-	traceRec, err := NewTraceRecorder(DefaultTraceRingCapacity, TraceMeta{
-		Version: "0.1.0",
-		Width:   cfg.Width,
-		Height:  cfg.Height,
-		Bitrate: cfg.BitrateMbpsPerEye,
-		Scene:   cfg.SceneLabel,
-	}, cfg.RecordTracePath)
-	if err != nil {
-		return nil, err
+	// Clinical privacy (--no-trace): leave s.trace nil so no 6-DoF ring,
+	// file stream, or /api/trace/save snapshot can ever be produced.
+	var traceRec *TraceRecorder
+	if !cfg.DisableTrace {
+		traceRec, err = NewTraceRecorder(DefaultTraceRingCapacity, TraceMeta{
+			Version: "0.1.0",
+			Width:   cfg.Width,
+			Height:  cfg.Height,
+			Bitrate: cfg.BitrateMbpsPerEye,
+			Scene:   cfg.SceneLabel,
+		}, cfg.RecordTracePath)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	srv := &Server{
@@ -251,7 +280,70 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	srv.targetBitrateBps.Store(uint32(cfg.BitrateMbpsPerEye) * 1_000_000)
 	srv.renderScalePct.Store(100)
+	if cfg.Token != "" {
+		srv.tokenHash = sha256.Sum256([]byte(cfg.Token))
+		srv.tokenSet = true
+	}
 	return srv, nil
+}
+
+// checkToken reports whether r carries the configured optional auth token
+// via the X-OpenCloudXR-Token header, an Authorization: Bearer credential,
+// or the ?token= query parameter. Comparison hashes the candidate and uses
+// a constant-time compare against the precomputed token hash. When no token
+// is configured every request is allowed (backward compatible).
+func (s *Server) checkToken(r *http.Request) bool {
+	if !s.tokenSet {
+		return true
+	}
+	var candidates []string
+	if h := r.Header.Get("X-OpenCloudXR-Token"); h != "" {
+		candidates = append(candidates, h)
+	}
+	if auth := r.Header.Get("Authorization"); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		if tok := strings.TrimSpace(auth[7:]); tok != "" {
+			candidates = append(candidates, tok)
+		}
+	}
+	if q := r.URL.Query().Get("token"); q != "" {
+		candidates = append(candidates, q)
+	}
+	for _, got := range candidates {
+		sum := sha256.Sum256([]byte(got))
+		if subtle.ConstantTimeCompare(sum[:], s.tokenHash[:]) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// requireToken wraps an HTTP handler with checkToken, returning 401 before
+// the wrapped handler (and any server state it touches) runs on failure.
+func (s *Server) requireToken(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkToken(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// currentSessGen snapshots the active session generation under the lock.
+func (s *Server) currentSessGen() uint64 {
+	s.mu.RLock()
+	gen := s.sessGen
+	s.mu.RUnlock()
+	return gen
+}
+
+// sessGenStale reports whether gen belongs to a replaced session. Used only
+// on (rare) write-error paths so the 90 Hz hot path pays no extra locking.
+func (s *Server) sessGenStale(gen uint64) bool {
+	s.mu.RLock()
+	stale := gen != s.sessGen
+	s.mu.RUnlock()
+	return stale
 }
 
 // CertFingerprint returns the 64-char hex SHA-256 hash pinned by WebTransport clients.
@@ -289,17 +381,33 @@ func (s *Server) WTAddr() string {
 }
 
 // PairingURLs returns clickable Quest Browser URLs for every active LAN interface
-// (falling back to 127.0.0.1 if no LAN interface is up).
+// (falling back to 127.0.0.1 if no LAN interface is up). When a token is
+// configured each URL carries ?token= so scanning/printing the pairing URL
+// (startup banner, QR code) authenticates seamlessly. /api/status uses
+// pairingURLs(false) instead so the raw token never appears in status JSON.
 func (s *Server) PairingURLs() []string {
-	httpPort := portOf(s.httpLn.Addr())
-	wtPort := portOf(s.udpConn.LocalAddr())
+	return s.pairingURLs(s.tokenSet)
+}
+
+func (s *Server) pairingURLs(includeToken bool) []string {
+	var httpPort, wtPort int
+	if s.httpLn != nil {
+		httpPort = portOf(s.httpLn.Addr())
+	}
+	if s.udpConn != nil {
+		wtPort = portOf(s.udpConn.LocalAddr())
+	}
+	token := ""
+	if includeToken {
+		token = s.cfg.Token
+	}
 	eps := DiscoverLANEndpoints()
 	urls := make([]string, 0, len(eps)+1)
 	for _, ep := range eps {
-		urls = append(urls, PairingURL(ep.IP.String(), httpPort, wtPort, s.cert.FingerprintHex))
+		urls = append(urls, pairingURL(ep.IP.String(), httpPort, wtPort, s.cert.FingerprintHex, s.cert.CATrusted, token))
 	}
 	if len(urls) == 0 {
-		urls = append(urls, PairingURL("127.0.0.1", httpPort, wtPort, s.cert.FingerprintHex))
+		urls = append(urls, pairingURL("127.0.0.1", httpPort, wtPort, s.cert.FingerprintHex, s.cert.CATrusted, token))
 	}
 	return urls
 }
@@ -327,31 +435,62 @@ func (s *Server) Start(parent context.Context) error {
 	s.udpConn = udpConn
 	s.ctx, s.cancel = context.WithCancel(parent)
 
-	// HTTP/1.1 viewer + status server.
+	// HTTP/1.1 viewer + status server. When a token is configured, every
+	// /api/* route (including /api/url-bridge), /dashboard, and
+	// /dashboard.html are gated with checkToken (401 on failure, checked
+	// before any handler/state runs). /, /index.html, static JS/CSS, and
+	// /healthz stay open so the viewer loads cleanly and then authenticates
+	// its /api/* fetches with the X-OpenCloudXR-Token header.
 	httpMux := http.NewServeMux()
 	httpMux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	httpMux.HandleFunc("/api/status", s.handleStatus)
-	httpMux.HandleFunc("/api/metrics", s.handleMetrics)
-	httpMux.HandleFunc("/api/switch-url", s.handleSwitchURL)
-	httpMux.HandleFunc("/api/bitrate", s.handleBitrate)
-	httpMux.HandleFunc("/api/render-scale", s.handleRenderScale)
-	httpMux.HandleFunc("/api/test-haptic", s.handleTestHaptic)
-	httpMux.HandleFunc("/api/trace/status", s.handleTraceStatus)
-	httpMux.HandleFunc("/api/trace/save", s.handleTraceSave)
-	httpMux.HandleFunc("/dashboard", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/dashboard.html", http.StatusFound)
-	})
+	httpMux.Handle("/api/status", s.requireToken(http.HandlerFunc(s.handleStatus)))
+	httpMux.Handle("/api/metrics", s.requireToken(http.HandlerFunc(s.handleMetrics)))
+	httpMux.Handle("/api/switch-url", s.requireToken(http.HandlerFunc(s.handleSwitchURL)))
+	httpMux.Handle("/api/bitrate", s.requireToken(http.HandlerFunc(s.handleBitrate)))
+	httpMux.Handle("/api/render-scale", s.requireToken(http.HandlerFunc(s.handleRenderScale)))
+	httpMux.Handle("/api/test-haptic", s.requireToken(http.HandlerFunc(s.handleTestHaptic)))
+	httpMux.Handle("/api/trace/status", s.requireToken(http.HandlerFunc(s.handleTraceStatus)))
+	httpMux.Handle("/api/trace/save", s.requireToken(http.HandlerFunc(s.handleTraceSave)))
+	httpMux.Handle("/dashboard", s.requireToken(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target := "/dashboard.html"
+		if tok := r.URL.Query().Get("token"); tok != "" {
+			target += "?token=" + url.QueryEscape(tok)
+		}
+		http.Redirect(w, r, target, http.StatusFound)
+	})))
 	if s.cfg.URLBridgeHandler != nil {
-		httpMux.Handle("/api/url-bridge", s.cfg.URLBridgeHandler)
+		httpMux.Handle("/api/url-bridge", s.requireToken(s.cfg.URLBridgeHandler))
 	}
-	httpMux.Handle("/", viewer.Handler())
+	// /dashboard.html must be gated even though the catch-all viewer
+	// FileServer below would otherwise serve it openly. The explicit
+	// pattern wins in ServeMux and delegates to the same FileServer.
+	viewerH := viewer.Handler()
+	httpMux.Handle("/dashboard.html", s.requireToken(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		viewerH.ServeHTTP(w, r)
+	})))
+	httpMux.Handle("/", viewerH)
+
+	var httpHandler http.Handler = httpMux
+	if s.tokenSet {
+		// Never leak ?token= to third parties via Referer on any HTTP response.
+		httpHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			httpMux.ServeHTTP(w, r)
+		})
+	}
 
 	s.httpSrv = &http.Server{
-		Handler:           httpMux,
+		Handler:           httpHandler,
 		ReadHeaderTimeout: 5 * time.Second,
+	}
+	if s.cert.CATrusted {
+		s.httpSrv.TLSConfig = &tls.Config{
+			Certificates: []tls.Certificate{s.cert.TLSCert},
+			NextProtos:   []string{"http/1.1"},
+		}
 	}
 
 	// HTTP/3 WebTransport server.
@@ -386,7 +525,15 @@ func (s *Server) Start(parent context.Context) error {
 	}()
 	go func() {
 		defer s.wg.Done()
-		if err := s.httpSrv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		var err error
+		if s.cert.CATrusted {
+			// CA mode: HTTPS on the TCP viewer port with the same
+			// tls.Certificate also used for WebTransport (:4433).
+			err = s.httpSrv.ServeTLS(httpLn, "", "")
+		} else {
+			err = s.httpSrv.Serve(httpLn)
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			s.log.Error("http server error", "err", err)
 		}
 	}()
@@ -424,17 +571,29 @@ func (s *Server) Status() StatusSnapshot {
 
 	var urls []string
 	if s.httpLn != nil && s.udpConn != nil {
-		urls = s.PairingURLs()
+		// Status JSON must never contain the raw token: pairing URLs here
+		// omit ?token= (Server.PairingURLs() used for the startup banner /
+		// QR flow *does* include it, per spec).
+		urls = s.pairingURLs(false)
 	}
 
 	activeURL := ""
 	if s.cfg.ActiveURL != nil {
 		activeURL = s.cfg.ActiveURL()
 	}
+	if s.cfg.DisableTrace && activeURL != "" {
+		activeURL = stripURLQuery(activeURL)
+	}
 
+	certMode := "pin"
+	if s.cert.CATrusted {
+		certMode = "ca"
+	}
 	return StatusSnapshot{
 		Version:          "0.1.0",
 		CertHash:         s.cert.FingerprintHex,
+		CertMode:         certMode,
+		CaTrusted:        s.cert.CATrusted,
 		WebTransportURL:  fmt.Sprintf("https://%s:%d/q72b", host, wtPort),
 		PairingURLs:      urls,
 		ActiveURL:        activeURL,
@@ -613,6 +772,7 @@ func (s *Server) aimdLoop() {
 	var prevDrops uint64
 	var cleanTicks int
 	var minRttMs float64
+	var lastSessGen uint64
 	gHat := math.Max(200e6, float64(s.cfg.BitrateMbpsPerEye)*3.5e6)
 	for {
 		select {
@@ -632,6 +792,12 @@ func (s *Server) aimdLoop() {
 
 		s.mu.Lock()
 		connected := s.sess != nil
+		if s.sessGen != lastSessGen {
+			// New headset session: the previous client's Wi-Fi RTT floor
+			// must not pin this session's congestion baseline.
+			minRttMs = 0
+			lastSessGen = s.sessGen
+		}
 		hasFeedback := s.hasLastFb
 		fb := s.lastFb
 		var nextBps uint32
@@ -1024,6 +1190,7 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 
 	s.mu.Lock()
 	sess := s.sess
+	capturedGen := s.sessGen
 	if noteSess != nil {
 		noteSess(sess)
 	}
@@ -1101,8 +1268,11 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 	}
 	s.mu.Unlock()
 
+	// If a takeover landed while admission was unlocked, these frames belong
+	// to the replaced session: never bump the new session's lossGen/IDR state.
+	rejectedStale := len(rejected) > 0 && s.sessGenStale(capturedGen)
 	for _, r := range rejected {
-		if r.silent {
+		if r.silent || rejectedStale {
 			continue
 		}
 		s.framesDropped[r.f.Eye].Add(1)
@@ -1136,8 +1306,10 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 		}
 		rawHdr, err := hdr.Encode()
 		if err != nil {
-			s.framesDropped[a.f.Eye].Add(1)
-			s.markEyeNeedsIDR(a.f.Eye)
+			if !s.sessGenStale(capturedGen) {
+				s.framesDropped[a.f.Eye].Add(1)
+				s.markEyeNeedsIDR(a.f.Eye)
+			}
 			continue
 		}
 		a.rawHdr = rawHdr
@@ -1182,20 +1354,24 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 		str, openErr := sess.OpenUniStreamSync(ctx)
 		cancel()
 		if openErr != nil {
-			for _, a := range admitted {
-				s.framesDropped[a.f.Eye].Add(1)
-				s.netDrops[a.f.Eye].Add(1)
-				s.markEyeNeedsIDR(a.f.Eye)
+			if !s.sessGenStale(capturedGen) {
+				for _, a := range admitted {
+					s.framesDropped[a.f.Eye].Add(1)
+					s.netDrops[a.f.Eye].Add(1)
+					s.markEyeNeedsIDR(a.f.Eye)
+				}
 			}
 			return
 		}
 		_ = str.SetWriteDeadline(time.Now().Add(timeout))
 		if _, wErr := str.Write(magicStream[:]); wErr != nil {
 			str.CancelWrite(1)
-			for _, a := range admitted {
-				s.framesDropped[a.f.Eye].Add(1)
-				s.netDrops[a.f.Eye].Add(1)
-				s.markEyeNeedsIDR(a.f.Eye)
+			if !s.sessGenStale(capturedGen) {
+				for _, a := range admitted {
+					s.framesDropped[a.f.Eye].Add(1)
+					s.netDrops[a.f.Eye].Add(1)
+					s.markEyeNeedsIDR(a.f.Eye)
+				}
 			}
 			return
 		}
@@ -1226,10 +1402,12 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 	if _, err := str.Write(buf); err != nil {
 		str.CancelWrite(1)
 		*curStream = nil
-		for _, a := range admitted {
-			s.framesDropped[a.f.Eye].Add(1)
-			s.netDrops[a.f.Eye].Add(1)
-			s.markEyeNeedsIDR(a.f.Eye)
+		if !s.sessGenStale(capturedGen) {
+			for _, a := range admitted {
+				s.framesDropped[a.f.Eye].Add(1)
+				s.netDrops[a.f.Eye].Add(1)
+				s.markEyeNeedsIDR(a.f.Eye)
+			}
 		}
 		return
 	}
@@ -1238,7 +1416,7 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 	// stream, and clear eyeNeedsIDR ONLY if no newer lossGen fired while Write
 	// was in flight.
 	s.mu.Lock()
-	if s.sess == sess {
+	if s.sess == sess && s.sessGen == capturedGen {
 		for _, a := range admitted {
 			s.prevSeq[a.f.Eye] = a.poseSeq
 			if a.f.IsKey && s.lossGen[a.f.Eye] == a.genBefore {
@@ -1419,6 +1597,10 @@ func (s *Server) handleTestHaptic(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleTraceStatus(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	if s.cfg.DisableTrace {
+		_ = json.NewEncoder(w).Encode(map[string]bool{"disabled": true})
+		return
+	}
 	if s.trace == nil {
 		_ = json.NewEncoder(w).Encode(TraceStatus{})
 		return
@@ -1579,6 +1761,12 @@ func (s *Server) handleRenderScale(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
+	// Auth before Upgrade and before touching s.sess: a bad-token attempt
+	// must never kick (or replace) a live headset session.
+	if !s.checkToken(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 	sess, err := s.wtSrv.Upgrade(w, r)
 	if err != nil {
 		s.log.Warn("webtransport upgrade failed", "remote", r.RemoteAddr, "err", err)
@@ -1587,11 +1775,10 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 
 	s.log.Info("viewer connected", "remote", sess.RemoteAddr().String())
 	s.mu.Lock()
-	if s.sess != nil {
-		_ = s.sess.CloseWithError(1, "replaced by newer client")
-	}
+	old := s.sess
 	s.sess = sess
 	s.sessGen++
+	sessGen := s.sessGen
 	s.sessFirstPose = false
 	s.hasPose = false
 	s.hasInput = false
@@ -1600,6 +1787,8 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	s.captureLaw.Reset()
 	s.lastPredShift = [3]float32{}
 	s.lastOverscan = [2]float32{}
+	s.hasLastFb = false
+	s.lastFb = controller.Feedback{}
 	s.prevSeq = [2]uint32{}
 	s.eyeNeedsIDR = [2]bool{true, true}
 	// Keep s.nextPoseSeq strictly monotonic across reconnects so no in-flight
@@ -1617,7 +1806,19 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 
-	if s.cfg.OnIDRRequest != nil {
+	// Close the replaced session OUTSIDE s.mu: CloseWithError may block on
+	// QUIC bookkeeping and must never stall the 90 Hz pose/input paths that
+	// need s.mu. The new session is already installed above.
+	if old != nil && old != sess {
+		_ = old.CloseWithError(1, "replaced by newer client")
+	}
+
+	// Fire the connect-time IDR only if this session was not itself already
+	// replaced by an even newer client during the swap/close above.
+	s.mu.RLock()
+	stillCurrent := s.sess == sess
+	s.mu.RUnlock()
+	if stillCurrent && s.cfg.OnIDRRequest != nil {
 		s.cfg.OnIDRRequest()
 	}
 	select {
@@ -1639,7 +1840,7 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
-		s.onDatagram(sess, dg)
+		s.onDatagram(sess, sessGen, dg)
 	}
 }
 
@@ -1648,16 +1849,20 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 // streamed live over Wi-Fi to Quest 3 across any scene.
 func (s *Server) InjectPose(pose PoseDatagram) {
 	s.replayPoseActive.Store(true)
-	s.handlePose(pose)
+	s.handlePose(s.currentSessGen(), pose)
 }
 
-func (s *Server) handleClientIDRFlag(flags uint32) {
+func (s *Server) handleClientIDRFlag(sessGen uint64, flags uint32) {
 	if flags&PoseFlagIDRRequest == 0 || s.cfg.OnIDRRequest == nil {
 		return
 	}
 	now := time.Now()
 	need := false
 	s.mu.Lock()
+	if sessGen != s.sessGen {
+		s.mu.Unlock()
+		return
+	}
 	if now.Sub(s.lastIDRTime) >= 1500*time.Millisecond {
 		s.lastIDRTime = now
 		s.eyeNeedsIDR = [2]bool{true, true}
@@ -1673,7 +1878,12 @@ func (s *Server) handleClientIDRFlag(flags uint32) {
 	}
 }
 
-func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
+func (s *Server) onDatagram(sess *webtransport.Session, sessGen uint64, dg []byte) {
+	// Every state-mutating branch below re-checks sessGen against
+	// s.sessGen under the already-held s.mu (handlePose / latestInput /
+	// feedback locks): a datagram already in flight when a newer client
+	// replaced this session can never clobber the new session's
+	// CaptureLaw, pose, input, or feedback state.
 	switch {
 	case IsRTTPing(dg):
 		_ = sess.SendDatagram(dg)
@@ -1681,6 +1891,9 @@ func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
 	case IsAudioUplink(dg):
 		hdr, payload, err := DecodeQ72M(dg)
 		if err != nil {
+			return
+		}
+		if s.sessGenStale(sessGen) {
 			return
 		}
 		s.audioMicPackets.Add(1)
@@ -1693,15 +1906,19 @@ func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
 		if err != nil {
 			return
 		}
-		s.inputsReceived.Add(1)
 		s.mu.Lock()
+		if sessGen != s.sessGen {
+			s.mu.Unlock()
+			return
+		}
+		s.inputsReceived.Add(1)
 		s.latestInput = in
 		s.hasInput = true
 		s.mu.Unlock()
 		if s.replayPoseActive.Load() {
-			s.handleClientIDRFlag(pose.Flags)
+			s.handleClientIDRFlag(sessGen, pose.Flags)
 		} else {
-			s.handlePose(pose)
+			s.handlePose(sessGen, pose)
 		}
 
 	case len(dg) == PoseLen:
@@ -1710,9 +1927,9 @@ func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
 			return
 		}
 		if s.replayPoseActive.Load() {
-			s.handleClientIDRFlag(pose.Flags)
+			s.handleClientIDRFlag(sessGen, pose.Flags)
 		} else {
-			s.handlePose(pose)
+			s.handlePose(sessGen, pose)
 		}
 
 	case len(dg) == InputLen:
@@ -1720,8 +1937,12 @@ func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
 		if err != nil {
 			return
 		}
-		s.inputsReceived.Add(1)
 		s.mu.Lock()
+		if sessGen != s.sessGen {
+			s.mu.Unlock()
+			return
+		}
+		s.inputsReceived.Add(1)
 		s.latestInput = in
 		s.hasInput = true
 		s.mu.Unlock()
@@ -1731,11 +1952,15 @@ func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
 		if err != nil {
 			return
 		}
-		s.feedbackPackets.Add(1)
 		gaze, _ := controller.DecodeGazeTrailer(dg)
 
 		nowMs := float64(time.Since(s.start).Microseconds()) / 1000.0
 		s.mu.Lock()
+		if sessGen != s.sessGen {
+			s.mu.Unlock()
+			return
+		}
+		s.feedbackPackets.Add(1)
 		s.lastFb = fb
 		s.hasLastFb = true
 		s.captureLaw.ObserveRTT(fb.RttMs())
@@ -1758,20 +1983,20 @@ func (s *Server) onDatagram(sess *webtransport.Session, dg []byte) {
 	}
 }
 
-func (s *Server) handlePose(pose PoseDatagram) {
-	n := s.posesReceived.Add(1)
-	if n == 1 {
-		s.log.Info("first headset pose received",
-			"seq", pose.Seq,
-			"c2wL0", pose.Mats[0], "c2wL5", pose.Mats[5], "c2wL10", pose.Mats[10],
-			"projL0", pose.Mats[16], "projL5", pose.Mats[21], "projL8", pose.Mats[24], "projL9", pose.Mats[25], "projL10", pose.Mats[26], "projL11", pose.Mats[27], "projL14", pose.Mats[30], "projL15", pose.Mats[31])
-	}
+func (s *Server) handlePose(sessGen uint64, pose PoseDatagram) {
 	now := time.Now()
 	var c2wL [16]float32
 	copy(c2wL[:], pose.Mats[0:16])
 
 	needIDR := false
 	s.mu.Lock()
+	if sessGen != s.sessGen {
+		// Stale pre-swap datagram from the replaced session: drop it
+		// before it can touch CaptureLaw, latestPose, or counters.
+		s.mu.Unlock()
+		return
+	}
+	n := s.posesReceived.Add(1)
 	s.captureLaw.ObservePose(c2wL, pose.SampleMs, now)
 	s.latestPose = pose
 	s.hasPose = true
@@ -1824,6 +2049,13 @@ func (s *Server) handlePose(pose PoseDatagram) {
 		copy(traceSample.ProjR[:], pose.Mats[48:64])
 	}
 	s.mu.Unlock()
+	if n == 1 && !s.cfg.DisableTrace {
+		// Clinical privacy (--no-trace): never log headset c2w/projection.
+		s.log.Info("first headset pose received",
+			"seq", pose.Seq,
+			"c2wL0", pose.Mats[0], "c2wL5", pose.Mats[5], "c2wL10", pose.Mats[10],
+			"projL0", pose.Mats[16], "projL5", pose.Mats[21], "projL8", pose.Mats[24], "projL9", pose.Mats[25], "projL10", pose.Mats[26], "projL11", pose.Mats[27], "projL14", pose.Mats[30], "projL15", pose.Mats[31])
+	}
 	select {
 	case s.poseNotify <- struct{}{}:
 	default:
@@ -1834,6 +2066,23 @@ func (s *Server) handlePose(pose PoseDatagram) {
 	if needIDR {
 		s.cfg.OnIDRRequest()
 	}
+}
+
+// stripURLQuery removes the query string (and any fragment) from raw,
+// used for activeURL in /api/status under --no-trace clinical privacy so
+// credential-bearing query parameters are never advertised.
+func stripURLQuery(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.Scheme != "" {
+		u.RawQuery = ""
+		u.ForceQuery = false
+		u.Fragment = ""
+		u.RawFragment = ""
+		return u.String()
+	}
+	if i := strings.IndexByte(raw, '?'); i >= 0 {
+		return raw[:i]
+	}
+	return raw
 }
 
 func portOf(addr net.Addr) int {

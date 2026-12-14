@@ -94,44 +94,108 @@ function hexToBytes(hex) {
   return b;
 }
 
-// Ratchet #40: fetch the LIVE server cert pin from the same HTTP origin
-// (GET /api/status -> {certHash}) so a stale Quest Browser tab still holding
-// a previous server run's ?hash= can never black-screen on TLS pin mismatch
-// after a restart. Bounded to 1.5 s by default; every failure mode (offline,
-// no endpoint, unit-test harness without a server) returns null and the
-// caller keeps its manual hash untouched.
-export async function fetchLiveCertHashHex(opts = {}) {
+// Token propagation: the optional auth token rides on this page's
+// ?token= query (e.g. from the scanned pairing URL). It is sent to
+// /api/status as the X-OpenCloudXR-Token header and appended to the
+// WebTransport URL (browsers cannot set headers on WebTransport), but is
+// NEVER logged.
+export function tokenFromLocationSearch(search) {
+  try {
+    return new URLSearchParams(search || '').get('token') || '';
+  } catch {
+    return '';
+  }
+}
+
+export function resolveAuthToken(opts = {}) {
+  if (typeof opts.token === 'string' && opts.token) return opts.token;
+  try {
+    return tokenFromLocationSearch(globalThis.location?.search);
+  } catch {
+    return '';
+  }
+}
+
+// Append ?token= to a WebTransport URL when a token is configured and the
+// URL does not already carry one. Returns the URL unchanged otherwise.
+// The result contains the secret and must never be logged.
+export function appendTokenToUrl(url, token) {
+  if (!token || typeof url !== 'string' || !url) return url;
+  try {
+    const u = new URL(url);
+    if (u.searchParams.has('token')) return url;
+    u.searchParams.set('token', token);
+    return u.toString();
+  } catch {
+    if (/[?&]token=/.test(url)) return url;
+    return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token);
+  }
+}
+
+// CA mode: a CA-signed --cert/--key server needs no SHA-256 pin at all.
+export function statusIsCaTrusted(j) {
+  return !!j && (j.certMode === 'ca' || j.caTrusted === true);
+}
+
+// Fetch the LIVE /api/status cert info from the same HTTP origin.
+// Ratchet #40: the live pin wins over a stale ?hash= so a Quest Browser tab
+// still holding a previous server run's pin can never black-screen on TLS
+// mismatch after a restart. CA-signed servers report certMode:'ca' /
+// caTrusted:true with an empty certHash, in which case callers must drop
+// any stale pin and omit serverCertificateHashes entirely.
+// Bounded to 1.5 s by default; every failure mode (offline, no endpoint,
+// unit-test harness without a server) yields { hashHex: null,
+// caTrusted: false } and the caller keeps its manual hash untouched.
+export async function fetchLiveCertInfo(opts = {}) {
+  const empty = { hashHex: null, caTrusted: false, certMode: null };
   const fetchFn = opts.fetchImpl ?? (typeof fetch === 'function' ? fetch : null);
-  if (!fetchFn) return null;
+  if (!fetchFn) return empty;
   const url = opts.url ?? '/api/status';
   const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : 1500;
+  const token = resolveAuthToken(opts);
   let ctrl = null;
   try { ctrl = new AbortController(); } catch { ctrl = null; }
   let timer = null;
   const timeoutP = new Promise((resolve) => {
     timer = setTimeout(() => { try { ctrl?.abort(); } catch { /* noop */ } resolve(null); }, timeoutMs);
   });
+  const init = {};
+  if (ctrl) init.signal = ctrl.signal;
+  if (token) init.headers = { 'X-OpenCloudXR-Token': token };
   let fetchP;
   try {
-    fetchP = Promise.resolve(fetchFn(url, ctrl ? { signal: ctrl.signal } : undefined));
+    fetchP = Promise.resolve(fetchFn(url, Object.keys(init).length ? init : undefined));
   } catch {
     if (timer) clearTimeout(timer);
-    return null;
+    return empty;
   }
   fetchP.catch(() => {}); // timeout may win the race; never unhandled
   try {
     const res = await Promise.race([fetchP, timeoutP]);
-    if (!res || res.ok === false) return null;
+    if (!res || res.ok === false) return empty;
     const j = await res.json();
+    const caTrusted = statusIsCaTrusted(j);
     const raw = (j && (j.certHash ?? j.certHashHex ?? j.hash)) ?? null;
-    if (typeof raw !== 'string') return null;
-    const clean = raw.replace(/[^0-9a-fA-F]/g, '').toLowerCase();
-    return clean.length === 64 ? clean : null;
+    let hashHex = null;
+    if (typeof raw === 'string') {
+      const clean = raw.replace(/[^0-9a-fA-F]/g, '').toLowerCase();
+      hashHex = clean.length === 64 ? clean : null;
+    }
+    return {
+      hashHex: caTrusted ? null : hashHex,
+      caTrusted,
+      certMode: caTrusted ? 'ca' : (typeof j?.certMode === 'string' ? j.certMode : null),
+    };
   } catch {
-    return null;
+    return empty;
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+export async function fetchLiveCertHashHex(opts = {}) {
+  const info = await fetchLiveCertInfo(opts);
+  return info.hashHex;
 }
 
 // ---- HEVC codec derivation from wire hvcC (ISO 14496-15) ----
@@ -380,6 +444,12 @@ export class Q72Viewer {
   constructor(opts) {
     this.url = opts.url;
     this.certHashHex = opts.certHashHex;
+    // CA-signed mode (--cert/--key): no SHA-256 pin is used at all. The
+    // optional auth token (never logged) authenticates /api/status fetches
+    // via header and the WebTransport handshake via ?token=.
+    this.caTrusted = opts.caTrusted === true || opts.certMode === 'ca';
+    this.token = resolveAuthToken(opts);
+    if (this.caTrusted) this.certHashHex = '';
     this.overscan = opts.overscan ?? 0.07;
     this.mode = opts.mode ?? 'xr'; // 'xr' | 'noxr'
     this.turnMode = opts.turnMode ?? 'snap';
@@ -576,20 +646,33 @@ export class Q72Viewer {
     // BEFORE opening WebTransport, so a stale Quest Browser tab (?hash= from a
     // previous server run) never black-screens on TLS pin mismatch. 1.5 s bound;
     // any failure (offline / unit test / no endpoint) keeps the manual hash.
+    // CA-signed servers (certMode:'ca' / caTrusted:true) instead clear the
+    // stale pin and omit serverCertificateHashes entirely below.
     {
       const genBeforeRefresh = this.gen;
-      const liveHash = await fetchLiveCertHashHex({ timeoutMs: 1500 });
+      const liveInfo = await fetchLiveCertInfo({ timeoutMs: 1500, token: this.token });
       if (genBeforeRefresh !== this.gen) return;
-      if (liveHash) {
+      if (liveInfo.caTrusted) {
+        this.caTrusted = true;
+        this.certHashHex = '';
+      } else if (liveInfo.hashHex) {
         const curHash = String(this.certHashHex || '').replace(/[^0-9a-fA-F]/g, '').toLowerCase();
-        if (liveHash !== curHash) {
+        if (liveInfo.hashHex !== curHash) {
           this.log('cert hash refreshed from live /api/status (stale pin replaced)');
-          this.certHashHex = liveHash;
+          this.certHashHex = liveInfo.hashHex;
         }
       }
     }
-    const hashes = [hexToBytes(this.certHashHex)];
-    this.transport = new WebTransport(this.url, { allowPooling: false, serverCertificateHashes: hashes.map((b) => ({ algorithm: 'sha-256', value: b.buffer })) });
+    if (this.caTrusted) this.certHashHex = '';
+    // Browsers cannot set headers on WebTransport: the token rides as
+    // ?token= on the handshake URL (when not already present). Never log it.
+    const wtUrl = appendTokenToUrl(this.url, this.token);
+    if (this.caTrusted) {
+      this.transport = new WebTransport(wtUrl, { allowPooling: false });
+    } else {
+      const hashes = [hexToBytes(this.certHashHex)];
+      this.transport = new WebTransport(wtUrl, { allowPooling: false, serverCertificateHashes: hashes.map((b) => ({ algorithm: 'sha-256', value: b.buffer })) });
+    }
     await this.transport.ready;
     if (!this.running && this.gen === 0) { /* fall through: start below */ }
     this.log('WT ready');

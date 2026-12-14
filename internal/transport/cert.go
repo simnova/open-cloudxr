@@ -26,7 +26,8 @@ const MaxCertDays = 13
 // suitable for WebTransport direct-IP pinning without touching disk.
 type EphemeralCert struct {
 	TLSCert        tls.Certificate
-	FingerprintHex string // 64-char lowercase hex SHA-256 of DER cert
+	FingerprintHex string // 64-char lowercase hex SHA-256 of DER cert (empty in CA mode)
+	CATrusted      bool   // true when loaded from a CA-signed --cert/--key pair (no pinning needed)
 	NotAfter       time.Time
 	IPSANs         []net.IP
 }
@@ -96,5 +97,34 @@ func GenerateEphemeralCert(ips []net.IP, days int) (*EphemeralCert, error) {
 		FingerprintHex: hex.EncodeToString(sum[:]),
 		NotAfter:       leaf.NotAfter,
 		IPSANs:         sanIPs,
+	}, nil
+}
+
+// LoadCertFile loads a CA-signed certificate/key pair (PEM) from disk for
+// --cert/--key mode. The browser validates the chain against the OS/Quest
+// trust store, so no SHA-256 pin is advertised: CATrusted is set and
+// FingerprintHex is intentionally empty.
+func LoadCertFile(certPath, keyPath string) (*EphemeralCert, error) {
+	tlsCert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("transport: load cert/key pair: %w", err)
+	}
+	if len(tlsCert.Certificate) == 0 {
+		return nil, fmt.Errorf("transport: cert/key pair %s contains no certificate", certPath)
+	}
+	leaf := tlsCert.Leaf
+	if leaf == nil {
+		leaf, err = x509.ParseCertificate(tlsCert.Certificate[0])
+		if err != nil {
+			return nil, fmt.Errorf("transport: parse leaf certificate: %w", err)
+		}
+		tlsCert.Leaf = leaf
+	}
+	return &EphemeralCert{
+		TLSCert:        tlsCert,
+		FingerprintHex: "",
+		CATrusted:      true,
+		NotAfter:       leaf.NotAfter,
+		IPSANs:         leaf.IPAddresses,
 	}, nil
 }

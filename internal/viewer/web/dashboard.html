@@ -138,6 +138,16 @@
 <script type="module">
 import { renderQRSVG } from './qr-svg.mjs';
 const $ = (id) => document.getElementById(id);
+const authToken = new URLSearchParams(location.search).get('token') || '';
+const authHeaders = (extra = {}) => (authToken ? { ...extra, 'X-OpenCloudXR-Token': authToken } : extra);
+const withToken = (url) => {
+  if (!authToken || /[?&]token=/.test(url)) return url;
+  return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(authToken);
+};
+// The /api/metrics link is a plain navigation the gated server can only
+// authenticate via ?token= (browsers cannot attach headers to navigations).
+const metricsLink = document.querySelector('a[href="/api/metrics"]');
+if (metricsLink && authToken) metricsLink.href = withToken('/api/metrics');
 let prevFrames = 0;
 let prevTime = performance.now();
 let lastQRUrl = '';
@@ -164,7 +174,7 @@ function drawSpark() {
 
 async function poll() {
   try {
-    const s = await (await fetch('/api/status')).json();
+    const s = await (await fetch('/api/status', { headers: authHeaders() })).json();
     lastStatusSnap = s;
     const now = performance.now();
     const dt = Math.max(0.1, (now - prevTime) / 1000);
@@ -219,7 +229,10 @@ async function poll() {
 
 function renderPairing() {
   const addHud = $('qrHudToggle').checked;
-  const urls = latestPairingURLs.map((u) => (addHud ? `${u}&hud=1` : u));
+  // /api/status intentionally omits the raw token, so re-attach it here
+  // (from this page's ?token=) when not already present: the QR/link below
+  // must pair seamlessly against the gated viewer + WebTransport endpoints.
+  const urls = latestPairingURLs.map((u) => withToken(addHud ? `${u}&hud=1` : u));
   $('pairingList').innerHTML = urls
     .map((u) => `<div class="pairing"><a href="${u}" target="_blank" rel="noopener">${u}</a></div>`)
     .join('');
@@ -238,7 +251,7 @@ async function switchTo(url) {
   try {
     const r = await fetch('/api/switch-url', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ url }),
     });
     if (!r.ok) throw new Error(await r.text());
@@ -263,7 +276,7 @@ $('applyBpsBtn').onclick = async () => {
   try {
     const r = await fetch('/api/bitrate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ mbps }),
     });
     if (!r.ok) throw new Error(await r.text());
@@ -282,7 +295,7 @@ let manualPauseSent = false;
 async function postRenderScale(body) {
   const r = await fetch('/api/render-scale', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(body),
   });
   if (!r.ok) throw new Error(await r.text());
@@ -351,7 +364,7 @@ async function testHaptic(hand) {
   try {
     const r = await fetch('/api/test-haptic', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ hand, intensity: 190, durationMs: 65 }),
     });
     const j = await r.json();
@@ -365,7 +378,8 @@ $('rumbleR').onclick = () => testHaptic(1);
 
 $('saveTraceBtn').onclick = async () => {
   try {
-    const r = await fetch('/api/trace/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const r = await fetch('/api/trace/save', { method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: '{}' });
+    if (!r.ok) throw new Error(r.status === 503 ? 'trace recording disabled (--no-trace)' : `HTTP ${r.status}`);
     const j = await r.json();
     $('bpsMsg').textContent = j.ok
       ? `Saved ${j.samples} poses (${j.durationSec.toFixed(1)}s) -> ${j.path} (validate via: opencloudxr replay ${j.path})`

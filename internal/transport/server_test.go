@@ -218,7 +218,7 @@ func TestServerLinearPosePredictionAndClamps(t *testing.T) {
 	var lastX float32
 	for i := uint32(1); i <= 8; i++ {
 		lastX = float32(i-1) * 0.011
-		srv.handlePose(makePoseAtX(i, lastX))
+		srv.handlePose(srv.currentSessGen(), makePoseAtX(i, lastX))
 		time.Sleep(11 * time.Millisecond)
 	}
 	lC2W, _, rC2W, _ := srv.PrepareStereoPair(10)
@@ -241,7 +241,7 @@ func TestServerLinearPosePredictionAndClamps(t *testing.T) {
 	}
 
 	// Teleport / sitting-to-standing jump (>0.35 m) must zero velocity immediately.
-	srv.handlePose(makePoseAtX(20, lastX+1.50))
+	srv.handlePose(srv.currentSessGen(), makePoseAtX(20, lastX+1.50))
 	lTele, _, _, _ := srv.PrepareStereoPair(11)
 	if diff := math.Abs(float64(lTele[12] - (-0.032 + lastX + 1.50))); diff > 1e-5 {
 		t.Fatalf("teleport jump should not extrapolate, got diff=%.6f m", diff)
@@ -285,10 +285,10 @@ func TestServerKeyframesFlushStaleDeltasAndPreventEpochChurn(t *testing.T) {
 	// Repeated IDR flag bursts within 600 ms must NOT re-bump CodecEpoch mid-flight.
 	p1 := makePoseAtX(1, 0)
 	p1.Flags = PoseFlagIDRRequest
-	srv.handlePose(p1) // first live pose triggers 1 IDR
+	srv.handlePose(srv.currentSessGen(), p1) // first live pose triggers 1 IDR
 	p2 := makePoseAtX(2, 0)
 	p2.Flags = PoseFlagIDRRequest
-	srv.handlePose(p2) // immediate follow-up must be suppressed by 600 ms cooldown
+	srv.handlePose(srv.currentSessGen(), p2) // immediate follow-up must be suppressed by 600 ms cooldown
 	if idrCalls != 1 {
 		t.Fatalf("idrCalls = %d, want 1 (cooldown must prevent mid-flight epoch churn)", idrCalls)
 	}
@@ -299,7 +299,7 @@ func TestServerKeyframesFlushStaleDeltasAndPreventEpochChurn(t *testing.T) {
 	srv.mu.Unlock()
 	p3 := makePoseAtX(3, 0)
 	p3.Flags = PoseFlagIDRRequest
-	srv.handlePose(p3)
+	srv.handlePose(srv.currentSessGen(), p3)
 	if idrCalls != 2 {
 		t.Fatalf("idrCalls = %d after 650 ms, want 2", idrCalls)
 	}

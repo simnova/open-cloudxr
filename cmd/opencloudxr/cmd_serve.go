@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -39,8 +40,18 @@ func runServe(args []string) error {
 	systemAudio := fs.Bool("system-audio", false, "Capture macOS 14.2+ system desktop stereo audio via CoreAudio Process Tap (Q72A)")
 	recordTrace := fs.String("record-trace", "", "Continuously record 90 Hz 6-DoF headset motion telemetry (.jsonl or .jsonl.gz) for offline replay")
 	replayTrace := fs.String("replay-trace", "", "Loop a recorded 90 Hz 6-DoF motion trace live into CaptureLaw & rendering (auto-normalized across scenes)")
+	certFile := fs.String("cert", "", "CA-signed TLS certificate PEM for HTTPS viewer + WebTransport (requires --key; disables cert pinning)")
+	keyFile := fs.String("key", "", "CA-signed TLS private key PEM for HTTPS viewer + WebTransport (requires --cert)")
+	tokenFlag := fs.String("token", "", "Optional shared-secret auth token for /api/*, /dashboard, and WebTransport (empty = no auth)")
+	noTrace := fs.Bool("no-trace", false, "Clinical privacy: disable the 3-min flight recorder ring and /api/trace/save")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if (*certFile != "") != (*keyFile != "") {
+		return fmt.Errorf("--cert and --key must be set together")
+	}
+	if *noTrace && *recordTrace != "" {
+		return fmt.Errorf("--no-trace cannot be combined with --record-trace")
 	}
 
 	var encRaster encoder.Raster
@@ -205,6 +216,10 @@ func runServe(args []string) error {
 		AudioSource:       audioSource,
 		SceneLabel:        sceneLabel,
 		RecordTracePath:   *recordTrace,
+		CertFile:          *certFile,
+		KeyFile:           *keyFile,
+		Token:             *tokenFlag,
+		DisableTrace:      *noTrace,
 		Logger:            logger,
 		URLBridgeHandler:  bridgeHandler,
 		OnSwitchURL:       switchURLFn,
@@ -279,7 +294,16 @@ func runServe(args []string) error {
 		if splitErr != nil {
 			port = "8080"
 		}
-		bridgeWSURL := fmt.Sprintf("ws://127.0.0.1:%s/api/url-bridge", port)
+		wsScheme := "ws"
+		if *certFile != "" {
+			wsScheme = "wss"
+		}
+		bridgeWSURL := fmt.Sprintf("%s://127.0.0.1:%s/api/url-bridge", wsScheme, port)
+		if *tokenFlag != "" {
+			// Internal loopback bridge credential (never logged): the
+			// injected shim presents it as ?token= to the gated handler.
+			bridgeWSURL += "?token=" + url.QueryEscape(*tokenFlag)
+		}
 		if startErr := bridge.StartWithWSURL(ctx, bridgeWSURL); startErr != nil {
 			_ = srv.Shutdown(context.Background())
 			return fmt.Errorf("start URL bridge: %w", startErr)
@@ -333,13 +357,28 @@ func runServe(args []string) error {
 		fmt.Printf("  Live Replay Trace: %s (%d poses, crossSceneNormalized=%v)\n", *replayTrace, len(samples), crossScene)
 	}
 
+	viewerScheme := "http"
+	if *certFile != "" {
+		viewerScheme = "https"
+	}
 	fmt.Printf("opencloudxr %s listening\n", version)
-	fmt.Printf("  Viewer HTTP:       http://%s\n", srv.HTTPAddr())
-	fmt.Printf("  Companion UI:      http://%s/dashboard\n", srv.HTTPAddr())
+	fmt.Printf("  Viewer HTTP:       %s://%s\n", viewerScheme, srv.HTTPAddr())
+	fmt.Printf("  Companion UI:      %s://%s/dashboard\n", viewerScheme, srv.HTTPAddr())
 	fmt.Printf("  WebTransport UDP:  https://%s/q72b\n", srv.WTAddr())
-	fmt.Printf("  Cert SHA-256 pin:  %s\n", srv.CertFingerprint())
+	if *certFile != "" {
+		fmt.Printf("  TLS:               CA-signed certificate (--cert/--key, HTTPS + WebTransport, no pinning)\n")
+	} else {
+		fmt.Printf("  Cert SHA-256 pin:  %s\n", srv.CertFingerprint())
+	}
+	if *tokenFlag != "" {
+		// Never print the raw token here; the pairing URLs below carry it
+		// as ?token= by design so QR pairing authenticates seamlessly.
+		fmt.Printf("  Auth:              token required (X-OpenCloudXR-Token header / Bearer / ?token=)\n")
+	}
 	fmt.Printf("  Foveation mode:    %s\n", fovMode)
-	if *recordTrace != "" {
+	if *noTrace {
+		fmt.Printf("  Motion Trace:      disabled (--no-trace; no flight recorder, no pose logging)\n")
+	} else if *recordTrace != "" {
 		fmt.Printf("  Motion Trace:      recording 90 Hz 6-DoF poses -> %s\n", *recordTrace)
 	} else {
 		fmt.Printf("  Motion Trace:      3-min rolling flight recorder active (POST /api/trace/save)\n")
