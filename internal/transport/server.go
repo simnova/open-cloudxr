@@ -220,6 +220,10 @@ type Server struct {
 	// 90 Hz video hot path is untouched.
 	audioMicMuted   atomic.Bool
 	audioMicRmsBits atomic.Uint32
+	// micStreamHub fans live 48 kHz PCM out to GET /api/mic/stream
+	// subscribers (Track 2). Publish fast-paths with zero allocations when
+	// it has no subscribers, so the Q72M path is untouched in that case.
+	micStreamHub *micStreamHub
 	// wifiHealth derives healthy/congested from the 10 Hz AIMD state with
 	// hysteresis. It is updated off the 90 Hz media hot path only.
 	wifiHealth *wifiHealthTracker
@@ -349,6 +353,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		sessions:      newSessionStore(),
 		pairCodes:     newPairingCodeStore(),
 		pairLimiter:   newPairingFailureLimiter(),
+		micStreamHub:  newMicStreamHub(),
 		wifiHealth:    newWiFiHealthTracker(),
 		sendCh: [2]chan encoder.EncodedFrame{
 			make(chan encoder.EncodedFrame, 16),
@@ -959,6 +964,12 @@ func (s *Server) Start(parent context.Context) error {
 	httpMux.Handle("/api/switch-url", s.requireToken(http.HandlerFunc(s.handleSwitchURL)))
 	httpMux.Handle("/api/bitrate", s.requireToken(http.HandlerFunc(s.handleBitrate)))
 	httpMux.Handle("/api/mic", s.requireToken(http.HandlerFunc(s.handleMic)))
+	// Track 2 mic PCM stream. Deliberately NOT wrapped in requireToken:
+	// that middleware writes an "unauthorized" body on 401, but this
+	// endpoint must return a bare 401 (empty body) before any PCM byte.
+	// handleMicStream gates itself with checkToken (session token /
+	// Bearer / ocx_session cookie; metrics token rejected) instead.
+	httpMux.HandleFunc("/api/mic/stream", s.handleMicStream)
 	httpMux.Handle("/api/session/kick", s.requireToken(http.HandlerFunc(s.handleKick)))
 	httpMux.Handle("/api/render-scale", s.requireToken(http.HandlerFunc(s.handleRenderScale)))
 	httpMux.Handle("/api/test-haptic", s.requireToken(http.HandlerFunc(s.handleTestHaptic)))
@@ -1978,6 +1989,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.cancel != nil {
 		s.cancel()
 	}
+	// Wake every /api/mic/stream handler (their channels close) so the
+	// HTTP shutdown below never waits on a still-open PCM stream.
+	if s.micStreamHub != nil {
+		s.micStreamHub.Close()
+	}
 	s.mu.Lock()
 	if s.sess != nil {
 		_ = s.sess.CloseWithError(0, "server shutdown")
@@ -2530,7 +2546,8 @@ func (s *Server) onDatagram(sess *webtransport.Session, sessGen uint64, dg []byt
 		}
 		s.audioMicBytesWritten.Add(uint64(len(payload)))
 		micCb := s.cfg.OnMicAudio
-		if s.audioMicMuted.Load() {
+		muted := s.audioMicMuted.Load()
+		if muted {
 			// Phase 8 clinician mute: drop the samples before the mic-out
 			// sink, URL bridge, or spatial mixer can consume them, and zero
 			// the live meter. One atomic load, no payload copy, no lock.
@@ -2545,6 +2562,12 @@ func (s *Server) onDatagram(sess *webtransport.Session, sessGen uint64, dg []byt
 		if micCb != nil {
 			micCb(hdr, micPayload)
 		}
+		// Track 2: fan the frame out to /api/mic/stream subscribers. When
+		// muted this publishes a correctly-sized silence chunk (micCb stays
+		// nil above, so MicSink/bridge/spatial remain untouched) and skips
+		// all work when nobody is subscribed. Runs after unlock, holds only
+		// the hub lock briefly, and never does HTTP I/O.
+		s.publishQ72MToMicStream(hdr, payload, muted)
 
 	case len(dg) == CombinedLen:
 		pose, in, err := DecodeCombined(dg)
