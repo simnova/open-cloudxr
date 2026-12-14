@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>opencloudxr — Apple Silicon to WebXR Stereo Streaming</title>
-  <meta name="description" content="Open-source, single-executable, self-optimizing Apple Silicon to WebXR stereo streaming engine. 83–89 Hz at 1792×1792/eye with zero sideloaded APKs.">
+  <meta name="description" content="Open-source, single-binary Apple Silicon to WebXR stereo streaming. 87.3–88.6 Hz at 1792×1792/eye in stock Quest Browser with zero sideloaded APKs.">
   <link rel="stylesheet" href="./assets/style.css">
 </head>
 <body>
@@ -29,6 +29,7 @@
       <div class="sidebar-group">
         <div class="sidebar-title">Getting Started</div>
         <a class="active" href="./index.html">Overview</a>
+        <a href="#quest-vs-unlocked">Raw vs. Unlocked</a>
         <a href="#visual-compare">Visual Comparison</a>
         <a href="./quickstart.html">Quickstart (3 min)</a>
         <a href="./quickstart.html#cli">CLI Reference</a>
@@ -55,13 +56,12 @@
           <span class="badge green">HTTP/3 WebTransport + WebCodecs</span>
           <span class="badge">Single 8 MB Native Binary</span>
         </div>
-        <h1>Desktop-grade stereo XR streaming from your GPU — straight to Quest Browser.</h1>
+        <h1>Desktop-grade 90 Hz VR on any Meta Quest 3 — right inside stock Quest Browser.</h1>
         <p class="lead">
-          <code>opencloudxr</code> is an open-source, self-optimizing stereo streaming engine shipping first on
-          <strong>Apple Silicon Macs</strong> (Metal + dual-engine VideoToolbox <code>hevc.rtvc</code>), with a
-          clean OS-agnostic Go + HTTP/3 WebTransport core designed to expand to <strong>Windows and Linux</strong>.
-          Stream arbitrary 3D scenes at <strong>83–89 Hz (1792×1792 per eye)</strong> with <strong>zero sideloaded APKs</strong>,
-          zero Docker containers, and zero <code>node_modules</code>.
+          <code>opencloudxr</code> turns your <strong>Apple Silicon Mac</strong> into a desktop VR rig that streams to a
+          stock <strong>Meta Quest 3</strong> at <strong>87.3–88.6 Hz live over Wi-Fi 6</strong> — with
+          <strong>zero sideloaded APKs, zero cables, zero Docker, zero Node, zero Xcode setup</strong>. If you can run
+          one binary on your Mac and scan a QR code in Quest Browser, you are in VR in under 30 seconds.
         </p>
         <div class="cta-row">
           <a class="btn primary" href="https://github.com/simnova/open-cloudxr/releases/tag/v0.1.0-alpha.2" target="_blank" rel="noopener">Download v0.1.0-alpha.2 (macOS arm64) &darr;</a>
@@ -73,21 +73,145 @@
 
       <div class="stats-grid">
         <div class="stat-card">
-          <div class="stat-value">4.6&times; FPS</div>
-          <div class="stat-label">84.3 FPS live Wi-Fi vs 18.3 FPS native Quest 3 (4.76M PBR tris)</div>
+          <div class="stat-value">4.8&times; Faster</div>
+          <div class="stat-label">87.3–88.6 Hz live Wi-Fi 6 stereo vs 18.3 FPS native Quest 3 (4.76M-tri PBR, 96.3% smooth &le;15 ms cadence)</div>
         </div>
         <div class="stat-card">
-          <div class="stat-value">2048&times;2048</div>
-          <div class="stat-label">Per-eye HDR HEVC raster (+42% pixels over Quest 3 1680&times;1760)</div>
+          <div class="stat-value">22.2 ms Wire</div>
+          <div class="stat-label">5.0 ms HW HEVC decode, 48.7 ms P95 motion-to-photon, single-frame QUIC A-MPDU bursts</div>
         </div>
         <div class="stat-card">
-          <div class="stat-value">7.2 ms RTT</div>
-          <div class="stat-label">Wi-Fi p95 RTT with 0 expired drops &amp; 98.2% stereo pair efficiency</div>
+          <div class="stat-value">1792&sup2; 4&times; MSAA</div>
+          <div class="stat-label">Full RGBA16Float HDR PBR + volumetrics + 16&times; aniso, M&ouml;bius foveated (k=0.40) to 1536&sup2; @ 18 Mbps/eye</div>
         </div>
         <div class="stat-card">
-          <div class="stat-value">0 allocs/op</div>
-          <div class="stat-label">90 Hz wire + controller hot path (11–39 ns/op on M1 Max)</div>
+          <div class="stat-value">0 Headset Apps</div>
+          <div class="stat-label">Pure WebXR + WebTransport + WebCodecs in stock Quest Browser; scan QR and step in under 30s</div>
         </div>
+      </div>
+
+      <h2 id="quest-vs-unlocked">Raw Quest 3 vs. OpenCloudXR Unlocked (59a7abb Certified)</h2>
+      <p>
+        The stock <strong>Meta Quest 3</strong> is a capable mobile headset — but its Adreno 740 runs out of headroom fast
+        on heavy PBR, raymarched shaders, and million-splat scenes. Point the same headset at an
+        <strong>Apple Silicon Mac running OpenCloudXR (HEAD 59a7abb)</strong> over Wi-Fi 6 and it becomes a thin,
+        zero-install desktop-VR display: stock Quest Browser, no APKs, no cables, no setup friction.
+      </p>
+
+      <div class="vs-grid">
+        <div class="vs-card">
+          <div class="vs-card-head">
+            <div>
+              <h3>4.76M-Tri PBR Frame Rate</h3>
+              <p>Sponza + ABeautifulGame, matched scene</p>
+            </div>
+            <span class="vs-mult">4.8&times; FPS</span>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="who">Raw Quest 3</span><span class="val">18.3 FPS · 54.6 ms/frame</span></div>
+            <div class="bar-track"><div class="bar-fill raw" style="--w: 21%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="who">OpenCloudXR unlocked</span><span class="val">87.3–88.6 Hz · 11.4 ms/frame</span></div>
+            <div class="bar-track"><div class="bar-fill unlocked" style="--w: 100%"></div></div>
+          </div>
+        </div>
+        <div class="vs-card">
+          <div class="vs-card-head">
+            <div>
+              <h3>Live Raymarched Shaders (FractalVR)</h3>
+              <p>Mandelbulb, stereo vs mono</p>
+            </div>
+            <span class="vs-mult">17.4&times; Throughput</span>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="who">Raw Quest 3</span><span class="val">34.1 FPS · 2D mono · 29.2 MP/s</span></div>
+            <div class="bar-track"><div class="bar-fill raw" style="--w: 6%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="who">OpenCloudXR unlocked</span><span class="val">87.7 Hz full stereo</span></div>
+            <div class="bar-track"><div class="bar-fill unlocked" style="--w: 100%"></div></div>
+          </div>
+        </div>
+        <div class="vs-card">
+          <div class="vs-card-head">
+            <div>
+              <h3>3D Gaussian Splats (Castle Reichenstein)</h3>
+              <p>91 MB museum scene</p>
+            </div>
+            <span class="vs-mult">&gt;4&times; Scene Scale</span>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="who">Raw Quest 3</span><span class="val">~1–2M splat ceiling (OOM)</span></div>
+            <div class="bar-track"><div class="bar-fill raw" style="--w: 23%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="who">OpenCloudXR unlocked</span><span class="val">7.39M splats + 90 Hz Quest ATW</span></div>
+            <div class="bar-track"><div class="bar-fill unlocked" style="--w: 100%"></div></div>
+          </div>
+        </div>
+        <div class="vs-card">
+          <div class="vs-card-head">
+            <div>
+              <h3>Frame Pacing Smoothness (&le;15 ms)</h3>
+              <p>Cadence across Guardian resets</p>
+            </div>
+            <span class="vs-mult">7/7 Certified</span>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="who">Raw Quest 3</span><span class="val">choppy 14–18 FPS reprojection</span></div>
+            <div class="bar-track"><div class="bar-fill raw" style="--w: 19%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="who">OpenCloudXR unlocked</span><span class="val">96.3–97.3% &le;15 ms · 0 blank frames</span></div>
+            <div class="bar-track"><div class="bar-fill unlocked" style="--w: 97%"></div></div>
+          </div>
+        </div>
+      </div>
+      <p class="vs-footnote">Certified at HEAD 59a7abb over Wi-Fi 6: 87.3–88.6 Hz stereo, 96.3% smooth &le;15 ms cadence, zero blank frames across Guardian resets.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Capability</th>
+              <th>Raw Standalone Quest 3</th>
+              <th>Unlocked with OpenCloudXR</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Geometry &amp; Splats</strong></td>
+              <td>~1–2M Gaussian splat ceiling (OOM); 4.76M-tri PBR at 18.3 FPS</td>
+              <td><strong>7.39M splats (91 MB)</strong> at full stereo + 90 Hz Quest ATW; 4.76M-tri PBR at <strong>87.3–88.6 Hz</strong></td>
+            </tr>
+            <tr>
+              <td><strong>Lighting &amp; Materials</strong></td>
+              <td>GLES 3.2 LDR mobile: baked lighting, grazing-angle blur</td>
+              <td>Metal 4&times; MSAA <strong>RGBA16Float HDR</strong> PBR + volumetric sunbeams + clearcoat GGX + 6 dynamic torches + <strong>16&times; aniso</strong></td>
+            </tr>
+            <tr>
+              <td><strong>Latency &amp; Comfort</strong></td>
+              <td>55+ ms local frame times, choppy 14–18 FPS reprojection</td>
+              <td><strong>22.2 ms</strong> wire / <strong>5.0 ms</strong> decode / <strong>48.7 ms</strong> P95 motion-to-photon + 6-DoF predictive overscan</td>
+            </tr>
+            <tr>
+              <td><strong>Bandwidth &amp; Transport</strong></td>
+              <td>N/A (on-device only)</td>
+              <td>18 Mbps/eye M&ouml;bius foveated HEVC over tuned <strong>single-frame QUIC burst</strong> (Q72S A-MPDU)</td>
+            </tr>
+            <tr>
+              <td><strong>Audio &amp; Input</strong></td>
+              <td>Headset-local mic/speakers, app-by-app controller support</td>
+              <td><strong>48 kHz bidirectional</strong> Q72A/Q72M spatial audio + 6-DoF controllers/hands/haptics over WebTransport</td>
+            </tr>
+            <tr>
+              <td><strong>Distribution Friction</strong></td>
+              <td>Build, sign &amp; sideload an Android APK per update</td>
+              <td>Run <strong>1 binary on your Mac</strong>, scan QR in Quest Browser — <strong>zero headset installs</strong></td>
+            </tr>
+          </tbody>
+        </table>
       </div>
 
       <h2 id="visual-compare">Native Quest 3 OpenXR vs. OpenCloudXR (4.76M-Triangle PBR Shootout)</h2>
@@ -96,8 +220,9 @@
         ABeautifulGame PBR scene</strong> rendered locally on standalone <strong>Meta Quest 3 (Native OpenXR 1.1 + GLES 3.2,
         Adreno 740)</strong> versus streamed wirelessly from an <strong>Apple M1 Max</strong> via OpenCloudXR (real post-HEVC
         <code>40 Mbps/eye</code> decoded frame). Notice the sharper lion carvings, razor-sharp 16&times; anisotropic marble floor
-        tiles, gold chessboard inlay, clearcoat highlights, and volumetric Mediterranean sunbeams — all running
-        <strong>4.4&times;–5.8&times; faster</strong> than standalone Quest 3.
+        tiles, gold chessboard inlay, clearcoat highlights, and volumetric Mediterranean sunbeams. Heads-up on honesty:
+        these slider frames are the pixel-aligned <strong>2048&sup2; 40 Mbps/eye Eye-0 shootout</strong> captures — the
+        certified shipping default runs even faster at <strong>87.3–88.6 Hz / 18 Mbps/eye M&ouml;bius foveated k=0.40</strong>.
       </p>
 
       <div class="compare-card" data-compare-card>
@@ -129,11 +254,11 @@
                alt="Standalone Meta Quest 3 Native OpenXR 1680x1760 Eye-0 capture at 13.9 to 18.3 FPS" />
           <div class="compare-badge left">
             <strong>Native Quest 3 OpenXR</strong>
-            1680&times;1760 &middot; 13.9–18.3 FPS &middot; Adreno 740
+            1680&times;1760 &middot; 18.3 FPS &middot; Adreno 740
           </div>
           <div class="compare-badge right">
             <strong>OpenCloudXR (M1 Max &rarr; HEVC)</strong>
-            2048&times;2048 &middot; 81.0 FPS &middot; 16&times; Aniso + Volumetrics
+            2048&sup2; shootout frame &middot; 40 Mbps/eye Eye-0
           </div>
           <div class="compare-divider" aria-hidden="true">
             <div class="compare-knob">&lsaquo;&rsaquo;</div>
@@ -144,9 +269,9 @@
 
         <div class="compare-highlights">
           <div class="compare-hl">
-            <div class="k">Per-Eye Resolution</div>
-            <div class="v">2048&sup2; vs 1680&times;1760</div>
-            <div class="d">+42% native pixels (2867px foveal eq. w/ Möbius k=0.40)</div>
+            <div class="k">Per-Eye Capture</div>
+            <div class="v">2048&sup2; @ 40 Mbps/eye</div>
+            <div class="d">Pixel-aligned Eye-0 shootout frame; shipping default is 1536&sup2; @ 18 Mbps/eye (k=0.40)</div>
           </div>
           <div class="compare-hl">
             <div class="k">Texture Sharpness</div>
@@ -159,9 +284,9 @@
             <div class="d">Shadow-mapped sun shafts, clearcoat GGX &amp; torch glow</div>
           </div>
           <div class="compare-hl">
-            <div class="k">Stereo Performance</div>
-            <div class="v">81–84 FPS vs 14–18 FPS</div>
-            <div class="d">4.4&times;–5.8&times; higher FPS on identical 4.76M-tri scene</div>
+            <div class="k">Certified Performance</div>
+            <div class="v">87.3–88.6 Hz vs 18.3 FPS</div>
+            <div class="d">4.8&times; faster on identical 4.76M-tri scene; 96.3% &le;15 ms smooth</div>
           </div>
         </div>
       </div>
@@ -171,6 +296,22 @@
         Download the single 3.35 MB release archive on any Apple Silicon Mac — no Go, Xcode, Docker, or Node
         required — and verify live dual-eye VideoToolbox encoding even before putting on a headset.
       </p>
+
+      <div class="steps-strip" aria-label="Three steps, zero headset installs">
+        <div class="step-card">
+          <span class="step-num">1</span>
+          <div><strong>Launch 1 binary on Mac</strong><p>Run <code>opencloudxr serve</code> — cert, dashboard &amp; QR appear instantly.</p></div>
+        </div>
+        <div class="step-card">
+          <span class="step-num">2</span>
+          <div><strong>Scan QR in Quest Browser</strong><p>No APKs, no ADB, no cables — stock Meta Quest Browser only.</p></div>
+        </div>
+        <div class="step-card">
+          <span class="step-num">3</span>
+          <div><strong>Step into 90 Hz desktop VR</strong><p>Local PBR or any <code>--url</code> WebXR site, live in under 30s.</p></div>
+        </div>
+      </div>
+      <p><strong>3 Steps. Zero Headset Installs.</strong></p>
 
       <div class="code-wrap">
         <div class="code-head">
@@ -283,14 +424,14 @@ xattr -d com.apple.quarantine ./opencloudxr
           <text x="40" y="72" fill="#ededed" font-family="system-ui, sans-serif" font-size="13" font-weight="600">Metal Compute</text>
           <text x="40" y="92" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">Möbius Foveation</text>
           <text x="40" y="108" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">+ BT.709 NV12</text>
-          <text x="40" y="126" fill="#00e599" font-family="ui-monospace, monospace" font-size="10">1.03–1.14 ms</text>
+          <text x="40" y="126" fill="#00e599" font-family="ui-monospace, monospace" font-size="10">89.95 FPS Metal+VT</text>
 
           <!-- Node 2: VideoToolbox -->
           <rect x="212" y="48" width="164" height="90" rx="8" fill="#111" stroke="#333"/>
           <text x="226" y="72" fill="#ededed" font-family="system-ui, sans-serif" font-size="13" font-weight="600">Dual VideoToolbox</text>
           <text x="226" y="92" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">hevc.rtvc (L || R)</text>
           <text x="226" y="108" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">BaseFrameQP Pulse</text>
-          <text x="226" y="126" fill="#00e599" font-family="ui-monospace, monospace" font-size="10">~9.1 ms · |L-R| 0.08ms</text>
+          <text x="226" y="126" fill="#00e599" font-family="ui-monospace, monospace" font-size="10">HW HEVC · Q72S burst</text>
 
           <!-- Node 3: Go WebTransport + Controller -->
           <rect x="406" y="48" width="148" height="90" rx="8" fill="#111" stroke="#3291ff"/>
@@ -308,20 +449,20 @@ xattr -d com.apple.quarantine ./opencloudxr
           <text x="642" y="72" fill="#ededed" font-family="system-ui, sans-serif" font-size="13" font-weight="600">WebCodecs</text>
           <text x="642" y="92" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">Dual HEVC HW</text>
           <text x="642" y="108" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">Exact Pair Join</text>
-          <text x="642" y="126" fill="#00e599" font-family="ui-monospace, monospace" font-size="10">8.6–12 ms p95</text>
+          <text x="642" y="126" fill="#00e599" font-family="ui-monospace, monospace" font-size="10">5.0 ms HW decode</text>
 
           <!-- Node 5: WebGL2 + WebXR -->
           <rect x="774" y="48" width="122" height="90" rx="8" fill="#111" stroke="#333"/>
           <text x="786" y="72" fill="#ededed" font-family="system-ui, sans-serif" font-size="13" font-weight="600">WebXR @ 90Hz</text>
           <text x="786" y="92" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">Homography</text>
           <text x="786" y="108" fill="#a1a1a1" font-family="ui-monospace, monospace" font-size="10.5">+ Möbius Unwarp</text>
-          <text x="786" y="126" fill="#00e599" font-family="ui-monospace, monospace" font-size="10">SRGB8_ALPHA8</text>
+          <text x="786" y="126" fill="#00e599" font-family="ui-monospace, monospace" font-size="10">87.3–88.6 Hz</text>
 
           <!-- Forward Video Arrows -->
           <line x1="182" y1="93" x2="208" y2="93" stroke="#3291ff" stroke-width="1.8" marker-end="url(#arr-blue)"/>
           <line x1="376" y1="93" x2="402" y2="93" stroke="#3291ff" stroke-width="1.8" marker-end="url(#arr-blue)"/>
           <line x1="554" y1="93" x2="626" y2="93" stroke="#3291ff" stroke-width="2" marker-end="url(#arr-blue)"/>
-          <text x="561" y="83" fill="#3291ff" font-family="ui-monospace, monospace" font-size="10">Q72F HEVC</text>
+          <text x="561" y="83" fill="#3291ff" font-family="ui-monospace, monospace" font-size="10">Q72S burst · Q72F</text>
           <line x1="754" y1="93" x2="770" y2="93" stroke="#3291ff" stroke-width="1.8" marker-end="url(#arr-blue)"/>
 
           <!-- Feedback Return Arrow -->

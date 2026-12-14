@@ -765,12 +765,116 @@ td.num, th.num { text-align: right; font-family: var(--font-mono); }
   line-height: 1.35;
 }
 
+/* Raw Quest 3 vs OpenCloudXR Unlocked — bar comparison + steps strip */
+.vs-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 18px 0 20px;
+}
+.vs-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  background: var(--bg-subtle);
+}
+.vs-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.vs-card-head h3 { margin: 0; font-size: 0.92rem; }
+.vs-card-head p { margin: 4px 0 0; font-size: 0.78rem; color: var(--text-muted); }
+.vs-mult {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--green) 45%, transparent);
+  background: var(--green-soft);
+  color: var(--green);
+  white-space: nowrap;
+}
+.bar-row { margin-bottom: 10px; }
+.bar-row:last-child { margin-bottom: 0; }
+.bar-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.76rem;
+  margin-bottom: 4px;
+}
+.bar-meta .who { color: var(--text-muted); font-weight: 600; }
+.bar-meta .val { font-family: var(--font-mono); color: var(--text); }
+.bar-track {
+  height: 10px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.bar-fill {
+  height: 100%;
+  width: var(--w, 50%);
+  border-radius: 999px;
+}
+.bar-fill.raw {
+  background: var(--text-dim);
+  opacity: 0.75;
+}
+.bar-fill.unlocked {
+  background: linear-gradient(90deg, var(--accent), var(--green));
+}
+.vs-footnote {
+  font-size: 0.8rem;
+  color: var(--text-dim);
+  margin: 0 0 18px;
+}
+.steps-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 18px 0 20px;
+}
+.step-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  background: var(--bg-subtle);
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+.step-num {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: var(--text);
+  color: var(--bg);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.step-card strong { display: block; font-size: 0.9rem; }
+.step-card p { margin: 2px 0 0; font-size: 0.8rem; color: var(--text-muted); }
+.step-card code { font-size: 0.76em; }
+
 @media (max-width: 920px) {
   .shell { grid-template-columns: 1fr; }
   .sidebar { display: none; }
   .content { padding: 24px 20px 64px; }
   .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cards-grid { grid-template-columns: 1fr; }
+  .vs-grid { grid-template-columns: 1fr; }
+  .steps-strip { grid-template-columns: 1fr; }
   .fov-demo { grid-template-columns: 1fr; }
   .compare-highlights { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
