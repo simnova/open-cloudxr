@@ -201,6 +201,48 @@ export async function fetchLiveCertHashHex(opts = {}) {
   return info.hashHex;
 }
 
+// ---- Phase 3 (Track 3): bulletproof transport watchdog (pure policy) ----
+// These helpers are the deterministic, unit-tested core of the viewer
+// auto-reconnect watchdog. They never touch the DOM/WebXR/WebTransport, so
+// node can exercise every decision branch exactly. The 90 Hz XR RAF path
+// never calls them; only the 100 ms feedback loop and transport close events do.
+const RECONNECT_DELAYS_MS = [250, 500, 1000, 2000, 5000];
+export const FREEZE_THRESHOLD_MS = 2500;
+
+// A close is a session takeover (newer tab/client) when the server says so.
+// Code 1 is the app-level "replaced" code; the reason string is the fallback.
+export function isReplacedClose(info) {
+  if (!info) return false;
+  if (info.closeCode === 1) return true;
+  return /replaced/i.test(String(info.reason || ''));
+}
+
+// Exponential backoff: 250 -> 500 -> 1000 -> 2000 -> 5000 ms cap.
+// Deterministic base only; the caller adds small jitter to de-sync clients.
+export function nextReconnectDelayMs(attempt) {
+  const a = Number.isFinite(attempt) && attempt > 0 ? Math.floor(attempt) : 0;
+  return RECONNECT_DELAYS_MS[Math.min(a, RECONNECT_DELAYS_MS.length - 1)];
+}
+
+// Two-strike ingress freeze policy over the existing 100 ms feedback loop:
+//   strike 1 (strikes === 0): request an IDR probe (cheap, no transport reset)
+//   strike 2 (strikes >= 1):  transport-only reconnect
+// Inactive while not running, before the first paired frame, or while the
+// page/XR session is hidden (sleep/system overlay) so a sleeping headset never
+// triggers a false reconnect.
+export function evalFreezeWatchdog(opts = {}) {
+  const {
+    running, pairedCount, nowMs, lastReceiptMs,
+    hidden, xrVisible, strikes, thresholdMs = FREEZE_THRESHOLD_MS,
+  } = opts;
+  if (!running) return 'none';
+  if (hidden || !xrVisible) return 'none';       // sleeping / not visible
+  if (!(pairedCount > 0)) return 'none';         // nothing has streamed yet
+  if (!(lastReceiptMs > 0)) return 'none';       // no receipt clock yet
+  if (!(nowMs - lastReceiptMs >= thresholdMs)) return 'none';
+  return (strikes > 0) ? 'reconnect' : 'probe_idr';
+}
+
 // ---- HEVC codec derivation from wire hvcC (ISO 14496-15) ----
 // hvcC[0]=version(1), [1]=space(2b)|tier(1b)|profile(5b), [2..5]=compat u32 BE,
 // [6..11]=constraints, [12]=level_idc. Codec string carries profile + level so
@@ -495,6 +537,17 @@ export class Q72Viewer {
     this.seq = 0;
     this.running = false;
     this.gen = 0; // stop generation: stale loops exit
+    // Phase 3 (Track 3) transport watchdog state. Intentional stop/start and
+    // single-flight reconnect guards are separate from the render generation.
+    this._stopping = false;      // stop() in flight: never reconnect, never re-enter stop
+    this._starting = false;      // start() in flight: no reconnect until the run is live
+    this._reconnectTimer = null;  // pending transport-only reconnect (never an XR restart)
+    this._reconnectAttempt = 0;   // backoff step; reset on the first paired frame
+    this._freezeStrikes = 0;      // 2-strike ingress freeze watchdog
+    this._reconnecting = false;   // _rebindTransport single-flight
+    this._replacedFatal = false;  // newer client took over: auto-reconnect disabled
+    this._transportGen = 0;       // transport epoch: stale closed handlers are ignored
+    this._transportClosed = true; // no live transport yet
     this.transport = null;
     this.uniReader = null;   // single stable reader for incomingUnidirectionalStreams
     this.dgReader = null;    // single stable datagram reader
@@ -636,6 +689,24 @@ export class Q72Viewer {
   }
 
   async start() {
+    // Fresh run: clear every stop/reconnect latch before any await. _starting
+    // suppresses transport auto-reconnect until the run is fully live and is
+    // always cleared in finally (even when start throws).
+    this._stopping = false;
+    this._replacedFatal = false;
+    this._reconnectAttempt = 0;
+    this._freezeStrikes = 0;
+    if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+    this._starting = true;
+    try {
+      await this._startInner();
+    } finally {
+      this._starting = false;
+    }
+  }
+
+  async _startInner() {
+    const genAtStart = this.gen;
     this._workerFailed = false; // fresh session: retry the decode worker lazily
     this._workerRingIdx.clear();
     // Isolated WebGPU upload-arm warmup BEFORE the transport ready/start
@@ -659,9 +730,8 @@ export class Q72Viewer {
     // CA-signed servers (certMode:'ca' / caTrusted:true) instead clear the
     // stale pin and omit serverCertificateHashes entirely below.
     {
-      const genBeforeRefresh = this.gen;
       const liveInfo = await fetchLiveCertInfo({ timeoutMs: 1500, token: this.token });
-      if (genBeforeRefresh !== this.gen) return;
+      if (genAtStart !== this.gen) return;
       // ?micCodec= (already in this.micCodec) wins over the live server hint.
       if (!this.micCodec && liveInfo.micCodec) this.micCodec = liveInfo.micCodec;
       if (liveInfo.caTrusted) {
@@ -685,7 +755,16 @@ export class Q72Viewer {
       const hashes = [hexToBytes(this.certHashHex)];
       this.transport = new WebTransport(wtUrl, { allowPooling: false, serverCertificateHashes: hashes.map((b) => ({ algorithm: 'sha-256', value: b.buffer })) });
     }
+    // Transport epoch: any closed handler from a previous run/rebind is stale.
+    this._transportClosed = false;
+    this._watchTransportClosed(this.transport, ++this._transportGen);
     await this.transport.ready;
+    // stop() may have bumped the generation while ready was pending: never
+    // continue into readers/loops for a run the user already stopped.
+    if (genAtStart !== this.gen) {
+      try { this.transport?.close(); } catch { /* noop */ }
+      return;
+    }
     if (!this.running && this.gen === 0) { /* fall through: start below */ }
     this.log('WT ready');
     this.running = true;
@@ -720,7 +799,146 @@ export class Q72Viewer {
       this.noxrLoop();
     }
     if (this.xrSession) {
-      this.xrSession.addEventListener('end', () => { this.stop(); }, { once: true });
+      this.xrSession.addEventListener('end', () => {
+        // Intentional stop() ends the session itself: never re-enter stop
+        // (that would double-bump gen and tear down a fresh run).
+        if (this._stopping) return;
+        this.stop();
+      }, { once: true });
+    }
+  }
+
+  // ---- Phase 3 (Track 3): transport-only auto-reconnect ----
+  // Never calls xrSession.end() or requestSession(): the XR session, GL
+  // context/layers and the 90 Hz RAF keep running untouched; only the dead
+  // WebTransport plus its readers/worker/decoders are rebuilt.
+  _watchTransportClosed(transport, transportGen) {
+    if (!transport || !transport.closed || typeof transport.closed.then !== 'function') return;
+    const onClosed = (info) => this._onTransportClosed(transportGen, info);
+    try { transport.closed.then(onClosed, onClosed); } catch { /* noop */ }
+  }
+
+  _onTransportClosed(transportGen, info) {
+    if (transportGen !== this._transportGen) return; // stale transport (prior run/rebind)
+    this._transportClosed = true;
+    if (this._stopping || this._starting) return; // intentional stop / startup owns teardown
+    if (isReplacedClose(info)) {
+      this._replacedFatal = true;
+      this.log('session replaced by newer client — auto-reconnect disabled');
+      return;
+    }
+    if (this.running) this._scheduleTransportReconnect('transport closed');
+  }
+
+  _scheduleTransportReconnect(reason) {
+    if (!this.running || this._stopping || this._starting || this._replacedFatal || this._reconnecting) return;
+    if (this._reconnectTimer) return; // single-flight: one pending attempt
+    const attempt = this._reconnectAttempt++;
+    // Deterministic exponential base + small jitter so two viewers never
+    // reconnect in lockstep against a restarting server.
+    const delay = nextReconnectDelayMs(attempt) + Math.floor(Math.random() * 50);
+    this.log(`transport reconnect in ${delay}ms (${reason})`);
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      this._rebindTransport(reason);
+    }, delay);
+  }
+
+  // Tear down ONLY transport-bound state: transport, readers, decode worker,
+  // VideoDecoders. this.xrSession / xrRefSpace / GL textures and programs stay
+  // alive so the headset never leaves immersive mode or re-requests a session.
+  _teardownTransportForRebind() {
+    this._transportGen++; // old transport's closed handler is now stale
+    try { this.uniReader?.cancel?.(); } catch { /* noop */ }
+    try { this.uniReader?.releaseLock?.(); } catch { /* noop */ }
+    try { this.dgReader?.cancel?.(); } catch { /* noop */ }
+    try { this.dgReader?.releaseLock?.(); } catch { /* noop */ }
+    try { this.dgWriter?.releaseLock?.(); } catch { /* noop */ }
+    this.uniReader = this.dgReader = this.dgWriter = null;
+    const old = this.transport;
+    this.transport = null;
+    this._transportClosed = true;
+    try { old?.close(); } catch { /* noop */ }
+    try { this.decodeWorker?.postMessage({ type: 'reset' }); } catch { /* noop */ }
+    try { this.decodeWorker?.terminate(); } catch { /* noop */ }
+    this.decodeWorker = null;
+    this._workerGen = -1;
+    this._workerFailed = false; // allow a fresh worker for the new transport
+    this._workerRingIdx.clear();
+    for (const d of this.decoders) { try { d?.close(); } catch { /* noop */ } }
+    this.decoders = [null, null];
+    this.configured = [false, false];
+    this.configCodec = [null, null];
+    this.pendingDecode[0].clear(); this.pendingDecode[1].clear();
+    this.keyHvcc[0].clear(); this.keyHvcc[1].clear();
+    this.pingAt.clear();
+    try { this.asm._setNeedKey(performance.now()); } catch { this.asm.needKey = true; }
+  }
+
+  async _rebindTransport(reason = 'transport') {
+    if (this._reconnecting || this._stopping || !this.running || this._replacedFatal) return;
+    this._reconnecting = true;
+    const genAtStart = this.gen;
+    let retry = false;
+    try {
+      // Refresh the live pin first (bounded 1.5 s): a server restart may have
+      // rotated its self-signed cert. Failure keeps the current pin.
+      const liveInfo = await fetchLiveCertInfo({ timeoutMs: 1500, token: this.token });
+      if (this._stopping || !this.running || genAtStart !== this.gen) return;
+      if (!this.micCodec && liveInfo.micCodec) this.micCodec = liveInfo.micCodec;
+      if (liveInfo.caTrusted) {
+        this.caTrusted = true;
+        this.certHashHex = '';
+      } else if (liveInfo.hashHex) {
+        const curHash = String(this.certHashHex || '').replace(/[^0-9a-fA-F]/g, '').toLowerCase();
+        if (liveInfo.hashHex !== curHash) this.certHashHex = liveInfo.hashHex;
+      }
+      if (this.caTrusted) this.certHashHex = '';
+      this._teardownTransportForRebind();
+      const wtUrl = appendTokenToUrl(this.url, this.token);
+      let transport;
+      if (this.caTrusted) {
+        transport = new WebTransport(wtUrl, { allowPooling: false });
+      } else {
+        const hashes = [hexToBytes(this.certHashHex)];
+        transport = new WebTransport(wtUrl, { allowPooling: false, serverCertificateHashes: hashes.map((b) => ({ algorithm: 'sha-256', value: b.buffer })) });
+      }
+      this.transport = transport;
+      this._transportClosed = false;
+      this._watchTransportClosed(transport, ++this._transportGen);
+      try { await transport.ready; } catch (e) {
+        if (this.transport === transport) { this.transport = null; this._transportClosed = true; }
+        throw e;
+      }
+      if (this._stopping || !this.running || genAtStart !== this.gen) {
+        try { transport.close(); } catch { /* noop */ }
+        if (this.transport === transport) { this.transport = null; this._transportClosed = true; }
+        return;
+      }
+      try {
+        this.uniReader = transport.incomingUnidirectionalStreams.getReader();
+      } catch (e) { throw new Error(`uni streams reader: ${e.message}`); }
+      try {
+        this.dgReader = transport.datagrams.readable.getReader();
+        this.dgWriter = transport.datagrams.writable.getWriter();
+      } catch { /* datagrams optional-degraded: poseLoop falls back per-packet */ }
+      this.setupDecoders();
+      // Restart ONLY the transport-fed loops on the existing gen/session;
+      // rtt/feedback/pose/XR loops never stopped.
+      this.recvDatagrams(this.gen);
+      this.acceptStreams(this.gen);
+      this.log(`transport rebound (${reason})`);
+    } catch (e) {
+      this.log(`transport rebind failed: ${(e && e.message) || e}`);
+      if (genAtStart === this.gen) {
+        this._transportClosed = true;
+        retry = !this._stopping;
+      }
+    } finally {
+      this._reconnecting = false;
+      // Schedule after releasing the single-flight latch, else the retry
+      // would be rejected by our own _reconnecting guard.
+      if (retry) this._scheduleTransportReconnect('rebind failed');
     }
   }
 
@@ -795,6 +1013,12 @@ export class Q72Viewer {
     const pair = pairOverride || this.asm.pairReady(now);
     if (!pair) return;
     this.pairedCount++;
+    // First paired frame after a rebind/freeze proves ingress is alive again:
+    // clear the watchdog latches (two int compares in the normal case).
+    if (this._reconnectAttempt !== 0 || this._freezeStrikes !== 0) {
+      this._reconnectAttempt = 0;
+      this._freezeStrikes = 0;
+    }
     if (this.lastPairMs) {
       this.laterEyeGaps.push(now - this.lastPairMs);
       if (this.laterEyeGaps.length > VEC_CAP) this.laterEyeGaps.shift();
@@ -1441,6 +1665,8 @@ export class Q72Viewer {
       await new Promise((r) => setTimeout(r, 100));
       if (!this.running || gen !== this.gen) return;
       try {
+        // 10 Hz ingress-freeze watchdog (never in the 90 Hz XR RAF path).
+        this._runFreezeWatchdog();
         this.feedbackSeq = (this.feedbackSeq % 0xffffffff) + 1;
         // Trailing RTT median of last 5 probes so one stale Wi-Fi beacon spike
         // cannot hold AIMD pinned down for 10+ seconds.
@@ -1493,6 +1719,56 @@ export class Q72Viewer {
         if (this.sendLatest(pkt)) this.feedbackSent++;
       } catch { /* never gates media path */ }
     }
+  }
+
+  // 2-strike ingress freeze policy. Strike 1 asks for an IDR (transport may
+  // still be alive: recover without resetting CaptureLaw/epoch); strike 2
+  // rebuilds only the transport. Stays silent while hidden/sleeping.
+  _runFreezeWatchdog() {
+    if (this._stopping || this._starting || this._replacedFatal) return;
+    const nowMs = performance.now();
+    const hidden = typeof document !== 'undefined' && document.hidden === true;
+    const xrVisible = !this.xrSession || this.xrSession.visibilityState !== 'hidden';
+    const verdict = evalFreezeWatchdog({
+      running: this.running,
+      pairedCount: this.pairedCount,
+      nowMs,
+      lastReceiptMs: this.lastReceiptMs,
+      hidden,
+      xrVisible,
+      strikes: this._freezeStrikes,
+      thresholdMs: FREEZE_THRESHOLD_MS,
+    });
+    if (verdict === 'probe_idr') {
+      this._freezeStrikes++;
+      this.lastReceiptMs = nowMs; // a second strike needs another full 2.5 s window
+      this._probeRtt();
+      try { this.asm._setNeedKey(nowMs); } catch { this.asm.needKey = true; }
+      this.forwardWorkerNeedKey();
+      this.log('ingress freeze 2.5s: IDR probe (strike 1)');
+    } else if (verdict === 'reconnect') {
+      // Restamp so a slow backoff does not re-log/re-probe every 100 ms tick;
+      // _scheduleTransportReconnect dedupes the pending attempt itself.
+      this.lastReceiptMs = nowMs;
+      this._scheduleTransportReconnect('ingress freeze');
+    }
+  }
+
+  // Immediate low-rate RTT probe (same bounded pending-slot rules as rttLoop).
+  _probeRtt() {
+    try {
+      const nonce = this.pingSeq++ >>> 0;
+      const nowMs = performance.now();
+      const dg = encodeRtt({ nonce, nowMs });
+      if (!this.sendLatest(dg)) return;
+      if (this.pingAt.size >= PING_CAP) {
+        const oldest = this.pingAt.keys().next().value;
+        this.pingAt.delete(oldest);
+        this.rttEvicted++;
+      }
+      this.pingAt.set(nonce, { sendMs: nowMs, sentNowMs: nowMs, gen: this.gen });
+      this.rttSent++;
+    } catch { /* probe is best-effort, never gates media */ }
   }
 
   async recvDatagrams(gen) {
@@ -1581,6 +1857,15 @@ export class Q72Viewer {
     // always remain 100% locked to Quest OS's calibrated physical room floor.
     const onSpaceReset = (reason) => {
       if (!this.running || gen !== this.gen) return;
+      // Sleep/wake recovery: a resumed session must not inherit a stale
+      // ingress clock (that would fire an instant false freeze). If the
+      // transport died while asleep, rebound it now instead of waiting for
+      // the next 100 ms watchdog tick. Never after a session takeover.
+      this.lastReceiptMs = performance.now();
+      this._freezeStrikes = 0;
+      if ((!this.transport || this._transportClosed) && !this._replacedFatal) {
+        this._scheduleTransportReconnect('xr wake');
+      }
       if (this.locomotor) this.locomotor.absorbMat = null;
       const needDecoderKey = !this.configured[0] || !this.configured[1];
       this.log(`XR space/visibility reset (${reason}); synced to local-floor${needDecoderKey ? ' & requesting IDR' : ' (stream healthy)'}`);
@@ -2578,6 +2863,12 @@ export class Q72Viewer {
   }
 
   async stop() {
+    // Intentional stop: latch BEFORE the first await. The XR 'end' listener
+    // and any in-flight transport closed handler check this latch so stop()
+    // is never re-entered and the generation never double-bumps.
+    this._stopping = true;
+    if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+    this._transportGen++; // stale transport.closed handler from this run
     if (!this.running && this.gen !== 0 && !this.xrSession && !this.transport) return;
     this.gen++;
     this.running = false;

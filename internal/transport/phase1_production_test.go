@@ -81,7 +81,10 @@ func TestPhase1_CACertMode(t *testing.T) {
 	if err := srv.Start(context.Background()); err != nil {
 		t.Fatalf("srv.Start CA mode: %v", err)
 	}
-	defer srv.Shutdown(context.Background())
+	defer func() {
+		time.Sleep(15 * time.Millisecond)
+		_ = srv.Shutdown(context.Background())
+	}()
 
 	st := srv.Status()
 	if st.CertMode != "ca" || !st.CaTrusted || st.CertHash != "" {
@@ -110,7 +113,10 @@ func TestPhase1_TokenAuthAndTakeoverGuard(t *testing.T) {
 	if err := srv.Start(context.Background()); err != nil {
 		t.Fatalf("srv.Start CA mode: %v", err)
 	}
-	defer srv.Shutdown(context.Background())
+	defer func() {
+		time.Sleep(15 * time.Millisecond)
+		_ = srv.Shutdown(context.Background())
+	}()
 
 	// Seed a known session generation so we verify unauthorized requests never touch it.
 	srv.mu.Lock()
@@ -196,7 +202,10 @@ func TestPhase1_DisableTracePrivacyMode(t *testing.T) {
 	if err := srv.Start(context.Background()); err != nil {
 		t.Fatalf("srv.Start CA mode: %v", err)
 	}
-	defer srv.Shutdown(context.Background())
+	defer func() {
+		time.Sleep(15 * time.Millisecond)
+		_ = srv.Shutdown(context.Background())
+	}()
 
 	if srv.trace != nil {
 		t.Fatalf("expected srv.trace == nil when DisableTrace=true")
@@ -233,7 +242,10 @@ func TestPhase1_StaleSessGenDatagramIgnored(t *testing.T) {
 	if err := srv.Start(context.Background()); err != nil {
 		t.Fatalf("srv.Start CA mode: %v", err)
 	}
-	defer srv.Shutdown(context.Background())
+	defer func() {
+		time.Sleep(15 * time.Millisecond)
+		_ = srv.Shutdown(context.Background())
+	}()
 
 	srv.mu.Lock()
 	srv.sessGen = 5
