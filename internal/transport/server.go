@@ -48,15 +48,20 @@ type ServerConfig struct {
 	CertFile          string // optional CA-signed cert PEM for HTTPS viewer + WebTransport (requires KeyFile)
 	KeyFile           string // optional CA-signed key PEM for HTTPS viewer + WebTransport (requires CertFile)
 	Token             string // optional shared-secret auth token; empty disables auth (backward compatible)
-	MetricsToken      string // optional read-only token that alone authorizes /api/metrics; empty falls back to Token
-	BridgeToken       string // optional loopback-only /api/url-bridge nonce; generated when empty (never the session Token)
-	DisableTrace      bool   // clinical privacy: no flight-recorder ring, no /api/trace/save, no pose logging
-	Logger            *slog.Logger
-	OnIDRRequest      func()                              // invoked when a viewer requests an immediate paired keyframe
-	OnEyeIDR          func(eye int)                       // optional single-eye IDR recovery hook (falls back to OnIDRRequest)
-	OnBitrateUpdate   func(bpsPerEye uint32)              // optional 10 Hz AIMD bitrate update hook
-	OnMicAudio        func(AudioHeader, []byte)           // invoked on incoming Q72M Quest microphone datagrams
-	OnSwitchURL       func(rawURL string) (string, error) // optional live --url hot-switch hook for /api/switch-url
+	// RedactTokenInBanner omits ?token= from Server.PairingURLs() (the stdout
+	// banner / QR payload). Set it when the credential came from --token-file
+	// or OPENCLOUDXR_TOKEN, or whenever --no-trace privacy mode is active.
+	// /api/status never includes the token regardless of this field.
+	RedactTokenInBanner bool
+	MetricsToken        string // optional read-only token that alone authorizes /api/metrics; empty falls back to Token
+	BridgeToken         string // optional loopback-only /api/url-bridge nonce; generated when empty (never the session Token)
+	DisableTrace        bool   // clinical privacy: no flight-recorder ring, no /api/trace/save, no pose logging
+	Logger              *slog.Logger
+	OnIDRRequest        func()                              // invoked when a viewer requests an immediate paired keyframe
+	OnEyeIDR            func(eye int)                       // optional single-eye IDR recovery hook (falls back to OnIDRRequest)
+	OnBitrateUpdate     func(bpsPerEye uint32)              // optional 10 Hz AIMD bitrate update hook
+	OnMicAudio          func(AudioHeader, []byte)           // invoked on incoming Q72M Quest microphone datagrams
+	OnSwitchURL         func(rawURL string) (string, error) // optional live --url hot-switch hook for /api/switch-url
 	// OnRenderScale pushes a --url DRS command. setScale applies scalePct
 	// (50..125). autoMode < 0 leaves Auto-DRS unchanged; 0=off, 1=on,
 	// 2=paused (manual latch). Nil unless --url mode is active.
@@ -616,10 +621,13 @@ func (s *Server) WTAddr() string {
 // PairingURLs returns clickable Quest Browser URLs for every active LAN interface
 // (falling back to 127.0.0.1 if no LAN interface is up). When a token is
 // configured each URL carries ?token= so scanning/printing the pairing URL
-// (startup banner, QR code) authenticates seamlessly. /api/status uses
-// pairingURLs(false) instead so the raw token never appears in status JSON.
+// (startup banner, QR code) authenticates seamlessly -- unless
+// ServerConfig.RedactTokenInBanner is set (token-file/env credential or
+// --no-trace), in which case the URLs keep wt=/hash= but omit ?token=.
+// /api/status always uses pairingURLs(false) so the raw token never appears in
+// status JSON.
 func (s *Server) PairingURLs() []string {
-	return s.pairingURLs(s.tokenSet)
+	return s.pairingURLs(s.tokenSet && !s.cfg.RedactTokenInBanner)
 }
 
 func (s *Server) pairingURLs(includeToken bool) []string {
@@ -2031,6 +2039,17 @@ func (s *Server) handleRenderScale(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
+// remoteForLog formats a client address for connect/disconnect/takeover log
+// lines. Under --no-trace clinical privacy mode (DisableTrace) the address is
+// replaced with "[redacted]" so logs never identify a headset or site. This is
+// only called on session setup/teardown, never on the 90 Hz hot path.
+func (s *Server) remoteForLog(remote string) string {
+	if s.cfg.DisableTrace {
+		return "[redacted]"
+	}
+	return remote
+}
+
 func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	// Origin allowlist first: a foreign page must be rejected BEFORE Upgrade
 	// and before touching s.sess (which a valid upgrade would replace).
@@ -2045,11 +2064,11 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	}
 	sess, err := s.wtSrv.Upgrade(w, r)
 	if err != nil {
-		s.log.Warn("webtransport upgrade failed", "remote", r.RemoteAddr, "err", err)
+		s.log.Warn("webtransport upgrade failed", "remote", s.remoteForLog(r.RemoteAddr), "err", err)
 		return
 	}
 
-	s.log.Info("viewer connected", "remote", sess.RemoteAddr().String())
+	s.log.Info("viewer connected", "remote", s.remoteForLog(sess.RemoteAddr().String()))
 	s.mu.Lock()
 	old := s.sess
 	s.sess = sess
@@ -2108,7 +2127,7 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 			s.sess = nil
 		}
 		s.mu.Unlock()
-		s.log.Info("viewer disconnected", "remote", sess.RemoteAddr().String())
+		s.log.Info("viewer disconnected", "remote", s.remoteForLog(sess.RemoteAddr().String()))
 	}()
 
 	for {

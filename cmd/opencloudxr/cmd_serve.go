@@ -54,11 +54,19 @@ func runServe(args []string) error {
 	}
 	// Secret input precedence: --token-file > --token > OPENCLOUDXR_TOKEN.
 	// The resolved value is only ever handed to the transport server; it is
-	// never echoed (the startup banner prints pairing URLs by design instead).
-	sessionToken, _, err := resolveSessionToken(*tokenFlag, *tokenFile)
+	// never echoed. authSource records where it came from so the pairing
+	// banner can decide whether ?token= may be printed at all.
+	sessionToken, sessionOrigin, err := resolveSessionToken(*tokenFlag, *tokenFile)
 	if err != nil {
 		return err
 	}
+	authSource := authSourceLabel(sessionOrigin)
+	if sessionOrigin == tokenOriginFlag {
+		// One-time warning: argv is world-readable via ps/proc and shell history.
+		fmt.Fprintln(os.Stderr, "warning: --token is visible in process listings (ps) and shell history; prefer --token-file <0600 path> or OPENCLOUDXR_TOKEN")
+	}
+	// Credentials from a file/env (or any --no-trace run) never reach stdout.
+	redactPairingToken := pairingTokenRedacted(sessionOrigin, *noTrace)
 	metricsToken := resolveMetricsToken(*metricsTokenFlag)
 	if *noTrace && *recordTrace != "" {
 		return fmt.Errorf("--no-trace cannot be combined with --record-trace")
@@ -237,26 +245,27 @@ func runServe(args []string) error {
 	}
 
 	srv, err = transport.NewServer(transport.ServerConfig{
-		HTTPAddr:          *httpAddr,
-		WTAddr:            *wtAddr,
-		Width:             uint16(encW),
-		Height:            uint16(encH),
-		BitrateMbpsPerEye: *bitrate,
-		FoveationMode:     fovMode,
-		AudioSource:       audioSource,
-		PreferredMicCodec: preferredMicCodec,
-		SceneLabel:        sceneLabel,
-		RecordTracePath:   *recordTrace,
-		CertFile:          *certFile,
-		KeyFile:           *keyFile,
-		Token:             sessionToken,
-		MetricsToken:      metricsToken,
-		DisableTrace:      *noTrace,
-		Logger:            logger,
-		URLBridgeHandler:  bridgeHandler,
-		OnSwitchURL:       switchURLFn,
-		OnRenderScale:     renderScaleFn,
-		ActiveURL:         activeURLFn,
+		HTTPAddr:            *httpAddr,
+		WTAddr:              *wtAddr,
+		Width:               uint16(encW),
+		Height:              uint16(encH),
+		BitrateMbpsPerEye:   *bitrate,
+		FoveationMode:       fovMode,
+		AudioSource:         audioSource,
+		PreferredMicCodec:   preferredMicCodec,
+		SceneLabel:          sceneLabel,
+		RecordTracePath:     *recordTrace,
+		CertFile:            *certFile,
+		KeyFile:             *keyFile,
+		Token:               sessionToken,
+		RedactTokenInBanner: redactPairingToken,
+		MetricsToken:        metricsToken,
+		DisableTrace:        *noTrace,
+		Logger:              logger,
+		URLBridgeHandler:    bridgeHandler,
+		OnSwitchURL:         switchURLFn,
+		OnRenderScale:       renderScaleFn,
+		ActiveURL:           activeURLFn,
 		OnIDRRequest: func() {
 			if enc != nil {
 				enc.RequestKeyframe()
@@ -422,9 +431,12 @@ func runServe(args []string) error {
 		fmt.Printf("  Cert SHA-256 pin:  %s\n", srv.CertFingerprint())
 	}
 	if sessionToken != "" {
-		// Never print the raw token here; the pairing URLs below carry it
-		// as ?token= by design so QR pairing authenticates seamlessly.
-		fmt.Printf("  Auth:              token required (X-OpenCloudXR-Token header / Bearer / ?token=)\n")
+		// Never print the raw token; authSource is only a label.
+		carriers := "X-OpenCloudXR-Token header / Bearer"
+		if !redactPairingToken {
+			carriers += " / ?token="
+		}
+		fmt.Printf("  Auth:              token required (source: %s; %s)\n", authSource, carriers)
 	}
 	if metricsToken != "" {
 		fmt.Printf("  Metrics Auth:      separate read-only token required for /api/metrics\n")
@@ -449,7 +461,13 @@ func runServe(args []string) error {
 		if micSink.IsWAV() {
 			kind = "RIFF/WAVE"
 		}
-		fmt.Printf("  Mic Output:        48 kHz mono %s -> %s\n", kind, *micOut)
+		dest := *micOut
+		if *noTrace {
+			// --no-trace: never print the capture path (may embed a site,
+			// patient id, or mount name) to stdout.
+			dest = "(redacted by --no-trace)"
+		}
+		fmt.Printf("  Mic Output:        48 kHz mono %s -> %s\n", kind, dest)
 	}
 	if *enableAudio || micSink != nil {
 		fmt.Printf("  Preferred Mic:     %s (Q72M uplink)\n", preferredMicCodec)
@@ -465,6 +483,9 @@ func runServe(args []string) error {
 	fmt.Println("\nOpen on Meta Quest Browser (no ADB required):")
 	for _, u := range srv.PairingURLs() {
 		fmt.Printf("  %s\n", u)
+	}
+	if note := pairingAuthNote(sessionOrigin, *noTrace); note != "" && sessionToken != "" {
+		fmt.Printf("  %s\n", note)
 	}
 	fmt.Println("\nPress Ctrl-C to stop.")
 

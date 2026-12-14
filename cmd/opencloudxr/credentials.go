@@ -107,3 +107,38 @@ func resolveMetricsToken(cliToken string) string {
 	}
 	return strings.TrimSpace(os.Getenv(envMetricsToken))
 }
+
+// authSourceLabel renders a tokenOrigin as the stable, human-readable source
+// name used by the serve banner and secret-hygiene policy.
+func authSourceLabel(origin tokenOrigin) string {
+	switch origin {
+	case tokenOriginFile:
+		return "token-file"
+	case tokenOriginEnv:
+		return "env"
+	case tokenOriginFlag:
+		return "flag"
+	default:
+		return "none"
+	}
+}
+
+// pairingTokenRedacted reports whether ?token= must be omitted from the
+// stdout pairing URLs / QR banner. A credential loaded from a file or the
+// environment is never printed, and neither is any token in --no-trace mode.
+func pairingTokenRedacted(origin tokenOrigin, noTrace bool) bool {
+	return noTrace || origin == tokenOriginFile || origin == tokenOriginEnv
+}
+
+// pairingAuthNote is the one-line banner note shown when pairing URLs are
+// printed without ?token=. It never contains the secret itself.
+func pairingAuthNote(origin tokenOrigin, noTrace bool) string {
+	switch {
+	case origin == tokenOriginFile || origin == tokenOriginEnv:
+		return "Auth token loaded from --token-file / OPENCLOUDXR_TOKEN (not printed to stdout; enter in viewer or send X-OpenCloudXR-Token header)"
+	case noTrace:
+		return "Auth token hidden by --no-trace (not printed to stdout; enter in viewer or send X-OpenCloudXR-Token header)"
+	default:
+		return ""
+	}
+}
