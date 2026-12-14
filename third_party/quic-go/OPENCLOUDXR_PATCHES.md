@@ -12,3 +12,8 @@ Three constants are tuned for single-frame LAN Wi-Fi 6 A-MPDU emission:
 1. `internal/congestion/pacer.go`: `maxBurstSizePackets = 48` (was `10`)
 2. `internal/congestion/pacer.go`: `minPacingDelay = 0` (was `time.Millisecond`)
 3. `internal/congestion/reno_sender.go`: `initialCongestionWindow = 64` (was `32`)
+
+## Ratchet #80 — One-Frame Minimum Congestion Window Floor
+4. `internal/congestion/reno_sender.go`: `minCongestionWindowPackets = 48` (was `2`)
+   Prevents transient Wi-Fi 6 packet loss from collapsing cwnd below a single
+   50 KB (~42 pkt) stereo frame while still allowing backoff above 48 pkts.

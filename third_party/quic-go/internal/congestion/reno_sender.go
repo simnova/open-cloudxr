@@ -14,7 +14,7 @@ const (
 	initialMaxDatagramSize     = protocol.ByteCount(protocol.InitialPacketSize)
 	maxBurstPackets            = 3
 	renoBeta                   = 0.7 // Reno backoff factor.
-	minCongestionWindowPackets = 2
+	minCongestionWindowPackets = 48
 	initialCongestionWindow    = 64
 )
 
