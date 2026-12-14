@@ -37,6 +37,7 @@ func runServe(args []string) error {
 	autoEnterVR := fs.Bool("auto-enter-vr", true, "Automatically click the external page's Enter VR button in --url mode")
 	enableAudio := fs.Bool("audio", true, "Enable 48 kHz bidirectional WebXR audio (Q72A speaker + Q72M mic)")
 	audioLoopback := fs.Bool("audio-loopback", false, "Mix incoming Quest 3 microphone audio into spatial speaker output for roundtrip testing")
+	micOut := fs.String("mic-out", "", "Write the 48 kHz mono Quest 3 microphone uplink to <path> (.wav = RIFF/WAVE, otherwise raw PCM16LE, e.g. a FIFO)")
 	systemAudio := fs.Bool("system-audio", false, "Capture macOS 14.2+ system desktop stereo audio via CoreAudio Process Tap (Q72A)")
 	recordTrace := fs.String("record-trace", "", "Continuously record 90 Hz 6-DoF headset motion telemetry (.jsonl or .jsonl.gz) for offline replay")
 	replayTrace := fs.String("replay-trace", "", "Loop a recorded 90 Hz 6-DoF motion trace live into CaptureLaw & rendering (auto-normalized across scenes)")
@@ -74,6 +75,18 @@ func runServe(args []string) error {
 	encW, encH := renderW, renderH
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	// --mic-out: 48 kHz mono PCM16LE sink. Independent of speaker/spatial/URL
+	// routing, so the microphone can be captured even with --audio=false.
+	var micSink *audio.MicSink
+	if *micOut != "" {
+		sink, sinkErr := audio.OpenMicSink(*micOut)
+		if sinkErr != nil {
+			return fmt.Errorf("open --mic-out: %w", sinkErr)
+		}
+		micSink = sink
+		defer func() { _ = micSink.Close() }()
+	}
 
 	fovMode := *foveation
 	var bridge *urlbridge.Bridge
@@ -206,6 +219,14 @@ func runServe(args []string) error {
 		}
 	}
 
+	// Native Go host (spatial audio / loopback / --mic-out capture) decodes
+	// u-law with zero CGO; only the Chromium --url bridge consumes Opus
+	// end-to-end, so it keeps advertising 'opus'.
+	preferredMicCodec := "opus"
+	if bridge == nil {
+		preferredMicCodec = "mulaw"
+	}
+
 	srv, err = transport.NewServer(transport.ServerConfig{
 		HTTPAddr:          *httpAddr,
 		WTAddr:            *wtAddr,
@@ -214,6 +235,7 @@ func runServe(args []string) error {
 		BitrateMbpsPerEye: *bitrate,
 		FoveationMode:     fovMode,
 		AudioSource:       audioSource,
+		PreferredMicCodec: preferredMicCodec,
 		SceneLabel:        sceneLabel,
 		RecordTracePath:   *recordTrace,
 		CertFile:          *certFile,
@@ -253,6 +275,30 @@ func runServe(args []string) error {
 			}
 		},
 		OnMicAudio: func(hdr transport.AudioHeader, payload []byte) {
+			// Decode once to mono int16 (zero-CGO): u-law via the transport
+			// tables, PCM16 straight from little-endian bytes. Opus passes
+			// through undecoded (only the --url bridge can consume it).
+			var mono [960]int16
+			n := 0
+			switch hdr.Codec {
+			case transport.AudioCodecMuLaw:
+				n = transport.DecodeMuLawStereo(mono[:], payload)
+			case transport.AudioCodecPCM16:
+				n = len(payload) / 2
+				if n > len(mono) {
+					n = len(mono)
+				}
+				for i := 0; i < n; i++ {
+					mono[i] = int16(binary.LittleEndian.Uint16(payload[i*2 : i*2+2]))
+				}
+			}
+			// --mic-out sink is written BEFORE any --url/spatial/audio early
+			// return so host-side capture never depends on speaker routing.
+			if micSink != nil && n > 0 {
+				if _, werr := micSink.WritePCM16(mono[:n]); werr != nil {
+					logger.Warn("mic-out write failed", "err", werr)
+				}
+			}
 			if !*enableAudio {
 				return
 			}
@@ -260,24 +306,8 @@ func runServe(args []string) error {
 				bridge.PushMicAudio(hdr.RTPTs, hdr.Codec, hdr.Flags, hdr.SamplesPerCh, payload)
 				return
 			}
-			if spatialAudio != nil {
-				var mono [960]int16
-				n := 0
-				switch hdr.Codec {
-				case transport.AudioCodecMuLaw:
-					n = transport.DecodeMuLawStereo(mono[:], payload)
-				case transport.AudioCodecPCM16:
-					n = len(payload) / 2
-					if n > len(mono) {
-						n = len(mono)
-					}
-					for i := 0; i < n; i++ {
-						mono[i] = int16(binary.LittleEndian.Uint16(payload[i*2 : i*2+2]))
-					}
-				}
-				if n > 0 {
-					spatialAudio.PushMicSamples(mono[:n])
-				}
+			if spatialAudio != nil && n > 0 {
+				spatialAudio.PushMicSamples(mono[:n])
 			}
 		},
 	})
@@ -389,6 +419,16 @@ func runServe(args []string) error {
 		} else {
 			fmt.Printf("  Spatial Audio:     48 kHz bidirectional Q72A/Q72M (loopback=%v)\n", *audioLoopback)
 		}
+	}
+	if micSink != nil {
+		kind := "raw PCM16LE"
+		if micSink.IsWAV() {
+			kind = "RIFF/WAVE"
+		}
+		fmt.Printf("  Mic Output:        48 kHz mono %s -> %s\n", kind, *micOut)
+	}
+	if *enableAudio || micSink != nil {
+		fmt.Printf("  Preferred Mic:     %s (Q72M uplink)\n", preferredMicCodec)
 	}
 	switch {
 	case bridge != nil:

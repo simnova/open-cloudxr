@@ -1,0 +1,150 @@
+package audio
+
+import (
+	"encoding/binary"
+	"errors"
+	"os"
+	"strings"
+	"sync"
+)
+
+const (
+	// MicSinkSampleRate is the fixed rate of the Q72M microphone uplink.
+	MicSinkSampleRate    = 48000
+	micSinkChannels      = 1
+	micSinkBitsPerSample = 16
+	micSinkWAVHeaderSize = 44
+)
+
+// MicSink writes the 48 kHz mono microphone uplink as PCM16LE samples.
+//
+// When the path ends in ".wav" (case-insensitive) it emits a valid 44-byte
+// RIFF/WAVE header on open and patches both the RIFF chunk size and the data
+// chunk size on Close. Any other path (regular file, FIFO, pipe) receives raw
+// little-endian PCM16 with no header. Every method is safe for concurrent use.
+type MicSink struct {
+	mu        sync.Mutex
+	f         *os.File
+	path      string
+	wav       bool
+	dataBytes int64
+	closed    bool
+	scratch   []byte
+}
+
+// OpenMicSink creates (or truncates) path and prepares it for 48 kHz mono
+// PCM16LE writes. A ".wav" path gets a placeholder RIFF header immediately so
+// even a crashed process leaves a structurally valid file.
+func OpenMicSink(path string) (*MicSink, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil, errors.New("audio: empty mic sink path")
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	m := &MicSink{f: f, path: path, wav: strings.HasSuffix(strings.ToLower(path), ".wav")}
+	if m.wav {
+		if _, err := f.Write(m.wavHeader(0)); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
+	return m, nil
+}
+
+// Path returns the destination path passed to OpenMicSink.
+func (m *MicSink) Path() string { return m.path }
+
+// IsWAV reports whether this sink writes a RIFF/WAVE container.
+func (m *MicSink) IsWAV() bool { return m.wav }
+
+// wavHeader builds the canonical 44-byte PCM RIFF/WAVE header for dataLen
+// bytes of 48 kHz mono 16-bit audio.
+func (m *MicSink) wavHeader(dataLen uint32) []byte {
+	h := make([]byte, micSinkWAVHeaderSize)
+	blockAlign := uint16(micSinkChannels * micSinkBitsPerSample / 8)
+	copy(h[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(h[4:8], 36+dataLen)
+	copy(h[8:12], "WAVE")
+	copy(h[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(h[16:20], 16) // fmt chunk size
+	binary.LittleEndian.PutUint16(h[20:22], 1)  // PCM
+	binary.LittleEndian.PutUint16(h[22:24], micSinkChannels)
+	binary.LittleEndian.PutUint32(h[24:28], MicSinkSampleRate)
+	binary.LittleEndian.PutUint32(h[28:32], MicSinkSampleRate*uint32(blockAlign))
+	binary.LittleEndian.PutUint16(h[32:34], blockAlign)
+	binary.LittleEndian.PutUint16(h[34:36], micSinkBitsPerSample)
+	copy(h[36:40], "data")
+	binary.LittleEndian.PutUint32(h[40:44], dataLen)
+	return h
+}
+
+// WritePCM16 appends mono int16 samples as little-endian PCM16. It returns the
+// number of samples written. A closed sink returns os.ErrClosed.
+func (m *MicSink) WritePCM16(samples []int16) (int, error) {
+	if len(samples) == 0 {
+		return 0, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.f == nil {
+		return 0, os.ErrClosed
+	}
+	need := len(samples) * 2
+	if cap(m.scratch) < need {
+		m.scratch = make([]byte, need)
+	}
+	buf := m.scratch[:need]
+	for i, s := range samples {
+		binary.LittleEndian.PutUint16(buf[i*2:i*2+2], uint16(s))
+	}
+	n, err := m.f.Write(buf)
+	if n > 0 {
+		m.dataBytes += int64(n)
+	}
+	if err != nil {
+		return n / 2, err
+	}
+	return len(samples), nil
+}
+
+// BytesWritten returns the number of PCM data bytes written so far (the WAV
+// header is never included).
+func (m *MicSink) BytesWritten() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.dataBytes
+}
+
+// Close patches the WAV sizes (when applicable), closes the file, and makes
+// further writes return os.ErrClosed. It is idempotent.
+func (m *MicSink) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil
+	}
+	m.closed = true
+	if m.f == nil {
+		return nil
+	}
+	var firstErr error
+	if m.wav {
+		var size [4]byte
+		binary.LittleEndian.PutUint32(size[:], uint32(36+m.dataBytes))
+		if _, err := m.f.WriteAt(size[:], 4); err != nil {
+			firstErr = err
+		}
+		binary.LittleEndian.PutUint32(size[:], uint32(m.dataBytes))
+		if _, err := m.f.WriteAt(size[:], 40); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if err := m.f.Close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	m.f = nil
+	return firstErr
+}

@@ -14,6 +14,8 @@ import {
   linearToMuLaw,
   muLawToLinear,
   PlayoutRing,
+  Q72AudioEngine,
+  samplesPerChFromOpusDuration,
 } from '../web/q72-audio.mjs';
 
 test('Q72A stereo u-law roundtrip matches Go wire layout and MTU bound', () => {
@@ -83,6 +85,34 @@ test('Q72M mono Opus uplink rejects stereo flag and roundtrips cleanly', () => {
   assert.ok(Math.abs(muLawToLinear(linearToMuLaw(0))) <= 4);
   assert.ok(muLawToLinear(linearToMuLaw(16000)) > 15400);
   assert.ok(muLawToLinear(linearToMuLaw(-16000)) < -15400);
+});
+
+test('startMic handles a rejected or null micStreamPromise cleanly without throwing', async () => {
+  const logs = [];
+  const engine = new Q72AudioEngine({ onLog: (s) => logs.push(s) });
+  engine.ctx = {}; // startMic only requires an existing AudioContext
+
+  await engine.startMic({ micStreamPromise: Promise.reject(new Error('denied')) });
+  assert.equal(engine.micActive, false);
+  assert.equal(engine.micStream, null);
+  assert.equal(engine.useOpusMic, false);
+
+  // index.html stores the promise with .catch(() => null): a denied mic
+  // arrives as a resolved null and must also return cleanly.
+  await engine.startMic({ micStreamPromise: Promise.resolve(null) });
+  assert.equal(engine.micActive, false);
+  assert.equal(engine.micStream, null);
+  assert.ok(logs.length >= 2, `expected denial logs, got ${JSON.stringify(logs)}`);
+});
+
+test('Opus chunk duration maps to wire-legal samplesPerCh (240/480/960)', () => {
+  assert.equal(samplesPerChFromOpusDuration(5000), 240);
+  assert.equal(samplesPerChFromOpusDuration(10000), 480);
+  assert.equal(samplesPerChFromOpusDuration(20000), 960);
+  assert.equal(samplesPerChFromOpusDuration(undefined), 480);
+  assert.equal(samplesPerChFromOpusDuration(0), 480);
+  assert.equal(samplesPerChFromOpusDuration(9700), 480); // 466 -> 480
+  assert.equal(samplesPerChFromOpusDuration(18000), 960); // 864 -> 960
 });
 
 test('PlayoutRing absorbs 44.1 kHz hardware sample rate mismatch with zero overruns or underruns', () => {

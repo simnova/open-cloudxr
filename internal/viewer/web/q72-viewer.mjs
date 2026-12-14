@@ -147,7 +147,7 @@ export function statusIsCaTrusted(j) {
 // unit-test harness without a server) yields { hashHex: null,
 // caTrusted: false } and the caller keeps its manual hash untouched.
 export async function fetchLiveCertInfo(opts = {}) {
-  const empty = { hashHex: null, caTrusted: false, certMode: null };
+  const empty = { hashHex: null, caTrusted: false, certMode: null, micCodec: null };
   const fetchFn = opts.fetchImpl ?? (typeof fetch === 'function' ? fetch : null);
   if (!fetchFn) return empty;
   const url = opts.url ?? '/api/status';
@@ -181,10 +181,13 @@ export async function fetchLiveCertInfo(opts = {}) {
       const clean = raw.replace(/[^0-9a-fA-F]/g, '').toLowerCase();
       hashHex = clean.length === 64 ? clean : null;
     }
+    const rawMicCodec = j?.micCodec;
+    const micCodec = rawMicCodec === 'mulaw' || rawMicCodec === 'opus' ? rawMicCodec : null;
     return {
       hashHex: caTrusted ? null : hashHex,
       caTrusted,
       certMode: caTrusted ? 'ca' : (typeof j?.certMode === 'string' ? j.certMode : null),
+      micCodec,
     };
   } catch {
     return empty;
@@ -455,6 +458,13 @@ export class Q72Viewer {
     this.turnMode = opts.turnMode ?? 'snap';
     this.enableAudio = opts.enableAudio ?? true;
     this.enableMic = opts.enableMic ?? false;
+    // Mic stream may already be acquired inside the click gesture by index.html.
+    // The host's preferred uplink codec comes from /api/status (or ?micCodec=).
+    this.micStreamPromise = opts.micStreamPromise ?? null;
+    const micQs = new URLSearchParams(globalThis.location?.search || '');
+    const qMicCodec = micQs.get('micCodec');
+    this.micCodec = qMicCodec === 'mulaw' || qMicCodec === 'opus' ? qMicCodec : null;
+    this.aec = opts.aec ?? (micQs.get('aec') === '1');
     this.audio = opts.audioEngine ?? new Q72AudioEngine({
       onMicPacket: (dg) => this.sendLatest(dg),
       onLog: (s) => this.log(s),
@@ -652,6 +662,8 @@ export class Q72Viewer {
       const genBeforeRefresh = this.gen;
       const liveInfo = await fetchLiveCertInfo({ timeoutMs: 1500, token: this.token });
       if (genBeforeRefresh !== this.gen) return;
+      // ?micCodec= (already in this.micCodec) wins over the live server hint.
+      if (!this.micCodec && liveInfo.micCodec) this.micCodec = liveInfo.micCodec;
       if (liveInfo.caTrusted) {
         this.caTrusted = true;
         this.certHashHex = '';
@@ -692,8 +704,13 @@ export class Q72Viewer {
     this.rttLoop(gen);
     this.feedbackLoop(gen);
     if (this.enableAudio || this.enableMic) {
-      this.audio.start({ enableSpeaker: this.enableAudio, enableMic: this.enableMic })
-        .catch((e) => this.log(`audio start warn: ${e?.message || e}`));
+      this.audio.start({
+        enableSpeaker: this.enableAudio,
+        enableMic: this.enableMic,
+        micStreamPromise: this.micStreamPromise,
+        micCodec: this.micCodec,
+        aec: this.aec,
+      }).catch((e) => this.log(`audio start warn: ${e?.message || e}`));
     }
     if (this.mode === 'xr') {
       this.poseFromRafOnly = true; // uplink driven by XR RAF (latest-only)

@@ -38,6 +38,7 @@ type ServerConfig struct {
 	BitrateMbpsPerEye int    // initial per-eye target bitrate (default 15)
 	FoveationMode     string // "auto", "off", "fixed", "eye"
 	AudioSource       string // "spatial", "system-tap", "url-bridge", "off"
+	PreferredMicCodec string // "mulaw" (zero-CGO native host) or "opus" (--url bridge), advertised via /api/status
 	SceneLabel        string // optional scene/URL label stamped into trace metadata
 	RecordTracePath   string // optional continuous 90 Hz 6-DoF trace output (.jsonl or .jsonl.gz)
 	TraceSnapshotDir  string // default directory for POST /api/trace/save snapshots
@@ -83,11 +84,16 @@ type StatusSnapshot struct {
 	AudioDownPackets uint64    `json:"audioDownPackets"`
 	AudioMicPackets  uint64    `json:"audioMicPackets"`
 	AudioSource      string    `json:"audioSource,omitempty"`
-	HapticsSent      uint64    `json:"hapticsSent"`
-	TargetBitrateBps uint32    `json:"targetBitrateBps"`
-	ControllerState  string    `json:"controllerState"`
-	FoveationTier    uint8     `json:"foveationTier"`
-	FoveationK       float64   `json:"foveationK"`
+	// Microphone uplink negotiation + rich telemetry.
+	MicCodec              string  `json:"micCodec"`
+	AudioMicLastCodec     uint8   `json:"audioMicLastCodec"`
+	AudioMicVoicedPackets uint64  `json:"audioMicVoicedPackets"`
+	AudioMicBytesWritten  uint64  `json:"audioMicBytesWritten"`
+	HapticsSent           uint64  `json:"hapticsSent"`
+	TargetBitrateBps      uint32  `json:"targetBitrateBps"`
+	ControllerState       string  `json:"controllerState"`
+	FoveationTier         uint8   `json:"foveationTier"`
+	FoveationK            float64 `json:"foveationK"`
 }
 
 type pairSnapshot struct {
@@ -112,8 +118,8 @@ type Server struct {
 	// tokenHash is sha256(cfg.Token), precomputed once at startup so the
 	// 90 Hz-adjacent auth checks never hash the configured secret again.
 	// The raw token is never stored beyond cfg and never logged/emitted.
-	tokenHash  [32]byte
-	tokenSet   bool
+	tokenHash [32]byte
+	tokenSet  bool
 
 	ctrl   *controller.Controller
 	fovPol *controller.FovController
@@ -154,16 +160,20 @@ type Server struct {
 	netDrops         [2]atomic.Uint64 // actual QUIC open/write/close drops (excludes IDR-wait P discards)
 	audioDownPackets atomic.Uint64
 	audioMicPackets  atomic.Uint64
-	hapticsSent      atomic.Uint64
-	targetBitrateBps atomic.Uint32
-	renderScalePct   atomic.Uint32
-	autoDRS          atomic.Uint32 // 0 off, 1 on, 2 paused
-	hostFPSX10       atomic.Uint32
-	hostP50X10       atomic.Uint32
-	hostP90X10       atomic.Uint32
-	autoDRSHold      time.Time // ignore stale 0x07 mode echo until this
-	scaleHold        time.Time
-	scaleWant        uint16
+	// Mic uplink telemetry (cheap atomics on the datagram receive path).
+	audioMicLastCodec     atomic.Uint32
+	audioMicVoicedPackets atomic.Uint64
+	audioMicBytesWritten  atomic.Uint64
+	hapticsSent           atomic.Uint64
+	targetBitrateBps      atomic.Uint32
+	renderScalePct        atomic.Uint32
+	autoDRS               atomic.Uint32 // 0 off, 1 on, 2 paused
+	hostFPSX10            atomic.Uint32
+	hostP50X10            atomic.Uint32
+	hostP90X10            atomic.Uint32
+	autoDRSHold           time.Time // ignore stale 0x07 mode echo until this
+	scaleHold             time.Time
+	scaleWant             uint16
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -590,33 +600,37 @@ func (s *Server) Status() StatusSnapshot {
 		certMode = "ca"
 	}
 	return StatusSnapshot{
-		Version:          "0.1.0",
-		CertHash:         s.cert.FingerprintHex,
-		CertMode:         certMode,
-		CaTrusted:        s.cert.CATrusted,
-		WebTransportURL:  fmt.Sprintf("https://%s:%d/q72b", host, wtPort),
-		PairingURLs:      urls,
-		ActiveURL:        activeURL,
-		CanSwitchURL:     s.cfg.OnSwitchURL != nil,
-		RenderScalePct:   uint16(s.renderScalePct.Load()),
-		AutoDRS:          s.autoDRSStatus(),
-		HostFPS:          float64(s.hostFPSX10.Load()) / 10,
-		HostGpuMsP50:     float64(s.hostP50X10.Load()) / 10,
-		HostGpuMsP90:     float64(s.hostP90X10.Load()) / 10,
-		Connected:        connected,
-		PosesReceived:    s.posesReceived.Load(),
-		InputsReceived:   s.inputsReceived.Load(),
-		FeedbackPackets:  s.feedbackPackets.Load(),
-		FramesSent:       [2]uint64{s.framesSent[0].Load(), s.framesSent[1].Load()},
-		FramesDropped:    [2]uint64{s.framesDropped[0].Load(), s.framesDropped[1].Load()},
-		AudioDownPackets: s.audioDownPackets.Load(),
-		AudioMicPackets:  s.audioMicPackets.Load(),
-		AudioSource:      s.cfg.AudioSource,
-		HapticsSent:      s.hapticsSent.Load(),
-		TargetBitrateBps: s.targetBitrateBps.Load(),
-		ControllerState:  ctrlState,
-		FoveationTier:    fovTier,
-		FoveationK:       fovK,
+		Version:               "0.1.0",
+		CertHash:              s.cert.FingerprintHex,
+		CertMode:              certMode,
+		CaTrusted:             s.cert.CATrusted,
+		WebTransportURL:       fmt.Sprintf("https://%s:%d/q72b", host, wtPort),
+		PairingURLs:           urls,
+		ActiveURL:             activeURL,
+		CanSwitchURL:          s.cfg.OnSwitchURL != nil,
+		RenderScalePct:        uint16(s.renderScalePct.Load()),
+		AutoDRS:               s.autoDRSStatus(),
+		HostFPS:               float64(s.hostFPSX10.Load()) / 10,
+		HostGpuMsP50:          float64(s.hostP50X10.Load()) / 10,
+		HostGpuMsP90:          float64(s.hostP90X10.Load()) / 10,
+		Connected:             connected,
+		PosesReceived:         s.posesReceived.Load(),
+		InputsReceived:        s.inputsReceived.Load(),
+		FeedbackPackets:       s.feedbackPackets.Load(),
+		FramesSent:            [2]uint64{s.framesSent[0].Load(), s.framesSent[1].Load()},
+		FramesDropped:         [2]uint64{s.framesDropped[0].Load(), s.framesDropped[1].Load()},
+		AudioDownPackets:      s.audioDownPackets.Load(),
+		AudioMicPackets:       s.audioMicPackets.Load(),
+		AudioSource:           s.cfg.AudioSource,
+		MicCodec:              s.cfg.PreferredMicCodec,
+		AudioMicLastCodec:     uint8(s.audioMicLastCodec.Load()),
+		AudioMicVoicedPackets: s.audioMicVoicedPackets.Load(),
+		AudioMicBytesWritten:  s.audioMicBytesWritten.Load(),
+		HapticsSent:           s.hapticsSent.Load(),
+		TargetBitrateBps:      s.targetBitrateBps.Load(),
+		ControllerState:       ctrlState,
+		FoveationTier:         fovTier,
+		FoveationK:            fovK,
 	}
 }
 
@@ -1897,6 +1911,11 @@ func (s *Server) onDatagram(sess *webtransport.Session, sessGen uint64, dg []byt
 			return
 		}
 		s.audioMicPackets.Add(1)
+		s.audioMicLastCodec.Store(uint32(hdr.Codec))
+		if hdr.Flags&AudioFlagVAD != 0 {
+			s.audioMicVoicedPackets.Add(1)
+		}
+		s.audioMicBytesWritten.Add(uint64(len(payload)))
 		if s.cfg.OnMicAudio != nil {
 			s.cfg.OnMicAudio(hdr, payload)
 		}

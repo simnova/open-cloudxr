@@ -115,6 +115,32 @@ $('start').onclick = () => {
   const enableMic = $('audioMic').checked;
   const audioEngine = new Q72AudioEngine();
   if (enableAudio || enableMic) audioEngine.prepareSync();
+  // Acquire the microphone synchronously inside the click gesture, BEFORE the
+  // immersive session request, so Quest Browser applies the constraints while
+  // user activation is still fresh. The promise is stored with a catch so a
+  // denial can never surface as an unhandled rejection; Q72M startMic() awaits
+  // it and returns cleanly when it resolves null (speaker/video unaffected).
+  let micStreamPromise = null;
+  if (enableMic) {
+    const mediaDevices = navigator.mediaDevices;
+    if (mediaDevices && mediaDevices.getUserMedia) {
+      const aec = params.get('aec') === '1';
+      try {
+        micStreamPromise = mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: aec,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+            sampleRate: 48000,
+          },
+          video: false,
+        }).catch(() => null);
+      } catch {
+        micStreamPromise = null;
+      }
+    }
+  }
   let sessionPromise = null;
   if (mode === 'xr') {
     try { sessionPromise = requestImmersiveSessionNow(); }
@@ -133,6 +159,7 @@ $('start').onclick = () => {
       turnMode: $('turnMode').value,
       enableAudio,
       enableMic,
+      micStreamPromise,
       enableHud: $('vrHud').checked,
       audioEngine,
       onLog: log,

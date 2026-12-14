@@ -74,6 +74,25 @@ export function encodeMuLawFromFloat32(f32, out = new Uint8Array(f32.length)) {
   return out;
 }
 
+// Map a WebCodecs Opus chunk duration (µs) to a Q72M samplesPerCh field that is
+// always one of the wire-legal 240/480/960 values. Never trusts a hardcoded 480:
+// a 20 ms Opus frame must be stamped 960 or the host RTP timestamp drifts.
+export function samplesPerChFromOpusDuration(durationUs) {
+  const raw = Number.isFinite(durationUs) && durationUs > 0
+    ? Math.round((durationUs * AUDIO_SAMPLE_RATE) / 1e6)
+    : 480;
+  let best = 480;
+  let bestDist = Infinity;
+  for (const cand of [240, 480, 960]) {
+    const d = Math.abs(raw - cand);
+    if (d < bestDist) {
+      bestDist = d;
+      best = cand;
+    }
+  }
+  return best;
+}
+
 export function decodeMuLawStereoToFloat32(src, outL, outR) {
   const frames = Math.min(src.length >> 1, outL.length, outR.length);
   for (let i = 0; i < frames; i++) {
@@ -580,7 +599,7 @@ export class Q72AudioEngine {
     if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
   }
 
-  async start({ enableSpeaker = true, enableMic = false } = {}) {
+  async start({ enableSpeaker = true, enableMic = false, micStreamPromise = null, micCodec = null, aec = false } = {}) {
     this.prepareSync();
     if (!this.ctx || !this.ctx.audioWorklet) {
       this.onLog('audio: AudioWorklet unavailable');
@@ -610,7 +629,7 @@ export class Q72AudioEngine {
     }
 
     if (enableMic) {
-      await this.startMic();
+      await this.startMic({ micStreamPromise, micCodec, aec });
     }
   }
 
@@ -770,31 +789,51 @@ export class Q72AudioEngine {
     }
   }
 
-  async startMic() {
+  async startMic({ micStreamPromise = null, micCodec = null, aec = false } = {}) {
     if (this.micActive || !this.ctx) return;
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      this.onLog('audio mic: getUserMedia unavailable');
-      return;
-    }
-    try {
-      this.micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: 1,
-          sampleRate: AUDIO_SAMPLE_RATE,
-        },
-        video: false,
-      });
-    } catch (e) {
-      this.onLog(`audio mic denied/unavailable: ${e?.message || e}`);
-      return;
+    // The click handler may have already called getUserMedia inside the user
+    // gesture (pre-XR, so Quest Browser applies the constraints). Await it here:
+    // a null/denied stream must return cleanly and never disturb speaker audio
+    // or the video pipeline.
+    if (micStreamPromise) {
+      try {
+        this.micStream = await micStreamPromise;
+      } catch {
+        this.micStream = null;
+      }
+      if (!this.micStream) {
+        this.onLog('audio mic: stream unavailable or permission denied');
+        return;
+      }
+    } else {
+      const mediaDevices = globalThis.navigator?.mediaDevices;
+      if (!mediaDevices || !mediaDevices.getUserMedia) {
+        this.onLog('audio mic: getUserMedia unavailable');
+        return;
+      }
+      try {
+        this.micStream = await mediaDevices.getUserMedia({
+          audio: {
+            // AEC off by default: it adds latency and can notch the user's own
+            // voice. ?aec=1 opts back in for speaker-heavy setups.
+            echoCancellation: aec === true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+            sampleRate: AUDIO_SAMPLE_RATE,
+          },
+          video: false,
+        });
+      } catch (e) {
+        this.onLog(`audio mic denied/unavailable: ${e?.message || e}`);
+        return;
+      }
     }
 
-    // Prefer Opus WebCodecs encoder if supported, otherwise fall back to zero-latency G.711 u-law
+    // Prefer Opus WebCodecs encoder if supported, otherwise fall back to zero-latency G.711 u-law.
+    // The host advertises 'mulaw' when it has no Opus decoder (zero-CGO native Go path).
     this.useOpusMic = false;
-    if (typeof globalThis.AudioEncoder === 'function') {
+    if (micCodec !== 'mulaw' && typeof globalThis.AudioEncoder === 'function') {
       try {
         const sup = await AudioEncoder.isConfigSupported({
           codec: 'opus',
@@ -807,7 +846,8 @@ export class Q72AudioEngine {
             output: (chunk) => {
               const payload = new Uint8Array(chunk.byteLength);
               chunk.copyTo(payload);
-              this.emitMicPacket(AUDIO_CODEC.OPUS, 480, payload, this.micLevel > 0.012);
+              const samplesPerCh = samplesPerChFromOpusDuration(chunk.duration);
+              this.emitMicPacket(AUDIO_CODEC.OPUS, samplesPerCh, payload, this.micLevel > 0.012);
             },
             error: () => {
               this.useOpusMic = false;
