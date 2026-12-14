@@ -40,9 +40,26 @@
   button.micMuted { background: #5a1e1e; border-color: #f85149; color: #ffdcd7; }
   .pairing { font-family: ui-monospace, monospace; font-size: 0.8rem; color: #79c0ff; word-break: break-all; margin: 4px 0; }
   a { color: #79c0ff; text-decoration: none; }
+  .unlockOverlay { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center; padding: 20px; background: rgba(5, 8, 13, 0.94); }
+  .unlockOverlay[hidden] { display: none; }
+  .unlockCard { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 22px; width: 420px; max-width: 100%; }
+  .unlockCard h2 { margin: 0 0 8px; font-size: 1.1rem; }
+  .unlockCard p { margin: 0 0 14px; color: var(--muted); font-size: 0.88rem; }
+  .unlockCard input[type="password"] { width: 100%; padding: 9px 12px; border-radius: 6px; border: 1px solid var(--border); background: #0d121b; color: var(--text); font-family: ui-monospace, monospace; font-size: 0.88rem; }
+  .unlockCard button { margin-top: 10px; }
+  .pairCode { font-family: ui-monospace, monospace; font-size: 1.15rem; letter-spacing: 0.2em; color: #79c0ff; }
 </style>
 </head>
 <body>
+<div id="unlockOverlay" class="unlockOverlay" hidden>
+  <form id="unlockForm" class="unlockCard">
+    <h2>Dashboard locked</h2>
+    <p>Enter the session token to unlock live telemetry and clinician controls.</p>
+    <input id="unlockToken" type="password" placeholder="Session token" autocomplete="current-password" aria-label="Session token">
+    <button type="submit" class="primary">Unlock</button>
+    <div id="unlockMsg" class="msg"></div>
+  </form>
+</div>
 <header>
   <h1>
     <span>opencloudxr</span>
@@ -57,11 +74,14 @@
     <button id="rumbleL" type="button" title="Pulse Quest 3 left controller (Q72H)">Rumble L</button>
     <button id="rumbleR" type="button" title="Pulse Quest 3 right controller (Q72H)">Rumble R</button>
     <button id="saveTraceBtn" type="button" title="Save rolling 3-min 90 Hz 6-DoF motion trace (.jsonl.gz) for offline replay">Save Trace</button>
+    <button id="pairBtn" type="button" style="display:none" title="Mint a single-use 8-character code to unlock a headset">Pair Headset</button>
+    <button id="logoutBtn" type="button" style="display:none" title="Delete this browser session">Logout</button>
     <button id="exportBtn" type="button">Export JSON</button>
     <a href="/api/metrics" target="_blank" rel="noopener" style="font-size:0.86rem;">/api/metrics</a>
     <a href="/" style="font-size:0.86rem;">&larr; WebXR Viewer</a>
   </div>
   <div id="kickMsg" class="msg" style="flex-basis:100%;"></div>
+  <div id="pairMsg" class="msg" style="flex-basis:100%;"></div>
 </header>
 
 <div class="grid">
@@ -175,6 +195,97 @@ const withToken = (url) => {
 // authenticate via ?token= (browsers cannot attach headers to navigations).
 const metricsLink = document.querySelector('a[href="/api/metrics"]');
 if (metricsLink && authToken) metricsLink.href = withToken('/api/metrics');
+
+// Phase 14: the dashboard shell renders an unlock form when the server
+// requires auth. Polling (and the clinician controls) stays inert until the
+// browser holds a valid session cookie or token.
+let polling = true;
+let pollTimer = null;
+function startPolling() {
+  if (pollTimer) return;
+  poll();
+  pollTimer = setInterval(poll, 1000);
+}
+async function bootAuth() {
+  let st = null;
+  try { st = await (await fetch('/api/auth/status', { cache: 'no-store' })).json(); } catch { /* keep legacy behavior */ }
+  if (st && st.authRequired === true && st.ok !== true) {
+    polling = false;
+    $('unlockOverlay').hidden = false;
+    return;
+  }
+  startPolling();
+}
+$('unlockForm').onsubmit = async (e) => {
+  e.preventDefault();
+  $('unlockMsg').textContent = 'Unlocking…';
+  try {
+    const r = await fetch('/api/auth/unlock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: $('unlockToken').value }),
+    });
+    if (!r.ok) {
+      $('unlockMsg').textContent = r.status === 429 ? 'Too many attempts. Wait a minute and retry.' : 'Wrong session token.';
+      return;
+    }
+    $('unlockOverlay').hidden = true;
+    $('unlockMsg').textContent = '';
+    polling = true;
+    startPolling();
+  } catch {
+    $('unlockMsg').textContent = 'Unlock failed: network error.';
+  }
+};
+
+let pairTimer = null;
+$('pairBtn').onclick = async () => {
+  $('pairBtn').disabled = true;
+  try {
+    const r = await fetch('/api/pair/mint', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: '{}',
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const j = await r.json();
+    let remaining = Number(j.ttlSec) || 120;
+    const paint = () => {
+      $('pairMsg').innerHTML = `Headset pairing code: <span class="pairCode">${j.code}</span> &middot; expires in ${remaining}s`;
+    };
+    paint();
+    clearInterval(pairTimer);
+    pairTimer = setInterval(() => {
+      remaining -= 1;
+      if (remaining <= 0) {
+        clearInterval(pairTimer);
+        pairTimer = null;
+        $('pairBtn').disabled = false;
+        $('pairMsg').textContent = `Pairing code ${j.code} expired.`;
+        return;
+      }
+      paint();
+    }, 1000);
+  } catch (e) {
+    $('pairMsg').textContent = 'Pair Headset failed: ' + e.message;
+    $('pairBtn').disabled = false;
+  }
+};
+
+$('logoutBtn').onclick = async () => {
+  try {
+    await fetch('/api/auth/logout', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: '{}',
+    });
+  } catch { /* clear the client side anyway */ }
+  polling = false;
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  // Drop any ?token= so the reload really shows the unlock shell.
+  location.href = '/dashboard.html';
+};
+
 let prevFrames = 0;
 let prevTime = performance.now();
 let lastQRUrl = '';
@@ -200,6 +311,7 @@ function drawSpark() {
 }
 
 async function poll() {
+  if (!polling) return;
   try {
     const s = await (await fetch('/api/status', { headers: authHeaders() })).json();
     lastStatusSnap = s;
@@ -220,6 +332,9 @@ async function poll() {
     // Read-only clinical health badges (server-computed; poll stays <= 1 Hz).
     $('uptimePill').textContent = s.connected ? formatUptime(s.sessionUptimeSec) : 'Offline';
     $('authPill').textContent = authBadgeText(s);
+    const showAuthActions = (s.authMode || 'none') !== 'none';
+    $('pairBtn').style.display = showAuthActions ? '' : 'none';
+    $('logoutBtn').style.display = showAuthActions ? '' : 'none';
     const wifi = wifiBadge(s);
     $('wifiPill').textContent = wifi.text;
     $('wifiPill').className = 'pill ' + wifi.level;
@@ -534,9 +649,7 @@ $('exportBtn').onclick = () => {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 };
 
-poll();
-// <= 1 Hz: badges and the kick button state never need faster polling.
-setInterval(poll, 1000);
+bootAuth();
 </script>
 </body>
 </html>

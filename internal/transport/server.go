@@ -153,6 +153,14 @@ type Server struct {
 
 	authLimiter *authFailureLimiter
 
+	// Phase 14: in-memory-only browser sessions (HttpOnly ocx_session
+	// cookie) and single-use 8-char headset pairing codes. A restart wipes
+	// both maps. Touched only on HTTP/handshake auth paths, never the 90 Hz
+	// media hot path.
+	sessions    *sessionStore
+	pairCodes   *pairingCodeStore
+	pairLimiter *authFailureLimiter
+
 	ctrl   *controller.Controller
 	fovPol *controller.FovController
 	trace  *TraceRecorder
@@ -338,6 +346,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		lastFovK:      initFovK,
 		bridgeToken:   cfg.BridgeToken,
 		authLimiter:   newAuthFailureLimiter(),
+		sessions:      newSessionStore(),
+		pairCodes:     newPairingCodeStore(),
+		pairLimiter:   newPairingFailureLimiter(),
 		wifiHealth:    newWiFiHealthTracker(),
 		sendCh: [2]chan encoder.EncodedFrame{
 			make(chan encoder.EncodedFrame, 16),
@@ -395,11 +406,21 @@ func constantTimeTokenMatch(candidates []string, want [32]byte) bool {
 
 // checkToken reports whether r carries the configured optional auth token.
 // When no token is configured every request is allowed (backward compatible).
+// Accepted carriers: X-OpenCloudXR-Token, Authorization: Bearer, ?token=, and
+// (Phase 14) a live HttpOnly ocx_session cookie minted by /api/auth/unlock or
+// /api/auth/pair. The cookie path authorizes /api/*, /dashboard, and the
+// WebTransport /q72b upgrade exactly like the header/bearer/query token.
 func (s *Server) checkToken(r *http.Request) bool {
 	if !s.tokenSet {
 		return true
 	}
-	return constantTimeTokenMatch(requestTokenCandidates(r), s.tokenHash)
+	if constantTimeTokenMatch(requestTokenCandidates(r), s.tokenHash) {
+		return true
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil && s.sessions.Validate(c.Value) {
+		return true
+	}
+	return false
 }
 
 // checkMetricsToken authorizes /api/metrics. A dedicated metrics token, when
@@ -478,6 +499,181 @@ func (s *Server) requireBridgeToken(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// writeJSON writes v as a JSON body with an explicit status code.
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// sessionCookie builds the host-only browser session cookie. Domain is never
+// set (host-only), it is always HttpOnly + SameSite=Strict + Path=/, and it is
+// marked Secure whenever the request arrived over TLS. maxAge is in seconds;
+// -1 asks the browser to delete it.
+func sessionCookie(r *http.Request, id string, maxAge int) *http.Cookie {
+	return &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    id,
+		Path:     "/",
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   r.TLS != nil,
+	}
+}
+
+// setSessionCookie mints nothing: it only attaches an already-created session
+// ID to the response with the fixed 8 hour lifetime.
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, id string) {
+	http.SetCookie(w, sessionCookie(r, id, int(sessionTTL.Seconds())))
+}
+
+// clearSessionCookie expires the session cookie with Max-Age=-1.
+func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, sessionCookie(r, "", -1))
+}
+
+// handleAuthStatus is the only always-open API: it reports whether a
+// credential is required and whether this request already carries a valid one
+// (header, bearer, ?token=, or a live ocx_session cookie). It exposes nothing
+// else.
+func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{
+		"authRequired": s.tokenSet,
+		"ok":           s.checkToken(r),
+	})
+}
+
+// handleAuthUnlock exchanges the session token for an HttpOnly cookie. It is
+// Origin-checked, per-IP rate limited, and compares the token in constant time.
+func (s *Server) handleAuthUnlock(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.checkViewerOrigin(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	ip := clientIP(r)
+	if s.authLimiter.blocked(ip) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(authFailWindow.Seconds())))
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		return
+	}
+	var req struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		s.authLimiter.fail(ip)
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if !s.tokenSet {
+		// Open dev mode: nothing to unlock, and no cookie is needed.
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	if !constantTimeTokenMatch([]string{req.Token}, s.tokenHash) {
+		s.authLimiter.fail(ip)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	s.authLimiter.success(ip)
+	id := s.sessions.Create()
+	if id == "" {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	s.setSessionCookie(w, r, id)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handlePairMint mints one single-use 8-character headset pairing code. The
+// route is wrapped in requireToken, so only an authenticated session (cookie or
+// session token -- never the metrics token) reaches it.
+func (s *Server) handlePairMint(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.checkViewerOrigin(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	code, err := s.pairCodes.Mint()
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"code":   code,
+		"ttlSec": int(pairingCodeTTL.Seconds()),
+	})
+}
+
+// handleAuthPair consumes a single-use pairing code and exchanges it for an
+// HttpOnly cookie. It has its own tighter per-IP budget (5 failures / 60 s ->
+// 429) so a 40-bit code can never be brute-forced.
+func (s *Server) handleAuthPair(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.checkViewerOrigin(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	ip := clientIP(r)
+	if s.pairLimiter.blocked(ip) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(pairFailWindow.Seconds())))
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		s.pairLimiter.fail(ip)
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if !s.pairCodes.Consume(req.Code) {
+		s.pairLimiter.fail(ip)
+		http.Error(w, "invalid or expired pairing code", http.StatusUnauthorized)
+		return
+	}
+	s.pairLimiter.success(ip)
+	id := s.sessions.Create()
+	if id == "" {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	s.setSessionCookie(w, r, id)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleAuthLogout deletes the browser session (if any) and clears the cookie.
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.checkViewerOrigin(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil {
+		s.sessions.Delete(c.Value)
+	}
+	s.clearSessionCookie(w, r)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // originAllowed is the viewer-origin allowlist for WebTransport. It is only
@@ -734,17 +930,28 @@ func (s *Server) Start(parent context.Context) error {
 	s.ctx, s.cancel = context.WithCancel(parent)
 
 	// HTTP/1.1 viewer + status server. When a token is configured, every
-	// /api/* route (except the loopback-only /api/url-bridge, which has its
-	// own BridgeToken), /dashboard, and /dashboard.html are gated with
-	// checkToken (401 on failure, checked before any handler/state runs).
-	// /, /index.html, static JS/CSS, and /healthz stay open so the viewer
-	// loads cleanly and then authenticates its /api/* fetches with the
-	// X-OpenCloudXR-Token header.
+	// /api/* route (except /api/auth/status, the loopback-only
+	// /api/url-bridge with its own BridgeToken, and the unlock/pair/logout
+	// ceremonies which carry their own limiters) is gated with checkToken
+	// (401 on failure, checked before any handler/state runs).
+	// /, /index.html, /dashboard(.html), static JS/CSS, and /healthz stay
+	// open: they are static shells that contain no secrets and no server
+	// state, and the browser needs them to render the unlock overlay. Every
+	// piece of live data still comes from a gated /api/* route.
 	httpMux := http.NewServeMux()
 	httpMux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
+	// Phase 14 auth ceremony. /api/auth/status is deliberately always
+	// reachable and returns nothing but two booleans.
+	httpMux.HandleFunc("/api/auth/status", s.handleAuthStatus)
+	httpMux.HandleFunc("/api/auth/unlock", s.handleAuthUnlock)
+	httpMux.HandleFunc("/api/auth/pair", s.handleAuthPair)
+	httpMux.HandleFunc("/api/auth/logout", s.handleAuthLogout)
+	// Minting requires an authenticated session (cookie or session token);
+	// the metrics token is never accepted here.
+	httpMux.Handle("/api/pair/mint", s.requireToken(http.HandlerFunc(s.handlePairMint)))
 	httpMux.Handle("/api/status", s.requireToken(http.HandlerFunc(s.handleStatus)))
 	// /api/metrics uses the dedicated read-only metrics token when set; the
 	// session token is NOT accepted there in that case.
@@ -757,26 +964,27 @@ func (s *Server) Start(parent context.Context) error {
 	httpMux.Handle("/api/test-haptic", s.requireToken(http.HandlerFunc(s.handleTestHaptic)))
 	httpMux.Handle("/api/trace/status", s.requireToken(http.HandlerFunc(s.handleTraceStatus)))
 	httpMux.Handle("/api/trace/save", s.requireToken(http.HandlerFunc(s.handleTraceSave)))
-	httpMux.Handle("/dashboard", s.requireToken(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// The dashboard shell is open so it can render its own unlock form; its
+	// data (and the Pair Headset / Logout actions) still require auth.
+	httpMux.HandleFunc("/dashboard", func(w http.ResponseWriter, r *http.Request) {
 		target := "/dashboard.html"
 		if tok := r.URL.Query().Get("token"); tok != "" {
 			target += "?token=" + url.QueryEscape(tok)
 		}
 		http.Redirect(w, r, target, http.StatusFound)
-	})))
+	})
 	if s.cfg.URLBridgeHandler != nil {
 		// Loopback + BridgeToken only: the host Chromium shim never gets the
 		// session Token, so an untrusted --url page cannot reach /q72b,
 		// /api/switch-url, or /api/trace/save.
 		httpMux.Handle("/api/url-bridge", s.requireBridgeToken(s.cfg.URLBridgeHandler))
 	}
-	// /dashboard.html must be gated even though the catch-all viewer
-	// FileServer below would otherwise serve it openly. The explicit
-	// pattern wins in ServeMux and delegates to the same FileServer.
+	// The dashboard HTML shell is static (no pairing URLs, cert hash, or
+	// patient data are embedded); everything it displays is fetched from the
+	// gated /api/* routes. Serving it openly lets an unauthenticated browser
+	// render the unlock form instead of a bare 401.
 	viewerH := viewer.Handler()
-	httpMux.Handle("/dashboard.html", s.requireToken(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		viewerH.ServeHTTP(w, r)
-	})))
+	httpMux.Handle("/dashboard.html", viewerH)
 	httpMux.Handle("/", viewerH)
 
 	var httpHandler http.Handler = httpMux
