@@ -47,7 +47,26 @@ opencloudxr serve --test-pattern --system-audio
 opencloudxr serve --url https://superspl.at/scene/86dd66c1 --raster 1792 --bitrate 24
 ```
 
-Open `http://<mac-ip>:8080/dashboard` on your Mac or phone to scan the **QR code** (optionally tick **Include In-VR Telemetry HUD (`?hud=1`)**), or open the printed LAN pairing URL directly in **Meta Quest Browser** — the WebTransport endpoint and SHA-256 certificate pin auto-fill automatically (zero ADB, zero sideloaded APK).
+Production TLS, auth, privacy, and host mic capture (all optional):
+
+```sh
+TOKEN=$(openssl rand -hex 24)
+
+# Pre-flight: validates cert/key match, expiry (warns inside 7 days), SANs vs. LAN IPs,
+# and warns when CA-trusted HTTPS is running without --token.
+opencloudxr doctor --cert ./cert.pem --key ./key.pem --token "$TOKEN"
+
+# CA-signed HTTPS viewer + WebTransport (no SHA-256 pin), constant-time token auth,
+# and clinical privacy mode (no flight recorder, no pose logging).
+opencloudxr serve --test-pattern --cert ./cert.pem --key ./key.pem --token "$TOKEN" --no-trace
+
+# Host-side Quest 3 microphone capture: .wav = RIFF/WAVE, anything else = raw PCM16LE.
+opencloudxr serve --test-pattern --mic-out ./quest-mic.wav
+```
+
+Without `--cert`/`--key`, `opencloudxr` keeps minting a fresh **7-day ECDSA P-256** certificate pinned by SHA-256 (inside Chromium's 14-day WebTransport pin limit). With `--cert`/`--key`, Quest Browser validates your CA chain from its trust store instead, so add `--token` to stop unauthorized pages on the same network from opening WebTransport sessions.
+
+Open `http://<mac-ip>:8080/dashboard` on your Mac or phone to scan the **QR code** (optionally tick **Include In-VR Telemetry HUD (`?hud=1`)**), or open the printed LAN pairing URL directly in **Meta Quest Browser** — the WebTransport endpoint and either the SHA-256 certificate pin (default) or CA-trusted HTTPS (`--cert`/`--key`) auto-fill automatically (zero ADB, zero sideloaded APK).
 
 ---
 
@@ -67,7 +86,7 @@ Produces a single self-contained `arm64` Mach-O binary at `./bin/opencloudxr` wi
 - CGO-linked dual-engine Apple Silicon VideoToolbox (`hevc.rtvc`) + Metal encoder
 - Embedded Metal compute shaders (`//go:embed`)
 - Embedded zero-dependency WebXR + WebCodecs viewer (`//go:embed`)
-- Built-in HTTP/3 WebTransport server + ephemeral 7-day ECDSA P-256 cert pinning + zero-ADB LAN pairing
+- Built-in HTTP/3 WebTransport server + ephemeral 7-day ECDSA P-256 cert pinning (or CA-signed `--cert`/`--key` HTTPS) + zero-ADB LAN pairing
 
 ---
 
@@ -83,6 +102,9 @@ NVIDIA CloudXR excels on Windows/Linux RTX servers, but Apple Silicon's hardware
 - **`opencloudxr bench` Hardware Scorecard:** One-command 4-second benchmark measuring real Apple Silicon Metal PBR + dual VideoToolbox `hevc.rtvc` stereo FPS/latency, 48 kHz binaural audio headroom, and Q72 wire codec speed in table, `--json`, or `--markdown` format.
 - **Unified 6-DoF `CaptureLaw`, Planar-Parallax Reprojection & Continuous `refSpace.reset` Absorption:** Single canonical motion engine shared by live streaming and `opencloudxr replay` — combines sensor-clock damped 6-DoF translational lead with hard sway/angular reversal brakes (`0.0–0.1 mm` p95 overshoot), roll + yaw/pitch keystone overscan (`1.12–1.80×`), directional `P[8]/P[9]` frustum shift, 90 Hz planar-parallax homography (`-100%` VOR error at `2.2 m`, `-60–83%` across `0.8–1.4 m`), and exact WebXR `XRReferenceSpaceEvent('reset')` transform absorption (`rig * absorb * local`) for zero-jump sitting↔standing transitions.
 - **Persistent `Q72S` Per-Eye QUIC Streams & Flight Recorder (`opencloudxr replay`):** Long-lived per-eye WebTransport uni-streams (`inflight == 2`) eliminate per-frame `OpenUniStreamSync` / `MAX_STREAMS` churn over Wi-Fi (`0` dependency breaks across 31,703 live HEVC frames). Built-in 3-minute 90 Hz 6-DoF flight recorder (`--record-trace`, `POST /api/trace/save`, `--replay-trace`, and `opencloudxr replay --recorded-rtt --scene/--demo/--url`) validates real human movement fluidity identically across native Metal and external WebXR worlds.
+- **Production TLS, Auth, Privacy & Host Mic Capture:** `--cert`/`--key` CA-signed HTTPS + WebTransport (the browser validates the OS/Quest trust store instead of a pin), constant-time `--token` auth across `/q72b`, `/api/*`, and `/dashboard`, `--no-trace` clinical privacy (no 3-minute flight recorder, no pose logging, query strings stripped from status), and `--mic-out` 48 kHz mono Quest 3 mic capture to raw PCM16LE or RIFF/WAVE. `opencloudxr doctor --cert ... --key ... --token ...` pre-flights cert/key match, expiry (7-day warning), SAN coverage, and the missing-token risk.
+- **Bulletproof Viewer Reconnect:** A transport-only auto-reconnect watchdog (2-strike 2.5 s ingress-freeze probe → cheap IDR probe → deterministic 250 ms–5 s backoff) rebinds WebTransport without restarting WebXR, with a close-code-1 session-takeover guard so a newer client wins cleanly.
+- **Hardened `--url` WebXR Bridge:** Injected virtual WebXR runtime now dispatches `inputsourceschange` and `squeeze`/`squeezestart`/`squeezeend`, uses a singularity-free controller pose basis, buffers 200 ms of `Q72M` mic audio before `getUserMedia` attaches, and filters haptics to real controller actuators.
 - **Adaptive 3-Tier Foveated Encoding (`OPENCLOUDXR-FOV-v1`):** Single-pass fused Metal Möbius warp → `1792 × 1792` NV12 (`1.03–1.14 ms` on M1 Max) paired with zero-extra-pass WebGL2 unwarp inside the Quest reprojection shader:
   - **Tier 0:** Uniform (`k = 0`)
   - **Tier 1 (Quest 3 today):** Adaptive fixed supersampled (`2304 → 1792`, `k = 0.30–0.45`, `+1.43 dB` / `+0.093` SSIM / `+15.6%` foveal edge retention at identical `9.16 ms` encode time)
@@ -202,6 +224,7 @@ opencloudxr/
 ├── bench/                # No-headset-required real Metal + hevc.rtvc optical foveation benchmark
 ├── docs/
 │   ├── ARCHITECTURE.md   # Deep technical guide: wire formats, VideoToolbox quirks, overscan & foveation math
+│   ├── CROSS_PLATFORM_ENCODER.md # Encoder boundary + exact build-tag recipe for Linux/Windows GPU backends
 │   └── site/             # Zero-dependency interactive docs site (Overview, Quickstart, Architecture, vs. CloudXR.js)
 └── CONTRIBUTING.md       # Contributor guide, invariants, and PR checklist
 ```

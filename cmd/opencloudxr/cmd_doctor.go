@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -45,11 +46,15 @@ type doctorReport struct {
 	Checks    []doctorCheck `json:"checks"`
 }
 
-// doctorOptions tunes the probe without adding flags surface.
+// doctorOptions tunes the probe. Production TLS/auth flags (--cert/--key/
+// --token) are inspected but never echoed into the report.
 type doctorOptions struct {
 	HTTPAddr     string
 	WTAddr       string
 	ChromeBin    string
+	CertFile     string
+	KeyFile      string
+	Token        string
 	ProbeTimeout time.Duration
 	ADBTimeout   time.Duration
 }
@@ -60,6 +65,9 @@ func runDoctor(args []string) error {
 	httpAddr := fs.String("http", ":8080", "TCP address to probe for the embedded viewer")
 	wtAddr := fs.String("wt", ":4433", "UDP address to probe for WebTransport")
 	chromeBin := fs.String("chrome-bin", "", "Explicit Chrome/Chromium binary for --url mode")
+	certFile := fs.String("cert", "", "CA-signed TLS certificate PEM to validate (requires --key)")
+	keyFile := fs.String("key", "", "CA-signed TLS private key PEM to validate (requires --cert)")
+	token := fs.String("token", "", "Shared-secret auth token; recommended with CA-trusted --cert/--key")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -68,6 +76,9 @@ func runDoctor(args []string) error {
 		HTTPAddr:     *httpAddr,
 		WTAddr:       *wtAddr,
 		ChromeBin:    *chromeBin,
+		CertFile:     *certFile,
+		KeyFile:      *keyFile,
+		Token:        *token,
 		ProbeTimeout: 6000 * time.Millisecond,
 		ADBTimeout:   800 * time.Millisecond,
 	})
@@ -101,9 +112,9 @@ func collectDoctorReport(opts doctorOptions) doctorReport {
 		opts.ADBTimeout = 800 * time.Millisecond
 	}
 
-	checks := make([]doctorCheck, 7)
+	checks := make([]doctorCheck, 9)
 	var wg sync.WaitGroup
-	wg.Add(7)
+	wg.Add(9)
 	go func() { defer wg.Done(); checks[0] = checkHardware(opts.ProbeTimeout) }()
 	go func() { defer wg.Done(); checks[1] = checkLAN() }()
 	go func() { defer wg.Done(); checks[2] = checkPortBind("tcp", opts.HTTPAddr) }()
@@ -111,6 +122,8 @@ func collectDoctorReport(opts doctorOptions) doctorReport {
 	go func() { defer wg.Done(); checks[4] = checkChrome(opts.ChromeBin) }()
 	go func() { defer wg.Done(); checks[5] = checkMacOSVersion() }()
 	go func() { defer wg.Done(); checks[6] = checkADB(opts.ADBTimeout) }()
+	go func() { defer wg.Done(); checks[7] = checkTLS(opts) }()
+	go func() { defer wg.Done(); checks[8] = checkAuth(opts) }()
 	wg.Wait()
 
 	return doctorReport{
@@ -180,6 +193,105 @@ func checkLAN() doctorCheck {
 	}
 	return doctorCheck{ID: "lan", Name: "LAN discovery",
 		Status: doctorPass, Detail: "reachable via " + strings.Join(ips, ", ")}
+}
+
+// checkTLS validates the production TLS mode: CA-signed --cert/--key when
+// supplied, otherwise the ephemeral ECDSA pin mode. It never prints key material.
+func checkTLS(opts doctorOptions) doctorCheck {
+	const id, name = "tls", "TLS certificate"
+	if opts.CertFile == "" && opts.KeyFile == "" {
+		return doctorCheck{ID: id, Name: name, Status: doctorPass,
+			Detail: "ephemeral 7-day ECDSA P-256 pin mode (within Chromium's 14-day WebTransport pin limit)"}
+	}
+	if opts.CertFile == "" || opts.KeyFile == "" {
+		return doctorCheck{ID: id, Name: name, Status: doctorFail,
+			Detail: "--cert and --key must be set together"}
+	}
+	cert, err := transport.LoadCertFile(opts.CertFile, opts.KeyFile)
+	if err != nil {
+		return doctorCheck{ID: id, Name: name, Status: doctorFail, Detail: err.Error()}
+	}
+	leaf := cert.TLSCert.Leaf
+	if leaf == nil {
+		return doctorCheck{ID: id, Name: name, Status: doctorFail,
+			Detail: "certificate loaded without a parsed leaf"}
+	}
+
+	now := time.Now()
+	if now.After(leaf.NotAfter) {
+		return doctorCheck{ID: id, Name: name, Status: doctorFail,
+			Detail: fmt.Sprintf("certificate expired %s (%s ago)", leaf.NotAfter.Format(time.RFC3339), now.Sub(leaf.NotAfter).Round(time.Second))}
+	}
+	if now.Before(leaf.NotBefore) {
+		return doctorCheck{ID: id, Name: name, Status: doctorFail,
+			Detail: fmt.Sprintf("certificate not valid before %s", leaf.NotBefore.Format(time.RFC3339))}
+	}
+
+	sans := formatCertSANs(leaf)
+	if len(leaf.DNSNames) == 0 && len(leaf.IPAddresses) == 0 {
+		return doctorCheck{ID: id, Name: name, Status: doctorWarn,
+			Detail: "certificate has no SAN entries (browsers reject CN-only certificates); add a DNS or IP SAN"}
+	}
+	if len(leaf.DNSNames) == 0 && !matchesLANIP(leaf.IPAddresses) {
+		return doctorCheck{ID: id, Name: name, Status: doctorWarn,
+			Detail: fmt.Sprintf("no DNS SAN and no IP SAN matches this host's LAN addresses (%s); Quest 3 will reject https://<mac-ip>", sans)}
+	}
+	if remaining := time.Until(leaf.NotAfter); remaining < 7*24*time.Hour {
+		return doctorCheck{ID: id, Name: name, Status: doctorWarn,
+			Detail: fmt.Sprintf("certificate expires in %s (renew within 7 days); %s", remaining.Round(time.Hour), sans)}
+	}
+	return doctorCheck{ID: id, Name: name, Status: doctorPass,
+		Detail: fmt.Sprintf("CA-signed certificate valid until %s (%s)", leaf.NotAfter.Format(time.RFC3339), sans)}
+}
+
+// checkAuth recommends --token for CA-trusted HTTPS. In ephemeral pin mode the
+// SHA-256 pin already scopes the connection to this server, so it passes.
+func checkAuth(opts doctorOptions) doctorCheck {
+	const id, name = "auth", "Auth token"
+	caMode := opts.CertFile != "" || opts.KeyFile != ""
+	if !caMode {
+		return doctorCheck{ID: id, Name: name, Status: doctorPass,
+			Detail: "not required in ephemeral pin mode (--token optional; enables constant-time shared-secret auth)"}
+	}
+	if strings.TrimSpace(opts.Token) == "" {
+		return doctorCheck{ID: id, Name: name, Status: doctorWarn,
+			Detail: "CA-trusted HTTPS without --token: any page on this network can open a WebTransport session; add --token <secret> for constant-time auth on /q72b and /api/*"}
+	}
+	return doctorCheck{ID: id, Name: name, Status: doctorPass,
+		Detail: "constant-time shared-secret auth enabled (X-OpenCloudXR-Token / Bearer / ?token=)"}
+}
+
+// formatCertSANs renders DNS and IP SANs for the doctor detail line.
+func formatCertSANs(leaf *x509.Certificate) string {
+	var parts []string
+	if len(leaf.DNSNames) > 0 {
+		parts = append(parts, "DNS: "+strings.Join(leaf.DNSNames, ", "))
+	}
+	if len(leaf.IPAddresses) > 0 {
+		ips := make([]string, len(leaf.IPAddresses))
+		for i, ip := range leaf.IPAddresses {
+			ips[i] = ip.String()
+		}
+		parts = append(parts, "IP: "+strings.Join(ips, ", "))
+	}
+	if len(parts) == 0 {
+		return "no SANs"
+	}
+	return strings.Join(parts, "; ")
+}
+
+// matchesLANIP reports whether any certificate IP SAN equals a discovered
+// non-loopback LAN address on this host.
+func matchesLANIP(sanIPs []net.IP) bool {
+	eps := transport.DiscoverLANEndpoints()
+	for _, san := range sanIPs {
+		for _, ep := range eps {
+			if san.Equal(ep.IP) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // checkPortBind verifies TCP/UDP bindability with an ephemeral listen+close
@@ -361,7 +473,7 @@ func formatDoctorHuman(rep doctorReport) string {
 	case doctorPass:
 		b.WriteString("  All checks passed. Run: opencloudxr serve --test-pattern\n")
 	case doctorWarn:
-		b.WriteString("  Warnings only. Native serve works; --url/--system-audio may be limited.\n")
+		b.WriteString("  Warnings only. Native serve works; review --url/--system-audio/TLS/auth rows.\n")
 	default:
 		b.WriteString("  FAIL: fix failing rows above, then re-run doctor.\n")
 	}

@@ -1,12 +1,59 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+// writeDoctorTestCert mints a self-signed PEM cert/key pair with explicit
+// validity and SANs so TLS checks stay hermetic (no network or clock deps).
+func writeDoctorTestCert(t *testing.T, notBefore, notAfter time.Time, dns []string, ips []net.IP) (certPath, keyPath string) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(7),
+		Subject:      pkix.Name{CommonName: "opencloudxr-doctor-test"},
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     dns,
+		IPAddresses:  ips,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("MarshalECPrivateKey: %v", err)
+	}
+	dir := t.TempDir()
+	certPath = filepath.Join(dir, "cert.pem")
+	keyPath = filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatalf("WriteFile cert: %v", err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatalf("WriteFile key: %v", err)
+	}
+	return certPath, keyPath
+}
 
 func TestParseMacOSVersion(t *testing.T) {
 	for _, tc := range []struct {
@@ -112,8 +159,8 @@ func TestCollectDoctorReportFastAndJSON(t *testing.T) {
 	if dt := time.Since(start); dt > 2*time.Second {
 		t.Fatalf("doctor exceeded 2s budget: %s", dt)
 	}
-	if len(rep.Checks) != 7 {
-		t.Fatalf("expected 7 checks, got %d", len(rep.Checks))
+	if len(rep.Checks) != 9 {
+		t.Fatalf("expected 9 checks, got %d", len(rep.Checks))
 	}
 	if rep.Overall != doctorOverall(rep.Checks) {
 		t.Fatalf("overall mismatch: %s vs %s", rep.Overall, doctorOverall(rep.Checks))
@@ -122,7 +169,7 @@ func TestCollectDoctorReportFastAndJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"overall"`, `"hardware"`, `"port-tcp"`, `"port-udp"`, `"chrome"`, `"macos"`, `"adb"`} {
+	for _, want := range []string{`"overall"`, `"hardware"`, `"port-tcp"`, `"port-udp"`, `"chrome"`, `"macos"`, `"adb"`, `"tls"`, `"auth"`} {
 		if !strings.Contains(string(b), want) {
 			t.Fatalf("json missing %s: %s", want, b)
 		}
@@ -130,5 +177,103 @@ func TestCollectDoctorReportFastAndJSON(t *testing.T) {
 	h := formatDoctorHuman(rep)
 	if !strings.Contains(h, "[PASS]") && !strings.Contains(h, "[WARN]") && !strings.Contains(h, "[FAIL]") {
 		t.Fatalf("human output missing checklist rows:\n%s", h)
+	}
+}
+
+func TestCheckTLSEphemeralDefaultPasses(t *testing.T) {
+	c := checkTLS(doctorOptions{})
+	if c.Status != doctorPass {
+		t.Fatalf("ephemeral default = %s (%s)", c.Status, c.Detail)
+	}
+	for _, want := range []string{"7-day", "14-day"} {
+		if !strings.Contains(c.Detail, want) {
+			t.Fatalf("ephemeral detail missing %q: %s", want, c.Detail)
+		}
+	}
+	if a := checkAuth(doctorOptions{}); a.Status != doctorPass {
+		t.Fatalf("ephemeral auth = %s (%s)", a.Status, a.Detail)
+	}
+}
+
+func TestCheckTLSValidCACertPasses(t *testing.T) {
+	cert, key := writeDoctorTestCert(t,
+		time.Now().Add(-time.Hour), time.Now().Add(90*24*time.Hour),
+		[]string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	c := checkTLS(doctorOptions{CertFile: cert, KeyFile: key})
+	if c.Status != doctorPass {
+		t.Fatalf("valid CA cert = %s (%s)", c.Status, c.Detail)
+	}
+	if !strings.Contains(c.Detail, "DNS: localhost") {
+		t.Fatalf("valid CA detail missing DNS SAN: %s", c.Detail)
+	}
+
+	const secret = "doctor-secret-token"
+	a := checkAuth(doctorOptions{CertFile: cert, KeyFile: key, Token: secret})
+	if a.Status != doctorPass {
+		t.Fatalf("token with CA cert = %s (%s)", a.Status, a.Detail)
+	}
+	if strings.Contains(a.Detail, secret) {
+		t.Fatalf("auth token leaked into doctor detail: %s", a.Detail)
+	}
+}
+
+func TestCheckTLSExpiredCACertFails(t *testing.T) {
+	cert, key := writeDoctorTestCert(t,
+		time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour),
+		[]string{"localhost"}, nil)
+	c := checkTLS(doctorOptions{CertFile: cert, KeyFile: key})
+	if c.Status != doctorFail {
+		t.Fatalf("expired CA cert = %s (%s), want FAIL", c.Status, c.Detail)
+	}
+	if !strings.Contains(c.Detail, "expired") {
+		t.Fatalf("expired detail = %s", c.Detail)
+	}
+}
+
+func TestCheckTLSExpiringSoonWarns(t *testing.T) {
+	cert, key := writeDoctorTestCert(t,
+		time.Now().Add(-time.Hour), time.Now().Add(3*24*time.Hour),
+		[]string{"localhost"}, nil)
+	c := checkTLS(doctorOptions{CertFile: cert, KeyFile: key})
+	if c.Status != doctorWarn {
+		t.Fatalf("expiring CA cert = %s (%s), want WARN", c.Status, c.Detail)
+	}
+	if !strings.Contains(c.Detail, "7 days") {
+		t.Fatalf("expiring detail = %s", c.Detail)
+	}
+}
+
+func TestCheckTLSMismatchedKeyFails(t *testing.T) {
+	certA, _ := writeDoctorTestCert(t,
+		time.Now().Add(-time.Hour), time.Now().Add(90*24*time.Hour),
+		[]string{"localhost"}, nil)
+	_, keyB := writeDoctorTestCert(t,
+		time.Now().Add(-time.Hour), time.Now().Add(90*24*time.Hour),
+		[]string{"localhost"}, nil)
+	c := checkTLS(doctorOptions{CertFile: certA, KeyFile: keyB})
+	if c.Status != doctorFail {
+		t.Fatalf("mismatched cert/key = %s (%s), want FAIL", c.Status, c.Detail)
+	}
+}
+
+func TestCheckTLSNoSANWarns(t *testing.T) {
+	cert, key := writeDoctorTestCert(t,
+		time.Now().Add(-time.Hour), time.Now().Add(90*24*time.Hour), nil, nil)
+	c := checkTLS(doctorOptions{CertFile: cert, KeyFile: key})
+	if c.Status != doctorWarn {
+		t.Fatalf("no-SAN cert = %s (%s), want WARN", c.Status, c.Detail)
+	}
+}
+
+func TestCheckAuthMissingTokenWithCACertWarns(t *testing.T) {
+	cert, key := writeDoctorTestCert(t,
+		time.Now().Add(-time.Hour), time.Now().Add(90*24*time.Hour),
+		[]string{"localhost"}, nil)
+	a := checkAuth(doctorOptions{CertFile: cert, KeyFile: key})
+	if a.Status != doctorWarn {
+		t.Fatalf("CA cert without token = %s (%s), want WARN", a.Status, a.Detail)
+	}
+	if !strings.Contains(a.Detail, "--token") {
+		t.Fatalf("missing-token detail must recommend --token: %s", a.Detail)
 	}
 }
