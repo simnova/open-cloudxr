@@ -2,9 +2,11 @@ package transport
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +48,8 @@ type ServerConfig struct {
 	CertFile          string // optional CA-signed cert PEM for HTTPS viewer + WebTransport (requires KeyFile)
 	KeyFile           string // optional CA-signed key PEM for HTTPS viewer + WebTransport (requires CertFile)
 	Token             string // optional shared-secret auth token; empty disables auth (backward compatible)
+	MetricsToken      string // optional read-only token that alone authorizes /api/metrics; empty falls back to Token
+	BridgeToken       string // optional loopback-only /api/url-bridge nonce; generated when empty (never the session Token)
 	DisableTrace      bool   // clinical privacy: no flight-recorder ring, no /api/trace/save, no pose logging
 	Logger            *slog.Logger
 	OnIDRRequest      func()                              // invoked when a viewer requests an immediate paired keyframe
@@ -120,6 +125,19 @@ type Server struct {
 	// The raw token is never stored beyond cfg and never logged/emitted.
 	tokenHash [32]byte
 	tokenSet  bool
+
+	// metricsTokenHash is the independent read-only /api/metrics credential.
+	// When set, the session token is deliberately NOT accepted there.
+	metricsTokenHash [32]byte
+	metricsTokenSet  bool
+
+	// bridgeToken is the random loopback-only nonce for /api/url-bridge. It is
+	// completely separate from the session Token so an untrusted --url page
+	// holding it can never reach /q72b, /api/switch-url, or /api/trace/save.
+	bridgeToken     string
+	bridgeTokenHash [32]byte
+
+	authLimiter *authFailureLimiter
 
 	ctrl   *controller.Controller
 	fovPol *controller.FovController
@@ -270,6 +288,16 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		}
 	}
 
+	// The /api/url-bridge nonce is generated fresh at startup and is never
+	// derived from cfg.Token. 32 random bytes -> 64 hex chars.
+	if cfg.BridgeToken == "" {
+		var raw [32]byte
+		if _, randErr := rand.Read(raw[:]); randErr != nil {
+			return nil, fmt.Errorf("transport: generate bridge token: %w", randErr)
+		}
+		cfg.BridgeToken = hex.EncodeToString(raw[:])
+	}
+
 	srv := &Server{
 		cfg:           cfg,
 		log:           cfg.Logger,
@@ -282,6 +310,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		lastFovTier:   initFovTier,
 		initFovK:      initFovK,
 		lastFovK:      initFovK,
+		bridgeToken:   cfg.BridgeToken,
+		authLimiter:   newAuthFailureLimiter(),
 		sendCh: [2]chan encoder.EncodedFrame{
 			make(chan encoder.EncodedFrame, 16),
 			make(chan encoder.EncodedFrame, 16),
@@ -294,18 +324,21 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		srv.tokenHash = sha256.Sum256([]byte(cfg.Token))
 		srv.tokenSet = true
 	}
+	if cfg.MetricsToken != "" {
+		srv.metricsTokenHash = sha256.Sum256([]byte(cfg.MetricsToken))
+		srv.metricsTokenSet = true
+	}
+	srv.bridgeTokenHash = sha256.Sum256([]byte(cfg.BridgeToken))
 	return srv, nil
 }
 
-// checkToken reports whether r carries the configured optional auth token
-// via the X-OpenCloudXR-Token header, an Authorization: Bearer credential,
-// or the ?token= query parameter. Comparison hashes the candidate and uses
-// a constant-time compare against the precomputed token hash. When no token
-// is configured every request is allowed (backward compatible).
-func (s *Server) checkToken(r *http.Request) bool {
-	if !s.tokenSet {
-		return true
-	}
+// BridgeToken returns the random loopback-only nonce required by
+// /api/url-bridge. It is intentionally independent from the session Token.
+func (s *Server) BridgeToken() string { return s.bridgeToken }
+
+// requestTokenCandidates collects the accepted session credential carriers:
+// X-OpenCloudXR-Token header, Authorization: Bearer, or ?token=.
+func requestTokenCandidates(r *http.Request) []string {
 	var candidates []string
 	if h := r.Header.Get("X-OpenCloudXR-Token"); h != "" {
 		candidates = append(candidates, h)
@@ -318,22 +351,184 @@ func (s *Server) checkToken(r *http.Request) bool {
 	if q := r.URL.Query().Get("token"); q != "" {
 		candidates = append(candidates, q)
 	}
+	return candidates
+}
+
+// constantTimeTokenMatch hashes each candidate and compares it in constant
+// time against the precomputed hash of the expected secret.
+func constantTimeTokenMatch(candidates []string, want [32]byte) bool {
 	for _, got := range candidates {
 		sum := sha256.Sum256([]byte(got))
-		if subtle.ConstantTimeCompare(sum[:], s.tokenHash[:]) == 1 {
+		if subtle.ConstantTimeCompare(sum[:], want[:]) == 1 {
 			return true
 		}
 	}
 	return false
 }
 
-// requireToken wraps an HTTP handler with checkToken, returning 401 before
-// the wrapped handler (and any server state it touches) runs on failure.
+// checkToken reports whether r carries the configured optional auth token.
+// When no token is configured every request is allowed (backward compatible).
+func (s *Server) checkToken(r *http.Request) bool {
+	if !s.tokenSet {
+		return true
+	}
+	return constantTimeTokenMatch(requestTokenCandidates(r), s.tokenHash)
+}
+
+// checkMetricsToken authorizes /api/metrics. A dedicated metrics token, when
+// configured, is the ONLY accepted credential there (the session token is
+// deliberately rejected). Otherwise it falls back to the session token, and
+// to open access when neither is configured.
+func (s *Server) checkMetricsToken(r *http.Request) bool {
+	if s.metricsTokenSet {
+		return constantTimeTokenMatch(requestTokenCandidates(r), s.metricsTokenHash)
+	}
+	return s.checkToken(r)
+}
+
+// checkBridgeToken authorizes /api/url-bridge with the loopback BridgeToken
+// only. The session Token is never accepted on this endpoint.
+func (s *Server) checkBridgeToken(r *http.Request) bool {
+	candidates := requestTokenCandidates(r)
+	if q := r.URL.Query().Get("bridge_token"); q != "" {
+		candidates = append(candidates, q)
+	}
+	if h := r.Header.Get("X-OpenCloudXR-Bridge-Token"); h != "" {
+		candidates = append(candidates, h)
+	}
+	return constantTimeTokenMatch(candidates, s.bridgeTokenHash)
+}
+
+// authorize validates one request against a token predicate, applying the
+// per-IP failed-auth limiter. It writes 401/429 and returns false on failure.
+func (s *Server) authorize(w http.ResponseWriter, r *http.Request, check func(*http.Request) bool) bool {
+	ip := clientIP(r)
+	if s.authLimiter.blocked(ip) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(authFailWindow.Seconds())))
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		return false
+	}
+	if !check(r) {
+		s.authLimiter.fail(ip)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return false
+	}
+	s.authLimiter.success(ip)
+	return true
+}
+
+// requireToken wraps an HTTP handler with session-token auth, returning
+// 401/429 before the wrapped handler (and any server state it touches) runs.
 func (s *Server) requireToken(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.checkToken(r) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if !s.authorize(w, r, s.checkToken) {
 			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// requireMetricsToken gates /api/metrics on the metrics token (or fallback).
+func (s *Server) requireMetricsToken(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.authorize(w, r, s.checkMetricsToken) {
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// requireBridgeToken gates /api/url-bridge on loopback RemoteAddr AND the
+// BridgeToken nonce. Non-loopback callers get 403 even with a valid nonce.
+func (s *Server) requireBridgeToken(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackRemote(r.RemoteAddr) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if !s.authorize(w, r, s.checkBridgeToken) {
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// originAllowed is the viewer-origin allowlist for WebTransport. It is only
+// enforced when token auth or CA TLS is active; otherwise (local dev and the
+// existing tests) any origin is accepted for backward compatibility. An empty
+// Origin is always allowed so non-browser tests/CLI clients keep working.
+func (s *Server) originAllowed(origin string) bool {
+	if !s.tokenSet && !s.cert.CATrusted {
+		return true
+	}
+	origin = strings.TrimSpace(origin)
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	if !s.allowedViewerHost(strings.ToLower(u.Hostname())) {
+		return false
+	}
+	port := u.Port()
+	if port == "" {
+		return false
+	}
+	if s.httpLn != nil && port != strconv.Itoa(portOf(s.httpLn.Addr())) {
+		return false
+	}
+	return true
+}
+
+// allowedViewerHost accepts loopback names/IPs, discovered LAN IPs, and the
+// certificate's DNS/IP SANs (the exact hosts a Quest Browser viewer can use).
+func (s *Server) allowedViewerHost(host string) bool {
+	switch host {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	for _, ep := range DiscoverLANEndpoints() {
+		if strings.EqualFold(ep.IP.String(), host) {
+			return true
+		}
+	}
+	if s.cert != nil && s.cert.TLSCert.Leaf != nil {
+		for _, dns := range s.cert.TLSCert.Leaf.DNSNames {
+			if strings.EqualFold(dns, host) {
+				return true
+			}
+		}
+		for _, ip := range s.cert.TLSCert.Leaf.IPAddresses {
+			if strings.EqualFold(ip.String(), host) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkOrigin adapts originAllowed to webtransport.Server.CheckOrigin.
+func (s *Server) checkOrigin(r *http.Request) bool {
+	return s.originAllowed(r.Header.Get("Origin"))
+}
+
+// withSecurityHeaders adds hardening headers to API/dashboard/HTML responses
+// whenever token auth or CA TLS is active. HSTS is only meaningful (and only
+// emitted) when the viewer is actually served over CA HTTPS.
+func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
+	if !s.tokenSet && !s.cert.CATrusted {
+		return next
+	}
+	caHTTPS := s.cert.CATrusted
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Cache-Control", "no-store")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+		if caHTTPS {
+			h.Set("Strict-Transport-Security", "max-age=31536000")
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -446,18 +641,21 @@ func (s *Server) Start(parent context.Context) error {
 	s.ctx, s.cancel = context.WithCancel(parent)
 
 	// HTTP/1.1 viewer + status server. When a token is configured, every
-	// /api/* route (including /api/url-bridge), /dashboard, and
-	// /dashboard.html are gated with checkToken (401 on failure, checked
-	// before any handler/state runs). /, /index.html, static JS/CSS, and
-	// /healthz stay open so the viewer loads cleanly and then authenticates
-	// its /api/* fetches with the X-OpenCloudXR-Token header.
+	// /api/* route (except the loopback-only /api/url-bridge, which has its
+	// own BridgeToken), /dashboard, and /dashboard.html are gated with
+	// checkToken (401 on failure, checked before any handler/state runs).
+	// /, /index.html, static JS/CSS, and /healthz stay open so the viewer
+	// loads cleanly and then authenticates its /api/* fetches with the
+	// X-OpenCloudXR-Token header.
 	httpMux := http.NewServeMux()
 	httpMux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	httpMux.Handle("/api/status", s.requireToken(http.HandlerFunc(s.handleStatus)))
-	httpMux.Handle("/api/metrics", s.requireToken(http.HandlerFunc(s.handleMetrics)))
+	// /api/metrics uses the dedicated read-only metrics token when set; the
+	// session token is NOT accepted there in that case.
+	httpMux.Handle("/api/metrics", s.requireMetricsToken(http.HandlerFunc(s.handleMetrics)))
 	httpMux.Handle("/api/switch-url", s.requireToken(http.HandlerFunc(s.handleSwitchURL)))
 	httpMux.Handle("/api/bitrate", s.requireToken(http.HandlerFunc(s.handleBitrate)))
 	httpMux.Handle("/api/render-scale", s.requireToken(http.HandlerFunc(s.handleRenderScale)))
@@ -472,7 +670,10 @@ func (s *Server) Start(parent context.Context) error {
 		http.Redirect(w, r, target, http.StatusFound)
 	})))
 	if s.cfg.URLBridgeHandler != nil {
-		httpMux.Handle("/api/url-bridge", s.requireToken(s.cfg.URLBridgeHandler))
+		// Loopback + BridgeToken only: the host Chromium shim never gets the
+		// session Token, so an untrusted --url page cannot reach /q72b,
+		// /api/switch-url, or /api/trace/save.
+		httpMux.Handle("/api/url-bridge", s.requireBridgeToken(s.cfg.URLBridgeHandler))
 	}
 	// /dashboard.html must be gated even though the catch-all viewer
 	// FileServer below would otherwise serve it openly. The explicit
@@ -484,11 +685,13 @@ func (s *Server) Start(parent context.Context) error {
 	httpMux.Handle("/", viewerH)
 
 	var httpHandler http.Handler = httpMux
+	httpHandler = s.withSecurityHeaders(httpHandler)
 	if s.tokenSet {
 		// Never leak ?token= to third parties via Referer on any HTTP response.
+		secured := httpHandler
 		httpHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Referrer-Policy", "no-referrer")
-			httpMux.ServeHTTP(w, r)
+			secured.ServeHTTP(w, r)
 		})
 	}
 
@@ -525,7 +728,7 @@ func (s *Server) Start(parent context.Context) error {
 				MaxStreamReceiveWindow:         2 * win,
 			},
 		},
-		CheckOrigin: func(*http.Request) bool { return true },
+		CheckOrigin: s.checkOrigin,
 	}
 
 	s.wg.Add(4)
@@ -1775,10 +1978,15 @@ func (s *Server) handleRenderScale(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
+	// Origin allowlist first: a foreign page must be rejected BEFORE Upgrade
+	// and before touching s.sess (which a valid upgrade would replace).
+	if !s.originAllowed(r.Header.Get("Origin")) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
 	// Auth before Upgrade and before touching s.sess: a bad-token attempt
 	// must never kick (or replace) a live headset session.
-	if !s.checkToken(r) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if !s.authorize(w, r, s.checkToken) {
 		return
 	}
 	sess, err := s.wtSrv.Upgrade(w, r)
@@ -1907,7 +2115,13 @@ func (s *Server) onDatagram(sess *webtransport.Session, sessGen uint64, dg []byt
 		if err != nil {
 			return
 		}
-		if s.sessGenStale(sessGen) {
+		// Hold s.mu across the sessGen check AND the decision to dispatch so
+		// a replaced headset's in-flight Q72M datagram can never reach
+		// OnMicAudio (--mic-out / bridge mic injection). The payload is
+		// copied under the lock and the callback runs after unlocking.
+		s.mu.Lock()
+		if sessGen != s.sessGen {
+			s.mu.Unlock()
 			return
 		}
 		s.audioMicPackets.Add(1)
@@ -1916,8 +2130,14 @@ func (s *Server) onDatagram(sess *webtransport.Session, sessGen uint64, dg []byt
 			s.audioMicVoicedPackets.Add(1)
 		}
 		s.audioMicBytesWritten.Add(uint64(len(payload)))
-		if s.cfg.OnMicAudio != nil {
-			s.cfg.OnMicAudio(hdr, payload)
+		micCb := s.cfg.OnMicAudio
+		var micPayload []byte
+		if micCb != nil {
+			micPayload = append([]byte(nil), payload...)
+		}
+		s.mu.Unlock()
+		if micCb != nil {
+			micCb(hdr, micPayload)
 		}
 
 	case len(dg) == CombinedLen:

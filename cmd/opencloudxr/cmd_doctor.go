@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
@@ -47,16 +48,19 @@ type doctorReport struct {
 }
 
 // doctorOptions tunes the probe. Production TLS/auth flags (--cert/--key/
-// --token) are inspected but never echoed into the report.
+// --token/--token-file) are inspected but never echoed into the report.
 type doctorOptions struct {
-	HTTPAddr     string
-	WTAddr       string
-	ChromeBin    string
-	CertFile     string
-	KeyFile      string
-	Token        string
-	ProbeTimeout time.Duration
-	ADBTimeout   time.Duration
+	HTTPAddr           string
+	WTAddr             string
+	ChromeBin          string
+	CertFile           string
+	KeyFile            string
+	Token              string
+	TokenOrigin        tokenOrigin // where Token came from (flag/file/env)
+	TokenFileMode      os.FileMode
+	TokenFileModeKnown bool
+	ProbeTimeout       time.Duration
+	ADBTimeout         time.Duration
 }
 
 func runDoctor(args []string) error {
@@ -67,20 +71,31 @@ func runDoctor(args []string) error {
 	chromeBin := fs.String("chrome-bin", "", "Explicit Chrome/Chromium binary for --url mode")
 	certFile := fs.String("cert", "", "CA-signed TLS certificate PEM to validate (requires --key)")
 	keyFile := fs.String("key", "", "CA-signed TLS private key PEM to validate (requires --cert)")
-	token := fs.String("token", "", "Shared-secret auth token; recommended with CA-trusted --cert/--key")
+	token := fs.String("token", "", "Shared-secret auth token (prefer --token-file or OPENCLOUDXR_TOKEN)")
+	tokenFile := fs.String("token-file", "", "Read the shared-secret auth token from <path> (should be chmod 600)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
+	// Lenient resolution: a permissive token-file mode or a short CLI token is
+	// a doctor WARN, never a hard failure that hides the rest of the report.
+	sessionToken, tokOrigin, tokenMode, tokenModeKnown, tokenErr := inspectSessionToken(*token, *tokenFile)
+	if tokenErr != nil {
+		return tokenErr
+	}
+
 	rep := collectDoctorReport(doctorOptions{
-		HTTPAddr:     *httpAddr,
-		WTAddr:       *wtAddr,
-		ChromeBin:    *chromeBin,
-		CertFile:     *certFile,
-		KeyFile:      *keyFile,
-		Token:        *token,
-		ProbeTimeout: 6000 * time.Millisecond,
-		ADBTimeout:   800 * time.Millisecond,
+		HTTPAddr:           *httpAddr,
+		WTAddr:             *wtAddr,
+		ChromeBin:          *chromeBin,
+		CertFile:           *certFile,
+		KeyFile:            *keyFile,
+		Token:              sessionToken,
+		TokenOrigin:        tokOrigin,
+		TokenFileMode:      tokenMode,
+		TokenFileModeKnown: tokenModeKnown,
+		ProbeTimeout:       6000 * time.Millisecond,
+		ADBTimeout:         800 * time.Millisecond,
 	})
 
 	if *asJSON {
@@ -246,16 +261,34 @@ func checkTLS(opts doctorOptions) doctorCheck {
 
 // checkAuth recommends --token for CA-trusted HTTPS. In ephemeral pin mode the
 // SHA-256 pin already scopes the connection to this server, so it passes.
+// It warns when the secret is weak or was supplied in a way that leaks it
+// (--token is visible in `ps`/shell history; a token file must be private).
 func checkAuth(opts doctorOptions) doctorCheck {
 	const id, name = "auth", "Auth token"
 	caMode := opts.CertFile != "" || opts.KeyFile != ""
-	if !caMode {
-		return doctorCheck{ID: id, Name: name, Status: doctorPass,
-			Detail: "not required in ephemeral pin mode (--token optional; enables constant-time shared-secret auth)"}
-	}
-	if strings.TrimSpace(opts.Token) == "" {
+	tok := strings.TrimSpace(opts.Token)
+	if tok == "" {
+		if !caMode {
+			return doctorCheck{ID: id, Name: name, Status: doctorPass,
+				Detail: "not required in ephemeral pin mode (--token optional; enables constant-time shared-secret auth)"}
+		}
 		return doctorCheck{ID: id, Name: name, Status: doctorWarn,
-			Detail: "CA-trusted HTTPS without --token: any page on this network can open a WebTransport session; add --token <secret> for constant-time auth on /q72b and /api/*"}
+			Detail: "CA-trusted HTTPS without --token: any page on this network can open a WebTransport session; set --token-file <0600 path> (or --token / OPENCLOUDXR_TOKEN) for constant-time auth on /q72b and /api/*"}
+	}
+
+	var warnings []string
+	if len(tok) < minSessionTokenBytes {
+		warnings = append(warnings, fmt.Sprintf("session token is only %d bytes; use at least %d random bytes", len(tok), minSessionTokenBytes))
+	}
+	if opts.TokenOrigin == tokenOriginFlag {
+		warnings = append(warnings, "--token is visible in `ps` and shell history; prefer --token-file <0600 path> or OPENCLOUDXR_TOKEN")
+	}
+	if opts.TokenFileModeKnown && tokenFileTooPermissive(opts.TokenFileMode) {
+		warnings = append(warnings, fmt.Sprintf("token file is group/world accessible (mode %04o); chmod 600 it", opts.TokenFileMode))
+	}
+	if len(warnings) > 0 {
+		return doctorCheck{ID: id, Name: name, Status: doctorWarn,
+			Detail: strings.Join(warnings, "; ")}
 	}
 	return doctorCheck{ID: id, Name: name, Status: doctorPass,
 		Detail: "constant-time shared-secret auth enabled (X-OpenCloudXR-Token / Bearer / ?token=)"}

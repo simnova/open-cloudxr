@@ -96,6 +96,28 @@ func RewriteTargetURL(rawURL string) string {
 	return rawURL
 }
 
+// BridgeTokenQueryParam is the loopback-only credential query parameter the
+// host Chromium shim presents on /api/url-bridge. It is deliberately separate
+// from the session token so an untrusted --url page cannot reach the headset
+// endpoints (/q72b, /api/switch-url, /api/trace/save).
+const BridgeTokenQueryParam = "token"
+
+// WithBridgeToken appends the loopback bridge nonce to a ws:// URL. It never
+// accepts or embeds the session token; callers pass Server.BridgeToken().
+func WithBridgeToken(wsURL, token string) string {
+	if token == "" {
+		return wsURL
+	}
+	u, err := url.Parse(wsURL)
+	if err != nil {
+		return wsURL
+	}
+	q := u.Query()
+	q.Set(BridgeTokenQueryParam, token)
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
 // New creates a Bridge (call Handler() to mount /api/url-bridge, then Start()).
 func New(cfg Config) (*Bridge, error) {
 	if strings.TrimSpace(cfg.TargetURL) == "" {

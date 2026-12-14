@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -275,5 +276,56 @@ func TestCheckAuthMissingTokenWithCACertWarns(t *testing.T) {
 	}
 	if !strings.Contains(a.Detail, "--token") {
 		t.Fatalf("missing-token detail must recommend --token: %s", a.Detail)
+	}
+}
+
+func TestCheckAuthWarnsOnShortAndCLIToken(t *testing.T) {
+	short := checkAuth(doctorOptions{Token: "short"})
+	if short.Status != doctorWarn || !strings.Contains(short.Detail, "at least 16") {
+		t.Fatalf("short token = %s (%s), want WARN about length", short.Status, short.Detail)
+	}
+	flagTok := checkAuth(doctorOptions{Token: "0123456789abcdef", TokenOrigin: tokenOriginFlag})
+	if flagTok.Status != doctorWarn {
+		t.Fatalf("--token origin = %s (%s), want WARN", flagTok.Status, flagTok.Detail)
+	}
+	for _, want := range []string{"--token-file", "OPENCLOUDXR_TOKEN"} {
+		if !strings.Contains(flagTok.Detail, want) {
+			t.Fatalf("--token warning missing %q: %s", want, flagTok.Detail)
+		}
+	}
+	if strings.Contains(flagTok.Detail, "0123456789abcdef") {
+		t.Fatalf("doctor leaked the token value: %s", flagTok.Detail)
+	}
+}
+
+func TestCheckAuthTokenFilePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits are not meaningful on Windows")
+	}
+	dir := t.TempDir()
+	private := filepath.Join(dir, "private.token")
+	if err := os.WriteFile(private, []byte("0123456789abcdef\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	open := filepath.Join(dir, "open.token")
+	if err := os.WriteFile(open, []byte("0123456789abcdef\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, origin, mode, known, err := inspectSessionToken("", private)
+	if err != nil || got != "0123456789abcdef" || origin != tokenOriginFile || !known || mode.Perm() != 0o600 {
+		t.Fatalf("inspect private token = (%q,%v,%04o,%v,%v)", got, origin, mode, known, err)
+	}
+	if c := checkAuth(doctorOptions{Token: got, TokenOrigin: origin, TokenFileMode: mode, TokenFileModeKnown: known}); c.Status != doctorPass {
+		t.Fatalf("private token file = %s (%s), want PASS", c.Status, c.Detail)
+	}
+
+	got, origin, mode, known, err = inspectSessionToken("", open)
+	if err != nil {
+		t.Fatalf("inspect open token: %v", err)
+	}
+	c := checkAuth(doctorOptions{Token: got, TokenOrigin: origin, TokenFileMode: mode, TokenFileModeKnown: known})
+	if c.Status != doctorWarn || !strings.Contains(c.Detail, "chmod 600") {
+		t.Fatalf("world-readable token file = %s (%s), want WARN", c.Status, c.Detail)
 	}
 }

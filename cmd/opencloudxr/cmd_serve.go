@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -44,6 +43,8 @@ func runServe(args []string) error {
 	certFile := fs.String("cert", "", "CA-signed TLS certificate PEM for HTTPS viewer + WebTransport (requires --key; disables cert pinning)")
 	keyFile := fs.String("key", "", "CA-signed TLS private key PEM for HTTPS viewer + WebTransport (requires --cert)")
 	tokenFlag := fs.String("token", "", "Optional shared-secret auth token for /api/*, /dashboard, and WebTransport (empty = no auth)")
+	tokenFile := fs.String("token-file", "", "Read the session auth token from <path> (must be chmod 600; overrides --token and OPENCLOUDXR_TOKEN)")
+	metricsTokenFlag := fs.String("metrics-token", "", "Optional read-only token that alone authorizes /api/metrics (overrides OPENCLOUDXR_METRICS_TOKEN)")
 	noTrace := fs.Bool("no-trace", false, "Clinical privacy: disable the 3-min flight recorder ring and /api/trace/save")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -51,6 +52,14 @@ func runServe(args []string) error {
 	if (*certFile != "") != (*keyFile != "") {
 		return fmt.Errorf("--cert and --key must be set together")
 	}
+	// Secret input precedence: --token-file > --token > OPENCLOUDXR_TOKEN.
+	// The resolved value is only ever handed to the transport server; it is
+	// never echoed (the startup banner prints pairing URLs by design instead).
+	sessionToken, _, err := resolveSessionToken(*tokenFlag, *tokenFile)
+	if err != nil {
+		return err
+	}
+	metricsToken := resolveMetricsToken(*metricsTokenFlag)
 	if *noTrace && *recordTrace != "" {
 		return fmt.Errorf("--no-trace cannot be combined with --record-trace")
 	}
@@ -240,7 +249,8 @@ func runServe(args []string) error {
 		RecordTracePath:   *recordTrace,
 		CertFile:          *certFile,
 		KeyFile:           *keyFile,
-		Token:             *tokenFlag,
+		Token:             sessionToken,
+		MetricsToken:      metricsToken,
 		DisableTrace:      *noTrace,
 		Logger:            logger,
 		URLBridgeHandler:  bridgeHandler,
@@ -329,11 +339,10 @@ func runServe(args []string) error {
 			wsScheme = "wss"
 		}
 		bridgeWSURL := fmt.Sprintf("%s://127.0.0.1:%s/api/url-bridge", wsScheme, port)
-		if *tokenFlag != "" {
-			// Internal loopback bridge credential (never logged): the
-			// injected shim presents it as ?token= to the gated handler.
-			bridgeWSURL += "?token=" + url.QueryEscape(*tokenFlag)
-		}
+		// The host Chromium shim gets the loopback-only BridgeToken, never the
+		// session Token: an untrusted --url page must not be able to reach
+		// /q72b, /api/switch-url, or /api/trace/save with it.
+		bridgeWSURL = urlbridge.WithBridgeToken(bridgeWSURL, srv.BridgeToken())
 		if startErr := bridge.StartWithWSURL(ctx, bridgeWSURL); startErr != nil {
 			_ = srv.Shutdown(context.Background())
 			return fmt.Errorf("start URL bridge: %w", startErr)
@@ -400,10 +409,13 @@ func runServe(args []string) error {
 	} else {
 		fmt.Printf("  Cert SHA-256 pin:  %s\n", srv.CertFingerprint())
 	}
-	if *tokenFlag != "" {
+	if sessionToken != "" {
 		// Never print the raw token here; the pairing URLs below carry it
 		// as ?token= by design so QR pairing authenticates seamlessly.
 		fmt.Printf("  Auth:              token required (X-OpenCloudXR-Token header / Bearer / ?token=)\n")
+	}
+	if metricsToken != "" {
+		fmt.Printf("  Metrics Auth:      separate read-only token required for /api/metrics\n")
 	}
 	fmt.Printf("  Foveation mode:    %s\n", fovMode)
 	if *noTrace {
