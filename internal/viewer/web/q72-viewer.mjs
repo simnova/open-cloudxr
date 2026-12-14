@@ -529,6 +529,11 @@ export class Q72Viewer {
     this.layerHeight = 0;
     this.layerScaleFactor = 1.0;
     this.onLog = opts.onLog ?? (() => {});
+    // Phase 8: one-shot stop notification for the Resume VR affordance. The
+    // latch guarantees exactly one callback per stop cycle even when the XR
+    // 'end' event races an explicit Stop click; start() re-arms it.
+    this.onStopped = opts.onStopped ?? null;
+    this._stoppedNotified = false;
     this.xrSessionPromise = opts.xrSessionPromise ?? null; // pre-requested (activation-safe)
     this.asm = new StereoAssembler({ holdMs: 140, encodeHoldMs: 300 });
     this.ring = new FixedRing(RING_CAP);
@@ -694,6 +699,7 @@ export class Q72Viewer {
     // always cleared in finally (even when start throws).
     this._stopping = false;
     this._replacedFatal = false;
+    this._stoppedNotified = false;
     this._reconnectAttempt = 0;
     this._freezeStrikes = 0;
     if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
@@ -803,7 +809,9 @@ export class Q72Viewer {
         // Intentional stop() ends the session itself: never re-enter stop
         // (that would double-bump gen and tear down a fresh run).
         if (this._stopping) return;
-        this.stop();
+        // Quest sleep / Oculus button exit ends the XRSession without a Stop
+        // click: tear down and let the UI offer one-tap Resume VR.
+        this.stop('xr-end');
       }, { once: true });
     }
   }
@@ -825,6 +833,8 @@ export class Q72Viewer {
     if (isReplacedClose(info)) {
       this._replacedFatal = true;
       this.log('session replaced by newer client — auto-reconnect disabled');
+      // Phase 8: a takeover ends this client's run so the UI can offer Resume.
+      this.stop('replaced');
       return;
     }
     if (this.running) this._scheduleTransportReconnect('transport closed');
@@ -2868,7 +2878,7 @@ export class Q72Viewer {
     return JSON.stringify({ ...this.ring.export(), receiptBasis: 'complete-au-fin', timeOriginMs: performance.timeOrigin, submits: this.submitRing.export(), metrics: this.metricsSummary() });
   }
 
-  async stop() {
+  async stop(reason = 'stopped') {
     // Intentional stop: latch BEFORE the first await. The XR 'end' listener
     // and any in-flight transport closed handler check this latch so stop()
     // is never re-entered and the generation never double-bumps.
@@ -2942,6 +2952,12 @@ export class Q72Viewer {
     for (const sl of this.asm.slots) {
       if (typeof sl.closeAll === 'function') sl.closeAll();
       else { const f = sl.take(); if (f) { try { f.close(); } catch { /* noop */ } } }
+    }
+    // Phase 8: notify once, after teardown is complete, so the UI can re-arm
+    // Start / Resume VR. A concurrent second stop() call never double-fires.
+    if (!this._stoppedNotified) {
+      this._stoppedNotified = true;
+      try { this.onStopped?.(reason); } catch { /* UI callback must never break teardown */ }
     }
   }
 }

@@ -302,6 +302,18 @@ func runServe(args []string) error {
 					mono[i] = int16(binary.LittleEndian.Uint16(payload[i*2 : i*2+2]))
 				}
 			}
+			// Clinician mute gate: drop the samples BEFORE the --mic-out
+			// sink write and BEFORE bridge/spatial injection, and zero the
+			// live meter. Two atomic ops, off the 90 Hz video path.
+			if srv.MicMuted() {
+				srv.SetMicRMS(0)
+				return
+			}
+			// Live RMS level (0..1) for the dashboard meter: one pass over the
+			// decoded mono PCM16 block, no allocation.
+			if n > 0 {
+				srv.SetMicRMS(transport.PCM16RMS(mono[:n]))
+			}
 			// --mic-out sink is written BEFORE any --url/spatial/audio early
 			// return so host-side capture never depends on speaker routing.
 			if micSink != nil && n > 0 {

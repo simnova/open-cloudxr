@@ -94,6 +94,8 @@ type StatusSnapshot struct {
 	AudioMicLastCodec     uint8   `json:"audioMicLastCodec"`
 	AudioMicVoicedPackets uint64  `json:"audioMicVoicedPackets"`
 	AudioMicBytesWritten  uint64  `json:"audioMicBytesWritten"`
+	AudioMicMuted         bool    `json:"audioMicMuted"`
+	AudioMicRMS           float32 `json:"audioMicRms"`
 	HapticsSent           uint64  `json:"hapticsSent"`
 	TargetBitrateBps      uint32  `json:"targetBitrateBps"`
 	ControllerState       string  `json:"controllerState"`
@@ -192,6 +194,11 @@ type Server struct {
 	autoDRSHold           time.Time // ignore stale 0x07 mode echo until this
 	scaleHold             time.Time
 	scaleWant             uint16
+	// Phase 8 clinician controls: mute latch + smoothed 0..1 RMS meter level
+	// (math.Float32bits). Both are atomics so the Q72M path never locks and the
+	// 90 Hz video hot path is untouched.
+	audioMicMuted   atomic.Bool
+	audioMicRmsBits atomic.Uint32
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -569,6 +576,27 @@ func (s *Server) Connected() bool {
 // PosesReceived returns the total number of live headset pose datagrams received.
 func (s *Server) PosesReceived() uint64 { return s.posesReceived.Load() }
 
+// MicMuted reports the clinician microphone mute latch.
+func (s *Server) MicMuted() bool { return s.audioMicMuted.Load() }
+
+// SetMicMuted sets the clinician microphone mute latch. Muted Q72M audio is
+// dropped before any host consumer (mic-out sink, URL bridge, spatial mixer).
+func (s *Server) SetMicMuted(muted bool) { s.audioMicMuted.Store(muted) }
+
+// SetMicRMS publishes the smoothed microphone RMS level, clamped to 0..1.
+// Stores math.Float32bits in one atomic word so readers never tear.
+func (s *Server) SetMicRMS(rms float32) {
+	if rms < 0 || rms != rms { // NaN or negative
+		rms = 0
+	} else if rms > 1 {
+		rms = 1
+	}
+	s.audioMicRmsBits.Store(math.Float32bits(rms))
+}
+
+// MicRMS returns the last published 0..1 microphone RMS level.
+func (s *Server) MicRMS() float32 { return math.Float32frombits(s.audioMicRmsBits.Load()) }
+
 // HTTPAddr returns the concrete bound TCP address once Start has succeeded.
 func (s *Server) HTTPAddr() string {
 	if s.httpLn == nil {
@@ -658,6 +686,7 @@ func (s *Server) Start(parent context.Context) error {
 	httpMux.Handle("/api/metrics", s.requireMetricsToken(http.HandlerFunc(s.handleMetrics)))
 	httpMux.Handle("/api/switch-url", s.requireToken(http.HandlerFunc(s.handleSwitchURL)))
 	httpMux.Handle("/api/bitrate", s.requireToken(http.HandlerFunc(s.handleBitrate)))
+	httpMux.Handle("/api/mic", s.requireToken(http.HandlerFunc(s.handleMic)))
 	httpMux.Handle("/api/render-scale", s.requireToken(http.HandlerFunc(s.handleRenderScale)))
 	httpMux.Handle("/api/test-haptic", s.requireToken(http.HandlerFunc(s.handleTestHaptic)))
 	httpMux.Handle("/api/trace/status", s.requireToken(http.HandlerFunc(s.handleTraceStatus)))
@@ -829,6 +858,8 @@ func (s *Server) Status() StatusSnapshot {
 		AudioMicLastCodec:     uint8(s.audioMicLastCodec.Load()),
 		AudioMicVoicedPackets: s.audioMicVoicedPackets.Load(),
 		AudioMicBytesWritten:  s.audioMicBytesWritten.Load(),
+		AudioMicMuted:         s.MicMuted(),
+		AudioMicRMS:           s.MicRMS(),
 		HapticsSent:           s.hapticsSent.Load(),
 		TargetBitrateBps:      s.targetBitrateBps.Load(),
 		ControllerState:       ctrlState,
@@ -1776,6 +1807,29 @@ func (s *Server) handleBitrate(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "bitrateBps": bps})
 }
 
+// handleMic applies the clinician host microphone mute latch for POST
+// /api/mic {"muted":bool}. It only flips atomics: the Q72M receive path reads
+// them lock-free and the 90 Hz video hot path never touches them.
+func (s *Server) handleMic(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Muted bool `json:"muted"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	s.SetMicMuted(req.Muted)
+	if req.Muted {
+		s.SetMicRMS(0)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "muted": req.Muted})
+}
+
 func (s *Server) handleTestHaptic(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -2131,6 +2185,13 @@ func (s *Server) onDatagram(sess *webtransport.Session, sessGen uint64, dg []byt
 		}
 		s.audioMicBytesWritten.Add(uint64(len(payload)))
 		micCb := s.cfg.OnMicAudio
+		if s.audioMicMuted.Load() {
+			// Phase 8 clinician mute: drop the samples before the mic-out
+			// sink, URL bridge, or spatial mixer can consume them, and zero
+			// the live meter. One atomic load, no payload copy, no lock.
+			s.audioMicRmsBits.Store(0)
+			micCb = nil
+		}
 		var micPayload []byte
 		if micCb != nil {
 			micPayload = append([]byte(nil), payload...)

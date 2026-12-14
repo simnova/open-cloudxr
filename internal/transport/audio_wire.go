@@ -3,6 +3,7 @@ package transport
 import (
 	"encoding/binary"
 	"errors"
+	"math"
 	"sync"
 )
 
@@ -35,6 +36,21 @@ var (
 	ulaw2lin  [256]int16
 	lin2ulaw  [8192]byte // 14-bit signed value >> 1 mapped via biased magnitude
 )
+
+// PCM16RMS returns the normalized root-mean-square level (0..1) of mono PCM16
+// samples. It is one allocation-free pass used by the host Q72M level meter;
+// it never runs on the 90 Hz stereo video path.
+func PCM16RMS(samples []int16) float32 {
+	if len(samples) == 0 {
+		return 0
+	}
+	var sum float64
+	for _, s := range samples {
+		f := float64(s) / 32768
+		sum += f * f
+	}
+	return float32(math.Sqrt(sum / float64(len(samples))))
+}
 
 // AudioHeader is the 16-byte little-endian header shared by Q72A and Q72M.
 type AudioHeader struct {

@@ -149,7 +149,11 @@ $('start').onclick = () => {
   $('start').disabled = true; $('stop').disabled = false;
   (async () => {
     await syncStatus();
-    v = new Q72Viewer({
+    // Phase 8: one-tap Resume after Quest sleep / Oculus button exit. The
+    // callback only re-arms the buttons; the next click runs the exact same
+    // synchronous gesture sequence (prepareSync -> getUserMedia -> request
+    // immersive session) as a first start.
+    const viewer = new Q72Viewer({
       url: $('url').value,
       certHashHex: certCaTrusted ? '' : $('hash').value,
       caTrusted: certCaTrusted,
@@ -163,8 +167,18 @@ $('start').onclick = () => {
       enableHud: $('vrHud').checked,
       audioEngine,
       onLog: log,
+      onStopped: (reason) => {
+        if (v !== viewer) return; // a newer run already owns the controls
+        $('start').disabled = false;
+        $('stop').disabled = true;
+        // XR sleep / Oculus exit / session takeover: offer Resume VR. An
+        // explicit Stop click keeps the plain Start VR label.
+        $('start').textContent = reason === 'stopped' ? 'Start VR' : 'Resume VR';
+        log('viewer stopped (' + reason + ')');
+      },
       xrSessionPromise: sessionPromise,
     });
+    v = viewer;
     try { await v.start(); log('started ' + v.mode + ' fovK=' + (window.__q72Fov?.kx ?? 0)); }
     catch (e) { log('start FAILED: ' + e.message); $('start').disabled = false; $('stop').disabled = true; }
   })();
@@ -175,6 +189,8 @@ $('start').onclick = () => {
 };
 
 $('stop').onclick = async () => {
+  // Explicit Stop always resets the primary action to a fresh start.
+  $('start').textContent = 'Start VR';
   await v.stop();
   const blob = new Blob([v.exportRing()], { type: 'application/json' });
   const a = $('dl');
