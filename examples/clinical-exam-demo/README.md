@@ -52,9 +52,17 @@ squeeze = advance.
   HUD shows `Gaze: Patient/Nurse/—`). Utterance payloads also carry
   `gazeActor`, so `routeActor` resolves ambiguous follow-ups ("how
   long…?") to whoever the examinee is looking at (explicit names and
-  strong vitals/symptom keywords still win), and the gazed-at/active
-  humanoid smoothly turns its neck/head toward the examinee (clamped
-  ±35° yaw / ±18° pitch).
+  strong vitals/symptom keywords still win). Both humanoids then make
+  hierarchical eye-to-eye gaze (`applyLookAt` in `public/index.html`,
+  every frame, zero allocation): a speaking actor — or one the examinee
+  is looking at — locks onto the examinee's eyes (`_headPos`); when the
+  other humanoid is speaking, the listener turns body+head+pupils to the
+  speaker's eyes instead; otherwise both keep gentle examinee awareness
+  (0.35 gain). The yaw is distributed spine/chest first (patient 18% to
+  ±22°, standing nurse 28% to ±38°, Y-only, so shoulders turn too), then
+  neck/head carry the remainder (clamped ±35° yaw / ±18° pitch), and any
+  residual shifts the iris/pupil discs on white sclera spheres (clamped
+  ±18° yaw / ±12° pitch) — pupils centred means the head turn locked on.
 - **Viseme lip-sync** (`visemes.mjs`, OVR codes): `POST /hook/speak`
   auto-generates phoneme-timestamped visemes from text + WAV RMS (quiet
   regions snap to `sil`) and serves the track at
@@ -145,6 +153,19 @@ cough,point_chest,wave}.json` with a clip in the same format
 (`{name, fps: 30, bones: [12 names], frames: [{q: [[x,y,z,w] ×12]}]}`,
 local unit quaternions, Y-up right-handed) — e.g. exported from
 kimodo-mlx — and reload the page. No code changes needed.
+
+### Kimodo-MLX clips + additive gaze layer
+
+Integration path: export from Kimodo-MLX to `public/anims/<name>.json`
+in the format above (same 12-bone order as `BONE_NAMES`), add the name
+to `loadClips()` in `public/index.html` if it is a new clip, and reload.
+The eye-to-eye gaze layer is clip-agnostic and never fights the clip:
+`sampleClip` slerps clip quaternions into each bone's `localQuat`, then
+`applyLookAt` post-multiplies a small finite yaw/pitch turn onto
+spine/chest/neck/head (`clipQuat * turnQuat`, `quatNormalize`-guarded,
+NaN samples recover to identity), and `drawHumanoid` offsets the
+iris/pupil discs by the residual eye angle. Pre-baked clips and
+Kimodo-MLX JSON therefore blend cleanly through the same code path.
 
 ## Files
 

@@ -114,6 +114,7 @@ const _v2 = new Float32Array(3);
 const _q = new Float32Array(4);
 const _q2 = new Float32Array(4);
 const _qLook = new Float32Array(4);
+const _qEye = new Float32Array(4);
 
 // Head-gaze buffers (module-level, reused every frame): examinee head
 // position/forward plus each actor's head position and the look-at goal.
@@ -122,6 +123,12 @@ const _headFwd = new Float32Array([0, 0, -1]);
 const _patientHeadPos = new Float32Array(3);
 const _nurseHeadPos = new Float32Array(3);
 const _actorHeadPositions = { patient: _patientHeadPos, nurse: _nurseHeadPos };
+// Per-actor eye-target buffers (preallocated, reused every frame): the
+// resolved 3D point each humanoid looks at this frame (examinee eyes held
+// in _headPos, or the other humanoid's eye midpoint). prepareFrame copies
+// the chosen source into these with copyEyeTarget -- zero allocation.
+const _patientEyeTarget = new Float32Array(3);
+const _nurseEyeTarget = new Float32Array(3);
 
 // Mirrored from gaze.mjs (kept inline so this page needs no extra files):
 // normalized direction from headPos to each actor head; highest dot
@@ -254,14 +261,27 @@ function quatAxisAngle(out, x, y, z, ang) {
   out[0] = x * s; out[1] = y * s; out[2] = z * s; out[3] = Math.cos(ang / 2);
   return out;
 }
+// Normalize a quaternion in place. A degenerate or non-finite length
+// (zero/tiny quat, NaN/Infinity from a bad pose or clip sample) yields the
+// identity [0, 0, 0, 1] instead of propagating NaN into bones. The old
+// `Math.hypot(...) || 1` idiom silently kept NaN components (NaN || 1
+// is 1, but NaN / 1 is still NaN), which is how one bad sample poisoned
+// neck/head bone quaternions for good.
+function quatNormalize(out) {
+  const l = Math.hypot(out[0], out[1], out[2], out[3]);
+  if (!Number.isFinite(l) || l < 1e-8) {
+    out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 1;
+    return out;
+  }
+  out[0] /= l; out[1] /= l; out[2] /= l; out[3] /= l;
+  return out;
+}
 function quatFromTo(out, ux, uy, uz, vx, vy, vz) {
   let dot = ux * vx + uy * vy + uz * vz;
   if (dot < -0.9999) { out[0] = 1; out[1] = 0; out[2] = 0; out[3] = 0; return out; }
   const cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
   out[0] = cx; out[1] = cy; out[2] = cz; out[3] = 1 + dot;
-  const l = Math.hypot(out[0], out[1], out[2], out[3]) || 1;
-  out[0] /= l; out[1] /= l; out[2] /= l; out[3] /= l;
-  return out;
+  return quatNormalize(out);
 }
 function quatSlerp(out, aOff, a, bOff, b, t) {
   let d = a[aOff] * b[bOff] + a[aOff + 1] * b[bOff + 1] + a[aOff + 2] * b[bOff + 2] + a[aOff + 3] * b[bOff + 3];
@@ -282,9 +302,9 @@ function quatSlerp(out, aOff, a, bOff, b, t) {
     out[2] = wa * a[aOff + 2] + wb * s * b[bOff + 2];
     out[3] = wa * a[aOff + 3] + wb * s * b[bOff + 3];
   }
-  const l = Math.hypot(out[0], out[1], out[2], out[3]) || 1;
-  out[0] /= l; out[1] /= l; out[2] /= l; out[3] /= l;
-  return out;
+  // Non-finite inputs or t (bad clip/pose) make the blend above NaN;
+  // quatNormalize turns that into identity instead of a NaN bone quat.
+  return quatNormalize(out);
 }
 
 // ------------------------------------------------------------------ shaders
@@ -463,6 +483,8 @@ function makeGridLines(size = 5, step = 0.5) {
 
 const boxMesh = makeBoxMesh();
 const sphereMesh = makeSphereMesh();
+// Crisper sclera spheres (uploaded once at boot, reused every frame).
+const eyeMesh = makeSphereMesh(18, 24);
 const cylMesh = makeCylinderMesh();
 const gridMesh = makeGridLines();
 
@@ -589,9 +611,18 @@ function makeHumanoid(name, ox, oy, oz) {
     currentAnimName: null,
     animStartMs: 0,
     jawAmp: 0,
-    // Smoothed look-at-examinee neck/head blend (radians, x = pitch).
+    // Smoothed hierarchical gaze (radians): bodyYaw = spine/chest yaw,
+    // gazeYaw/gazePitch = neck+head remainder, eyeYaw/eyePitch = residual
+    // pupil offset once body+neck/head turns are clamped.
     gazeYaw: 0,
     gazePitch: 0,
+    bodyYaw: 0,
+    eyeYaw: 0,
+    eyePitch: 0,
+    // Spine/chest share of total yaw + anatomical cap: the seated patient
+    // turns less from the torso than the standing nurse.
+    bodyYawFrac: name === "patient" ? 0.18 : 0.28,
+    bodyYawMax: name === "patient" ? 0.383972 : 0.663226, // 22deg / 38deg
     // Smoothed mouth/lip-bar shape driven by the active viseme.
     mouthWide: 0.45,
     mouthRound: 0,
@@ -681,55 +712,169 @@ function forwardKinematics(h) {
   }
 }
 
-// World-space head position into a preallocated buffer (origin + latest
-// FK head bone + scene shift). Frame 1 (no FK yet) uses the bind-pose
-// head height so the first gaze computation is already sensible.
+// World-space eye-midpoint position into a preallocated buffer (origin +
+// latest FK head bone + scene shift): the valid branch adds the exact
+// eye-centre offset (0, 0.125, 0.135) rotated by the head bone quat, the
+// same offset drawHumanoid mounts the eyes at. Frame 1 (no FK yet) uses
+// the bind-pose head height so the first gaze computation is sensible.
 function fillActorHeadPos(h, out) {
   const ho = B.head * 3;
   const bx = h.bonePos[ho], by = h.bonePos[ho + 1], bz = h.bonePos[ho + 2];
-  if (bx === 0 && by === 0 && bz === 0) {
+  // Frame 1 (all-zero FK) and any non-finite head bone (NaN propagated
+  // from a bad pose/quat) fall back to the bind-pose head position, so a
+  // poisoned bonePos can never turn _patientHeadPos/_nurseHeadPos -- and
+  // with them applyLookAt dx/dy/dz and gazeActor -- into NaN garbage.
+  const hasBone = Number.isFinite(bx) && Number.isFinite(by) && Number.isFinite(bz);
+  if (!hasBone || (bx === 0 && by === 0 && bz === 0)) {
     out[0] = h.origin[0];
     out[1] = h.origin[1] + 1.69;
     out[2] = h.origin[2] + sceneZ;
   } else {
-    out[0] = h.origin[0] + bx;
-    out[1] = h.origin[1] + by + 0.09;
-    out[2] = h.origin[2] + bz + sceneZ;
+    const hq = B.head * 4;
+    const hl = Math.hypot(h.boneQuat[hq], h.boneQuat[hq + 1],
+      h.boneQuat[hq + 2], h.boneQuat[hq + 3]);
+    let ex = 0, ey = 0.09, ez = 0;
+    if (Number.isFinite(hl) && hl > 0.5) {
+      quatRotateVec(_v, 0, 0.125, 0.135, h.boneQuat[hq], h.boneQuat[hq + 1],
+        h.boneQuat[hq + 2], h.boneQuat[hq + 3]);
+      if (Number.isFinite(_v[0]) && Number.isFinite(_v[1]) && Number.isFinite(_v[2])) {
+        ex = _v[0]; ey = _v[1]; ez = _v[2];
+      }
+    }
+    out[0] = h.origin[0] + bx + ex;
+    out[1] = h.origin[1] + by + ey;
+    out[2] = h.origin[2] + bz + ez + sceneZ;
+  }
+  if (!Number.isFinite(out[0]) || !Number.isFinite(out[1]) || !Number.isFinite(out[2])) {
+    out[0] = Number.isFinite(h.origin[0]) ? h.origin[0] : 0;
+    out[1] = (Number.isFinite(h.origin[1]) ? h.origin[1] : 0) + 1.69;
+    out[2] = (Number.isFinite(h.origin[2]) ? h.origin[2] : 0) +
+      (Number.isFinite(sceneZ) ? sceneZ : 0);
   }
   return out;
 }
 
-function applyGazeRotation(h, boneIdx, w) {
-  quatAxisAngle(_q, 0, 1, 0, h.gazeYaw * w);
-  quatAxisAngle(_q2, 1, 0, 0, h.gazePitch * w);
+function applyBoneTurn(h, boneIdx, yaw, pitch) {
+  // Post-multiply a finite yaw/pitch turn onto the bone's local quat
+  // (clipQuat * turnQuat) and normalize: a NaN/Infinity angle or source
+  // bone quat recovers to identity instead of poisoning FK downstream.
+  // This is the additive layer that lets look-at compose cleanly on top
+  // of any sampled clip (pre-baked or Kimodo-MLX) without overwriting it.
+  const turnYaw = Number.isFinite(yaw) ? yaw : 0;
+  const turnPitch = Number.isFinite(pitch) ? pitch : 0;
+  quatAxisAngle(_q, 0, 1, 0, turnYaw);
+  quatAxisAngle(_q2, 1, 0, 0, turnPitch);
   quatMultiply(_qLook, _q[0], _q[1], _q[2], _q[3], _q2[0], _q2[1], _q2[2], _q2[3]);
+  quatNormalize(_qLook);
   const o = boneIdx * 4;
   quatMultiply(_q2, h.localQuat[o], h.localQuat[o + 1], h.localQuat[o + 2], h.localQuat[o + 3],
     _qLook[0], _qLook[1], _qLook[2], _qLook[3]);
-  h.localQuat[o] = _q2[0]; h.localQuat[o + 1] = _q2[1];
-  h.localQuat[o + 2] = _q2[2]; h.localQuat[o + 3] = _q2[3];
+  quatNormalize(_q2);
+  // Final write guard: if the source bone quat was already non-finite,
+  // store identity for this bone instead of propagating NaN.
+  if (Number.isFinite(_q2[0]) && Number.isFinite(_q2[1]) &&
+      Number.isFinite(_q2[2]) && Number.isFinite(_q2[3])) {
+    h.localQuat[o] = _q2[0]; h.localQuat[o + 1] = _q2[1];
+    h.localQuat[o + 2] = _q2[2]; h.localQuat[o + 3] = _q2[3];
+  } else {
+    h.localQuat[o] = 0; h.localQuat[o + 1] = 0;
+    h.localQuat[o + 2] = 0; h.localQuat[o + 3] = 1;
+  }
 }
 
-// Look-at-examinee: the target humanoid smoothly turns neck+head toward
-// the examinee head, clamped to +-35 deg yaw / +-18 deg pitch. Runs on
-// localQuat after sampleClip and before FK; smoothed state lives on the
-// humanoid so there are zero per-frame allocations here.
-function applyLookAt(h, actorHeadPos, isTarget) {
-  let yawT = 0;
-  let pitchT = 0;
-  if (isTarget) {
-    const dx = _headPos[0] - actorHeadPos[0];
-    const dy = _headPos[1] - actorHeadPos[1];
-    const dz = _headPos[2] - actorHeadPos[2];
-    yawT = Math.max(-0.610865, Math.min(0.610865, Math.atan2(dx, dz)));
-    const horiz = Math.hypot(dx, dz) || 1e-5;
-    pitchT = Math.max(-0.314159, Math.min(0.314159, -Math.atan2(dy, horiz)));
+function applyGazeRotation(h, boneIdx, w) {
+  // Neck/head share of the smoothed gaze angles (kept for compatibility).
+  // Never let a non-finite smoothed angle (or weight) reach sin/cos.
+  if (!Number.isFinite(h.gazeYaw)) h.gazeYaw = 0;
+  if (!Number.isFinite(h.gazePitch)) h.gazePitch = 0;
+  if (!Number.isFinite(w)) return;
+  applyBoneTurn(h, boneIdx, h.gazeYaw * w, h.gazePitch * w);
+}
+
+function copyEyeTarget(out, src) {
+  out[0] = src[0]; out[1] = src[1]; out[2] = src[2];
+  return out;
+}
+
+// Hierarchical eye-to-eye look-at: distribute the yaw/pitch toward
+// eyeTargetPos across body (spine/chest, Y only) -> neck/head remainder
+// -> residual eye offset. Runs on localQuat after sampleClip and before
+// FK; all state is smoothed on the humanoid, zero per-frame allocations.
+// gain scales the desired turn (1 = full lock-on, 0.35 = gentle neutral
+// examinee awareness when nobody is speaking to / gazed at this actor).
+function applyLookAt(h, actorHeadPos, eyeTargetPos, gain) {
+  // Self-heal the persistent smoothing state first: one NaN target used
+  // to make `gazeYaw += (NaN - gazeYaw) * 0.12` NaN forever, so every
+  // later frame re-poisoned the freshly sampled quats even after the
+  // pose recovered. Resetting non-finite state to 0 breaks that cycle.
+  if (!Number.isFinite(h.gazeYaw)) h.gazeYaw = 0;
+  if (!Number.isFinite(h.gazePitch)) h.gazePitch = 0;
+  if (!Number.isFinite(h.bodyYaw)) h.bodyYaw = 0;
+  if (!Number.isFinite(h.eyeYaw)) h.eyeYaw = 0;
+  if (!Number.isFinite(h.eyePitch)) h.eyePitch = 0;
+  let yawRaw = 0;
+  let pitchRaw = 0;
+  const g = Number.isFinite(gain) ? Math.max(0, Math.min(1, gain)) : 0;
+  if (eyeTargetPos && actorHeadPos && g > 0) {
+    const dx = eyeTargetPos[0] - actorHeadPos[0];
+    const dy = eyeTargetPos[1] - actorHeadPos[1];
+    const dz = eyeTargetPos[2] - actorHeadPos[2];
+    // Guard every input: NaN/Infinity in either position would otherwise
+    // flow through atan2/Math.max/Math.min (all NaN-propagating) into the
+    // smoothing state above. Bad input keeps targets at 0 (face forward).
+    if (Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(dz)) {
+      const horizDist = Math.hypot(dx, dz);
+      if (Number.isFinite(horizDist) && horizDist > 1e-6) {
+        const targetYaw = Math.atan2(dx, dz);
+        const targetPitch = -Math.atan2(dy, horizDist);
+        if (Number.isFinite(targetYaw) && Number.isFinite(targetPitch)) {
+          yawRaw = targetYaw;
+          pitchRaw = targetPitch;
+        }
+      } else if (Number.isFinite(horizDist)) {
+        // Degenerate horizontal distance: yaw undefined, pitch from dy.
+        const targetPitch = -Math.atan2(dy, 1e-5);
+        if (Number.isFinite(targetPitch)) pitchRaw = targetPitch;
+      }
+      // Non-finite horizDist: raw angles stay 0.
+    }
+    // Non-finite dx/dy/dz: raw angles stay 0.
   }
-  h.gazeYaw += (yawT - h.gazeYaw) * 0.12;
+  if (!Number.isFinite(yawRaw)) yawRaw = 0;
+  if (!Number.isFinite(pitchRaw)) pitchRaw = 0;
+  const yawEff = yawRaw * g;
+  const pitchEff = pitchRaw * g;
+  // Body share first (patient 18% to 22deg, nurse 28% to 38deg), then the
+  // neck/head remainder clamped to +-35deg yaw / +-18deg pitch, then the
+  // residual the eyes pick up clamped to +-18deg yaw / +-12deg pitch.
+  const bodyFrac = Number.isFinite(h.bodyYawFrac)
+    ? Math.max(0, Math.min(0.5, h.bodyYawFrac)) : 0.22;
+  const bodyMax = Number.isFinite(h.bodyYawMax) ? Math.max(0, h.bodyYawMax) : 0.5;
+  const bodyYawT = Math.max(-bodyMax, Math.min(bodyMax, bodyFrac * yawEff));
+  const neckYawT = Math.max(-0.610865, Math.min(0.610865, yawEff - bodyYawT));
+  const pitchT = Math.max(-0.314159, Math.min(0.314159, pitchEff));
+  const eyeYawT = Math.max(-0.314159, Math.min(0.314159, yawEff - bodyYawT - neckYawT));
+  const eyePitchT = Math.max(-0.20944, Math.min(0.20944, pitchEff - pitchT));
+  // Torso lags the neck, eyes lead slightly: natural turning order.
+  h.bodyYaw += (bodyYawT - h.bodyYaw) * 0.08;
+  h.gazeYaw += (neckYawT - h.gazeYaw) * 0.12;
   h.gazePitch += (pitchT - h.gazePitch) * 0.12;
-  if (Math.abs(h.gazeYaw) < 1e-4 && Math.abs(h.gazePitch) < 1e-4) return;
-  applyGazeRotation(h, B.neck, 0.55);
-  applyGazeRotation(h, B.head, 0.45);
+  h.eyeYaw += (eyeYawT - h.eyeYaw) * 0.18;
+  h.eyePitch += (eyePitchT - h.eyePitch) * 0.18;
+  if (!Number.isFinite(h.bodyYaw)) h.bodyYaw = 0;
+  if (!Number.isFinite(h.gazeYaw)) h.gazeYaw = 0;
+  if (!Number.isFinite(h.gazePitch)) h.gazePitch = 0;
+  if (!Number.isFinite(h.eyeYaw)) h.eyeYaw = 0;
+  if (!Number.isFinite(h.eyePitch)) h.eyePitch = 0;
+  // No early return when the turn is ~0: applyBoneTurn below also
+  // normalizes the sampled bone quats, so a NaN clip sample on spine/
+  // chest/neck/head recovers to identity here instead of reaching FK.
+  // Additive on clip localQuats: spine/chest turn around Y so shoulders
+  // follow, neck/head carry the remainder of yaw + all of the pitch.
+  applyBoneTurn(h, B.spine, h.bodyYaw * 0.45, 0);
+  applyBoneTurn(h, B.chest, h.bodyYaw * 0.55, 0);
+  applyBoneTurn(h, B.neck, h.gazeYaw * 0.55, h.gazePitch * 0.55);
+  applyBoneTurn(h, B.head, h.gazeYaw * 0.45, h.gazePitch * 0.45);
 }
 
 const SKIN = [0.90, 0.68, 0.50];
@@ -737,7 +882,9 @@ const GOWN = [0.28, 0.62, 0.90]; // bright blue hospital gown
 const NURSE_COAT = [0.90, 0.93, 0.95]; // bright clinical coat, distinct from the gown
 const DARK = [0.16, 0.18, 0.24];
 const LIP = [0.48, 0.20, 0.17];
-const EYE = [0.07, 0.07, 0.09];
+const EYE = [0.07, 0.07, 0.09]; // pupil disc
+const SCLERA = [0.97, 0.98, 0.99]; // crisp white of the eye
+const IRIS = [0.23, 0.14, 0.07]; // warm brown iris disc under the pupil
 const BROW = [0.25, 0.17, 0.12];
 const NOSE = [0.85, 0.62, 0.45];
 const PATIENT_PANTS = [0.24, 0.33, 0.52]; // navy pants under the gown
@@ -921,12 +1068,41 @@ function drawHumanoid(h, coat, seated) {
   quatRotateVec(_v, 0, 0.09, 0.01, eqx, eqy, eqz, eqw);
   drawMesh(sphereMesh, hdX + _v[0], hdY + _v[1], hdZ + _v[2], eqx, eqy, eqz, eqw,
     0.135, 0.155, 0.14, ...SKIN);
-  // Eyes + eyebrows: crisp dark beads with thin brows just above them.
+  // Eyes + eyebrows: white sclera spheres with iris + pupil discs on the
+  // front, shifted by the residual eye yaw/pitch smoothed in applyLookAt
+  // (clamped +-18deg yaw / +-12deg pitch) so the pupils visibly lock onto
+  // the target eyes; centred pupils mean the head turn already locked on.
+  let eyeYaw = Number.isFinite(h.eyeYaw)
+    ? Math.max(-0.314159, Math.min(0.314159, h.eyeYaw)) : 0;
+  let eyePitch = Number.isFinite(h.eyePitch)
+    ? Math.max(-0.20944, Math.min(0.20944, h.eyePitch)) : 0;
+  let gazeDx = Math.sin(eyeYaw) * Math.cos(eyePitch);
+  let gazeDy = -Math.sin(eyePitch);
+  let gazeDz = Math.cos(eyeYaw) * Math.cos(eyePitch);
+  if (!Number.isFinite(gazeDx) || !Number.isFinite(gazeDy) || !Number.isFinite(gazeDz)) {
+    gazeDx = 0; gazeDy = 0; gazeDz = 1; eyeYaw = 0; eyePitch = 0;
+  }
+  quatAxisAngle(_q, 0, 1, 0, eyeYaw);
+  quatAxisAngle(_q2, 1, 0, 0, eyePitch);
+  quatMultiply(_qEye, _q[0], _q[1], _q[2], _q[3], _q2[0], _q2[1], _q2[2], _q2[3]);
+  quatNormalize(_qEye);
+  quatMultiply(_q2, eqx, eqy, eqz, eqw, _qEye[0], _qEye[1], _qEye[2], _qEye[3]);
+  quatNormalize(_q2);
+  const eqex = _q2[0], eqey = _q2[1], eqez = _q2[2], eqew = _q2[3];
   for (let e = 0; e < 2; e++) {
     const side = e === 0 ? -1 : 1;
-    quatRotateVec(_v, side * 0.052, 0.125, 0.135, eqx, eqy, eqz, eqw);
-    drawMesh(sphereMesh, hdX + _v[0], hdY + _v[1], hdZ + _v[2], eqx, eqy, eqz, eqw,
-      0.019, 0.021, 0.016, ...EYE);
+    const baseX = side * 0.052;
+    quatRotateVec(_v, baseX, 0.125, 0.135, eqx, eqy, eqz, eqw);
+    drawMesh(eyeMesh, hdX + _v[0], hdY + _v[1], hdZ + _v[2], eqx, eqy, eqz, eqw,
+      0.021, 0.023, 0.015, SCLERA[0], SCLERA[1], SCLERA[2]);
+    quatRotateVec(_v, baseX + gazeDx * 0.015, 0.125 + gazeDy * 0.015,
+      0.135 + gazeDz * 0.015, eqx, eqy, eqz, eqw);
+    drawMesh(sphereMesh, hdX + _v[0], hdY + _v[1], hdZ + _v[2], eqex, eqey, eqez, eqew,
+      0.011, 0.013, 0.006, IRIS[0], IRIS[1], IRIS[2]);
+    quatRotateVec(_v, baseX + gazeDx * 0.019, 0.125 + gazeDy * 0.019,
+      0.135 + gazeDz * 0.019, eqx, eqy, eqz, eqw);
+    drawMesh(sphereMesh, hdX + _v[0], hdY + _v[1], hdZ + _v[2], eqex, eqey, eqez, eqew,
+      0.0055, 0.007, 0.004, EYE[0], EYE[1], EYE[2]);
     quatRotateVec(_v, side * 0.052, 0.168, 0.128, eqx, eqy, eqz, eqw);
     drawMesh(boxMesh, hdX + _v[0], hdY + _v[1], hdZ + _v[2], eqx, eqy, eqz, eqw,
       0.05, 0.009, 0.012, ...BROW);
@@ -1323,6 +1499,19 @@ function updateMonitor(speakingActor, visemeCode) {
 // gazed-at actor ('patient' | 'nurse' | ''), update the HUD, and report
 // changes to the server throttled to ~5 Hz via the 'gaze' message.
 function updateGazeTarget(nowMs) {
+  // Last line of defence for the gaze source buffers: if _headPos or
+  // _headFwd ever became non-finite/degenerate (bad pose that slipped
+  // past frameLoop, desktop orbit NaN), reset to the default head pose
+  // instead of feeding NaN to computeGazeActor, which would blank the
+  // gazeActor for good. fillActorHeadPos below is likewise finite-safe.
+  if (!Number.isFinite(_headPos[0]) || !Number.isFinite(_headPos[1]) ||
+      !Number.isFinite(_headPos[2])) {
+    _headPos[0] = 0; _headPos[1] = 1.6; _headPos[2] = 0;
+  }
+  const fwdLen = Math.hypot(_headFwd[0], _headFwd[1], _headFwd[2]);
+  if (!Number.isFinite(fwdLen) || fwdLen < 1e-8) {
+    _headFwd[0] = 0; _headFwd[1] = 0; _headFwd[2] = -1;
+  }
   fillActorHeadPos(patientH, _patientHeadPos);
   fillActorHeadPos(nurseH, _nurseHeadPos);
   const next = computeGazeActor(_headPos, _headFwd, _actorHeadPositions) || "";
@@ -1630,14 +1819,29 @@ function prepareFrame(nowMs) {
   updateVisemeHud(patientSpeaking || nurseSpeaking, activeViseme);
   // In-VR wall monitor: redraws/uploads only when its content changed.
   updateMonitor(patientSpeaking ? "patient" : nurseSpeaking ? "nurse" : "", activeViseme ? activeViseme.v : "");
-  // Look-at-examinee: the gazed-at actor (else the active actor) turns
-  // neck+head toward the examinee head position. Head positions here come
-  // from last frame's FK, which is exactly what applyLookAt wants.
+  // Hierarchical eye-to-eye gaze. Eye positions here come from last
+  // frame's FK, which is exactly what applyLookAt wants. Priority per
+  // actor: (1) this actor speaking -> examinee eyes (_headPos), full
+  // gain; (2) the other humanoid speaking -> that speaker's eyes, full
+  // gain, so the listener turns body+head+pupils toward the speaker;
+  // (3) this actor is the examinee's gaze target (being spoken to) ->
+  // examinee eyes, full gain; (4) otherwise gentle neutral examinee
+  // awareness at 0.35 gain. Targets are preallocated Float32Array(3)
+  // buffers filled by copyEyeTarget (zero per-frame allocation).
   fillActorHeadPos(patientH, _patientHeadPos);
   fillActorHeadPos(nurseH, _nurseHeadPos);
-  const lookTarget = gazeActorCurrent || activeActor;
-  applyLookAt(patientH, _patientHeadPos, lookTarget === "patient");
-  applyLookAt(nurseH, _nurseHeadPos, lookTarget === "nurse");
+  let patientGain = 0.35;
+  let nurseGain = 0.35;
+  if (patientSpeaking) { copyEyeTarget(_patientEyeTarget, _headPos); patientGain = 1; }
+  else if (nurseSpeaking) { copyEyeTarget(_patientEyeTarget, _nurseHeadPos); patientGain = 1; }
+  else if (gazeActorCurrent === "patient") { copyEyeTarget(_patientEyeTarget, _headPos); patientGain = 1; }
+  else copyEyeTarget(_patientEyeTarget, _headPos);
+  if (nurseSpeaking) { copyEyeTarget(_nurseEyeTarget, _headPos); nurseGain = 1; }
+  else if (patientSpeaking) { copyEyeTarget(_nurseEyeTarget, _patientHeadPos); nurseGain = 1; }
+  else if (gazeActorCurrent === "nurse") { copyEyeTarget(_nurseEyeTarget, _headPos); nurseGain = 1; }
+  else copyEyeTarget(_nurseEyeTarget, _headPos);
+  applyLookAt(patientH, _patientHeadPos, _patientEyeTarget, patientGain);
+  applyLookAt(nurseH, _nurseHeadPos, _nurseEyeTarget, nurseGain);
   prepareJaw(patientH, patientSpeaking, lipAmp, patientSpeaking ? activeViseme : null);
   prepareJaw(nurseH, nurseSpeaking, lipAmp, nurseSpeaking ? activeViseme : null);
   forwardKinematics(patientH);
@@ -1674,11 +1878,30 @@ function frameLoop(nowMs, frame) {
     const pose = frame.getViewerPose(xrRefSpace);
     if (pose) {
       // Head-gaze source in VR: viewer pose translation + forward (-Z).
-      const m = pose.transform.matrix;
-      _headPos[0] = m[12]; _headPos[1] = m[13]; _headPos[2] = m[14];
-      _headFwd[0] = -m[8]; _headFwd[1] = -m[9]; _headFwd[2] = -m[10];
-      const hfl = Math.hypot(_headFwd[0], _headFwd[1], _headFwd[2]) || 1;
-      _headFwd[0] /= hfl; _headFwd[1] /= hfl; _headFwd[2] /= hfl;
+      // Validate the pose matrix BEFORE writing _headPos/_headFwd: a
+      // bad/initial pose (NaN/Infinity elements, missing matrix, or a
+      // zero forward vector) must keep the previous valid head pose.
+      // Writing NaN here used to poison applyLookAt smoothing and FK
+      // permanently (both heads vanished, gazeActor went blank).
+      const m = pose.transform ? pose.transform.matrix : null;
+      const fx = m ? -m[8] : NaN;
+      const fy = m ? -m[9] : NaN;
+      const fz = m ? -m[10] : NaN;
+      const hfl = (Number.isFinite(fx) && Number.isFinite(fy) && Number.isFinite(fz))
+        ? Math.hypot(fx, fy, fz) : NaN;
+      if (m && Number.isFinite(m[12]) && Number.isFinite(m[13]) && Number.isFinite(m[14]) &&
+          Number.isFinite(fx) && Number.isFinite(fy) && Number.isFinite(fz) &&
+          Number.isFinite(hfl) && hfl > 1e-8) {
+        _headPos[0] = m[12]; _headPos[1] = m[13]; _headPos[2] = m[14];
+        _headFwd[0] = fx / hfl; _headFwd[1] = fy / hfl; _headFwd[2] = fz / hfl;
+      } else if (!Number.isFinite(_headPos[0]) || !Number.isFinite(_headPos[1]) ||
+          !Number.isFinite(_headPos[2]) || !Number.isFinite(_headFwd[0]) ||
+          !Number.isFinite(_headFwd[1]) || !Number.isFinite(_headFwd[2])) {
+        // No valid previous pose to keep: fall back to the default.
+        _headPos[0] = 0; _headPos[1] = 1.6; _headPos[2] = 0;
+        _headFwd[0] = 0; _headFwd[1] = 0; _headFwd[2] = -1;
+      }
+      // else: invalid pose matrix -> previous valid pose kept untouched.
       // CPU sim exactly once, before the eye loop (not once per eye).
       prepareFrame(nowMs);
       const layer = xrSession.renderState.baseLayer;
@@ -1711,12 +1934,26 @@ function frameLoop(nowMs, frame) {
   eyePos[1] = targetPos[1] + orbitDist * sp;
   eyePos[2] = targetPos[2] + orbitDist * Math.cos(orbitYaw) * cp;
   // Head-gaze source on desktop: orbit camera eye looking at its target.
-  _headPos[0] = eyePos[0]; _headPos[1] = eyePos[1]; _headPos[2] = eyePos[2];
-  _headFwd[0] = targetPos[0] - eyePos[0];
-  _headFwd[1] = targetPos[1] - eyePos[1];
-  _headFwd[2] = targetPos[2] - eyePos[2];
-  const hfl = Math.hypot(_headFwd[0], _headFwd[1], _headFwd[2]) || 1;
-  _headFwd[0] /= hfl; _headFwd[1] /= hfl; _headFwd[2] /= hfl;
+  // Same finite guard as the VR pose path: a non-finite orbit eye (or a
+  // zero-length forward) keeps the previous valid _headPos/_headFwd
+  // instead of poisoning look-at/gaze state.
+  {
+    const fx = targetPos[0] - eyePos[0];
+    const fy = targetPos[1] - eyePos[1];
+    const fz = targetPos[2] - eyePos[2];
+    const hfl = (Number.isFinite(eyePos[0]) && Number.isFinite(eyePos[1]) &&
+      Number.isFinite(eyePos[2]) && Number.isFinite(fx) &&
+      Number.isFinite(fy) && Number.isFinite(fz)) ? Math.hypot(fx, fy, fz) : NaN;
+    if (Number.isFinite(hfl) && hfl > 1e-8) {
+      _headPos[0] = eyePos[0]; _headPos[1] = eyePos[1]; _headPos[2] = eyePos[2];
+      _headFwd[0] = fx / hfl; _headFwd[1] = fy / hfl; _headFwd[2] = fz / hfl;
+    } else if (!Number.isFinite(_headPos[0]) || !Number.isFinite(_headPos[1]) ||
+        !Number.isFinite(_headPos[2]) || !Number.isFinite(_headFwd[0]) ||
+        !Number.isFinite(_headFwd[1]) || !Number.isFinite(_headFwd[2])) {
+      _headPos[0] = 0; _headPos[1] = 1.6; _headPos[2] = 0;
+      _headFwd[0] = 0; _headFwd[1] = 0; _headFwd[2] = -1;
+    }
+  }
   matLookAt(viewMat, eyePos, targetPos, [0, 1, 0]);
   prepareFrame(nowMs);
   gl.disable(gl.SCISSOR_TEST);
