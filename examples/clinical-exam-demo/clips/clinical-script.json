@@ -28,5 +28,15 @@
   "summary": {
     "text": "One day of exertional chest pressure, a bit winded, known blood pressure.",
     "anim": "nod"
+  },
+  "nurse": {
+    "vitals": {
+      "text": "Blood pressure 138 over 86, heart rate 92, oxygen 97 percent.",
+      "anim": "point_chest"
+    },
+    "default": {
+      "text": "I'm charting his vitals at the bedside.",
+      "anim": "nod"
+    }
   }
 }

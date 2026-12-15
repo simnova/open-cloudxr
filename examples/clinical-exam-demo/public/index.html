@@ -24,7 +24,11 @@
     border-radius: 10px; padding: 8px 12px; font-size: 13px; line-height: 1.5; max-width: 640px;
     backdrop-filter: blur(6px); }
   #transcript .role-clinician { color: #93c5fd; font-weight: 600; }
+  #transcript .role-examinee { color: #93c5fd; font-weight: 600; }
   #transcript .role-patient { color: #6ee7b7; font-weight: 600; }
+  #transcript .role-nurse { color: #fbbf24; font-weight: 600; }
+  #hud-llm { background: #312e81; color: #c7d2fe; border-radius: 999px; padding: 2px 10px; font-weight: 600; }
+  #btn-talk.listening { background: #b91c1c; }
   #controls { pointer-events: auto; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
     background: rgba(8, 12, 18, 0.62); border: 1px solid rgba(255,255,255,0.14); border-radius: 10px;
     padding: 8px 12px; backdrop-filter: blur(6px); }
@@ -48,7 +52,9 @@
     <div id="statusbar">
       <span>Phase: <b id="hud-phase">…</b></span>
       <span>Actor: <b id="hud-actor">…</b></span>
+      <span>Speaker: <b id="hud-speaker">…</b></span>
       <span>Anim: <b id="hud-anim">…</b></span>
+      <span id="hud-llm" hidden></span>
       <span id="vitals" hidden>BP 138/86 · HR 92</span>
       <span id="offline">room offline</span>
     </div>
@@ -67,11 +73,13 @@
       </select>
       <input id="clinician-text" type="text" placeholder="Or type a clinician question…">
       <button id="btn-clinician" type="button">Simulate Clinician Speech</button>
+      <button id="btn-talk" type="button">Talk (Mic)</button>
       <button id="btn-patient" type="button">Simulate Patient Speech</button>
+      <button id="btn-nurse" type="button">Simulate Nurse Speech</button>
       <button id="btn-advance" type="button">Advance Phase</button>
       <button id="btn-xr" type="button">Enter VR</button>
     </div>
-    <div id="hint">Desktop: drag to orbit, wheel to zoom. VR: trigger (select) prompts the patient, squeeze advances the phase.</div>
+    <div id="hint">Desktop: drag to orbit, wheel to zoom, or tap Talk (Mic) and speak. VR: trigger toggles listening, squeeze advances the phase.</div>
   </div>
 </div>
 
@@ -418,9 +426,23 @@ const SEGMENTS = [
   [B.shoulderR, B.upperArmR, 0.045], [B.upperArmR, B.lowerArmR, 0.042],
 ];
 
-const bonePos = new Float32Array(36);
-const boneQuat = new Float32Array(48);
-const localQuat = new Float32Array(48);
+// One instance per humanoid (patient + nurse): each owns its pose buffers,
+// clip clock, and jaw smoothing so both can animate independently.
+function makeHumanoid(name, ox, oy, oz) {
+  return {
+    name,
+    origin: [ox, oy, oz],
+    bonePos: new Float32Array(36),
+    boneQuat: new Float32Array(48),
+    localQuat: new Float32Array(48),
+    currentAnimName: null,
+    animStartMs: 0,
+    jawAmp: 0,
+  };
+}
+// Patient seated on the exam table (front edge); nurse standing bedside right.
+const patientH = makeHumanoid("patient", -0.45, -0.30, 0.45);
+const nurseH = makeHumanoid("nurse", 0.85, 0, -0.45);
 const clips = new Map(); // name -> { fps, frames: Float32Array, nFrames }
 
 function identityClip() {
@@ -451,17 +473,13 @@ async function loadClips() {
   }));
 }
 
-let currentAnimName = null;
-let animStartMs = 0;
-let jawAmp = 0;
-
-function sampleClip(name, nowMs) {
+function sampleClip(h, name, nowMs) {
   const clip = clips.get(name) || clips.get("idle") || identityClip();
-  if (name !== currentAnimName) {
-    currentAnimName = name;
-    animStartMs = nowMs;
+  if (name !== h.currentAnimName) {
+    h.currentAnimName = name;
+    h.animStartMs = nowMs;
   }
-  const elapsed = Math.max(0, (nowMs - animStartMs) / 1000);
+  const elapsed = Math.max(0, (nowMs - h.animStartMs) / 1000);
   const total = clip.nFrames;
   const pos = (elapsed * clip.fps) % total;
   const i0 = Math.floor(pos) % total;
@@ -470,14 +488,15 @@ function sampleClip(name, nowMs) {
   const f0 = clip.frames, f1 = clip.frames;
   for (let b = 0; b < 12; b++) {
     quatSlerp(_q, i0 * 48 + b * 4, f0, i1 * 48 + b * 4, f1, frac);
-    localQuat[b * 4] = _q[0];
-    localQuat[b * 4 + 1] = _q[1];
-    localQuat[b * 4 + 2] = _q[2];
-    localQuat[b * 4 + 3] = _q[3];
+    h.localQuat[b * 4] = _q[0];
+    h.localQuat[b * 4 + 1] = _q[1];
+    h.localQuat[b * 4 + 2] = _q[2];
+    h.localQuat[b * 4 + 3] = _q[3];
   }
 }
 
-function forwardKinematics() {
+function forwardKinematics(h) {
+  const bonePos = h.bonePos, boneQuat = h.boneQuat, localQuat = h.localQuat;
   for (let b = 0; b < 12; b++) {
     const o = b * 3, qo = b * 4;
     const parent = BONE_PARENT[b];
@@ -504,32 +523,44 @@ function forwardKinematics() {
 
 const SKIN = [0.85, 0.62, 0.42];
 const GOWN = [0.16, 0.55, 0.58];
+const NURSE_COAT = [0.90, 0.93, 0.95]; // bright clinical coat, distinct from the gown
 const DARK = [0.16, 0.18, 0.24];
 
-function drawPatient(nowMs, speaking, lipAmp) {
-  // Jaw extra rotation while speaking (lip envelope opens the jaw).
+function drawHumanoid(h, { coat = GOWN, seated = false, speaking = false, lipAmp = 0 } = {}) {
+  const localQuat = h.localQuat;
+  // Jaw extra rotation while speaking (lip envelope opens the jaw). Only
+  // the speaking humanoid passes speaking=true, so only its jaw opens.
   if (speaking) {
-    jawAmp += (lipAmp - jawAmp) * 0.55;
+    h.jawAmp += (lipAmp - h.jawAmp) * 0.55;
     const jo = B.jaw * 4;
-    quatAxisAngle(_q, 1, 0, 0, jawAmp * 0.55);
+    quatAxisAngle(_q, 1, 0, 0, h.jawAmp * 0.55);
     quatMultiply(_q2, localQuat[jo], localQuat[jo + 1], localQuat[jo + 2], localQuat[jo + 3],
       _q[0], _q[1], _q[2], _q[3]);
     localQuat[jo] = _q2[0]; localQuat[jo + 1] = _q2[1];
     localQuat[jo + 2] = _q2[2]; localQuat[jo + 3] = _q2[3];
   } else {
-    jawAmp += (0 - jawAmp) * 0.25;
+    h.jawAmp += (0 - h.jawAmp) * 0.25;
   }
-  forwardKinematics();
-  const P = (b) => [bonePos[b * 3], bonePos[b * 3 + 1], bonePos[b * 3 + 2]];
-  const Q = (b) => { const o = b * 4; return [boneQuat[o], boneQuat[o + 1], boneQuat[o + 2], boneQuat[o + 3]]; };
+  forwardKinematics(h);
+  const [ox, oy, oz] = h.origin;
+  const P = (b) => [h.bonePos[b * 3] + ox, h.bonePos[b * 3 + 1] + oy, h.bonePos[b * 3 + 2] + oz];
+  const Q = (b) => { const o = b * 4; return [h.boneQuat[o], h.boneQuat[o + 1], h.boneQuat[o + 2], h.boneQuat[o + 3]]; };
 
   // Legs + shoes (static, anchored at the hips frame).
   const hip = P(B.hips), hipQ = Q(B.hips);
   for (const side of [-1, 1]) {
     quatRotateVec(_v, side * 0.10, -0.05, 0, hipQ[0], hipQ[1], hipQ[2], hipQ[3]);
     const kx = hip[0] + _v[0], ky = hip[1] + _v[1], kz = hip[2] + _v[2];
-    drawSegment(kx, ky, kz, kx + side * 0.01, 0.10, kz + 0.02, 0.065, ...DARK);
-    drawBoxAt(kx + side * 0.01, 0.035, kz + 0.10, 0.11, 0.07, 0.26, 0.08, 0.08, 0.09);
+    if (seated) {
+      // Thigh forward off the table edge, shin dangling to the floor.
+      const nx = kx, ny = ky - 0.02, nz = kz + 0.38;
+      drawSegment(kx, ky, kz, nx, ny, nz, 0.065, ...DARK);
+      drawSegment(nx, ny, nz, nx + side * 0.01, 0.10, nz + 0.02, 0.055, ...DARK);
+      drawBoxAt(nx + side * 0.01, 0.035, nz + 0.10, 0.11, 0.07, 0.26, 0.08, 0.08, 0.09);
+    } else {
+      drawSegment(kx, ky, kz, kx + side * 0.01, 0.10, kz + 0.02, 0.065, ...DARK);
+      drawBoxAt(kx + side * 0.01, 0.035, kz + 0.10, 0.11, 0.07, 0.26, 0.08, 0.08, 0.09);
+    }
   }
   // Pelvis / hips block.
   drawMesh(boxMesh, hip[0], hip[1] + 0.02, hip[2], hipQ[0], hipQ[1], hipQ[2], hipQ[3],
@@ -538,7 +569,7 @@ function drawPatient(nowMs, speaking, lipAmp) {
   for (const [pb, cb, radius] of SEGMENTS) {
     const a = P(pb), c = P(cb);
     const torso = cb === B.spine || cb === B.chest;
-    drawSegment(a[0], a[1], a[2], c[0], c[1], c[2], radius, ...(torso ? GOWN : SKIN));
+    drawSegment(a[0], a[1], a[2], c[0], c[1], c[2], radius, ...(torso ? coat : SKIN));
   }
   // Joint spheres + hands.
   for (const b of [B.shoulderL, B.upperArmL, B.shoulderR, B.upperArmR, B.neck]) {
@@ -559,7 +590,6 @@ function drawPatient(nowMs, speaking, lipAmp) {
   const jp = P(B.jaw), jq = Q(B.jaw);
   drawMesh(boxMesh, jp[0], jp[1], jp[2], jq[0], jq[1], jq[2], jq[3],
     0.10, 0.05, 0.09, ...SKIN);
-  void nowMs;
 }
 
 function drawRoom() {
@@ -579,10 +609,10 @@ function drawRoom() {
   drawBoxAt(0.95, 2.05, -2.19, 0.65, 0.07, 0.02, 0.75, 0.25, 0.20);
   drawBoxAt(0.95, 1.85, -2.19, 0.65, 0.07, 0.02, 0.20, 0.60, 0.35);
   drawBoxAt(0.95, 1.65, -2.19, 0.65, 0.07, 0.02, 0.25, 0.45, 0.85);
-  // Exam table (left of the patient) + pillow block
-  drawBoxAt(-1.25, 0.62, -0.35, 0.75, 0.10, 1.9, 0.55, 0.62, 0.68);
-  drawBoxAt(-1.25, 0.30, -0.35, 0.65, 0.55, 1.7, 0.30, 0.38, 0.44);
-  drawBoxAt(-1.25, 0.72, -1.05, 0.55, 0.12, 0.45, 0.88, 0.88, 0.84);
+  // Exam table (patient seated on its front edge) + pillow block
+  drawBoxAt(-0.45, 0.62, -0.35, 0.75, 0.10, 1.9, 0.55, 0.62, 0.68);
+  drawBoxAt(-0.45, 0.30, -0.35, 0.65, 0.55, 1.7, 0.30, 0.38, 0.44);
+  drawBoxAt(-0.45, 0.72, -1.05, 0.55, 0.12, 0.45, 0.88, 0.88, 0.84);
   // Stool + supply cart silhouettes
   drawMesh(cylMesh, 1.15, 0.45, -0.9, 0, 0, 0, 1, 0.30, 0.12, 0.30, 0.35, 0.42, 0.48);
   drawMesh(cylMesh, 1.15, 0.22, -0.9, 0, 0, 0, 1, 0.05, 0.40, 0.05, 0.30, 0.34, 0.38);
@@ -594,7 +624,9 @@ function drawRoom() {
 
 const hudPhase = document.getElementById("hud-phase");
 const hudActor = document.getElementById("hud-actor");
+const hudSpeaker = document.getElementById("hud-speaker");
 const hudAnim = document.getElementById("hud-anim");
+const hudLlm = document.getElementById("hud-llm");
 const vitalsEl = document.getElementById("vitals");
 const offlineEl = document.getElementById("offline");
 const subtitleEl = document.getElementById("subtitle");
@@ -608,7 +640,7 @@ let connected = false;
 let lastTtsVersion = 0;
 let prevActorState = "";
 let speakStartMs = 0;
-const hudCache = { phase: "", actor: "", anim: "", line: "", transcriptSig: "" };
+const hudCache = { phase: "", actor: "", speaker: "", anim: "", line: "", transcriptSig: "", llm: "" };
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => (
@@ -639,6 +671,23 @@ function syncHud() {
     hudCache.anim = anim;
     hudAnim.textContent = anim;
   }
+  const speaker = roomState.activeActor || "";
+  if (speaker !== hudCache.speaker) {
+    hudCache.speaker = speaker;
+    hudSpeaker.textContent = speaker || "—";
+  }
+  const llm = roomState.lastLlmStats;
+  const llmSig = llm ? `${llm.provider}|${llm.model}|${llm.ttftMs}|${llm.tokPerSec}` : "";
+  if (llmSig !== hudCache.llm) {
+    hudCache.llm = llmSig;
+    if (llm && (llm.ttftMs > 0 || llm.tokPerSec > 0)) {
+      hudLlm.hidden = false;
+      hudLlm.textContent = `LLM ${llm.model || llm.provider || "local"} · ${Math.round(llm.ttftMs)} ms · ${llm.tokPerSec} tok/s`;
+    } else {
+      hudLlm.hidden = true;
+      hudLlm.textContent = "";
+    }
+  }
   if (line !== hudCache.line) {
     hudCache.line = line;
     subtitleEl.textContent = line;
@@ -653,7 +702,7 @@ function syncHud() {
       let html = "";
       for (let i = start; i < n; i++) {
         const item = tr[i];
-        const roleCls = item.role === "patient" ? "patient" : "clinician";
+        const roleCls = ["patient", "nurse", "examinee"].includes(item.role) ? item.role : "clinician";
         html += `<div><span class="role-${roleCls}">${escapeHtml(item.role)}:</span> ${escapeHtml(item.text)}</div>`;
       }
       transcriptEl.innerHTML = html || '<div class="role-clinician">No dialogue yet.</div>';
@@ -671,8 +720,15 @@ function syncHud() {
   }
 }
 
+function isAnyoneSpeaking() {
+  if (!roomState) return false;
+  return roomState.patientState === "speaking" ||
+    roomState.nurseState === "speaking" ||
+    roomState.actorState === "speaking";
+}
+
 function currentLipAmp(nowMs) {
-  if (!roomState || roomState.actorState !== "speaking") return 0;
+  if (!roomState || !isAnyoneSpeaking()) return 0;
   const amps = roomState.lipAmps;
   if (!amps || amps.length === 0) {
     // No envelope (scripted line without audio): gentle syllable bob.
@@ -691,9 +747,26 @@ function sendMsg(kind, payload) {
   const post = (p, b) => fetch(p, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b || {}),
   }).catch(() => {});
-  if (kind === "utterance") post("/hook/utterance", payload);
+  if (kind === "utterance" || kind === "examinee_utterance") post("/hook/utterance", payload);
   else if (kind === "advance") post("/hook/advance", {});
   else if (kind === "prompt") post("/hook/utterance", { role: "clinician", text: "Please describe your symptoms." });
+}
+
+// Examinee (headset wearer) spoke: prefer the Colyseus
+// 'examinee_utterance' message, else the HTTP hook. Either way the server
+// runs the routed patient/nurse LLM/scripted reply, voice-bridge drains
+// the pending-TTS job, and the speaking humanoid lip-syncs.
+function sendExaminee(text) {
+  const clean = String(text || "").trim();
+  if (!clean) return;
+  if (room) {
+    room.send("examinee_utterance", { role: "examinee", text: clean });
+    return;
+  }
+  fetch("/hook/utterance", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ role: "examinee", text: clean }),
+  }).catch(() => {});
 }
 
 async function connectRoom() {
@@ -742,6 +815,58 @@ document.getElementById("btn-patient").addEventListener("click", () => {
   const text = (roomState && roomState.activeLine) || "I've had chest pressure since yesterday.";
   sendMsg("utterance", { role: "patient", text });
 });
+document.getElementById("btn-nurse").addEventListener("click", () => {
+  const text = textEl.value.trim() || "His blood pressure is about 138 over 86.";
+  sendMsg("utterance", { role: "nurse", text });
+});
+
+// ------------------------------------------------------- examinee mic input
+// Browser Web Speech API push-to-talk: works on desktop Chrome and in
+// Quest Browser where available, with no whisper binary required. When
+// SpeechRecognition is unavailable, fall back to prompt().
+
+const btnTalk = document.getElementById("btn-talk");
+const SpeechRecognitionCtor = window.SpeechRecognition || window.webkitSpeechRecognition;
+let recognizer = null;
+let listening = false;
+
+function setListening(on) {
+  listening = on;
+  btnTalk.classList.toggle("listening", on);
+  btnTalk.textContent = on ? "Listening… tap to stop" : "Talk (Mic)";
+}
+
+function toggleTalk() {
+  // A user gesture here also unlocks <audio> autoplay for TTS replies.
+  audioEl.play().catch(() => {}).finally(() => { audioEl.pause(); audioEl.currentTime = 0; });
+  if (listening && recognizer) {
+    try { recognizer.stop(); } catch { /* already stopped */ }
+    return;
+  }
+  if (!SpeechRecognitionCtor) {
+    const answer = window.prompt("Speech recognition is not available in this browser. Type your question for the patient or nurse:");
+    if (answer) sendExaminee(answer);
+    return;
+  }
+  recognizer = new SpeechRecognitionCtor();
+  recognizer.continuous = false;
+  recognizer.interimResults = false;
+  recognizer.lang = "en-US";
+  recognizer.onresult = (ev) => {
+    const transcript = ev.results && ev.results[0] && ev.results[0][0]
+      ? ev.results[0][0].transcript : "";
+    if (transcript) sendExaminee(transcript);
+  };
+  recognizer.onend = () => setListening(false);
+  recognizer.onerror = () => setListening(false);
+  try {
+    recognizer.start();
+    setListening(true);
+  } catch {
+    setListening(false);
+  }
+}
+btnTalk.addEventListener("click", toggleTalk);
 document.getElementById("btn-advance").addEventListener("click", () => {
   sendMsg("advance");
 });
@@ -792,7 +917,9 @@ async function enterVR() {
     });
     xrRefSpace = await xrSession.requestReferenceSpace("local-floor")
       .catch(() => xrSession.requestReferenceSpace("local"));
-    xrSession.addEventListener("selectstart", () => sendMsg("prompt"));
+    // Trigger toggles examinee listening (Web Speech / prompt fallback);
+    // squeeze advances the exam phase.
+    xrSession.addEventListener("selectstart", () => toggleTalk());
     xrSession.addEventListener("squeezestart", () => sendMsg("advance"));
     xrSession.addEventListener("end", () => {
       xrSession = null;
@@ -835,10 +962,21 @@ function renderScene(nowMs) {
   gl.useProgram(prog);
   gl.bindVertexArray(null);
 
-  sampleClip(roomState?.currentAnim || "idle", nowMs);
-  const speaking = !!roomState && roomState.actorState === "speaking";
+  // Each humanoid slerps its own clip; per-actor fields fall back to the
+  // mirrored currentAnim/actorState for older server states.
+  const activeActor = roomState?.activeActor === "nurse" ? "nurse" : "patient";
+  const patientAnim = roomState?.patientAnim || (activeActor === "patient" ? roomState?.currentAnim : "breathe") || "breathe";
+  const nurseAnim = roomState?.nurseAnim || (activeActor === "nurse" ? roomState?.currentAnim : "idle") || "idle";
+  sampleClip(patientH, patientAnim, nowMs);
+  sampleClip(nurseH, nurseAnim, nowMs);
+  const lipAmp = currentLipAmp(nowMs);
+  const patientSpeaking = !!roomState && (roomState.patientState === "speaking" ||
+    (activeActor === "patient" && roomState.actorState === "speaking"));
+  const nurseSpeaking = !!roomState && (roomState.nurseState === "speaking" ||
+    (activeActor === "nurse" && roomState.actorState === "speaking"));
   drawRoom();
-  drawPatient(nowMs, speaking, currentLipAmp(nowMs));
+  drawHumanoid(patientH, { coat: GOWN, seated: true, speaking: patientSpeaking, lipAmp });
+  drawHumanoid(nurseH, { coat: NURSE_COAT, seated: false, speaking: nurseSpeaking, lipAmp });
   gl.bindVertexArray(null);
 }
 
@@ -876,7 +1014,8 @@ function frameLoop(nowMs, frame) {
 
 resizeCanvas();
 loadClips().then(() => {
-  currentAnimName = null; // force clip timer reset on first sample
+  patientH.currentAnimName = null; // force clip timer reset on first sample
+  nurseH.currentAnimName = null;
 });
 connectRoom();
 requestAnimationFrame(frameLoop);

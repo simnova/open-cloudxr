@@ -14,13 +14,29 @@
 // Pluggable pieces (all optional, everything degrades gracefully):
 //   STT: $SPEECH_CPP_BIN or $MULTIMODAL_CPP_BIN or `whisper-cli` on PATH,
 //        spawned as [bin, -f, utt.wav] (override args with $STT_ARGS_JSON,
-//        an array template using "{wav}"). 8 s timeout. Without a binary,
-//        raw mic audio is ignored (demo-stdin and the web UI still work).
-//   LLM: when $LLAMA_MODEL is set and /opt/homebrew/bin/llama-cli exists,
-//        one-shot reply; any failure falls back to clips/clinical-script.json.
+//        an array template using "{wav}"). 8 s timeout. Or an
+//        OpenAI-compatible HTTP STT: $STT_BASE_URL -> POST
+//        <base>/v1/audio/transcriptions. Without either, raw mic audio is
+//        ignored (demo-stdin and the web UI still work).
+//   LLM: OpenAI-compatible local-llama / mlx-lm endpoint via llm-actor.mjs
+//        when $OPENCLINXR_LOCAL_LLAMA_BASE_URL is set (model
+//        $OPENCLINXR_LOCAL_LLAMA_MODEL / $LOCAL_LLM_MODEL, default
+//        qwen3-8b; thinking strictly off). The exam server runs the same
+//        llm-actor reply for browser-originated utterances; any failure
+//        falls back seamlessly to clips/clinical-script.json. Legacy
+//        $LLAMA_MODEL + llama-cli one-shot is still tried when the HTTP
+//        endpoint is unconfigured and the server is unreachable.
+//   Browser ingress: utterances spoken in the Quest/desktop page (Web
+//        Speech API -> Colyseus 'examinee_utterance' or POST
+//        /hook/utterance) queue pending-TTS jobs on the server; the bridge
+//        polls GET /hook/pending-tts, synthesizes speech, and posts
+//        /hook/speak so the correct humanoid lip-syncs.
 //   TTS: $SPEECH_TTS_BIN as [bin, -o, out.wav, text] (or $SPEECH_CPP_BIN /
 //        $MULTIMODAL_CPP_BIN when $TTS_ENABLED=1, args from $TTS_ARGS_JSON
-//        with "{wav}"/"{text}" placeholders); else macOS /usr/bin/say;
+//        with "{wav}"/"{text}" placeholders); else macOS /usr/bin/say with
+//        a distinct voice per actor (-v Samantha nurse, -v Daniel patient,
+//        overridable via $OPENCLINXR_NURSE_VOICE / $OPENCLINXR_PATIENT_VOICE,
+//        falling back to the default voice if a named voice is missing);
 //        else a generated tone WAV so the lip-sync pipeline still runs.
 //
 // Exam server target: $EXAM_DEMO_URL (default http://127.0.0.1:$PORT|2567).
@@ -37,8 +53,9 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { VadSegmenter, pcmBytesToInt16 } from "./vad.mjs";
-import { respond } from "./responder.mjs";
+import { replyWithFallback } from "./llm-actor.mjs";
 
 const MIC_BASE = (process.env.OPENCLOUDXR_BASE_URL || "http://127.0.0.1:8080").replace(/\/+$/, "");
 const EXAM_URL = (
@@ -164,7 +181,21 @@ async function withTempDir(fn) {
 
 // --------------------------------------------------------------------- TTS
 
-async function synthesizeSpeech(text) {
+// Distinct macOS say voices per actor (nurse Samantha, patient Daniel by
+// default). Empty env override = default voice. A named voice that is not
+// installed makes say fail, in which case we retry with no -v flag.
+export function sayVoiceForActor(actor) {
+  if (actor === "nurse") {
+    return process.env.OPENCLINXR_NURSE_VOICE !== undefined
+      ? process.env.OPENCLINXR_NURSE_VOICE
+      : "Samantha";
+  }
+  return process.env.OPENCLINXR_PATIENT_VOICE !== undefined
+    ? process.env.OPENCLINXR_PATIENT_VOICE
+    : "Daniel";
+}
+
+async function synthesizeSpeech(text, actor = "patient") {
   const ttsBin =
     process.env.SPEECH_TTS_BIN ||
     (process.env.TTS_ENABLED === "1"
@@ -184,17 +215,21 @@ async function synthesizeSpeech(text) {
     log("[bridge] configured TTS binary failed; falling back");
   }
   if (process.platform === "darwin" && existsSync(SAY_BIN)) {
-    const wav = await withTempDir(async (dir) => {
+    const trySay = async (voiceArgs) => withTempDir(async (dir) => {
       const out = path.join(dir, "say.wav");
       const r = await run(
         SAY_BIN,
-        ["-o", out, "--data-format=LEI16@22050", String(text)],
+        [...voiceArgs, "-o", out, "--data-format=LEI16@22050", String(text)],
         { timeoutMs: 20000 },
       );
       if (r.code !== 0 || !existsSync(out)) return null;
       const data = readFileSync(out);
       return isWav(data) && data.length > 44 ? data : null;
     });
+    const voice = sayVoiceForActor(actor);
+    const wav = voice
+      ? (await trySay(["-v", voice])) || (await trySay([]))
+      : await trySay([]);
     if (wav) return wav;
     log("[bridge] /usr/bin/say output unusable; using tone fallback");
   }
@@ -209,7 +244,34 @@ function resolveSttBin() {
   return findOnPath("whisper-cli");
 }
 
+export function hasStt() {
+  return Boolean(resolveSttBin() || process.env.STT_BASE_URL);
+}
+
+// OpenAI-compatible HTTP STT: POST <base>/v1/audio/transcriptions.
+async function transcribeViaHttp(samples) {
+  const base = String(process.env.STT_BASE_URL || "").replace(/\/+$/, "");
+  if (!base) return null;
+  const url = base.endsWith("/v1") ? `${base}/audio/transcriptions` : `${base}/v1/audio/transcriptions`;
+  const form = new FormData();
+  form.append("file", new Blob([encodeWavPcm16(samples, 16000)], { type: "audio/wav" }), "utt.wav");
+  if (process.env.STT_MODEL) form.append("model", process.env.STT_MODEL);
+  const resp = await fetch(url, {
+    method: "POST",
+    body: form,
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!resp.ok) return null;
+  const json = await resp.json().catch(() => null);
+  const text = String(json?.text ?? "").trim();
+  return text.length > 0 ? text : null;
+}
+
 async function transcribeUtterance(samples) {
+  if (process.env.STT_BASE_URL) {
+    const httpText = await transcribeViaHttp(samples).catch(() => null);
+    if (httpText) return httpText;
+  }
   const bin = resolveSttBin();
   if (!bin) return null;
   return withTempDir(async (dir) => {
@@ -276,33 +338,121 @@ async function examGetHealth() {
   return resp.json();
 }
 
-async function handleClinicianText(text) {
+// Unified examinee-speech flow (mic STT, stdin, or browser-originated
+// text drained from the server queue): the exam server is the reply
+// authority when reachable (it appends the transcript and runs the
+// routed local-llama/scripted reply via llm-actor); when unreachable the
+// bridge computes the same reply locally. Either way speech is
+// synthesized with the routed actor's voice and posted to /hook/speak so
+// only that humanoid lip-syncs.
+async function handleExamineeText(text) {
   const clean = String(text).trim();
   if (!clean) return;
   let phase = "history";
+  let serverReply = null;
   try {
     phase = (await examGetHealth()).phase || phase;
   } catch {
-    // exam server unreachable yet; scripted defaults still apply
+    // exam server unreachable yet; local reply below still applies
   }
-  const scripted = respond(clean, phase);
-  const llm = await llmReply(clean, phase).catch(() => null);
-  const replyText = llm || scripted.text;
-  log(`[bridge] clinician: ${clean}`);
-  log(`[bridge] patient (${llm ? "llm" : "scripted"}): ${replyText}`);
-  await examPost("/hook/utterance", { role: "clinician", text: clean });
-  const wav = await synthesizeSpeech(replyText);
-  await examPost("/hook/speak", {
-    text: replyText,
-    anim: scripted.anim,
-    wavBase64: wav.toString("base64"),
-  });
+  try {
+    const posted = await examPost("/hook/utterance", {
+      role: "examinee",
+      text: clean,
+      source: "voice-bridge",
+    });
+    serverReply = posted?.reply || null;
+  } catch {
+    serverReply = null;
+  }
+  let reply = serverReply;
+  if (!reply) {
+    reply = await replyWithFallback({ text: clean, phase }).catch(() => null);
+    if (!reply) {
+      const legacy = await llmReply(clean, phase).catch(() => null);
+      if (legacy) reply = { actor: "patient", text: legacy, anim: "nod", source: "llm", llmStats: null };
+    }
+  }
+  if (!reply) return;
+  const replyText = reply.text;
+  const actor = reply.actor === "nurse" ? "nurse" : "patient";
+  log(`[bridge] examinee: ${clean}`);
+  log(`[bridge] ${actor} (${reply.source || "scripted"}): ${replyText}`);
+  const wav = await synthesizeSpeech(replyText, actor);
+  try {
+    await examPost("/hook/speak", {
+      actor,
+      text: replyText,
+      anim: reply.anim,
+      wavBase64: wav.toString("base64"),
+      ttftMs: reply.llmStats?.ttftMs,
+      tokPerSec: reply.llmStats?.tokPerSec,
+    });
+  } catch (err) {
+    log(`[bridge] /hook/speak failed: ${err?.message ?? err}`);
+  }
+}
+
+// Backward-compatible alias (older name for the same flow).
+const handleClinicianText = handleExamineeText;
+
+// Drain browser/headset-originated actor replies queued by the exam
+// server (GET /hook/pending-tts) and speak them with per-actor voices.
+async function drainPendingTts() {
+  let resp;
+  try {
+    resp = await fetch(`${EXAM_URL}/hook/pending-tts`, {
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch {
+    return 0;
+  }
+  if (!resp.ok) return 0;
+  const body = await resp.json().catch(() => ({}));
+  const jobs = Array.isArray(body?.jobs) ? body.jobs : [];
+  for (const job of jobs) {
+    const actor = job.actor === "nurse" ? "nurse" : "patient";
+    try {
+      log(`[bridge] browser utterance -> ${actor}: ${job.text}`);
+      const wav = await synthesizeSpeech(job.text, actor);
+      await examPost("/hook/speak", {
+        actor,
+        text: job.text,
+        anim: job.anim,
+        wavBase64: wav.toString("base64"),
+        ttftMs: job.llmStats?.ttftMs,
+        tokPerSec: job.llmStats?.tokPerSec,
+      });
+    } catch (err) {
+      log(`[bridge] pending-tts job failed: ${err?.message ?? err}`);
+    }
+  }
+  return jobs.length;
+}
+
+let pollTimer = null;
+let polling = false;
+function startPendingPoller(intervalMs = 700) {
+  if (pollTimer) return;
+  pollTimer = setInterval(async () => {
+    if (polling) return;
+    polling = true;
+    try {
+      await drainPendingTts();
+    } catch {
+      // exam server not up yet; keep polling quietly
+    } finally {
+      polling = false;
+    }
+  }, intervalMs);
+  pollTimer.unref?.();
 }
 
 // ------------------------------------------------------------------- modes
 
 async function demoStdinMode() {
-  log(`[bridge] demo-stdin mode: type clinician lines, Ctrl-C to stop (exam server: ${EXAM_URL})`);
+  startPendingPoller();
+  log(`[bridge] demo-stdin mode: type examinee lines, Ctrl-C to stop (exam server: ${EXAM_URL})`);
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   for await (const line of rl) {
     const text = line.trim();
@@ -318,19 +468,19 @@ async function demoStdinMode() {
 let sttWarned = false;
 
 async function handleMicUtterance(samples) {
-  if (!resolveSttBin()) {
+  if (!hasStt()) {
     if (!sttWarned) {
       sttWarned = true;
       log(
-        "[bridge] no STT binary configured (SPEECH_CPP_BIN / MULTIMODAL_CPP_BIN / whisper-cli); " +
-          "ignoring raw mic audio. --demo-stdin and the web UI buttons still work.",
+        "[bridge] no STT configured (SPEECH_CPP_BIN / MULTIMODAL_CPP_BIN / whisper-cli / STT_BASE_URL); " +
+          "ignoring raw mic audio. --demo-stdin, the browser Talk (Mic) button, and the web UI still work.",
       );
     }
     return;
   }
   const text = await transcribeUtterance(samples).catch(() => null);
   if (!text) return;
-  await handleClinicianText(text);
+  await handleExamineeText(text);
 }
 
 async function streamMicOnce(signal) {
@@ -372,6 +522,7 @@ async function streamMicOnce(signal) {
 }
 
 async function micMode() {
+  startPendingPoller();
   const controller = new AbortController();
   const stop = () => controller.abort();
   process.on("SIGINT", stop);
@@ -401,12 +552,28 @@ async function micMode() {
 
 // -------------------------------------------------------------------- main
 
-const args = process.argv.slice(2);
-if (args.includes("--demo-stdin")) {
-  await demoStdinMode();
-} else if (args.includes("--help") || args.includes("-h")) {
-  log("usage: node voice-bridge.mjs [--demo-stdin]");
-  log("  default: stream mic from OPENCLOUDXR_BASE_URL (default http://127.0.0.1:8080)");
-} else {
-  await micMode();
+export {
+  synthesizeSpeech,
+  handleExamineeText,
+  handleClinicianText,
+  drainPendingTts,
+  startPendingPoller,
+  transcribeUtterance,
+  llmReply,
+};
+
+const isMain =
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMain) {
+  const args = process.argv.slice(2);
+  if (args.includes("--demo-stdin")) {
+    await demoStdinMode();
+  } else if (args.includes("--help") || args.includes("-h")) {
+    log("usage: node voice-bridge.mjs [--demo-stdin]");
+    log("  default: stream mic from OPENCLOUDXR_BASE_URL (default http://127.0.0.1:8080)");
+  } else {
+    await micMode();
+  }
 }

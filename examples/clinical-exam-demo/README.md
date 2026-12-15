@@ -1,7 +1,12 @@
 # Clinical Exam Demo (Colyseus + Voice + WebXR)
 
-Self-contained demo: a Colyseus exam room drives a 12-bone procedural
-patient (WebGL2/WebXR) through intro → history → vitals → summary.
+Self-contained demo: a Colyseus exam room drives two 12-bone procedural
+humanoids — the patient (seated on the exam table) and the nurse
+(standing bedside to the right, bright clinical coat) — through
+intro → history → vitals → summary. The examinee (the person wearing
+the Quest 3 headset) can speak, and both humanoids answer in character
+via a local OpenAI-compatible LLM endpoint (thinking strictly off,
+hidden-truth guardrail) or the scripted responder fallback.
 No Go files touched; everything lives in this directory.
 
 ## Quickstart
@@ -18,8 +23,77 @@ npm test         # offline: VAD, responder, anims, server hooks
 ```
 
 Desktop: drag to orbit, use the buttons (Simulate Clinician Speech with
-preset questions, Simulate Patient Speech, Advance Phase). In VR,
-trigger (select) = prompt, squeeze = advance.
+preset questions, Simulate Patient/Nurse Speech, Advance Phase), or tap
+**Talk (Mic)** and speak. In VR, trigger (select) toggles listening,
+squeeze = advance.
+
+## Examinee speaks (Quest 3 headset + desktop)
+
+- Browser **Talk (Mic)** toggle / push-to-talk uses the Web Speech API
+  (`window.SpeechRecognition || window.webkitSpeechRecognition`) so the
+  headset wearer can talk directly — no whisper binary required. The
+  utterance goes over Colyseus `examinee_utterance` (or
+  `POST /hook/utterance` `{role:"examinee"|"clinician", text}`; the two
+  roles are identical). The server routes it (`routeActor` in
+  `llm-actor.mjs`): vitals/ECG/chart/labs/orders → nurse;
+  symptoms/history/pain/meds → patient.
+- The room broadcasts `examinee_utterance` and queues the actor reply;
+  `voice-bridge.mjs` drains it via `GET /hook/pending-tts`, synthesizes
+  speech, and posts `/hook/speak {actor, text, anim, wavBase64, ttftMs,
+  tokPerSec}` — only the speaking humanoid lip-syncs to
+  `/tts/current.wav?v=<ttsVersion>`.
+- VR bindings: controller **selectstart** toggles listening (or falls
+  back to `prompt()` when SpeechRecognition is unavailable in the
+  browser), **squeezestart** advances the phase.
+- ExamState keeps the backward-compatible fields (`examPhase`,
+  `actorState`, `currentAnim`, `transcript`, `activeLine`, `lipAmps`,
+  `ttsVersion` — mirroring the active actor) and adds `activeActor`
+  (`patient`|`nurse`), per-actor `patientAnim`/`patientState` +
+  `nurseAnim`/`nurseState`, and `lastLlmStats {provider, model, ttftMs,
+  tokPerSec}` (also exposed in `GET /health`; the HUD shows live
+  local-llama latency when active).
+
+## Local LLM actor dialogue (thinking strictly off)
+
+Set the base URL (server and/or bridge process). Unset/unreachable →
+clean fallback to `clips/clinical-script.json` with zero crash.
+
+```sh
+# Option A: llama.cpp server (Qwen3-4B-Q4_K_M, qwen3-8b, ...)
+llama-server -m Qwen3-4B-Q4_K_M.gguf --port 8081 --host 127.0.0.1
+export OPENCLINXR_LOCAL_LLAMA_BASE_URL=http://127.0.0.1:8081
+export OPENCLINXR_LOCAL_LLAMA_MODEL=qwen3-8b
+
+# Option B: mlx-lm server (Qwen3.6-35B-A3B 4-bit)
+python -m mlx_lm.server \
+  --model mlx-community/Qwen3.6-35B-A3B-4bit --port 8081 --host 127.0.0.1
+export OPENCLINXR_LOCAL_LLAMA_BASE_URL=http://127.0.0.1:8081/v1
+export OPENCLINXR_LOCAL_LLAMA_MODEL=mlx-community/Qwen3.6-35B-A3B-4bit
+```
+
+- Base URL accepts `http://127.0.0.1:8081`, `.../v1`, or the full
+  `.../v1/chat/completions`; it normalizes to `<base>/v1/chat/completions`.
+- Model: `$OPENCLINXR_LOCAL_LLAMA_MODEL || $LOCAL_LLM_MODEL || qwen3-8b`
+  (identical wiring for llama.cpp GGUF and mlx-lm 4-bit models).
+- Thinking OFF, three ways: request body sends
+  `chat_template_kwargs: { enable_thinking: false }`, Qwen user turns get
+  a trailing `/no_think`, and any stray `<think>...</think>` block is
+  stripped from the streamed reply before it is spoken.
+- Streaming SSE measures exact TTFT (first content token, ms) and tok/s
+  (completion tokens / decode duration), surfaced as `lastLlmStats`.
+- Hidden-truth guardrail (system prompts in `llm-actor.mjs`): the
+  patient prompt carries the private ground truth (58yo, exertional
+  substernal chest pressure radiating to left jaw, diaphoresis,
+  lisinopril, penicillin allergy; possible NSTEMI/ACS) and the nurse
+  prompt holds chart vitals (BP 138/86, HR 92, SpO2 97%, temp 36.8C,
+  ECG only when ordered). Neither reveals diagnosis, hidden symptoms,
+  allergies, or vitals/results unless explicitly asked/ordered; both
+  answer in 1–2 spoken sentences (≤35 words) for immediate TTS and pick
+  an animation tag from `[idle, breathe, nod, cough, point_chest, wave]`.
+- macOS `/usr/bin/say` voices per actor: nurse `Samantha`, patient
+  `Daniel` (override with `$OPENCLINXR_NURSE_VOICE` /
+  `$OPENCLINXR_PATIENT_VOICE`; missing named voices fall back to the
+  default voice).
 
 ## Voice bridge
 
@@ -33,9 +107,14 @@ Optional pluggable pieces (all degrade gracefully):
 
 - `SPEECH_CPP_BIN` / `MULTIMODAL_CPP_BIN` / `whisper-cli` on PATH — STT,
   spawned as `[bin, -f, utt.wav]` with an 8 s timeout
-  (`STT_ARGS_JSON` overrides the arg template, `{wav}` placeholder).
-- `LLAMA_MODEL` + `/opt/homebrew/bin/llama-cli` — one-shot local LLM
-  patient replies; any error falls back to `clips/clinical-script.json`.
+  (`STT_ARGS_JSON` overrides the arg template, `{wav}` placeholder);
+  or `$STT_BASE_URL` → `POST <base>/v1/audio/transcriptions`
+  (`$STT_MODEL` optional).
+- `OPENCLINXR_LOCAL_LLAMA_BASE_URL` + model (see above) — streamed
+  local-llama/mlx-lm actor dialogue via `llm-actor.mjs`; unreachable or
+  unset falls back to `clips/clinical-script.json`. Legacy `LLAMA_MODEL`
+  + `/opt/homebrew/bin/llama-cli` one-shot is only used when the exam
+  server is unreachable and no HTTP endpoint is configured.
 - `SPEECH_TTS_BIN` (`[bin, -o, out.wav, text]`, or `TTS_ENABLED=1` +
   `TTS_ARGS_JSON` with `{wav}`/`{text}` for speech.cpp-style bins);
   otherwise macOS `/usr/bin/say -o … --data-format=LEI16@22050`, else a
@@ -51,7 +130,11 @@ kimodo-mlx — and reload the page. No code changes needed.
 
 ## Files
 
-`server.mjs` Colyseus room + HTTP hooks + static host ·
-`responder.mjs` + `clips/clinical-script.json` scripted patient ·
-`vad.mjs` energy VAD · `voice-bridge.mjs` mic/stdin bridge ·
-`public/index.html` WebXR client · `test/demo.test.mjs` offline tests.
+`server.mjs` Colyseus room (multi-humanoid ExamState) + HTTP hooks +
+static host · `llm-actor.mjs` local-llama/mlx-lm patient+nurse dialogue
+(guardrail, thinking-off, TTFT/tok-s, scripted fallback) ·
+`responder.mjs` + `clips/clinical-script.json` scripted lines ·
+`vad.mjs` energy VAD · `voice-bridge.mjs` mic/stdin/browser bridge
+(per-actor say voices, pending-TTS drain) ·
+`public/index.html` WebXR client (patient + nurse, Talk (Mic)) ·
+`test/demo.test.mjs` offline tests (incl. mocked SSE LLM server).

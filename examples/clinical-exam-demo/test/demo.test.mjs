@@ -2,12 +2,21 @@
 // zero headset. Run with: npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createServer as createHttpServer } from "node:http";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { segmentUtterances } from "../vad.mjs";
 import { respond } from "../responder.mjs";
 import { createExamServer } from "../server.mjs";
+import {
+  chatWithActor,
+  replyWithFallback,
+  routeActor,
+  buildSystemPrompt,
+  getLlmConfig,
+  normalizeBaseUrl,
+} from "../llm-actor.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(HERE, "..");
@@ -171,4 +180,234 @@ test("(5) ephemeral server: health, utterance flow, speak + TTS wav", async () =
   } finally {
     await app.close();
   }
+});
+
+// ------------------------------------------------------- llm-actor (offline)
+
+const LLM_REPLY =
+  "<think>hidden reasoning: possible NSTEMI, never say this out loud</think>" +
+  "Pressure 6 of 10, worse on exertion, and it radiates to my jaw. [anim:point_chest]";
+
+// Mock OpenAI-compatible SSE server: captures the request, then streams
+// the reply in small chunks with delays so TTFT/tok-per-sec are measurable.
+async function startMockLlmServer(chunks, { chunkDelayMs = 25 } = {}) {
+  const captured = { requests: [] };
+  const server = createHttpServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    captured.requests.push({ url: req.url, body: body ? JSON.parse(body) : null });
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+    for (const piece of chunks) {
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece } }] })}\n\n`);
+      await new Promise((r) => setTimeout(r, chunkDelayMs));
+    }
+    res.end("data: [DONE]\n\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return {
+    base: `http://127.0.0.1:${port}`,
+    captured,
+    async close() {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+const LLM_CHUNKS = [
+  "<think>hidden reasoning: possible NSTEMI, ",
+  "never say this out loud</think>Pressure 6 of 10, ",
+  "worse on exertion, and it radiates ",
+  "to my jaw. [anim:point_chest]",
+];
+
+test("(6) llm-actor payload: thinking off in body + hidden-truth guardrail prompt", async () => {
+  const mock = await startMockLlmServer(LLM_CHUNKS);
+  try {
+    const env = {
+      OPENCLINXR_LOCAL_LLAMA_BASE_URL: mock.base, // no /v1 suffix: must normalize
+      OPENCLINXR_LOCAL_LLAMA_MODEL: "qwen3-8b",
+    };
+    const result = await chatWithActor({
+      text: "does the chest pain radiate?",
+      phase: "history",
+      env,
+    });
+    assert.ok(result, "chatWithActor should succeed against the mock SSE server");
+    assert.equal(mock.captured.requests.length, 1);
+    const { url, body } = mock.captured.requests[0];
+    assert.equal(url, "/v1/chat/completions");
+    assert.equal(body.model, "qwen3-8b");
+    assert.equal(body.stream, true);
+    assert.deepEqual(body.chat_template_kwargs, { enable_thinking: false });
+    const system = body.messages.find((m) => m.role === "system")?.content || "";
+    assert.match(system, /NEVER reveal/);
+    assert.match(system, /HIDDEN GROUND TRUTH/);
+    assert.match(system, /possible NSTEMI/);
+    const user = body.messages.find((m) => m.role === "user")?.content || "";
+    assert.match(user, /\/no_think/);
+
+    // Nurse prompt carries chart vitals + asks-only guardrail.
+    await chatWithActor({ text: "nurse, what is the blood pressure and ECG?", phase: "history", env });
+    const nurseSystem =
+      mock.captured.requests[1].body.messages.find((m) => m.role === "system")?.content || "";
+    assert.match(nurseSystem, /138\/86/);
+    assert.match(nurseSystem, /ECG/);
+    assert.match(nurseSystem, /NEVER reveal/);
+    assert.match(buildSystemPrompt("patient"), /penicillin/);
+  } finally {
+    await mock.close();
+  }
+});
+
+test("(7) llm-actor strips <think> blocks and computes TTFT + tok/s", async () => {
+  const mock = await startMockLlmServer(LLM_CHUNKS, { chunkDelayMs: 30 });
+  try {
+    const result = await chatWithActor({
+      text: "does the chest pain radiate?",
+      phase: "history",
+      env: {
+        OPENCLINXR_LOCAL_LLAMA_BASE_URL: `${mock.base}/v1`,
+        OPENCLINXR_LOCAL_LLAMA_MODEL: "qwen3-8b",
+      },
+    });
+    assert.ok(result);
+    assert.equal(result.actor, "patient");
+    assert.ok(!result.text.includes("<think>"), "think tags must be stripped");
+    assert.ok(!result.text.includes("hidden reasoning"), "think content must be stripped");
+    assert.ok(!result.text.includes("NSTEMI"), "hidden diagnosis must not leak into speech");
+    assert.equal(result.text, "Pressure 6 of 10, worse on exertion, and it radiates to my jaw.");
+    assert.equal(result.anim, "point_chest");
+    assert.equal(result.provider, "local-llama");
+    assert.equal(result.model, "qwen3-8b");
+    assert.ok(Number.isFinite(result.ttftMs) && result.ttftMs >= 0, `ttftMs=${result.ttftMs}`);
+    assert.ok(result.completionTokens >= LLM_CHUNKS.length, `tokens=${result.completionTokens}`);
+    // 4 chunks at 30 ms spacing => decode tok/s roughly 4 / 0.09s ~ 44 tok/s.
+    assert.ok(result.tokPerSec > 1 && result.tokPerSec < 1000, `tokPerSec=${result.tokPerSec}`);
+  } finally {
+    await mock.close();
+  }
+});
+
+test("(8) routeActor: nurse for vitals/ECG, patient for symptoms", () => {
+  assert.equal(routeActor("nurse, what is the blood pressure and ECG?", "history"), "nurse");
+  assert.equal(routeActor("does the chest pain radiate?", "history"), "patient");
+  assert.equal(routeActor("what are the vitals?", "intro"), "nurse");
+  assert.equal(routeActor("what medication do you take?", "history"), "patient");
+});
+
+test("(9) multi-humanoid ExamRoom: activeActor, per-actor state/anim, lastLlmStats", async () => {
+  const savedBase = process.env.OPENCLINXR_LOCAL_LLAMA_BASE_URL;
+  const savedModel = process.env.OPENCLINXR_LOCAL_LLAMA_MODEL;
+  delete process.env.OPENCLINXR_LOCAL_LLAMA_BASE_URL;
+  delete process.env.OPENCLINXR_LOCAL_LLAMA_MODEL;
+  const app = createExamServer();
+  const port = await app.listen(0);
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    // Nurse speaks via /hook/speak with LLM latency stats.
+    let resp = await fetch(`${base}/hook/speak`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        actor: "nurse",
+        text: "Blood pressure 138 over 86.",
+        anim: "point_chest",
+        wavBase64: makeTestWavBase64(2),
+        ttftMs: 123,
+        tokPerSec: 42.5,
+      }),
+    });
+    assert.equal(resp.status, 200);
+    const spoken = await resp.json();
+    assert.equal(spoken.actor, "nurse");
+    assert.equal(spoken.activeActor, "nurse");
+
+    let health = await (await fetch(`${base}/health`)).json();
+    assert.equal(health.activeActor, "nurse");
+    assert.equal(health.nurseState, "speaking");
+    assert.equal(health.nurseAnim, "point_chest");
+    assert.equal(health.patientState, "idle");
+    assert.equal(health.lastLlmStats.ttftMs, 123);
+    assert.equal(health.lastLlmStats.tokPerSec, 42.5);
+    assert.equal(health.lastLlmStats.provider, "local-llama");
+    // Colyseus ExamState mirrors the same fields.
+    assert.equal(app.state.activeActor, "nurse");
+    assert.equal(app.state.nurseAnim, "point_chest");
+    assert.equal(app.state.lastLlmStats.ttftMs, 123);
+    assert.equal(app.state.lastLlmStats.tokPerSec, 42.5);
+
+    // Examinee-speaks ingress: pain question routes back to the patient.
+    resp = await fetch(`${base}/hook/utterance`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ role: "examinee", text: "does the chest pain radiate?" }),
+    });
+    assert.equal(resp.status, 200);
+    const utter = await resp.json();
+    assert.equal(utter.reply.actor, "patient");
+    assert.equal(utter.reply.text, EXPECTED_PAIN);
+    await waitFor(async () => {
+      const h = await (await fetch(`${base}/health`)).json();
+      return h.activeActor === "patient" && h.patientState === "speaking" ? h : null;
+    });
+    health = await (await fetch(`${base}/health`)).json();
+    assert.equal(health.activeActor, "patient");
+    assert.equal(health.patientAnim, "nod");
+    assert.equal(health.currentAnim, "nod");
+    assert.equal(health.activeLine, EXPECTED_PAIN);
+
+    // Browser-originated utterance queued a pending-TTS job for the bridge.
+    resp = await fetch(`${base}/hook/pending-tts`);
+    const pending = await resp.json();
+    assert.equal(pending.jobs.length, 1);
+    assert.equal(pending.jobs[0].actor, "patient");
+  } finally {
+    await app.close();
+    if (savedBase !== undefined) process.env.OPENCLINXR_LOCAL_LLAMA_BASE_URL = savedBase;
+    if (savedModel !== undefined) process.env.OPENCLINXR_LOCAL_LLAMA_MODEL = savedModel;
+  }
+});
+
+test("(10) llm-actor falls back to scripted responder when endpoint unreachable", async () => {
+  assert.equal(getLlmConfig({}).configured, false);
+  assert.equal(getLlmConfig({}).url, "");
+  assert.equal(
+    normalizeBaseUrl("http://127.0.0.1:8081"),
+    "http://127.0.0.1:8081/v1/chat/completions",
+  );
+  assert.equal(
+    normalizeBaseUrl("http://127.0.0.1:8081/v1"),
+    "http://127.0.0.1:8081/v1/chat/completions",
+  );
+  assert.equal(
+    normalizeBaseUrl("http://127.0.0.1:8081/v1/chat/completions"),
+    "http://127.0.0.1:8081/v1/chat/completions",
+  );
+
+  const reply = await replyWithFallback({
+    text: "where is the pain?",
+    phase: "history",
+    env: {
+      // Port 1 refuses instantly: unreachable local-llama endpoint.
+      OPENCLINXR_LOCAL_LLAMA_BASE_URL: "http://127.0.0.1:1",
+      OPENCLINXR_LOCAL_LLAMA_MODEL: "qwen3-8b",
+    },
+    timeoutMs: 3000,
+  });
+  assert.equal(reply.source, "scripted");
+  assert.equal(reply.actor, "patient");
+  assert.equal(reply.text, EXPECTED_PAIN);
+  assert.equal(reply.llmStats, null);
+
+  // Unconfigured (no base URL) also falls back cleanly, routed to nurse.
+  const nurseReply = await replyWithFallback({
+    text: "nurse, what is the blood pressure?",
+    phase: "history",
+    env: {},
+  });
+  assert.equal(nurseReply.source, "scripted");
+  assert.equal(nurseReply.actor, "nurse");
+  assert.match(nurseReply.text, /138 over 86/);
 });

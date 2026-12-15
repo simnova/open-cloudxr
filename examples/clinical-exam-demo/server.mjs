@@ -20,6 +20,7 @@ import { Server, Room } from "@colyseus/core";
 import { WebSocketTransport } from "@colyseus/ws-transport";
 import { Schema, type, ArraySchema } from "@colyseus/schema";
 import { respond } from "./responder.mjs";
+import { replyWithFallback, routeActor } from "./llm-actor.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(HERE, "public");
@@ -42,6 +43,22 @@ type("string")(TranscriptLine.prototype, "role");
 type("string")(TranscriptLine.prototype, "text");
 type("number")(TranscriptLine.prototype, "t");
 
+// Live local-llama latency stats for the most recent LLM reply (mirrored
+// into GET /health as lastLlmStats so the HUD can display TTFT / tok/s).
+export class LlmStats extends Schema {
+  constructor() {
+    super();
+    this.provider = "";
+    this.model = "";
+    this.ttftMs = 0;
+    this.tokPerSec = 0;
+  }
+}
+type("string")(LlmStats.prototype, "provider");
+type("string")(LlmStats.prototype, "model");
+type("number")(LlmStats.prototype, "ttftMs");
+type("number")(LlmStats.prototype, "tokPerSec");
+
 export class ExamState extends Schema {
   constructor() {
     super();
@@ -50,6 +67,12 @@ export class ExamState extends Schema {
     this.currentAnim = "wave";
     this.activeLine = "";
     this.ttsVersion = 0;
+    this.activeActor = "patient";
+    this.patientAnim = "wave";
+    this.patientState = "idle";
+    this.nurseAnim = "idle";
+    this.nurseState = "idle";
+    this.lastLlmStats = new LlmStats();
   }
 }
 type("string")(ExamState.prototype, "examPhase");
@@ -59,6 +82,14 @@ type([TranscriptLine])(ExamState.prototype, "transcript");
 type("string")(ExamState.prototype, "activeLine");
 type(["float32"])(ExamState.prototype, "lipAmps");
 type("number")(ExamState.prototype, "ttsVersion");
+// Multi-humanoid fields: actorState/currentAnim above mirror whichever
+// per-actor fields belong to activeActor (backward compatible).
+type("string")(ExamState.prototype, "activeActor");
+type("string")(ExamState.prototype, "patientAnim");
+type("string")(ExamState.prototype, "patientState");
+type("string")(ExamState.prototype, "nurseAnim");
+type("string")(ExamState.prototype, "nurseState");
+type(LlmStats)(ExamState.prototype, "lastLlmStats");
 
 // ---------------------------------------------------------------- WAV utils
 
@@ -150,7 +181,37 @@ export function createExamHolder() {
   const state = new ExamState();
   state.transcript = new ArraySchema();
   state.lipAmps = new ArraySchema();
-  return { state, rooms: new Set(), wav: null, timer: null };
+  if (!state.lastLlmStats) state.lastLlmStats = new LlmStats();
+  return {
+    state,
+    rooms: new Set(),
+    wav: null,
+    timer: null,
+    // Actor replies awaiting TTS synthesis by voice-bridge.mjs (drained via
+    // GET /hook/pending-tts). Bridge-originated utterances are synthesized
+    // directly by the bridge from the /hook/utterance response instead.
+    pendingTts: [],
+    utteranceSeq: 0,
+  };
+}
+
+export function plainLlmStats(state) {
+  const s = state?.lastLlmStats;
+  return {
+    provider: s?.provider || "",
+    model: s?.model || "",
+    ttftMs: Number(s?.ttftMs) || 0,
+    tokPerSec: Number(s?.tokPerSec) || 0,
+  };
+}
+
+function setLastLlmStats(state, stats) {
+  if (!stats) return;
+  if (!state.lastLlmStats) state.lastLlmStats = new LlmStats();
+  if (stats.provider !== undefined) state.lastLlmStats.provider = String(stats.provider ?? "");
+  if (stats.model !== undefined) state.lastLlmStats.model = String(stats.model ?? "");
+  if (stats.ttftMs !== undefined) state.lastLlmStats.ttftMs = Number(stats.ttftMs) || 0;
+  if (stats.tokPerSec !== undefined) state.lastLlmStats.tokPerSec = Number(stats.tokPerSec) || 0;
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -166,13 +227,38 @@ function appendTranscript(holder, role, text) {
   return line;
 }
 
-function scheduleRevert(holder, durationMs) {
+const ACTOR_IDLE_ANIM = { patient: "breathe", nurse: "idle" };
+
+function normalizeActor(actor) {
+  return actor === "nurse" ? "nurse" : "patient";
+}
+
+function setActorThinking(holder, actor) {
   const { state } = holder;
+  const a = normalizeActor(actor);
+  state.activeActor = a;
+  state.actorState = "thinking";
+  if (a === "patient") state.patientState = "thinking";
+  else state.nurseState = "thinking";
+}
+
+function scheduleRevert(holder, durationMs, actor = "patient") {
+  const { state } = holder;
+  const a = normalizeActor(actor);
   if (holder.timer) clearTimeout(holder.timer);
   holder.timer = setTimeout(() => {
     holder.timer = null;
-    state.actorState = "idle";
-    state.currentAnim = "breathe";
+    if (a === "patient") {
+      state.patientState = "idle";
+      state.patientAnim = ACTOR_IDLE_ANIM.patient;
+    } else {
+      state.nurseState = "idle";
+      state.nurseAnim = ACTOR_IDLE_ANIM.nurse;
+    }
+    if (state.activeActor === a) {
+      state.actorState = "idle";
+      state.currentAnim = ACTOR_IDLE_ANIM[a];
+    }
   }, Math.max(50, durationMs));
   holder.timer.unref?.();
 }
@@ -181,33 +267,88 @@ function estimateSpeechMs(text) {
   return Math.min(6000, Math.max(1600, String(text).length * 85));
 }
 
-function speakLine(holder, text, anim, durationMs) {
+function speakLine(holder, text, anim, durationMs, actor = "patient") {
   const { state } = holder;
+  const a = normalizeActor(actor);
+  const cleanAnim = ANIM_NAMES.includes(anim) ? anim : "nod";
+  state.activeActor = a;
   state.actorState = "speaking";
   state.activeLine = text;
-  state.currentAnim = ANIM_NAMES.includes(anim) ? anim : "nod";
-  scheduleRevert(holder, durationMs);
+  state.currentAnim = cleanAnim;
+  if (a === "patient") {
+    state.patientState = "speaking";
+    state.patientAnim = cleanAnim;
+    state.nurseState = "idle";
+    state.nurseAnim = ACTOR_IDLE_ANIM.nurse;
+  } else {
+    state.nurseState = "speaking";
+    state.nurseAnim = cleanAnim;
+    state.patientState = "idle";
+    state.patientAnim = ACTOR_IDLE_ANIM.patient;
+  }
+  scheduleRevert(holder, durationMs, a);
 }
 
-// Patient replies to a clinician prompt for the current phase.
+// Patient replies to a clinician prompt for the current phase (scripted).
 // Sets 'thinking' first, waits briefly, then speaks the scripted line.
 export async function applyPatientReply(holder, clinicianText, { thinkingDelayMs = THINKING_MS } = {}) {
   const { state } = holder;
-  state.actorState = "thinking";
+  setActorThinking(holder, "patient");
   if (thinkingDelayMs > 0) await sleep(thinkingDelayMs);
   const reply = respond(clinicianText, state.examPhase);
   appendTranscript(holder, "patient", reply.text);
-  speakLine(holder, reply.text, reply.anim, estimateSpeechMs(reply.text));
+  speakLine(holder, reply.text, reply.anim, estimateSpeechMs(reply.text), "patient");
   return reply;
 }
 
-// Full utterance flow shared by the ws message, /hook/utterance and tests.
-export async function applyUtterance(holder, role, text) {
-  const cleanRole = role === "patient" ? "patient" : "clinician";
+// Routed actor reply to an examinee utterance: local-llama / mlx-lm when
+// OPENCLINXR_LOCAL_LLAMA_BASE_URL is configured, scripted responder
+// otherwise (llm-actor.replyWithFallback never throws).
+export async function applyActorReply(holder, examineeText, { thinkingDelayMs = THINKING_MS } = {}) {
+  const { state } = holder;
+  const actor = routeActor(examineeText, state.examPhase);
+  setActorThinking(holder, actor);
+  const reply = await replyWithFallback({
+    text: examineeText,
+    phase: state.examPhase,
+    actor,
+  });
+  if (reply.source !== "llm" && thinkingDelayMs > 0) await sleep(thinkingDelayMs);
+  appendTranscript(holder, reply.actor, reply.text);
+  if (reply.llmStats) setLastLlmStats(state, reply.llmStats);
+  speakLine(holder, reply.text, reply.anim, estimateSpeechMs(reply.text), reply.actor);
+  return reply;
+}
+
+// Full utterance flow shared by the ws messages, /hook/utterance and tests.
+// Roles 'examinee' and 'clinician' are identical (the headset wearer
+// speaking) and trigger a routed patient/nurse reply; roles 'patient' and
+// 'nurse' append that actor's own line and mark it active. Browser/ws
+// originated examinee utterances queue a pending-TTS job for voice-bridge
+// (unless opts.source === 'voice-bridge', where the bridge synthesizes
+// speech itself from the returned reply).
+export async function applyUtterance(holder, role, text, opts = {}) {
   const cleanText = String(text ?? "").slice(0, 2000);
-  appendTranscript(holder, cleanRole, cleanText);
-  if (cleanRole !== "clinician") return { reply: null };
-  const reply = await applyPatientReply(holder, cleanText);
+  const { state } = holder;
+  if (role === "patient" || role === "nurse") {
+    appendTranscript(holder, role, cleanText);
+    state.activeActor = role;
+    return { reply: null };
+  }
+  const storedRole = role === "examinee" ? "examinee" : "clinician";
+  appendTranscript(holder, storedRole, cleanText);
+  const reply = await applyActorReply(holder, cleanText);
+  if (opts?.source !== "voice-bridge") {
+    holder.pendingTts = holder.pendingTts || [];
+    holder.pendingTts.push({
+      id: ++holder.utteranceSeq,
+      actor: reply.actor,
+      text: reply.text,
+      anim: reply.anim,
+      llmStats: reply.llmStats || null,
+    });
+    while (holder.pendingTts.length > 20) holder.pendingTts.shift();
+  }
   return { reply };
 }
 
@@ -217,32 +358,61 @@ export function applyAdvance(holder) {
   const next = PHASES[(idx + 1 + PHASES.length) % PHASES.length];
   state.examPhase = next;
   state.currentAnim = PHASE_ANIMS[next];
+  if (state.activeActor === "nurse") state.nurseAnim = PHASE_ANIMS[next];
+  else state.patientAnim = PHASE_ANIMS[next];
   return next;
 }
 
 // Store a WAV, bump ttsVersion and compute the 30 Hz lip envelope.
-export function applySpeak(holder, { text = "", anim = "nod", wavBase64 } = {}) {
+// Optional actor ('patient' | 'nurse') selects which humanoid speaks /
+// lip-syncs; optional ttftMs/tokPerSec update lastLlmStats for the HUD.
+export function applySpeak(holder, { actor = "patient", text = "", anim = "nod", wavBase64, ttftMs, tokPerSec } = {}) {
   if (!wavBase64 || typeof wavBase64 !== "string") {
     throw new Error("wavBase64 is required");
   }
   const wav = Buffer.from(wavBase64, "base64");
   if (wav.length === 0) throw new Error("wavBase64 decoded to an empty buffer");
   const { state } = holder;
+  const a = normalizeActor(actor);
   holder.wav = wav;
   state.ttsVersion += 1;
   const amps = computeLipAmps(wav, 30);
   state.lipAmps.clear();
-  for (const a of amps) state.lipAmps.push(a);
+  for (const loopAmp of amps) state.lipAmps.push(loopAmp);
   const durationMs = Math.max(400, wavDurationMs(wav));
-  speakLine(holder, String(text).slice(0, 2000), anim, durationMs);
+  speakLine(holder, String(text).slice(0, 2000), anim, durationMs, a);
+  if (ttftMs !== undefined || tokPerSec !== undefined) {
+    setLastLlmStats(state, {
+      provider: plainLlmStats(state).provider || "local-llama",
+      ttftMs,
+      tokPerSec,
+    });
+  }
   return {
     ttsVersion: state.ttsVersion,
     lipAmps: amps.length,
     durationMs,
+    actor: a,
+    activeActor: state.activeActor,
   };
 }
 
 // ------------------------------------------------------------------- room
+
+function broadcastExaminee(holder, payload, result) {
+  const message = {
+    role: "examinee",
+    text: String(payload?.text ?? ""),
+    reply: result?.reply ?? null,
+  };
+  for (const room of holder.rooms) {
+    try {
+      room.broadcast?.("examinee_utterance", message);
+    } catch {
+      // a disconnecting client must never break the utterance flow
+    }
+  }
+}
 
 export function createExamRoomClass(holder) {
   return class ExamRoom extends Room {
@@ -258,7 +428,17 @@ export function createExamRoomClass(holder) {
         applyAdvance(holder);
       });
       this.onMessage("utterance", async (_client, payload = {}) => {
-        await applyUtterance(holder, payload?.role, payload?.text);
+        const result = await applyUtterance(holder, payload?.role, payload?.text);
+        broadcastExaminee(holder, payload, result);
+      });
+      // Headset browser Web Speech API path: the examinee (Quest wearer)
+      // speaks in the page; the room runs the routed LLM/scripted reply and
+      // broadcasts it to all clients (voice-bridge also drains the reply
+      // via GET /hook/pending-tts for WAV synthesis + lip-sync).
+      this.onMessage("examinee_utterance", async (_client, payload = {}) => {
+        const text = typeof payload === "string" ? payload : payload?.text;
+        const result = await applyUtterance(holder, "examinee", text);
+        broadcastExaminee(holder, { text }, result);
       });
     }
     onDispose() {
@@ -343,14 +523,30 @@ export function createRequestHandler(holder) {
           activeLine: state.activeLine,
           ttsVersion: state.ttsVersion,
           transcriptLength: state.transcript.length,
+          activeActor: state.activeActor,
+          patientAnim: state.patientAnim,
+          patientState: state.patientState,
+          nurseAnim: state.nurseAnim,
+          nurseState: state.nurseState,
+          lastLlmStats: plainLlmStats(state),
         });
         return;
       }
 
       if (req.method === "POST" && pathname === "/hook/utterance") {
         const body = await readJsonBody(req);
-        const { reply } = await applyUtterance(holder, body?.role, body?.text);
+        const { reply } = await applyUtterance(holder, body?.role, body?.text, {
+          source: body?.source,
+        });
         sendJson(res, 200, { ok: true, reply });
+        return;
+      }
+
+      // Pending actor replies for voice-bridge TTS synthesis (browser /
+      // headset-originated utterances). Drains the queue.
+      if (req.method === "GET" && pathname === "/hook/pending-tts") {
+        const jobs = (holder.pendingTts || []).splice(0);
+        sendJson(res, 200, { ok: true, jobs });
         return;
       }
 
@@ -364,7 +560,12 @@ export function createRequestHandler(holder) {
       if (req.method === "POST" && pathname === "/hook/speak") {
         const body = await readJsonBody(req);
         const result = applySpeak(holder, body ?? {});
-        sendJson(res, 200, { ok: true, ...result, anim: state.currentAnim });
+        sendJson(res, 200, {
+          ok: true,
+          ...result,
+          anim: state.currentAnim,
+          activeActor: state.activeActor,
+        });
         return;
       }
 
