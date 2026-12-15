@@ -6,7 +6,7 @@ Stream stereo 3D experiences from your desktop GPU directly to standalone VR hea
 
 > **Platform Support & Roadmap:**
 > - **macOS (Apple Silicon `M1`–`M5+`):** Supported today (`v0.1`) via Metal + dual-engine VideoToolbox `hevc.rtvc` (`internal/encoder/encoder_darwin.go`).
-> - **Windows & Linux:** Planned (`v0.2+`). The 90 Hz controller (`internal/controller`), HTTP/3 WebTransport server (`internal/transport`), and embedded WebXR/WebCodecs viewer (`internal/viewer`) are already 100% OS-agnostic — future Windows (DXGI/D3D12 + NVENC/AMF/QSV) and Linux (DMA-BUF + Vulkan Video/VA-API/NVENC) backends plug directly into `internal/encoder/` via Go build tags.
+> - **Windows & Linux (`v0.2`):** The `!darwin` FFmpeg HEVC backend (`internal/encoder/encoder_other.go`: NVENC → VA-API → QSV → software libx265 → pure-Go fallback) covers Linux/Windows, and `make clinic-gate` cross-compiles/verifies `linux/amd64` + `windows/amd64` builds. The 90 Hz controller (`internal/controller`), HTTP/3 WebTransport server (`internal/transport`), and embedded WebXR/WebCodecs viewer (`internal/viewer`) are already 100% OS-agnostic.
 
 > **Documentation:** [developers.simnova.com/open-cloudxr](https://developers.simnova.com/open-cloudxr) (or run `make docs` locally to browse [`docs/site/`](docs/site/index.html), complete with interactive SVG pipeline diagrams, a live Möbius foveation visualizer, 3-path Quickstart, and a [CloudXR.js Inspiration & Clean-Room Differences](docs/site/cloudxr-js.html) guide).
 
@@ -50,7 +50,16 @@ opencloudxr serve --url https://superspl.at/scene/86dd66c1 --raster 1792 --bitra
 Production TLS, auth, privacy, and host mic capture (all optional):
 
 ```sh
-# Recommended: keep the secret in a private file, never in argv or a URL.
+# Recommended 1-command clinic setup: CA + leaf cert + 0600 session/metrics tokens
+# (pure Go, no openssl; copy only ca.crt to the headset, never ca.key/tokens).
+opencloudxr init-clinic --dir ./clinic-config --dns clinic-vr.local
+opencloudxr doctor --cert ./clinic-config/server.crt --key ./clinic-config/server.key \
+  --token-file ./clinic-config/session.token
+OPENCLOUDXR_METRICS_TOKEN="$(cat ./clinic-config/metrics.token)" \
+  opencloudxr serve --cert ./clinic-config/server.crt --key ./clinic-config/server.key \
+  --token-file ./clinic-config/session.token --no-trace
+
+# Manual alternative: keep the secret in a private file, never in argv or a URL.
 umask 077
 openssl rand -hex 24 > ./opencloudxr.token
 chmod 600 ./opencloudxr.token
@@ -122,7 +131,7 @@ NVIDIA CloudXR excels on Windows/Linux RTX servers, but Apple Silicon's hardware
 - **Unified 6-DoF `CaptureLaw`, Planar-Parallax Reprojection & Continuous `refSpace.reset` Absorption:** Single canonical motion engine shared by live streaming and `opencloudxr replay` — combines sensor-clock damped 6-DoF translational lead with hard sway/angular reversal brakes (`0.0–0.1 mm` p95 overshoot), roll + yaw/pitch keystone overscan (`1.12–1.80×`), directional `P[8]/P[9]` frustum shift, 90 Hz planar-parallax homography (`-100%` VOR error at `2.2 m`, `-60–83%` across `0.8–1.4 m`), and exact WebXR `XRReferenceSpaceEvent('reset')` transform absorption (`rig * absorb * local`) for zero-jump sitting↔standing transitions.
 - **Persistent `Q72S` Per-Eye QUIC Streams & Flight Recorder (`opencloudxr replay`):** Long-lived per-eye WebTransport uni-streams (`inflight == 2`) eliminate per-frame `OpenUniStreamSync` / `MAX_STREAMS` churn over Wi-Fi (`0` dependency breaks across 31,703 live HEVC frames). Built-in 3-minute 90 Hz 6-DoF flight recorder (`--record-trace`, `POST /api/trace/save`, `--replay-trace`, and `opencloudxr replay --recorded-rtt --scene/--demo/--url`) validates real human movement fluidity identically across native Metal and external WebXR worlds.
 - **Clinical & Production Security:** `--cert`/`--key` CA-signed HTTPS + WebTransport (no certificate pinning; the headset validates its own trust store), `--token-file`/`OPENCLOUDXR_TOKEN`/`--token` constant-time auth across `/q72b`, `/api/*`, and `/dashboard` via `X-OpenCloudXR-Token`, Bearer, or the Phase 14 `HttpOnly` `SameSite=Strict` `Secure` `ocx_session` cookie (8-hour shift TTL in memory only; the headset pairs with a single-use 120 s 8-character code via `/api/pair/mint` + `/api/auth/pair`, capped at 5 failures → 429, with `POST /api/auth/logout` for handoff), `--metrics-token` read-only `/api/metrics` isolation, an Origin allowlist, a per-IP 429 auth rate limiter, and five security headers (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: frame-ancestors 'none'`, HSTS on CA HTTPS, `Referrer-Policy: no-referrer`). `--no-trace` clinical privacy disables the 3-minute flight recorder, returns **503** on `/api/trace/save`, stops pose logging, redacts client IPs, the token, and the `--mic-out` path from logs/banner output, and strips query strings. Banner secret hygiene never prints file/env tokens, and `--url` is fail-closed (remote plaintext `http://` rejected; loopback allowed for development). `opencloudxr doctor --cert ... --key ... --token-file ...` pre-flights cert/key match, expiry (7-day warning), SAN coverage, token-file permissions, and the missing-auth risk; the clinician shift workflow lives in [`docs/clinic-runbook.md`](docs/clinic-runbook.md).
-- **Host Mic Capture & Clinical Audio Controls:** `--mic-out` writes the Quest 3 microphone uplink as 48 kHz mono PCM16LE (or RIFF/WAVE for `.wav`), independent of `--audio`; the dashboard mute gate drops Q72M samples before the sink, and the Quest Mic RMS meter shows live input level.
+- **Host Mic Capture & Clinical Audio Controls:** `--mic-out` writes the Quest 3 microphone uplink as 48 kHz mono PCM16LE (or RIFF/WAVE for `.wav`), independent of `--audio`; the dashboard mute gate drops Q72M samples before the sink, and the Quest Mic RMS meter shows live input level. For OpenClinXR STT/voice agents, `GET /api/mic/stream?rate=16000` fans the mic out as authenticated 16 kHz PCM — see `examples/mic-stream-client.mjs` (unauthenticated/metrics-token requests get a bare `401` with a 0-byte body).
 - **Bulletproof Viewer Reconnect & One-Tap Resume:** A transport-only auto-reconnect watchdog (2-strike 2.5 s ingress-freeze probe → cheap IDR probe → deterministic 250 ms–5 s backoff, `434 ms` measured recovery) rebinds WebTransport without restarting WebXR, with a close-code-1 session-takeover guard so a newer client wins cleanly. After Quest sleep or the Oculus button, one tap on **Resume VR** re-runs the same synchronous gesture sequence as a first start.
 - **Hardened `--url` WebXR Bridge:** Fail-closed target validation (`https://` only for remote hosts; plaintext `http://` is allowed solely on `localhost`/`127.0.0.1` for development). The injected virtual WebXR runtime dispatches `inputsourceschange` and `squeeze`/`squeezestart`/`squeezeend`, uses a singularity-free controller pose basis (`lookMat4`), pre-rolls a ring of `Q72M` mic audio before `getUserMedia` attaches, and filters haptics to real controller actuators. A zero-CDN, dependency-free clinical verification page ships at `examples/clinical-webxr-verify.html`.
 - **Adaptive 3-Tier Foveated Encoding (`OPENCLOUDXR-FOV-v1`):** Single-pass fused Metal Möbius warp → `1792 × 1792` NV12 (`1.03–1.14 ms` on M1 Max) paired with zero-extra-pass WebGL2 unwarp inside the Quest reprojection shader:
@@ -234,7 +243,7 @@ Validated against three real 90 Hz Meta Quest 3 recordings (up to `602 deg/s` ya
 
 ```text
 opencloudxr/
-├── cmd/opencloudxr/      # Single executable CLI (serve, replay, doctor, probe, encode-check, bench, version)
+├── cmd/opencloudxr/      # Single executable CLI (serve, replay, doctor, init-clinic, probe, encode-check, bench, version)
 ├── internal/
 │   ├── audio/            # Zero-alloc 48 kHz binaural ITD/ILD spatial audio + macOS 14.2+ CoreAudio Process Tap
 │   ├── controller/       # 90 Hz AIMD, projective trig + keystone overscan, 48B feedback/gaze, 3-tier foveation
@@ -258,7 +267,7 @@ opencloudxr/
 
 ```sh
 make test          # Go vet + race tests (including Q72S WebTransport loopback & CaptureLaw) + 91 Node viewer/wire/reproject/audio/dashboard tests
-make clinic-gate   # Offline, Quest-free clinical gate: make test + make build + live HTTPS auth/pairing smoke + doc hygiene
+make clinic-gate   # Offline, Quest-free clinical gate: make test + make build + linux/windows cross-builds + init-clinic/HTTPS auth/pairing/mic-stream smoke + doc hygiene
 ./bin/opencloudxr bench --markdown            # Real Apple Silicon Metal + VideoToolbox + Audio + Q72 wire hardware scorecard
 ./bin/opencloudxr replay trace.jsonl.gz --recorded-rtt --demo  # 6-DoF motion comfort + live GPU/HEVC cross-scene replay scorecard
 make bench         # Real Apple Silicon Metal + hevc.rtvc 4-arm optical foveation benchmark (no headset needed)

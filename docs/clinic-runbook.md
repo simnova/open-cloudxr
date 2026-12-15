@@ -12,21 +12,30 @@ headset, stdout, or a log file. The Quest only ever sees a short-lived, single-u
 
 ## 1. Shift start: preflight, then serve
 
-### 1.1 Prepare the token file (once per host)
+### 1.1 Recommended: 1-command clinic setup (`init-clinic`)
 
 ```sh
-umask 077
-openssl rand -hex 24 > ./opencloudxr.token
-chmod 600 ./opencloudxr.token
+opencloudxr init-clinic --dir ./clinic-config --dns clinic-vr.local
 ```
 
-`--token-file` must be **`chmod 0600`**. `opencloudxr` refuses group/world-accessible token
-files instead of silently weakening auth.
+This pure-Go command (no `openssl` needed) generates, in `./clinic-config`:
+
+| File | Mode | Notes |
+|---|---|---|
+| `ca.crt` | `0644` | Clinic CA certificate — copy **only this file** to Quest 3 |
+| `ca.key` | `0600` | Clinic CA private key — stays on this host; **never** copy to the headset |
+| `server.crt` | `0644` | Server leaf signed by `ca.crt` (SANs: `localhost`, `clinic-vr.local`, LAN IPs) |
+| `server.key` | `0600` | Server leaf private key |
+| `session.token` | `0600` | Session auth token for `--token-file` / dashboard unlock |
+| `metrics.token` | `0600` | Read-only token for `/api/metrics` only |
+
+A second run without `--force` refuses to overwrite any of these files; use
+`--force` only to rotate. No token or private key is ever printed.
 
 ### 1.2 Preflight
 
 ```sh
-opencloudxr doctor --cert ./cert.pem --key ./key.pem --token-file ./opencloudxr.token
+opencloudxr doctor --cert ./clinic-config/server.crt --key ./clinic-config/server.key --token-file ./clinic-config/session.token
 ```
 
 `doctor` checks cert/key match, expiry (warns inside 7 days), SAN coverage of the LAN IP,
@@ -36,20 +45,44 @@ every `[WARN]`.
 ### 1.3 Start the server
 
 ```sh
-opencloudxr serve --cert ./cert.pem --key ./key.pem --token-file ./opencloudxr.token --no-trace
+OPENCLOUDXR_METRICS_TOKEN="$(cat ./clinic-config/metrics.token)" \
+  opencloudxr serve --cert ./clinic-config/server.crt --key ./clinic-config/server.key \
+  --token-file ./clinic-config/session.token --no-trace
 ```
 
 Optional additions:
 
 ```sh
 # Capture the Quest 3 microphone uplink to a RIFF/WAVE file:
-opencloudxr serve --cert ./cert.pem --key ./key.pem --token-file ./opencloudxr.token \
-  --no-trace --mic-out ./quest-mic.wav
+OPENCLOUDXR_METRICS_TOKEN="$(cat ./clinic-config/metrics.token)" \
+  opencloudxr serve --cert ./clinic-config/server.crt --key ./clinic-config/server.key \
+  --token-file ./clinic-config/session.token --no-trace --mic-out ./quest-mic.wav
 
 # Stream an external WebXR app (https only for remote hosts):
-opencloudxr serve --cert ./cert.pem --key ./key.pem --token-file ./opencloudxr.token \
-  --no-trace --url https://your-clinic-app.example
+OPENCLOUDXR_METRICS_TOKEN="$(cat ./clinic-config/metrics.token)" \
+  opencloudxr serve --cert ./clinic-config/server.crt --key ./clinic-config/server.key \
+  --token-file ./clinic-config/session.token --no-trace --url https://your-clinic-app.example
 ```
+
+For OpenClinXR STT / voice agents, consume the headset mic as an authenticated
+PCM stream — **`GET /api/mic/stream?rate=16000`** (16 kHz mono PCM16LE;
+48 kHz by default) — using the example client
+**`examples/mic-stream-client.mjs`** with the session token in the
+`OPENCLOUDXR_TOKEN` environment variable (never in a URL); its `--raw` mode
+pipes s16le to stdout for Whisper/ffmpeg. Unauthenticated and metrics-token
+requests are rejected with a bare `401` and a 0-byte body.
+
+#### Manual alternative (bring your own cert + token file)
+
+```sh
+umask 077
+openssl rand -hex 24 > ./opencloudxr.token
+chmod 600 ./opencloudxr.token
+```
+
+`--token-file` must be **`chmod 0600`**. `opencloudxr` refuses group/world-accessible token
+files instead of silently weakening auth. Then pass your own `--cert` / `--key` /
+`--token-file` paths to `doctor` and `serve` in place of the `clinic-config` ones above.
 
 Expected banner: the viewer URL is printed **without** any credential. With `--token-file` (and
 `--no-trace`) the token is never printed, and the `--mic-out` path is shown as
@@ -64,7 +97,8 @@ Expected banner: the viewer URL is printed **without** any credential. With `--t
 
 1. On the Mac (or a clinician workstation on the same network), open
    **`https://<host>/dashboard`**.
-2. Paste the session token from `./opencloudxr.token` into the **unlock** shell and submit.
+2. Paste the session token from `./clinic-config/session.token` (or your manual
+   token file) into the **unlock** shell and submit.
 
 This sends `POST /api/auth/unlock` and mints an **8-hour**, **host-only**, **HttpOnly**,
 **`SameSite=Strict`**, **`Secure`** cookie named **`ocx_session`**. The cookie is never readable
@@ -115,6 +149,7 @@ Keep `/dashboard` open on the desktop. It is the single control surface for the 
 | **Wi-Fi badge** | **Healthy** = at least 8 Mbps/eye. **Congested** = AIMD backs off to a **4 Mbps/eye floor** so the link converges instead of failing. | `/api/status` |
 | **Quest Mic RMS** | Live input-level bar from the headset microphone. | `/api/status` |
 | **Mute (1 click)** | Silences the Quest mic. Muted samples are dropped before the host mic sink. | `POST /api/mic` |
+| **Mic stream (STT)** | Live Quest mic PCM for OpenClinXR STT / voice agents (see `examples/mic-stream-client.mjs`); muted = silence, socket stays open. Session auth only — metrics token gets `401`. | `GET /api/mic/stream?rate=16000` |
 | **Disconnect Headset (1 click)** | Kicks the headset with a **2-second, non-blocking undo countdown**. After it fires the headset gets a fatal close code `1` and shows **Resume VR** instead of auto-reconnecting. | `POST /api/session/kick` |
 
 `POST /api/session/kick` returns **`409 Conflict`** when no headset is connected, so a second
@@ -159,15 +194,16 @@ Then:
 
 ```sh
 # TLS + auth posture before the shift:
-opencloudxr doctor --cert ./cert.pem --key ./key.pem --token-file ./opencloudxr.token
+opencloudxr doctor --cert ./clinic-config/server.crt --key ./clinic-config/server.key --token-file ./clinic-config/session.token
 
 # Confirm the server is up and the dashboard is reachable:
 curl -sk https://<host>/healthz
 ```
 
 For repository-level verification, `make clinic-gate` runs the full offline clinical smoke
-check (HTTPS unlock → pair → replay rejection → logout → trace/metrics/kick checks → clean
-RIFF/WAVE flush) plus documentation hygiene, with no Quest hardware required.
+check (`init-clinic` provisioning → HTTPS unlock → pair → replay rejection → logout →
+trace/metrics/mic-stream/kick checks → clean RIFF/WAVE flush, including Linux/Windows
+cross-builds) plus documentation hygiene, with no Quest or GPU hardware required.
 
 ---
 

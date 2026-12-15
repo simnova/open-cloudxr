@@ -20,6 +20,13 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ### Clinical Security & Privacy
 
+- `opencloudxr init-clinic` (Track 1): pure-Go 1-command clinic provisioning,
+  e.g. `opencloudxr init-clinic --dir ./clinic-config --dns clinic-vr.local`,
+  generating a signing CA (`ca.crt` / `ca.key`), a LAN leaf
+  (`server.crt` / `server.key` with DNS/IP SANs), and distinct session/metrics
+  tokens (`session.token` / `metrics.token`). Keys/tokens are `0600`, certs
+  `0644`, the directory `0700`; a second run without `--force` refuses to
+  overwrite, and no secret is ever printed.
 - `--cert` / `--key` CA-signed HTTPS + WebTransport with no certificate pinning; the headset
   validates the CA chain from its own trust store.
 - `--token-file` (recommended, `chmod 0600`) and `OPENCLOUDXR_TOKEN` auth sources, with constant-time
@@ -57,6 +64,14 @@ All notable changes to `opencloudxr` are documented here. The format follows
   singularity-free `lookMat4` controller basis, and a pre-roll ring buffering mic audio before
   `getUserMedia` attaches.
 - `examples/clinical-webxr-verify.html`: zero-CDN clinical WebXR verification app.
+- `GET /api/mic/stream` (Track 2): session-authenticated (`X-OpenCloudXR-Token` /
+  Bearer / `ocx_session` cookie) never-ending `audio/L16` PCM fan-out for
+  OpenClinXR STT / voice agents — 48 kHz by default, or 16 kHz with
+  `GET /api/mic/stream?rate=16000`. Unauthenticated and metrics-token requests
+  get a bare `401` with a 0-byte body, so no byte can be mistaken for audio;
+  clinician mute keeps the socket open with silence. Example consumer:
+  `examples/mic-stream-client.mjs` (its `--raw` mode pipes s16le to stdout for
+  Whisper/ffmpeg).
 
 ### Reliability & Clinician Dashboard
 
@@ -70,6 +85,26 @@ All notable changes to `opencloudxr` are documented here. The format follows
   coverage, token-file permissions, and missing-auth risk.
 - CI runs `go vet ./...`, `go test -race -count=1 ./...`, and the 91-test Node viewer suite with
   zero Quest hardware required.
+
+### Cross-Platform Encoder (Linux/Windows)
+
+- `!darwin` FFmpeg HEVC encoder backend (Track 3) in
+  `internal/encoder/encoder_other.go`, `cross_platform.go`, and
+  `ffmpeg_encoder.go`: backend priority is NVIDIA NVENC (`hevc_nvenc`) →
+  Linux VA-API (`hevc_vaapi`) → Intel QSV (`hevc_qsv`) → software libx265 →
+  pure-Go synthetic Annex-B fallback when ffmpeg/GPU is unavailable. The
+  Darwin Metal/VideoToolbox backend is unchanged.
+
+### CI & Release Gate
+
+- Shared `make clinic-gate` gate (Track 4) wired into both
+  `.github/workflows/ci.yml` and `.github/workflows/release.yml` (no
+  duplicated step lists): Go vet/race tests + Node checks (including
+  `examples/mic-stream-client.mjs`), native build, `linux/amd64` +
+  `windows/amd64` cross-builds, and the offline `init-clinic` + HTTPS
+  auth/pairing/trace/metrics/mic-stream smoke — zero GPU/Quest hardware and
+  zero benchmarks. `release.yml` publishes only from a job that
+  `needs: clinic-gate`, so a skipped or failed gate cannot publish `v0.2.0`.
 
 ### License
 

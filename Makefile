@@ -5,7 +5,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
 NODE ?= node
 STRICT_LINT ?= 0
 
-.PHONY: all build test test-go test-js lint lint-go lint-metal lint-js bench-go docs probe encode-check serve bench clean clinic-gate
+.PHONY: all build test test-go test-js lint lint-go lint-metal lint-js bench-go docs probe encode-check serve bench clean clinic-gate cross-build
 
 all: build test
 
@@ -17,10 +17,19 @@ build:
 test: test-go test-js
 	@echo "ALL opencloudxr TESTS PASSED"
 
-# Offline, Quest-free clinical gate: full test suite + build + live HTTPS
-# auth/pairing/trace/metrics/kick smoke + RIFF/WAVE flush + doc hygiene.
-clinic-gate: test build
+# Offline, Quest-free clinical gate: full test suite + build + linux/windows
+# cross-builds + init-clinic provisioning + live HTTPS
+# auth/pairing/trace/metrics/mic-stream/kick smoke + RIFF/WAVE flush + doc hygiene.
+# Zero GPU/encoder hardware and zero perf benchmarks are invoked.
+clinic-gate: test build cross-build
 	./scripts/clinic-gate.sh
+
+# Cross-compile check for the !darwin (Linux/Windows) backends: pure-Go
+# CGO-disabled builds must succeed for both target OSes (no binaries kept).
+cross-build:
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
+	@echo "PASS cross-build (linux/amd64, windows/amd64)"
 
 test-go:
 	go vet ./...
@@ -34,6 +43,7 @@ test-js:
 	$(NODE) --check internal/viewer/web/q72-wire.mjs
 	$(NODE) --check internal/viewer/web/iwsdk-input-locomotion.mjs
 	$(NODE) --check examples/scenes-server.mjs
+	$(NODE) --check examples/mic-stream-client.mjs
 	@echo "PASS test-js"
 
 lint: lint-go lint-metal lint-js
