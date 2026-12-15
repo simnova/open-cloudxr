@@ -1,0 +1,32 @@
+{
+  "intro": {
+    "text": "I've had chest pressure since yesterday.",
+    "anim": "wave"
+  },
+  "history": {
+    "pain": {
+      "text": "Pressure, 6 of 10, worse on exertion.",
+      "anim": "nod"
+    },
+    "breath": {
+      "text": "A little short of breath walking in.",
+      "anim": "nod"
+    },
+    "meds": {
+      "text": "I take lisinopril.",
+      "anim": "nod"
+    },
+    "default": {
+      "text": "It started yesterday afternoon.",
+      "anim": "nod"
+    }
+  },
+  "vitals": {
+    "text": "About 138 over 86, pulse around 92.",
+    "anim": "point_chest"
+  },
+  "summary": {
+    "text": "One day of exertional chest pressure, a bit winded, known blood pressure.",
+    "anim": "nod"
+  }
+}

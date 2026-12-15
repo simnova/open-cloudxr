@@ -1,0 +1,23 @@
+{
+  "name": "clinical-exam-demo",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-contained Colyseus + voice + WebXR clinical exam demo for OpenCloudXR",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "vendor": "node vendor.mjs",
+    "start": "node server.mjs",
+    "bridge": "node voice-bridge.mjs",
+    "test": "node --test test/demo.test.mjs"
+  },
+  "dependencies": {
+    "colyseus": "^0.16.5",
+    "@colyseus/core": "^0.16.0",
+    "@colyseus/schema": "^3.0.0",
+    "@colyseus/ws-transport": "^0.16.0",
+    "colyseus.js": "^0.16.22"
+  }
+}
