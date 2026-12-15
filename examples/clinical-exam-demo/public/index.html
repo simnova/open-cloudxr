@@ -54,6 +54,8 @@
       <span>Actor: <b id="hud-actor">…</b></span>
       <span>Speaker: <b id="hud-speaker">…</b></span>
       <span>Anim: <b id="hud-anim">…</b></span>
+      <span>Gaze: <b id="hud-gaze">—</b></span>
+      <span id="hud-viseme" hidden>Viseme: <b id="hud-viseme-code">sil</b></span>
       <span id="hud-llm" hidden></span>
       <span id="vitals" hidden>BP 138/86 · HR 92</span>
       <span id="offline">room offline</span>
@@ -112,6 +114,72 @@ const _v = new Float32Array(3);
 const _v2 = new Float32Array(3);
 const _q = new Float32Array(4);
 const _q2 = new Float32Array(4);
+const _qLook = new Float32Array(4);
+
+// Head-gaze buffers (module-level, reused every frame): examinee head
+// position/forward plus each actor's head position and the look-at goal.
+const _headPos = new Float32Array([0, 1.6, 3]);
+const _headFwd = new Float32Array([0, 0, -1]);
+const _patientHeadPos = new Float32Array(3);
+const _nurseHeadPos = new Float32Array(3);
+const _actorHeadPositions = { patient: _patientHeadPos, nurse: _nurseHeadPos };
+
+// Mirrored from gaze.mjs (kept inline so this page needs no extra files):
+// normalized direction from headPos to each actor head; highest dot
+// against the normalized head forward wins when >= minDot, else null.
+function _gazeVec3(v, out) {
+  if (Array.isArray(v) || ArrayBuffer.isView(v)) {
+    out[0] = Number(v[0]) || 0; out[1] = Number(v[1]) || 0; out[2] = Number(v[2]) || 0;
+  } else if (v && typeof v === "object") {
+    const p = v.pos ?? v.position ?? v.headPos ?? v.head;
+    if (p && p !== v) return _gazeVec3(p, out);
+    out[0] = Number(v.x) || 0; out[1] = Number(v.y) || 0; out[2] = Number(v.z) || 0;
+  }
+  return out;
+}
+const _gazeTmp = new Float32Array(3);
+const _gazeFwd = new Float32Array(3);
+const _gazePos = new Float32Array(3);
+function computeGazeActor(headPos, headFwd, actorPositions, { minDot = 0.85 } = {}) {
+  _gazeVec3(headPos, _gazePos);
+  _gazeVec3(headFwd, _gazeFwd);
+  const fl = Math.hypot(_gazeFwd[0], _gazeFwd[1], _gazeFwd[2]);
+  if (!(fl > 1e-9)) return null;
+  _gazeFwd[0] /= fl; _gazeFwd[1] /= fl; _gazeFwd[2] /= fl;
+  const threshold = Number.isFinite(Number(minDot)) ? Number(minDot) : 0.85;
+  let bestId = null;
+  let bestDot = -Infinity;
+  const consider = (id, raw) => {
+    _gazeVec3(raw, _gazeTmp);
+    const dx = _gazeTmp[0] - _gazePos[0];
+    const dy = _gazeTmp[1] - _gazePos[1];
+    const dz = _gazeTmp[2] - _gazePos[2];
+    const len = Math.hypot(dx, dy, dz);
+    if (!(len > 1e-9)) return;
+    const dot = (dx / len) * _gazeFwd[0] + (dy / len) * _gazeFwd[1] + (dz / len) * _gazeFwd[2];
+    if (dot > bestDot) { bestDot = dot; bestId = id; }
+  };
+  if (actorPositions instanceof Map) {
+    if (actorPositions.has("patient")) consider("patient", actorPositions.get("patient"));
+    if (actorPositions.has("nurse")) consider("nurse", actorPositions.get("nurse"));
+  } else if (Array.isArray(actorPositions)) {
+    actorPositions.forEach((e, idx) => {
+      if (!e) return;
+      const id = e.id ?? e.actor ?? e.name;
+      if (id === "patient" || id === "nurse") consider(id, e);
+      else if (idx < 2 && (Array.isArray(e) || ArrayBuffer.isView(e) ||
+          (Number.isFinite(Number(e.x)) && Number.isFinite(Number(e.y))))) {
+        consider(idx === 0 ? "patient" : "nurse", e);
+      }
+    });
+  } else if (actorPositions && typeof actorPositions === "object") {
+    const p = actorPositions.patient ?? actorPositions.patientHead ?? actorPositions.patientPos;
+    const n = actorPositions.nurse ?? actorPositions.nurseHead ?? actorPositions.nursePos;
+    if (p !== undefined) consider("patient", p);
+    if (n !== undefined) consider("nurse", n);
+  }
+  return bestId !== null && bestDot >= threshold ? bestId : null;
+}
 
 function matIdentity(out) {
   out.fill(0);
@@ -438,6 +506,12 @@ function makeHumanoid(name, ox, oy, oz) {
     currentAnimName: null,
     animStartMs: 0,
     jawAmp: 0,
+    // Smoothed look-at-examinee neck/head blend (radians, x = pitch).
+    gazeYaw: 0,
+    gazePitch: 0,
+    // Smoothed mouth/lip-bar shape driven by the active viseme.
+    mouthWide: 0.45,
+    mouthRound: 0,
   };
 }
 // Patient seated on the exam table (front edge); nurse standing bedside right.
@@ -521,25 +595,82 @@ function forwardKinematics(h) {
   }
 }
 
+// World-space head position into a preallocated buffer (origin + latest
+// FK head bone + scene shift). Frame 1 (no FK yet) uses the bind-pose
+// head height so the first gaze computation is already sensible.
+function fillActorHeadPos(h, out) {
+  const ho = B.head * 3;
+  const bx = h.bonePos[ho], by = h.bonePos[ho + 1], bz = h.bonePos[ho + 2];
+  if (bx === 0 && by === 0 && bz === 0) {
+    out[0] = h.origin[0];
+    out[1] = h.origin[1] + 1.69;
+    out[2] = h.origin[2] + sceneZ;
+  } else {
+    out[0] = h.origin[0] + bx;
+    out[1] = h.origin[1] + by + 0.09;
+    out[2] = h.origin[2] + bz + sceneZ;
+  }
+  return out;
+}
+
+function applyGazeRotation(h, boneIdx, w) {
+  quatAxisAngle(_q, 0, 1, 0, h.gazeYaw * w);
+  quatAxisAngle(_q2, 1, 0, 0, h.gazePitch * w);
+  quatMultiply(_qLook, _q[0], _q[1], _q[2], _q[3], _q2[0], _q2[1], _q2[2], _q2[3]);
+  const o = boneIdx * 4;
+  quatMultiply(_q2, h.localQuat[o], h.localQuat[o + 1], h.localQuat[o + 2], h.localQuat[o + 3],
+    _qLook[0], _qLook[1], _qLook[2], _qLook[3]);
+  h.localQuat[o] = _q2[0]; h.localQuat[o + 1] = _q2[1];
+  h.localQuat[o + 2] = _q2[2]; h.localQuat[o + 3] = _q2[3];
+}
+
+// Look-at-examinee: the target humanoid smoothly turns neck+head toward
+// the examinee head, clamped to +-35 deg yaw / +-18 deg pitch. Runs on
+// localQuat after sampleClip and before FK; smoothed state lives on the
+// humanoid so there are zero per-frame allocations here.
+function applyLookAt(h, actorHeadPos, isTarget) {
+  let yawT = 0;
+  let pitchT = 0;
+  if (isTarget) {
+    const dx = _headPos[0] - actorHeadPos[0];
+    const dy = _headPos[1] - actorHeadPos[1];
+    const dz = _headPos[2] - actorHeadPos[2];
+    yawT = Math.max(-0.610865, Math.min(0.610865, Math.atan2(dx, dz)));
+    const horiz = Math.hypot(dx, dz) || 1e-5;
+    pitchT = Math.max(-0.314159, Math.min(0.314159, -Math.atan2(dy, horiz)));
+  }
+  h.gazeYaw += (yawT - h.gazeYaw) * 0.12;
+  h.gazePitch += (pitchT - h.gazePitch) * 0.12;
+  if (Math.abs(h.gazeYaw) < 1e-4 && Math.abs(h.gazePitch) < 1e-4) return;
+  applyGazeRotation(h, B.neck, 0.55);
+  applyGazeRotation(h, B.head, 0.45);
+}
+
 const SKIN = [0.85, 0.62, 0.42];
 const GOWN = [0.16, 0.55, 0.58];
 const NURSE_COAT = [0.90, 0.93, 0.95]; // bright clinical coat, distinct from the gown
 const DARK = [0.16, 0.18, 0.24];
+const LIP = [0.48, 0.20, 0.17];
 
-function drawHumanoid(h, { coat = GOWN, seated = false, speaking = false, lipAmp = 0 } = {}) {
+function drawHumanoid(h, { coat = GOWN, seated = false, speaking = false, lipAmp = 0, viseme = null } = {}) {
   const localQuat = h.localQuat;
-  // Jaw extra rotation while speaking (lip envelope opens the jaw). Only
-  // the speaking humanoid passes speaking=true, so only its jaw opens.
+  // Jaw pitch + mouth shape from the active viseme { open, wide, round };
+  // until the viseme track loads, fall back to the lip envelope (open)
+  // with a neutral mouth width. Only the speaking humanoid passes
+  // speaking=true, so only its jaw opens.
+  const targetOpen = speaking ? (viseme ? viseme.open : lipAmp) : 0;
+  const targetWide = speaking && viseme ? viseme.wide : 0.45;
+  const targetRound = speaking && viseme ? viseme.round : 0;
+  h.jawAmp += (targetOpen - h.jawAmp) * (speaking ? 0.55 : 0.25);
+  h.mouthWide += (targetWide - h.mouthWide) * 0.5;
+  h.mouthRound += (targetRound - h.mouthRound) * 0.5;
   if (speaking) {
-    h.jawAmp += (lipAmp - h.jawAmp) * 0.55;
     const jo = B.jaw * 4;
     quatAxisAngle(_q, 1, 0, 0, h.jawAmp * 0.55);
     quatMultiply(_q2, localQuat[jo], localQuat[jo + 1], localQuat[jo + 2], localQuat[jo + 3],
       _q[0], _q[1], _q[2], _q[3]);
     localQuat[jo] = _q2[0]; localQuat[jo + 1] = _q2[1];
     localQuat[jo + 2] = _q2[2]; localQuat[jo + 3] = _q2[3];
-  } else {
-    h.jawAmp += (0 - h.jawAmp) * 0.25;
   }
   forwardKinematics(h);
   const [ox, oy, oz] = h.origin;
@@ -590,6 +721,12 @@ function drawHumanoid(h, { coat = GOWN, seated = false, speaking = false, lipAmp
   const jp = P(B.jaw), jq = Q(B.jaw);
   drawMesh(boxMesh, jp[0], jp[1], jp[2], jq[0], jq[1], jq[2], jq[3],
     0.10, 0.05, 0.09, ...SKIN);
+  // Procedural mouth/lip bar on the lower front of the head: width scale
+  // from wide, height from open (the smoothed jaw amount), protrusion
+  // from round (lips pushed forward and rounded for oh/ou/CH/RR).
+  quatRotateVec(_v, 0, 0.035, 0.125 + h.mouthRound * 0.03, hq[0], hq[1], hq[2], hq[3]);
+  drawMesh(boxMesh, hp[0] + _v[0], hp[1] + _v[1], hp[2] + _v[2], hq[0], hq[1], hq[2], hq[3],
+    0.05 + h.mouthWide * 0.08, 0.012 + h.jawAmp * 0.045, 0.025 + h.mouthRound * 0.045, ...LIP);
 }
 
 function drawRoom() {
@@ -631,6 +768,9 @@ const vitalsEl = document.getElementById("vitals");
 const offlineEl = document.getElementById("offline");
 const subtitleEl = document.getElementById("subtitle");
 const transcriptEl = document.getElementById("transcript");
+const hudGazeEl = document.getElementById("hud-gaze");
+const hudVisemeEl = document.getElementById("hud-viseme");
+const hudVisemeCodeEl = document.getElementById("hud-viseme-code");
 const audioEl = new Audio();
 audioEl.preload = "auto";
 
@@ -640,6 +780,17 @@ let connected = false;
 let lastTtsVersion = 0;
 let prevActorState = "";
 let speakStartMs = 0;
+// Head-gaze target ('patient' | 'nurse' | '') and the last value sent to
+// the server; sends are throttled to ~5 Hz and only fire on change.
+let gazeActorCurrent = "";
+let lastSentGaze = null;
+let lastGazeSendMs = 0;
+// Phoneme/viseme track for the current TTS version (fetched alongside
+// the WAV); empty until /tts/visemes.json loads, lipAmps drive the jaw
+// as fallback in the meantime.
+let visemeTrack = [];
+let visemeTrackVersion = 0;
+let lastVisemeHudCode = "";
 const hudCache = { phase: "", actor: "", speaker: "", anim: "", line: "", transcriptSig: "", llm: "" };
 
 function escapeHtml(s) {
@@ -716,6 +867,7 @@ function syncHud() {
       audioEl.currentTime = 0;
       audioEl.src = `/tts/current.wav?v=${v}`;
       audioEl.play().catch(() => { /* autoplay gated until user gesture */ });
+      fetchVisemeTrack(v);
     } catch { /* audio is best-effort */ }
   }
 }
@@ -738,7 +890,73 @@ function currentLipAmp(nowMs) {
   return amps[idx] || 0;
 }
 
+// Fetch the phoneme/viseme track for a TTS version alongside its WAV.
+// 404 / stale responses leave visemeTrack empty (lipAmp fallback).
+function fetchVisemeTrack(version) {
+  fetch(`/tts/visemes.json?v=${version}`)
+    .then((resp) => (resp.ok ? resp.json() : null))
+    .then((json) => {
+      if (!json || json.ttsVersion !== version) return;
+      visemeTrack = Array.isArray(json.visemes) ? json.visemes : [];
+      visemeTrackVersion = version;
+    })
+    .catch(() => { /* lipAmp fallback drives the mouth */ });
+}
+
+// Active viseme keyframe at nowMs (last keyframe with t <= elapsed),
+// found by binary search over the loaded track without allocating.
+function currentViseme(nowMs) {
+  if (!visemeTrack.length) return null;
+  const t = (nowMs - speakStartMs) / 1000;
+  let lo = 0;
+  let hi = visemeTrack.length - 1;
+  let ans = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (visemeTrack[mid].t <= t) { ans = mid; lo = mid + 1; }
+    else { hi = mid - 1; }
+  }
+  return visemeTrack[ans];
+}
+
+function updateVisemeHud(speaking, viseme) {
+  hudVisemeEl.hidden = !speaking;
+  if (!speaking) {
+    lastVisemeHudCode = "";
+    return;
+  }
+  const code = viseme ? viseme.v : "···";
+  if (code !== lastVisemeHudCode) {
+    lastVisemeHudCode = code;
+    hudVisemeCodeEl.textContent = code;
+  }
+}
+
+// Per-frame gaze targeting: refresh both actor head positions, pick the
+// gazed-at actor ('patient' | 'nurse' | ''), update the HUD, and report
+// changes to the server throttled to ~5 Hz via the 'gaze' message.
+function updateGazeTarget(nowMs) {
+  fillActorHeadPos(patientH, _patientHeadPos);
+  fillActorHeadPos(nurseH, _nurseHeadPos);
+  const next = computeGazeActor(_headPos, _headFwd, _actorHeadPositions) || "";
+  if (next !== gazeActorCurrent) {
+    gazeActorCurrent = next;
+    hudGazeEl.textContent = next === "patient" ? "Patient" : next === "nurse" ? "Nurse" : "—";
+  }
+  if (room && gazeActorCurrent !== lastSentGaze && nowMs - lastGazeSendMs >= 200) {
+    room.send("gaze", { gazeActor: gazeActorCurrent });
+    lastSentGaze = gazeActorCurrent;
+    lastGazeSendMs = nowMs;
+  }
+}
+
 function sendMsg(kind, payload) {
+  // Tag examinee/clinician utterances with the current gaze target so
+  // ambiguous follow-ups route to whoever is being looked at.
+  if ((kind === "utterance" || kind === "examinee_utterance") &&
+      payload && typeof payload === "object" && payload.gazeActor === undefined) {
+    payload.gazeActor = gazeActorCurrent;
+  }
   if (room) {
     room.send(kind, payload);
     return;
@@ -760,12 +978,12 @@ function sendExaminee(text) {
   const clean = String(text || "").trim();
   if (!clean) return;
   if (room) {
-    room.send("examinee_utterance", { role: "examinee", text: clean });
+    room.send("examinee_utterance", { role: "examinee", text: clean, gazeActor: gazeActorCurrent });
     return;
   }
   fetch("/hook/utterance", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ role: "examinee", text: clean }),
+    body: JSON.stringify({ role: "examinee", text: clean, gazeActor: gazeActorCurrent }),
   }).catch(() => {});
 }
 
@@ -783,6 +1001,8 @@ async function connectRoom() {
     room = await client.joinOrCreate("exam");
     roomState = room.state;
     connected = true;
+    lastSentGaze = null; // re-report the current gaze target on (re)join
+    lastGazeSendMs = 0;
     offlineEl.hidden = true;
     room.onStateChange(() => syncHud());
     room.onLeave(() => {
@@ -974,9 +1194,24 @@ function renderScene(nowMs) {
     (activeActor === "patient" && roomState.actorState === "speaking"));
   const nurseSpeaking = !!roomState && (roomState.nurseState === "speaking" ||
     (activeActor === "nurse" && roomState.actorState === "speaking"));
+  // Viseme track for the current TTS version only; before it loads the
+  // mouth falls back to the lip envelope (viseme = null in drawHumanoid).
+  const visemeReady = visemeTrackVersion > 0 &&
+    visemeTrackVersion === (roomState?.ttsVersion || 0);
+  const activeViseme = visemeReady ? currentViseme(nowMs) : null;
+  updateVisemeHud(patientSpeaking || nurseSpeaking, activeViseme);
+  // Look-at-examinee: the gazed-at actor (else the active actor) turns
+  // neck+head toward the examinee head position.
+  fillActorHeadPos(patientH, _patientHeadPos);
+  fillActorHeadPos(nurseH, _nurseHeadPos);
+  const lookTarget = gazeActorCurrent || activeActor;
+  applyLookAt(patientH, _patientHeadPos, lookTarget === "patient");
+  applyLookAt(nurseH, _nurseHeadPos, lookTarget === "nurse");
   drawRoom();
-  drawHumanoid(patientH, { coat: GOWN, seated: true, speaking: patientSpeaking, lipAmp });
-  drawHumanoid(nurseH, { coat: NURSE_COAT, seated: false, speaking: nurseSpeaking, lipAmp });
+  drawHumanoid(patientH, { coat: GOWN, seated: true, speaking: patientSpeaking, lipAmp, viseme: patientSpeaking ? activeViseme : null });
+  drawHumanoid(nurseH, { coat: NURSE_COAT, seated: false, speaking: nurseSpeaking, lipAmp, viseme: nurseSpeaking ? activeViseme : null });
+  // Refresh gaze targeting from this frame's FK head positions.
+  updateGazeTarget(nowMs);
   gl.bindVertexArray(null);
 }
 
@@ -985,6 +1220,12 @@ function frameLoop(nowMs, frame) {
   if (xrSession && frame) {
     const pose = frame.getViewerPose(xrRefSpace);
     if (pose) {
+      // Head-gaze source in VR: viewer pose translation + forward (-Z).
+      const m = pose.transform.matrix;
+      _headPos[0] = m[12]; _headPos[1] = m[13]; _headPos[2] = m[14];
+      _headFwd[0] = -m[8]; _headFwd[1] = -m[9]; _headFwd[2] = -m[10];
+      const hfl = Math.hypot(_headFwd[0], _headFwd[1], _headFwd[2]) || 1;
+      _headFwd[0] /= hfl; _headFwd[1] /= hfl; _headFwd[2] /= hfl;
       const layer = xrSession.renderState.baseLayer;
       for (const view of pose.views) {
         const vp = layer.getViewport(view);
@@ -1005,6 +1246,13 @@ function frameLoop(nowMs, frame) {
   eyePos[0] = targetPos[0] + orbitDist * Math.sin(orbitYaw) * cp;
   eyePos[1] = targetPos[1] + orbitDist * sp;
   eyePos[2] = targetPos[2] + orbitDist * Math.cos(orbitYaw) * cp;
+  // Head-gaze source on desktop: orbit camera eye looking at its target.
+  _headPos[0] = eyePos[0]; _headPos[1] = eyePos[1]; _headPos[2] = eyePos[2];
+  _headFwd[0] = targetPos[0] - eyePos[0];
+  _headFwd[1] = targetPos[1] - eyePos[1];
+  _headFwd[2] = targetPos[2] - eyePos[2];
+  const hfl = Math.hypot(_headFwd[0], _headFwd[1], _headFwd[2]) || 1;
+  _headFwd[0] /= hfl; _headFwd[1] /= hfl; _headFwd[2] /= hfl;
   matLookAt(viewMat, eyePos, targetPos, [0, 1, 0]);
   renderScene(nowMs);
   requestAnimationFrame(frameLoop);

@@ -17,6 +17,13 @@ import {
   getLlmConfig,
   normalizeBaseUrl,
 } from "../llm-actor.mjs";
+import { computeGazeActor } from "../gaze.mjs";
+import {
+  OVR_VISEMES,
+  VISEME_SHAPES,
+  textToVisemes,
+  normalizeExternalVisemes,
+} from "../visemes.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(HERE, "..");
@@ -410,4 +417,190 @@ test("(10) llm-actor falls back to scripted responder when endpoint unreachable"
   assert.equal(nurseReply.source, "scripted");
   assert.equal(nurseReply.actor, "nurse");
   assert.match(nurseReply.text, /138 over 86/);
+});
+
+test("(11) computeGazeActor: patient / nurse / away", () => {
+  const headPos = [0, 1.6, 2];
+  const patient = [-0.45, 1.45, -0.5];
+  const nurse = [0.85, 1.6, -0.5];
+  const dirTo = (to) => {
+    const d = [to[0] - headPos[0], to[1] - headPos[1], to[2] - headPos[2]];
+    const l = Math.hypot(...d);
+    return d.map((v) => v / l);
+  };
+  const actors = { patient, nurse };
+  assert.equal(computeGazeActor(headPos, dirTo(patient), actors), "patient");
+  assert.equal(computeGazeActor(headPos, dirTo(nurse), actors), "nurse");
+  // Looking away (backwards): neither actor is inside the cone.
+  assert.equal(computeGazeActor(headPos, [0, 0, 1], actors), null);
+  // {x,y,z} object positions and an un-normalized forward also work.
+  assert.equal(
+    computeGazeActor(headPos, [0, 0, -5], {
+      patient: { x: patient[0], y: patient[1], z: patient[2] },
+      nurse: { x: nurse[0], y: nurse[1], z: nurse[2] },
+    }),
+    "patient",
+  );
+  // A tighter cone can exclude a merely-nearby actor.
+  assert.equal(computeGazeActor(headPos, dirTo(patient), actors, { minDot: 1.1 }), null);
+});
+
+test("(12) routeActor with gazeActor resolves ambiguous follow-ups", () => {
+  const ambiguous = "how long has that been going on?";
+  assert.equal(routeActor(ambiguous, "history", { gazeActor: "nurse" }), "nurse");
+  assert.equal(routeActor(ambiguous, "history", { gazeActor: "patient" }), "patient");
+  assert.equal(routeActor("can you check that?", "history", { gazeActor: "nurse" }), "nurse");
+  // Explicit name still overrides gaze.
+  assert.equal(routeActor("nurse, how long has that been going on?", "history", { gazeActor: "patient" }), "nurse");
+  assert.equal(routeActor("patient, how long has that been going on?", "history", { gazeActor: "nurse" }), "patient");
+  // Strong clinical domain still overrides gaze.
+  assert.equal(routeActor("what is the blood pressure?", "history", { gazeActor: "patient" }), "nurse");
+  assert.equal(routeActor("where is the chest pain?", "history", { gazeActor: "nurse" }), "patient");
+  // Last-actor stickiness, then the vitals-phase default.
+  assert.equal(routeActor("can you check that?", "history", { lastActor: "nurse" }), "nurse");
+  assert.equal(routeActor("can you check that?", "vitals", {}), "nurse");
+  assert.equal(routeActor("can you check that?", "history", {}), "patient");
+});
+
+test("(13) textToVisemes: timing, codes, silent-RMS snap, external normalize", () => {
+  for (const code of OVR_VISEMES) {
+    const s = VISEME_SHAPES[code];
+    assert.ok(s, `missing shape for ${code}`);
+    for (const k of ["open", "wide", "round"]) {
+      assert.ok(s[k] >= 0 && s[k] <= 1, `${code}.${k} out of range`);
+    }
+  }
+  assert.equal(VISEME_SHAPES.sil.open, 0);
+
+  const DUR = 2;
+  const track = textToVisemes("She thinks the fish swam past the baby.", DUR);
+  assert.ok(track.length > 10, "expected a non-trivial track");
+  assert.equal(track[0].t, 0);
+  let prev = -Infinity;
+  for (const kf of track) {
+    assert.ok(kf.t >= prev, `timestamps must be monotonic (${kf.t} after ${prev})`);
+    assert.ok(kf.t >= 0 && kf.t <= DUR, `t=${kf.t} outside [0, ${DUR}]`);
+    assert.ok(OVR_VISEMES.includes(kf.v), `invalid viseme code ${kf.v}`);
+    assert.ok(kf.open >= 0 && kf.open <= 1 && kf.wide >= 0 && kf.wide <= 1 && kf.round >= 0 && kf.round <= 1);
+    prev = kf.t;
+  }
+  const codes = track.map((k) => k.v);
+  assert.ok(codes.includes("TH"), "th digraph should map to TH");
+  assert.ok(codes.includes("CH"), "sh digraph should map to CH");
+  assert.ok(codes.includes("PP"), "b/p/m letters should map to PP");
+
+  // Silent RMS envelope: every keyframe snaps to sil with open 0.
+  const silent = textToVisemes("hello world", 1.5, Array(45).fill(0));
+  assert.ok(silent.length > 0);
+  assert.ok(silent.every((k) => k.v === "sil" && k.open === 0), "silent regions must snap to sil");
+
+  // Mixed envelope: early (silent) region is sil, loud region opens fully.
+  const mixedAmps = [...Array(15).fill(0), ...Array(45).fill(1)];
+  const mixed = textToVisemes("aa aa aa aa aa aa", 2, mixedAmps);
+  assert.equal(mixed[0].v, "sil");
+  const loud = mixed.find((k) => k.v === "aa");
+  assert.ok(loud, "loud region should keep its vowel viseme");
+  assert.equal(loud.open, VISEME_SHAPES.aa.open);
+
+  // External phonemes (speech.cpp/Rhubarb/Piper style) validate/clamp.
+  const ext = normalizeExternalVisemes([
+    { t: 0.4, v: "aa" },
+    { t: 0.1, v: "p", open: 2, wide: -0.5, round: 0.3 },
+    { t: -1, v: "sil" },
+    { t: "bad", v: "aa" },
+    null,
+  ]);
+  assert.equal(ext.length, 3);
+  assert.deepEqual(ext[0], { t: 0, v: "sil", open: 0, wide: 0, round: 0 });
+  assert.deepEqual(ext[1], { t: 0.1, v: "PP", open: 1, wide: 0, round: 0.3 });
+  assert.equal(ext[2].v, "aa");
+  assert.equal(ext[2].open, VISEME_SHAPES.aa.open);
+  assert.deepEqual(normalizeExternalVisemes("nope"), []);
+});
+
+test("(14) Server E2E: /tts/visemes.json auto + explicit, gaze utterance routing", async () => {
+  const savedBase = process.env.OPENCLINXR_LOCAL_LLAMA_BASE_URL;
+  const savedModel = process.env.OPENCLINXR_LOCAL_LLAMA_MODEL;
+  delete process.env.OPENCLINXR_LOCAL_LLAMA_BASE_URL;
+  delete process.env.OPENCLINXR_LOCAL_LLAMA_MODEL;
+  const app = createExamServer();
+  const port = await app.listen(0);
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    // No speak yet -> no viseme track.
+    let resp = await fetch(`${base}/tts/visemes.json`);
+    assert.equal(resp.status, 404);
+
+    // Auto-generated from text + WAV RMS when visemes are omitted.
+    resp = await fetch(`${base}/hook/speak`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: "Pressure, six of ten, worse on exertion.",
+        anim: "nod",
+        wavBase64: makeTestWavBase64(1),
+      }),
+    });
+    assert.equal(resp.status, 200);
+    const spoken = await resp.json();
+    assert.ok(spoken.ttsVersion >= 1);
+
+    resp = await fetch(`${base}/tts/visemes.json?v=${spoken.ttsVersion}`);
+    assert.equal(resp.status, 200);
+    assert.match(resp.headers.get("cache-control") || "", /no-store/);
+    let track = await resp.json();
+    assert.equal(track.ttsVersion, spoken.ttsVersion);
+    assert.equal(track.actor, "patient");
+    assert.ok(track.durationSec > 0.9 && track.durationSec < 1.1, `durationSec=${track.durationSec}`);
+    assert.ok(Array.isArray(track.visemes) && track.visemes.length > 0, "auto visemes must be non-empty");
+    for (const kf of track.visemes) {
+      assert.ok(OVR_VISEMES.includes(kf.v), `invalid auto viseme ${kf.v}`);
+      assert.ok(kf.t >= 0 && kf.t <= track.durationSec + 1e-9);
+    }
+
+    // Explicit external visemes are preserved verbatim.
+    const explicit = [
+      { t: 0, v: "aa", open: 0.9, wide: 0.2, round: 0.1 },
+      { t: 0.25, v: "PP", open: 0.05, wide: 0.3, round: 0 },
+    ];
+    resp = await fetch(`${base}/hook/speak`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        actor: "nurse",
+        text: "His blood pressure is about 138 over 86.",
+        anim: "point_chest",
+        wavBase64: makeTestWavBase64(1),
+        visemes: explicit,
+      }),
+    });
+    assert.equal(resp.status, 200);
+    const spoken2 = await resp.json();
+    resp = await fetch(`${base}/tts/visemes.json?v=${spoken2.ttsVersion}`);
+    assert.equal(resp.status, 200);
+    track = await resp.json();
+    assert.equal(track.ttsVersion, spoken2.ttsVersion);
+    assert.equal(track.actor, "nurse");
+    assert.deepEqual(track.visemes, explicit);
+
+    // Ambiguous follow-up + gazeActor routes to the gazed-at actor.
+    resp = await fetch(`${base}/hook/utterance`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        role: "examinee",
+        text: "how long has that been going on?",
+        gazeActor: "nurse",
+      }),
+    });
+    assert.equal(resp.status, 200);
+    const utter = await resp.json();
+    assert.equal(utter.reply.actor, "nurse");
+    const health = await (await fetch(`${base}/health`)).json();
+    assert.equal(health.gazeActor, "nurse");
+  } finally {
+    await app.close();
+    if (savedBase !== undefined) process.env.OPENCLINXR_LOCAL_LLAMA_BASE_URL = savedBase;
+    if (savedModel !== undefined) process.env.OPENCLINXR_LOCAL_LLAMA_MODEL = savedModel;
+  }
 });

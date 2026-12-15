@@ -77,19 +77,30 @@ export function buildSystemPrompt(actor) {
 const NURSE_RE =
   /(nurse|blood\s*pressure|\bbp\b|vitals?|heart\s*rate|pulse|spo2|oxygen\s*saturation|temperature|\becg\b|\bekg\b|chart|\blabs?\b|test\s*results?|results?\b.*\border|\border.*results?|orders?\b|ordered\b)/i;
 const PATIENT_RE =
-  /(patient|pain|pressure|radiat\w*|chest|ache|sore|hurt|symptom|history|sweat\w*|diaphoresis|jaw|medication|medicine|\bmeds?\b|lisinopril|penicillin|allerg\w*|breath\w*|shortness of breath|winded|how long|since when|feel)/i;
+  /(patient|pain|pressure|radiat\w*|chest|ache|sore|hurt|symptom|history|sweat\w*|diaphoresis|jaw|medication|medicine|\bmeds?\b|lisinopril|penicillin|allerg\w*|breath\w*|shortness of breath|winded)/i;
 
-// routeActor(text, phase) -> 'patient' | 'nurse'
-// Vitals/ECG/chart/labs/orders and nurse-addressed prompts go to the
-// nurse; symptom/history/pain/meds and patient-addressed prompts go to
-// the patient. Nurse keywords win first (e.g. "nurse, what is the blood
-// pressure and ECG?" -> 'nurse').
-export function routeActor(text = "", phase = "history") {
+// routeActor(text, phase, opts = {}) -> 'patient' | 'nurse'
+// Priority order:
+//   1) Explicit name ('nurse' / 'patient') in the text.
+//   2) Strong clinical domain regex: NURSE_RE -> nurse (vitals/ECG/chart/
+//      labs/orders), PATIENT_RE -> patient (symptoms/history/pain/meds).
+//   3) opts.gazeActor ('patient' | 'nurse'): head-gaze targeting resolves
+//      ambiguous follow-ups ("how long has that been going on?", "can you
+//      check that?") to whichever actor the examinee is looking at.
+//   4) opts.lastActor ('patient' | 'nurse'), else phase === 'vitals' ->
+//      'nurse', else 'patient'.
+// Note the domain regexes deliberately exclude weak temporal phrasing
+// ("how long", "since when", "feel") so gaze can resolve those follow-ups.
+export function routeActor(text = "", phase = "history", opts = {}) {
   const t = String(text ?? "");
   if (/\bnurse\b/i.test(t)) return "nurse";
+  if (/\bpatient\b/i.test(t)) return "patient";
   if (NURSE_RE.test(t)) return "nurse";
   if (PATIENT_RE.test(t)) return "patient";
-  if (/\bpatient\b/i.test(t)) return "patient";
+  const gazeActor = opts?.gazeActor;
+  if (gazeActor === "patient" || gazeActor === "nurse") return gazeActor;
+  const lastActor = opts?.lastActor;
+  if (lastActor === "patient" || lastActor === "nurse") return lastActor;
   if (phase === "vitals") return "nurse";
   return "patient";
 }
@@ -246,6 +257,8 @@ export async function chatWithActor({
   actor,
   text = "",
   phase = "history",
+  gazeActor,
+  lastActor,
   env = process.env,
   baseUrl,
   model,
@@ -258,7 +271,9 @@ export async function chatWithActor({
   const effectiveModel = model || cfg.model;
   if (!url) return null;
 
-  const routed = ACTORS.includes(actor) ? actor : routeActor(text, phase);
+  const routed = ACTORS.includes(actor)
+    ? actor
+    : routeActor(text, phase, { gazeActor, lastActor });
   let userText = String(text ?? "").trim();
   if (isQwenModel(effectiveModel) && !/\/no_think\b/.test(userText)) {
     userText = userText ? `${userText} /no_think` : "/no_think";
@@ -320,8 +335,15 @@ export async function chatWithActor({
 
 // Scripted fallback line for the routed actor (nurse lines come from the
 // optional "nurse" section of clips/clinical-script.json).
-export function scriptedReply(text, phase = "history", actor) {
-  const routed = ACTORS.includes(actor) ? actor : routeActor(text, phase);
+export function scriptedReply(text, phase = "history", actor, routeOpts = {}) {
+  // Back-compat: scriptedReply(text, phase, { gazeActor, lastActor }).
+  const opts = actor && typeof actor === "object" ? actor : routeOpts;
+  const routed = ACTORS.includes(actor)
+    ? actor
+    : routeActor(text, phase, {
+        gazeActor: opts?.gazeActor,
+        lastActor: opts?.lastActor,
+      });
   if (routed === "nurse") {
     const nurse = DEFAULT_SCRIPT?.nurse ?? {};
     const t = String(text ?? "");
@@ -359,7 +381,10 @@ export async function replyWithFallback(opts = {}) {
       },
     };
   }
-  const scripted = scriptedReply(opts.text ?? "", opts.phase ?? "history", opts.actor);
+  const scripted = scriptedReply(opts.text ?? "", opts.phase ?? "history", opts.actor, {
+    gazeActor: opts.gazeActor,
+    lastActor: opts.lastActor,
+  });
   return { ...scripted, source: "scripted", llmStats: null };
 }
 

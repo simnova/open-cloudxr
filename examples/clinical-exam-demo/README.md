@@ -45,6 +45,24 @@ squeeze = advance.
 - VR bindings: controller **selectstart** toggles listening (or falls
   back to `prompt()` when SpeechRecognition is unavailable in the
   browser), **squeezestart** advances the phase.
+- **Head-gaze targeting** (`gaze.mjs`, mirrored inline in the page): the
+  client computes head position/forward every frame (XR `viewerPose` in
+  VR, orbit eye/target on desktop), picks the patient/nurse inside a
+  0.85-dot gaze cone, and sends `gaze {gazeActor}` (~5 Hz, on change;
+  HUD shows `Gaze: Patient/Nurse/—`). Utterance payloads also carry
+  `gazeActor`, so `routeActor` resolves ambiguous follow-ups ("how
+  long…?") to whoever the examinee is looking at (explicit names and
+  strong vitals/symptom keywords still win), and the gazed-at/active
+  humanoid smoothly turns its neck/head toward the examinee (clamped
+  ±35° yaw / ±18° pitch).
+- **Viseme lip-sync** (`visemes.mjs`, OVR codes): `POST /hook/speak`
+  auto-generates phoneme-timestamped visemes from text + WAV RMS (quiet
+  regions snap to `sil`) and serves the track at
+  `GET /tts/visemes.json?v=<ttsVersion>` (`{ttsVersion, actor,
+  durationSec, visemes}`; 404 before the first speak). External engines
+  (speech.cpp / Rhubarb / Piper) can instead POST
+  `/hook/speak {visemes: [{t, v, open?, wide?, round?}]}` — values are
+  validated/clamped and the track is preserved for the mouth bar.
 - ExamState keeps the backward-compatible fields (`examPhase`,
   `actorState`, `currentAnim`, `transcript`, `activeLine`, `lipAmps`,
   `ttsVersion` — mirroring the active actor) and adds `activeActor`
@@ -134,7 +152,8 @@ kimodo-mlx — and reload the page. No code changes needed.
 static host · `llm-actor.mjs` local-llama/mlx-lm patient+nurse dialogue
 (guardrail, thinking-off, TTFT/tok-s, scripted fallback) ·
 `responder.mjs` + `clips/clinical-script.json` scripted lines ·
-`vad.mjs` energy VAD · `voice-bridge.mjs` mic/stdin/browser bridge
+`vad.mjs` energy VAD · `gaze.mjs` head-gaze targeting · `visemes.mjs`
+text/WAV + external phoneme-timestamp visemes · `voice-bridge.mjs` mic/stdin/browser bridge
 (per-actor say voices, pending-TTS drain) ·
 `public/index.html` WebXR client (patient + nurse, Talk (Mic)) ·
 `test/demo.test.mjs` offline tests (incl. mocked SSE LLM server).

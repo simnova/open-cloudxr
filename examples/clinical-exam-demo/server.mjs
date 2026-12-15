@@ -21,6 +21,8 @@ import { WebSocketTransport } from "@colyseus/ws-transport";
 import { Schema, type, ArraySchema } from "@colyseus/schema";
 import { respond } from "./responder.mjs";
 import { replyWithFallback, routeActor } from "./llm-actor.mjs";
+import { normalizeGazeActor } from "./gaze.mjs";
+import { textToVisemes, normalizeExternalVisemes } from "./visemes.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(HERE, "public");
@@ -72,6 +74,7 @@ export class ExamState extends Schema {
     this.patientState = "idle";
     this.nurseAnim = "idle";
     this.nurseState = "idle";
+    this.gazeActor = "";
     this.lastLlmStats = new LlmStats();
   }
 }
@@ -89,6 +92,9 @@ type("string")(ExamState.prototype, "patientAnim");
 type("string")(ExamState.prototype, "patientState");
 type("string")(ExamState.prototype, "nurseAnim");
 type("string")(ExamState.prototype, "nurseState");
+// Head-gaze target reported by the client ('patient' | 'nurse' | '');
+// resolves ambiguous examinee follow-ups to the gazed-at actor.
+type("string")(ExamState.prototype, "gazeActor");
 type(LlmStats)(ExamState.prototype, "lastLlmStats");
 
 // ---------------------------------------------------------------- WAV utils
@@ -186,6 +192,9 @@ export function createExamHolder() {
     state,
     rooms: new Set(),
     wav: null,
+    // Current viseme track alongside the WAV: null until first
+    // /hook/speak, then { ttsVersion, actor, durationSec, visemes }.
+    visemeTrack: null,
     timer: null,
     // Actor replies awaiting TTS synthesis by voice-bridge.mjs (drained via
     // GET /hook/pending-tts). Bridge-originated utterances are synthesized
@@ -304,14 +313,22 @@ export async function applyPatientReply(holder, clinicianText, { thinkingDelayMs
 // Routed actor reply to an examinee utterance: local-llama / mlx-lm when
 // OPENCLINXR_LOCAL_LLAMA_BASE_URL is configured, scripted responder
 // otherwise (llm-actor.replyWithFallback never throws).
-export async function applyActorReply(holder, examineeText, { thinkingDelayMs = THINKING_MS } = {}) {
+export async function applyActorReply(holder, examineeText, { thinkingDelayMs = THINKING_MS, gazeActor, lastActor } = {}) {
   const { state } = holder;
-  const actor = routeActor(examineeText, state.examPhase);
+  // Explicit per-utterance gaze wins; otherwise fall back to the latest
+  // client-reported gaze target held in ExamState.gazeActor.
+  const resolvedGaze = normalizeGazeActor(gazeActor) || normalizeGazeActor(state.gazeActor) || undefined;
+  const actor = routeActor(examineeText, state.examPhase, {
+    gazeActor: resolvedGaze,
+    lastActor,
+  });
   setActorThinking(holder, actor);
   const reply = await replyWithFallback({
     text: examineeText,
     phase: state.examPhase,
     actor,
+    gazeActor: resolvedGaze,
+    lastActor,
   });
   if (reply.source !== "llm" && thinkingDelayMs > 0) await sleep(thinkingDelayMs);
   appendTranscript(holder, reply.actor, reply.text);
@@ -330,6 +347,8 @@ export async function applyActorReply(holder, examineeText, { thinkingDelayMs = 
 export async function applyUtterance(holder, role, text, opts = {}) {
   const cleanText = String(text ?? "").slice(0, 2000);
   const { state } = holder;
+  const gaze = normalizeGazeActor(opts?.gazeActor ?? opts?.gaze);
+  if (gaze) state.gazeActor = gaze;
   if (role === "patient" || role === "nurse") {
     appendTranscript(holder, role, cleanText);
     state.activeActor = role;
@@ -337,7 +356,10 @@ export async function applyUtterance(holder, role, text, opts = {}) {
   }
   const storedRole = role === "examinee" ? "examinee" : "clinician";
   appendTranscript(holder, storedRole, cleanText);
-  const reply = await applyActorReply(holder, cleanText);
+  const reply = await applyActorReply(holder, cleanText, {
+    gazeActor: gaze || undefined,
+    lastActor: opts?.lastActor === "patient" || opts?.lastActor === "nurse" ? opts.lastActor : undefined,
+  });
   if (opts?.source !== "voice-bridge") {
     holder.pendingTts = holder.pendingTts || [];
     holder.pendingTts.push({
@@ -366,7 +388,7 @@ export function applyAdvance(holder) {
 // Store a WAV, bump ttsVersion and compute the 30 Hz lip envelope.
 // Optional actor ('patient' | 'nurse') selects which humanoid speaks /
 // lip-syncs; optional ttftMs/tokPerSec update lastLlmStats for the HUD.
-export function applySpeak(holder, { actor = "patient", text = "", anim = "nod", wavBase64, ttftMs, tokPerSec } = {}) {
+export function applySpeak(holder, { actor = "patient", text = "", anim = "nod", wavBase64, ttftMs, tokPerSec, visemes } = {}) {
   if (!wavBase64 || typeof wavBase64 !== "string") {
     throw new Error("wavBase64 is required");
   }
@@ -380,6 +402,20 @@ export function applySpeak(holder, { actor = "patient", text = "", anim = "nod",
   state.lipAmps.clear();
   for (const loopAmp of amps) state.lipAmps.push(loopAmp);
   const durationMs = Math.max(400, wavDurationMs(wav));
+  const durationSec = Math.max(0.001, wavDurationMs(wav) / 1000);
+  // External phoneme timestamps (speech.cpp / Rhubarb / Piper) win when
+  // supplied; otherwise auto-align visemes from text + the WAV RMS lip
+  // envelope. Either way the track is stored next to the WAV.
+  const external = Array.isArray(visemes) ? normalizeExternalVisemes(visemes) : [];
+  const track = external.length > 0
+    ? external
+    : textToVisemes(String(text ?? ""), durationSec, amps);
+  holder.visemeTrack = {
+    ttsVersion: state.ttsVersion,
+    actor: a,
+    durationSec,
+    visemes: track,
+  };
   speakLine(holder, String(text).slice(0, 2000), anim, durationMs, a);
   if (ttftMs !== undefined || tokPerSec !== undefined) {
     setLastLlmStats(state, {
@@ -392,6 +428,8 @@ export function applySpeak(holder, { actor = "patient", text = "", anim = "nod",
     ttsVersion: state.ttsVersion,
     lipAmps: amps.length,
     durationMs,
+    durationSec,
+    visemeCount: track.length,
     actor: a,
     activeActor: state.activeActor,
   };
@@ -403,6 +441,7 @@ function broadcastExaminee(holder, payload, result) {
   const message = {
     role: "examinee",
     text: String(payload?.text ?? ""),
+    gazeActor: normalizeGazeActor(payload?.gazeActor ?? payload?.gaze) || normalizeGazeActor(holder.state.gazeActor),
     reply: result?.reply ?? null,
   };
   for (const room of holder.rooms) {
@@ -427,8 +466,16 @@ export function createExamRoomClass(holder) {
       this.onMessage("advance", () => {
         applyAdvance(holder);
       });
+      // Head-gaze target from the client (throttled ~5 Hz, sent on
+      // change): '' when neither actor is inside the gaze cone.
+      this.onMessage("gaze", (_client, payload = {}) => {
+        holder.state.gazeActor = normalizeGazeActor(payload);
+      });
       this.onMessage("utterance", async (_client, payload = {}) => {
-        const result = await applyUtterance(holder, payload?.role, payload?.text);
+        const result = await applyUtterance(holder, payload?.role, payload?.text, {
+          gazeActor: payload?.gazeActor ?? payload?.gaze,
+          lastActor: payload?.lastActor,
+        });
         broadcastExaminee(holder, payload, result);
       });
       // Headset browser Web Speech API path: the examinee (Quest wearer)
@@ -437,8 +484,14 @@ export function createExamRoomClass(holder) {
       // via GET /hook/pending-tts for WAV synthesis + lip-sync).
       this.onMessage("examinee_utterance", async (_client, payload = {}) => {
         const text = typeof payload === "string" ? payload : payload?.text;
-        const result = await applyUtterance(holder, "examinee", text);
-        broadcastExaminee(holder, { text }, result);
+        const gazeActor = typeof payload === "string"
+          ? undefined
+          : (payload?.gazeActor ?? payload?.gaze);
+        const result = await applyUtterance(holder, "examinee", text, {
+          gazeActor,
+          lastActor: typeof payload === "string" ? undefined : payload?.lastActor,
+        });
+        broadcastExaminee(holder, { text, gazeActor }, result);
       });
     }
     onDispose() {
@@ -524,6 +577,7 @@ export function createRequestHandler(holder) {
           ttsVersion: state.ttsVersion,
           transcriptLength: state.transcript.length,
           activeActor: state.activeActor,
+          gazeActor: state.gazeActor || "",
           patientAnim: state.patientAnim,
           patientState: state.patientState,
           nurseAnim: state.nurseAnim,
@@ -537,6 +591,8 @@ export function createRequestHandler(holder) {
         const body = await readJsonBody(req);
         const { reply } = await applyUtterance(holder, body?.role, body?.text, {
           source: body?.source,
+          gazeActor: body?.gazeActor ?? body?.gaze,
+          lastActor: body?.lastActor,
         });
         sendJson(res, 200, { ok: true, reply });
         return;
@@ -580,6 +636,25 @@ export function createRequestHandler(holder) {
           "Cache-Control": "no-store",
         });
         res.end(holder.wav);
+        return;
+      }
+
+      // Current phoneme/viseme track for lip-sync: { ttsVersion, actor,
+      // durationSec, visemes: [{ t, v, open, wide, round }] }. External
+      // engines (speech.cpp / Rhubarb / Piper) supply timestamps via
+      // POST /hook/speak { visemes: [...] }; omitted -> auto-generated
+      // from text + WAV RMS by applySpeak. 404 until the first speak.
+      if (req.method === "GET" && pathname === "/tts/visemes.json") {
+        if (!holder.visemeTrack) {
+          sendJson(res, 404, { ok: false, error: "no viseme track stored yet" });
+          return;
+        }
+        sendJson(res, 200, {
+          ttsVersion: holder.visemeTrack.ttsVersion,
+          actor: holder.visemeTrack.actor,
+          durationSec: holder.visemeTrack.durationSec,
+          visemes: holder.visemeTrack.visemes,
+        });
         return;
       }
 

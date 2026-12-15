@@ -345,13 +345,24 @@ async function examGetHealth() {
 // bridge computes the same reply locally. Either way speech is
 // synthesized with the routed actor's voice and posted to /hook/speak so
 // only that humanoid lip-syncs.
-async function handleExamineeText(text) {
+async function handleExamineeText(text, opts = {}) {
   const clean = String(text).trim();
   if (!clean) return;
+  const routeOpts = typeof opts === "string" ? { gazeActor: opts } : (opts || {});
   let phase = "history";
+  let gazeActor = routeOpts.gazeActor === "patient" || routeOpts.gazeActor === "nurse"
+    ? routeOpts.gazeActor
+    : undefined;
   let serverReply = null;
   try {
-    phase = (await examGetHealth()).phase || phase;
+    const health = await examGetHealth();
+    phase = health.phase || phase;
+    // Head-gaze target last reported by the headset client (ExamState is
+    // mirrored into /health): ambiguous follow-ups route to the gazed-at
+    // actor even for mic/stdin speech that carries no gaze of its own.
+    if (!gazeActor && (health.gazeActor === "patient" || health.gazeActor === "nurse")) {
+      gazeActor = health.gazeActor;
+    }
   } catch {
     // exam server unreachable yet; local reply below still applies
   }
@@ -360,6 +371,7 @@ async function handleExamineeText(text) {
       role: "examinee",
       text: clean,
       source: "voice-bridge",
+      gazeActor,
     });
     serverReply = posted?.reply || null;
   } catch {
@@ -367,7 +379,12 @@ async function handleExamineeText(text) {
   }
   let reply = serverReply;
   if (!reply) {
-    reply = await replyWithFallback({ text: clean, phase }).catch(() => null);
+    reply = await replyWithFallback({
+      text: clean,
+      phase,
+      gazeActor,
+      lastActor: routeOpts.lastActor,
+    }).catch(() => null);
     if (!reply) {
       const legacy = await llmReply(clean, phase).catch(() => null);
       if (legacy) reply = { actor: "patient", text: legacy, anim: "nod", source: "llm", llmStats: null };
@@ -387,6 +404,10 @@ async function handleExamineeText(text) {
       wavBase64: wav.toString("base64"),
       ttftMs: reply.llmStats?.ttftMs,
       tokPerSec: reply.llmStats?.tokPerSec,
+      // External phoneme timestamps from a speech.cpp/Rhubarb/Piper TTS
+      // engine, when the caller supplies them; omitted -> the server
+      // auto-generates visemes from text + WAV RMS (/tts/visemes.json).
+      ...(Array.isArray(routeOpts.visemes) ? { visemes: routeOpts.visemes } : {}),
     });
   } catch (err) {
     log(`[bridge] /hook/speak failed: ${err?.message ?? err}`);
