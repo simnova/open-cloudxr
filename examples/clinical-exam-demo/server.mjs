@@ -459,7 +459,18 @@ export function createExamRoomClass(holder) {
       this.autoDispose = false;
       this.setState(holder.state);
       holder.rooms.add(this);
-      this.onMessage("prompt", async () => {
+      this.onMessage("prompt", async (_client, payload = {}) => {
+        const text = typeof payload === "string" ? payload : payload?.text;
+        if (text && String(text).trim()) {
+          // VR-trigger prompt (urlbridge host has no mic): treat the
+          // cycled clinical question as an examinee utterance so the
+          // reply routes by content/gaze to patient or nurse with
+          // speaking state, TTS job and viseme lip-sync attached.
+          const gazeActor = typeof payload === "string" ? undefined : (payload?.gazeActor ?? payload?.gaze);
+          const result = await applyUtterance(holder, "examinee", String(text), { gazeActor });
+          broadcastExaminee(holder, { text: String(text), gazeActor }, result);
+          return;
+        }
         appendTranscript(holder, "clinician", "(prompt)");
         await applyPatientReply(holder, "", {});
       });

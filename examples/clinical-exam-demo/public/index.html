@@ -5,14 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>OpenCloudXR Clinical Exam Demo</title>
 <style>
-  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #10151c;
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #b9d2de;
     font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #e8eef4; }
   #gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
   #hud { position: fixed; inset: 0; pointer-events: none; display: flex; flex-direction: column;
     justify-content: space-between; padding: 10px 12px; box-sizing: border-box; }
   #statusbar { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center;
     background: rgba(8, 12, 18, 0.62); border: 1px solid rgba(255,255,255,0.14);
-    border-radius: 10px; padding: 8px 12px; font-size: 14px; backdrop-filter: blur(6px); }
+    border-radius: 10px; padding: 8px 12px; font-size: 14px; }
   #statusbar b { color: #7dd3fc; font-weight: 600; }
   #vitals { background: #14532d; color: #bbf7d0; border-radius: 999px; padding: 2px 10px; font-weight: 600; }
   #offline { background: #7f1d1d; color: #fecaca; border-radius: 999px; padding: 2px 10px; font-weight: 600; }
@@ -21,8 +21,7 @@
   #subtitle:empty { display: none; }
   #lower { display: flex; flex-direction: column; gap: 8px; }
   #transcript { background: rgba(8, 12, 18, 0.62); border: 1px solid rgba(255,255,255,0.12);
-    border-radius: 10px; padding: 8px 12px; font-size: 13px; line-height: 1.5; max-width: 640px;
-    backdrop-filter: blur(6px); }
+    border-radius: 10px; padding: 8px 12px; font-size: 13px; line-height: 1.5; max-width: 640px; }
   #transcript .role-clinician { color: #93c5fd; font-weight: 600; }
   #transcript .role-examinee { color: #93c5fd; font-weight: 600; }
   #transcript .role-patient { color: #6ee7b7; font-weight: 600; }
@@ -31,7 +30,7 @@
   #btn-talk.listening { background: #b91c1c; }
   #controls { pointer-events: auto; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
     background: rgba(8, 12, 18, 0.62); border: 1px solid rgba(255,255,255,0.14); border-radius: 10px;
-    padding: 8px 12px; backdrop-filter: blur(6px); }
+    padding: 8px 12px; }
   #controls select, #controls input { background: #1e293b; color: #e8eef4; border: 1px solid #334155;
     border-radius: 8px; padding: 7px 10px; font-size: 14px; }
   #controls input { min-width: 200px; flex: 1; }
@@ -81,7 +80,7 @@
       <button id="btn-advance" type="button">Advance Phase</button>
       <button id="btn-xr" type="button">Enter VR</button>
     </div>
-    <div id="hint">Desktop: drag to orbit, wheel to zoom, or tap Talk (Mic) and speak. VR: trigger toggles listening, squeeze advances the phase.</div>
+    <div id="hint">Desktop: drag to orbit, wheel to zoom, or tap Talk (Mic) and speak. VR: trigger speaks/prompts the actor you look at, squeeze/grip advances the phase.</div>
   </div>
 </div>
 
@@ -98,7 +97,7 @@
 // ---------------------------------------------------------------------------
 
 const canvas = document.getElementById("gl");
-const gl = canvas.getContext("webgl2", { xrCompatible: true, antialias: true });
+const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, depth: true, xrCompatible: true });
 if (!gl) {
   document.getElementById("fatal").style.display = "flex";
   throw new Error("WebGL2 unavailable");
@@ -322,8 +321,10 @@ const prog = makeProgram(
    out vec4 fragColor;
    void main() {
      vec3 L = normalize(vec3(0.4, 0.85, 0.45));
-     float diff = max(dot(normalize(vNorm), L), 0.0);
-     vec3 col = uColor * (0.38 + 0.72 * diff);
+     // Wrap lighting: back-facing limbs stay softly lit, never pitch black.
+     float nd = dot(normalize(vNorm), L);
+     float wrap = clamp((nd + 0.45) / 1.45, 0.0, 1.0);
+     vec3 col = uColor * (0.64 + 0.46 * wrap);
      fragColor = vec4(col, 1.0);
    }`,
 );
@@ -343,6 +344,32 @@ const uModel = gl.getUniformLocation(prog, "uModel");
 const uColor = gl.getUniformLocation(prog, "uColor");
 const lMvp = gl.getUniformLocation(lineProg, "uMvp");
 const lColor = gl.getUniformLocation(lineProg, "uColor");
+
+// Textured-quad program for the in-VR 3D clinical wall monitor: the
+// offscreen 2D canvas is uploaded as a WebGL2 texture only when its
+// content changes (dirty flag), never per frame while idle.
+const texProg = makeProgram(
+  `#version 300 es
+   layout(location=0) in vec3 aPos;
+   layout(location=1) in vec2 aUv;
+   uniform mat4 uMvp;
+   out vec2 vUv;
+   void main() {
+     gl_Position = uMvp * vec4(aPos, 1.0);
+     vUv = aUv;
+   }`,
+  `#version 300 es
+   precision mediump float;
+   in vec2 vUv;
+   uniform sampler2D uTex;
+   out vec4 fragColor;
+   void main() { fragColor = texture(uTex, vUv); }`,
+);
+const tMvp = gl.getUniformLocation(texProg, "uMvp");
+const tTex = gl.getUniformLocation(texProg, "uTex");
+gl.useProgram(texProg);
+gl.uniform1i(tTex, 0);
+gl.useProgram(prog);
 
 // ------------------------------------------------------------------- meshes
 // Interleaved [pos(3), norm(3)] non-indexed triangle soup, uploaded once.
@@ -396,7 +423,8 @@ function makeSphereMesh(latSegs = 14, lonSegs = 18) {
     for (let j = 0; j < lonSegs; j++) {
       const lo0 = (j / lonSegs) * Math.PI * 2;
       const lo1 = ((j + 1) / lonSegs) * Math.PI * 2;
-      pushQuad(a, pt(la0, lo0), pt(la0, lo1), pt(la1, lo1), pt(la1, lo0));
+      // Outward-facing order (CCW from outside) so CULL_FACE keeps the head.
+      pushQuad(a, pt(la0, lo0), pt(la1, lo0), pt(la1, lo1), pt(la0, lo1));
     }
   }
   return uploadMesh(new Float32Array(a));
@@ -406,13 +434,14 @@ function makeCylinderMesh(segs = 14) {
   for (let j = 0; j < segs; j++) {
     const t0 = (j / segs) * Math.PI * 2, t1 = ((j + 1) / segs) * Math.PI * 2;
     const p = (t, y) => [Math.cos(t), y, Math.sin(t)];
-    pushQuad(a, p(t0, -0.5), p(t1, -0.5), p(t1, 0.5), p(t0, 0.5));
+    // Outward-facing order (CCW from outside) so CULL_FACE keeps the limbs.
+    pushQuad(a, p(t0, -0.5), p(t0, 0.5), p(t1, 0.5), p(t1, -0.5));
   }
   // caps (flat normals come from pushTri face normals)
   for (let j = 0; j < segs; j++) {
     const t0 = (j / segs) * Math.PI * 2, t1 = ((j + 1) / segs) * Math.PI * 2;
-    pushTri(a, 0, 0.5, 0, Math.cos(t0), 0.5, Math.sin(t0), Math.cos(t1), 0.5, Math.sin(t1));
-    pushTri(a, 0, -0.5, 0, Math.cos(t1), -0.5, Math.sin(t1), Math.cos(t0), -0.5, Math.sin(t0));
+    pushTri(a, 0, 0.5, 0, Math.cos(t1), 0.5, Math.sin(t1), Math.cos(t0), 0.5, Math.sin(t0));
+    pushTri(a, 0, -0.5, 0, Math.cos(t0), -0.5, Math.sin(t0), Math.cos(t1), -0.5, Math.sin(t1));
   }
   return uploadMesh(new Float32Array(a));
 }
@@ -436,6 +465,58 @@ const boxMesh = makeBoxMesh();
 const sphereMesh = makeSphereMesh();
 const cylMesh = makeCylinderMesh();
 const gridMesh = makeGridLines();
+
+// Unit quad (XY plane, front face +Z) with interleaved pos(3)+uv(2) for
+// the wall monitor. UVs assume UNPACK_FLIP_Y_WEBGL so the top of the
+// 2D canvas lands at the top of the quad.
+function makeQuadMesh() {
+  const verts = new Float32Array([
+    -0.5, -0.5, 0, 0, 0,
+     0.5, -0.5, 0, 1, 0,
+     0.5,  0.5, 0, 1, 1,
+    -0.5, -0.5, 0, 0, 0,
+     0.5,  0.5, 0, 1, 1,
+    -0.5,  0.5, 0, 0, 1,
+  ]);
+  const vao = gl.createVertexArray();
+  const vbo = gl.createBuffer();
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 20, 12);
+  gl.bindVertexArray(null);
+  return { vao, count: 6 };
+}
+const quadMesh = makeQuadMesh();
+
+// In-VR clinical monitor backing store: 1024x640 2D canvas -> WebGL2
+// texture (2x the old 512x320 so text stays razor-sharp in VR). Uploaded
+// only when monitorDirty is set (state change), so an idle scene costs
+// zero texture uploads per frame.
+const monitorCanvas = document.createElement("canvas");
+monitorCanvas.width = 1024;
+monitorCanvas.height = 640;
+const monitorCtx = monitorCanvas.getContext("2d");
+const monitorTexture = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, monitorTexture);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1024, 640, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+gl.bindTexture(gl.TEXTURE_2D, null);
+let monitorDirty = true;
+function uploadMonitorTexture() {
+  if (!monitorDirty) return;
+  monitorDirty = false;
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  gl.bindTexture(gl.TEXTURE_2D, monitorTexture);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, monitorCanvas);
+  gl.bindTexture(gl.TEXTURE_2D, null);
+}
 
 const projMat = new Float32Array(16);
 const viewMat = new Float32Array(16);
@@ -493,6 +574,8 @@ const SEGMENTS = [
   [B.shoulderL, B.upperArmL, 0.045], [B.upperArmL, B.lowerArmL, 0.042],
   [B.shoulderR, B.upperArmR, 0.045], [B.upperArmR, B.lowerArmR, 0.042],
 ];
+const JOINT_BONES = [B.shoulderL, B.upperArmL, B.shoulderR, B.upperArmR, B.neck];
+const HAND_BONES = [B.lowerArmL, B.lowerArmR];
 
 // One instance per humanoid (patient + nurse): each owns its pose buffers,
 // clip clock, and jaw smoothing so both can animate independently.
@@ -514,16 +597,19 @@ function makeHumanoid(name, ox, oy, oz) {
     mouthRound: 0,
   };
 }
-// Patient seated on the exam table (front edge); nurse standing bedside right.
-const patientH = makeHumanoid("patient", -0.45, -0.30, 0.45);
-const nurseH = makeHumanoid("nurse", 0.85, 0, -0.45);
+// Patient seated on the exam table (front edge, centred); nurse standing
+// bedside right. In VR (sceneZ=-2.05, viewer at origin looking down -Z)
+// the patient lands at (0, *, -1.6) straight ahead, nurse at (0.85, *, -1.45).
+const patientH = makeHumanoid("patient", 0, -0.30, 0.45);
+const nurseH = makeHumanoid("nurse", 0.85, 0, 0.60);
 const clips = new Map(); // name -> { fps, frames: Float32Array, nFrames }
 
-function identityClip() {
+const IDENTITY_CLIP = (() => {
   const f = new Float32Array(48);
   for (let b = 0; b < 12; b++) f[b * 4 + 3] = 1;
   return { fps: 30, frames: f, nFrames: 1 };
-}
+})();
+function identityClip() { return IDENTITY_CLIP; }
 async function loadClips() {
   const names = ["idle", "breathe", "nod", "cough", "point_chest", "wave"];
   await Promise.all(names.map(async (name) => {
@@ -646,18 +732,39 @@ function applyLookAt(h, actorHeadPos, isTarget) {
   applyGazeRotation(h, B.head, 0.45);
 }
 
-const SKIN = [0.85, 0.62, 0.42];
-const GOWN = [0.16, 0.55, 0.58];
+const SKIN = [0.90, 0.68, 0.50];
+const GOWN = [0.28, 0.62, 0.90]; // bright blue hospital gown
 const NURSE_COAT = [0.90, 0.93, 0.95]; // bright clinical coat, distinct from the gown
 const DARK = [0.16, 0.18, 0.24];
 const LIP = [0.48, 0.20, 0.17];
+const EYE = [0.07, 0.07, 0.09];
+const BROW = [0.25, 0.17, 0.12];
+const NOSE = [0.85, 0.62, 0.45];
+const PATIENT_PANTS = [0.24, 0.33, 0.52]; // navy pants under the gown
+const NURSE_PANTS = [0.32, 0.42, 0.54]; // slate-navy scrub pants
+const PATIENT_SHOE = [0.55, 0.60, 0.68];
+const NURSE_SHOE = [0.93, 0.95, 0.96]; // white clinical shoes
+const TEAL_SCRUBS = [0.08, 0.52, 0.48]; // nurse scrub top under the coat
+const STETH_TUBE = [0.20, 0.21, 0.24];
+const STETH_STEEL = [0.62, 0.67, 0.72];
+// Stethoscope loop points in chest-local space (front +Z): around the
+// neck, down the chest, ending at the chestpiece on the lower right.
+const STETH_LOCAL = new Float32Array([
+  -0.10, 0.18, 0.09,
+  -0.13, 0.03, 0.155,
+   0.00, -0.09, 0.175,
+   0.13, 0.03, 0.155,
+   0.10, 0.18, 0.09,
+   0.07, -0.13, 0.16,
+]);
 
-function drawHumanoid(h, { coat = GOWN, seated = false, speaking = false, lipAmp = 0, viseme = null } = {}) {
+// Jaw pitch + mouth shape from the active viseme { open, wide, round };
+// until the viseme track loads, fall back to the lip envelope (open)
+// with a neutral mouth width. Only the speaking humanoid passes
+// speaking=true, so only its jaw opens. Runs ONCE per frame in
+// prepareFrame (it mutates localQuat + smoothing state), never per eye.
+function prepareJaw(h, speaking, lipAmp, viseme) {
   const localQuat = h.localQuat;
-  // Jaw pitch + mouth shape from the active viseme { open, wide, round };
-  // until the viseme track loads, fall back to the lip envelope (open)
-  // with a neutral mouth width. Only the speaking humanoid passes
-  // speaking=true, so only its jaw opens.
   const targetOpen = speaking ? (viseme ? viseme.open : lipAmp) : 0;
   const targetWide = speaking && viseme ? viseme.wide : 0.45;
   const targetRound = speaking && viseme ? viseme.round : 0;
@@ -672,89 +779,220 @@ function drawHumanoid(h, { coat = GOWN, seated = false, speaking = false, lipAmp
     localQuat[jo] = _q2[0]; localQuat[jo + 1] = _q2[1];
     localQuat[jo + 2] = _q2[2]; localQuat[jo + 3] = _q2[3];
   }
-  forwardKinematics(h);
-  const [ox, oy, oz] = h.origin;
-  const P = (b) => [h.bonePos[b * 3] + ox, h.bonePos[b * 3 + 1] + oy, h.bonePos[b * 3 + 2] + oz];
-  const Q = (b) => { const o = b * 4; return [h.boneQuat[o], h.boneQuat[o + 1], h.boneQuat[o + 2], h.boneQuat[o + 3]]; };
+}
 
-  // Legs + shoes (static, anchored at the hips frame).
-  const hip = P(B.hips), hipQ = Q(B.hips);
-  for (const side of [-1, 1]) {
-    quatRotateVec(_v, side * 0.10, -0.05, 0, hipQ[0], hipQ[1], hipQ[2], hipQ[3]);
-    const kx = hip[0] + _v[0], ky = hip[1] + _v[1], kz = hip[2] + _v[2];
+// Pure per-eye draw: reads the FK pose from prepareFrame, allocates
+// nothing (bonePos/boneQuat indexed directly, no P()/Q() closures).
+function drawHumanoid(h, coat, seated) {
+  const bonePos = h.bonePos;
+  const boneQuat = h.boneQuat;
+  const ox = h.origin[0], oy = h.origin[1], oz = h.origin[2];
+  const pants = seated ? PATIENT_PANTS : NURSE_PANTS;
+  const shoe = seated ? PATIENT_SHOE : NURSE_SHOE;
+
+  // World positions (pre-sceneZ; drawMesh adds it) for every bone we dress.
+  const hipX = bonePos[B.hips * 3] + ox, hipY = bonePos[B.hips * 3 + 1] + oy, hipZ = bonePos[B.hips * 3 + 2] + oz;
+  const spX = bonePos[B.spine * 3] + ox, spY = bonePos[B.spine * 3 + 1] + oy, spZ = bonePos[B.spine * 3 + 2] + oz;
+  const chX = bonePos[B.chest * 3] + ox, chY = bonePos[B.chest * 3 + 1] + oy, chZ = bonePos[B.chest * 3 + 2] + oz;
+  const nkX = bonePos[B.neck * 3] + ox, nkY = bonePos[B.neck * 3 + 1] + oy, nkZ = bonePos[B.neck * 3 + 2] + oz;
+  const hdX = bonePos[B.head * 3] + ox, hdY = bonePos[B.head * 3 + 1] + oy, hdZ = bonePos[B.head * 3 + 2] + oz;
+  const slX = bonePos[B.shoulderL * 3] + ox, slY = bonePos[B.shoulderL * 3 + 1] + oy, slZ = bonePos[B.shoulderL * 3 + 2] + oz;
+  const srX = bonePos[B.shoulderR * 3] + ox, srY = bonePos[B.shoulderR * 3 + 1] + oy, srZ = bonePos[B.shoulderR * 3 + 2] + oz;
+  const uaLX = bonePos[B.upperArmL * 3] + ox, uaLY = bonePos[B.upperArmL * 3 + 1] + oy, uaLZ = bonePos[B.upperArmL * 3 + 2] + oz;
+  const uaRX = bonePos[B.upperArmR * 3] + ox, uaRY = bonePos[B.upperArmR * 3 + 1] + oy, uaRZ = bonePos[B.upperArmR * 3 + 2] + oz;
+  const laLX = bonePos[B.lowerArmL * 3] + ox, laLY = bonePos[B.lowerArmL * 3 + 1] + oy, laLZ = bonePos[B.lowerArmL * 3 + 2] + oz;
+  const laRX = bonePos[B.lowerArmR * 3] + ox, laRY = bonePos[B.lowerArmR * 3 + 1] + oy, laRZ = bonePos[B.lowerArmR * 3 + 2] + oz;
+  const hqx = boneQuat[B.hips * 4], hqy = boneQuat[B.hips * 4 + 1], hqz = boneQuat[B.hips * 4 + 2], hqw = boneQuat[B.hips * 4 + 3];
+  const sqx = boneQuat[B.spine * 4], sqy = boneQuat[B.spine * 4 + 1], sqz = boneQuat[B.spine * 4 + 2], sqw = boneQuat[B.spine * 4 + 3];
+  const cqx = boneQuat[B.chest * 4], cqy = boneQuat[B.chest * 4 + 1], cqz = boneQuat[B.chest * 4 + 2], cqw = boneQuat[B.chest * 4 + 3];
+
+  // Legs + shoes (anchored at the hips frame, properly lit trousers).
+  for (let s = -1; s <= 1; s += 2) {
+    quatRotateVec(_v, s * 0.10, -0.05, 0, hqx, hqy, hqz, hqw);
+    const kx = hipX + _v[0], ky = hipY + _v[1], kz = hipZ + _v[2];
     if (seated) {
-      // Thigh forward off the table edge, shin dangling to the floor.
-      const nx = kx, ny = ky - 0.02, nz = kz + 0.38;
-      drawSegment(kx, ky, kz, nx, ny, nz, 0.065, ...DARK);
-      drawSegment(nx, ny, nz, nx + side * 0.01, 0.10, nz + 0.02, 0.055, ...DARK);
-      drawBoxAt(nx + side * 0.01, 0.035, nz + 0.10, 0.11, 0.07, 0.26, 0.08, 0.08, 0.09);
+      // Bent thigh resting forward off the table edge, calf hanging down.
+      const kneeX = kx, kneeY = ky - 0.03, kneeZ = kz + 0.36;
+      const ankX = kneeX + s * 0.015, ankZ = kneeZ + 0.03;
+      drawSegment(kx, ky, kz, kneeX, kneeY, kneeZ, 0.078, ...pants);
+      drawMesh(sphereMesh, kneeX, kneeY, kneeZ, hqx, hqy, hqz, hqw,
+        0.072, 0.072, 0.072, ...pants);
+      drawSegment(kneeX, kneeY, kneeZ, ankX, 0.14, ankZ, 0.062, ...pants);
+      drawMesh(sphereMesh, ankX, 0.055, ankZ + 0.07, hqx, hqy, hqz, hqw,
+        0.058, 0.042, 0.135, ...shoe);
     } else {
-      drawSegment(kx, ky, kz, kx + side * 0.01, 0.10, kz + 0.02, 0.065, ...DARK);
-      drawBoxAt(kx + side * 0.01, 0.035, kz + 0.10, 0.11, 0.07, 0.26, 0.08, 0.08, 0.09);
+      const ankX = kx + s * 0.012, ankZ = kz + 0.03;
+      drawSegment(kx, ky, kz, ankX, 0.13, ankZ, 0.072, ...pants);
+      drawMesh(sphereMesh, (kx + ankX) / 2, (ky + 0.13) / 2, (kz + ankZ) / 2, hqx, hqy, hqz, hqw,
+        0.068, 0.068, 0.068, ...pants);
+      drawMesh(sphereMesh, ankX, 0.055, ankZ + 0.07, hqx, hqy, hqz, hqw,
+        0.058, 0.042, 0.135, ...shoe);
     }
   }
-  // Pelvis / hips block.
-  drawMesh(boxMesh, hip[0], hip[1] + 0.02, hip[2], hipQ[0], hipQ[1], hipQ[2], hipQ[3],
-    0.34, 0.20, 0.22, ...DARK);
-  // Torso / neck / arm segments.
-  for (const [pb, cb, radius] of SEGMENTS) {
-    const a = P(pb), c = P(cb);
-    const torso = cb === B.spine || cb === B.chest;
-    drawSegment(a[0], a[1], a[2], c[0], c[1], c[2], radius, ...(torso ? coat : SKIN));
+  // Pelvis rounded under the gown/coat, with a short gown/coat hem skirt.
+  drawMesh(sphereMesh, hipX, hipY + 0.02, hipZ, hqx, hqy, hqz, hqw,
+    0.175, 0.115, 0.125, ...coat);
+  quatRotateVec(_v, 0, -0.06, 0, hqx, hqy, hqz, hqw);
+  drawMesh(cylMesh, hipX + _v[0], hipY + _v[1], hipZ + _v[2], hqx, hqy, hqz, hqw,
+    0.185, 0.15, 0.145, ...coat);
+  // Full rounded torso: spine -> chest ellipsoids dressed in the
+  // gown/coat colour (never a thin skin cylinder). The only skin-toned
+  // neck is the short segment between chest top and head.
+  drawSegment(hipX, hipY, hipZ, spX, spY, spZ, 0.15, ...coat);
+  drawSegment(spX, spY, spZ, chX, chY, chZ, 0.16, ...coat);
+  drawMesh(sphereMesh, spX, spY, spZ, sqx, sqy, sqz, sqw,
+    0.18, 0.17, 0.13, ...coat);
+  quatRotateVec(_v, 0, 0.05, 0, cqx, cqy, cqz, cqw);
+  drawMesh(sphereMesh, chX + _v[0], chY + _v[1], chZ + _v[2], cqx, cqy, cqz, cqw,
+    0.215, 0.20, 0.15, ...coat);
+  drawSegment(chX, chY, chZ, nkX, nkY, nkZ, 0.05, ...SKIN);
+  drawSegment(nkX, nkY, nkZ, hdX, hdY, hdZ, 0.052, ...SKIN);
+  // Connected shoulder bridge: chest -> each shoulder + across the top,
+  // so the arms never float detached from the torso.
+  drawSegment(slX, slY, slZ, srX, srY, srZ, 0.082, ...coat);
+  drawSegment(chX, chY, chZ, slX, slY, slZ, 0.075, ...coat);
+  drawSegment(chX, chY, chZ, srX, srY, srZ, 0.075, ...coat);
+  // Sleeved arms: coat upper arm (shoulder->elbow) + coat forearm
+  // (elbow -> wrist/hand centre, 0.27m along the lowerArm bone), skin
+  // only from the sleeve end into the hand (patient gown sleeves end
+  // mid-forearm; nurse coat sleeves to near the wrist). Drawing the
+  // forearm segment explicitly, with both caps buried in the elbow
+  // sphere and the hand ellipsoid, removes the old floating-hand gap
+  // at the lower arm (the hand centre sits 0.27m past the elbow).
+  const skinT = seated ? 0.5 : 0.85;
+  const lqL = B.lowerArmL * 4, lqR = B.lowerArmR * 4;
+  quatRotateVec(_v, 0, -0.27, 0, boneQuat[lqL], boneQuat[lqL + 1], boneQuat[lqL + 2], boneQuat[lqL + 3]);
+  const hwLX = laLX + _v[0], hwLY = laLY + _v[1], hwLZ = laLZ + _v[2];
+  quatRotateVec(_v, 0, -0.27, 0, boneQuat[lqR], boneQuat[lqR + 1], boneQuat[lqR + 2], boneQuat[lqR + 3]);
+  const hwRX = laRX + _v[0], hwRY = laRY + _v[1], hwRZ = laRZ + _v[2];
+  const seLX = laLX + (hwLX - laLX) * skinT, seLY = laLY + (hwLY - laLY) * skinT, seLZ = laLZ + (hwLZ - laLZ) * skinT;
+  const seRX = laRX + (hwRX - laRX) * skinT, seRY = laRY + (hwRY - laRY) * skinT, seRZ = laRZ + (hwRZ - laRZ) * skinT;
+  drawSegment(slX, slY, slZ, uaLX, uaLY, uaLZ, 0.062, ...coat);
+  drawSegment(srX, srY, srZ, uaRX, uaRY, uaRZ, 0.062, ...coat);
+  drawSegment(uaLX, uaLY, uaLZ, laLX, laLY, laLZ, 0.055, ...coat);
+  drawSegment(uaRX, uaRY, uaRZ, laRX, laRY, laRZ, 0.055, ...coat);
+  drawSegment(laLX, laLY, laLZ, seLX, seLY, seLZ, 0.050, ...coat);
+  drawSegment(laRX, laRY, laRZ, seRX, seRY, seRZ, 0.050, ...coat);
+  drawSegment(seLX, seLY, seLZ, hwLX, hwLY, hwLZ, 0.044, ...SKIN);
+  drawSegment(seRX, seRY, seRZ, hwRX, hwRY, hwRZ, 0.044, ...SKIN);
+  // Joint spheres: coat-covered shoulders/upper arms, skin neck/wrists.
+  for (let i = 0; i < JOINT_BONES.length; i++) {
+    const b = JOINT_BONES[i], o = b * 3, qo = b * 4;
+    const jointCoat = (b === B.shoulderL || b === B.shoulderR || b === B.upperArmL || b === B.upperArmR);
+    const jr = (b === B.shoulderL || b === B.shoulderR) ? 0.078 : (b === B.neck ? 0.06 : 0.062);
+    const jcol = jointCoat ? coat : SKIN;
+    drawMesh(sphereMesh, bonePos[o] + ox, bonePos[o + 1] + oy, bonePos[o + 2] + oz,
+      boneQuat[qo], boneQuat[qo + 1], boneQuat[qo + 2], boneQuat[qo + 3],
+      jr, jr, jr, jcol[0], jcol[1], jcol[2]);
   }
-  // Joint spheres + hands.
-  for (const b of [B.shoulderL, B.upperArmL, B.shoulderR, B.upperArmR, B.neck]) {
-    const p = P(b), q = Q(b);
-    drawMesh(sphereMesh, p[0], p[1], p[2], q[0], q[1], q[2], q[3], 0.055, 0.055, 0.055, ...SKIN);
-  }
-  for (const b of [B.lowerArmL, B.lowerArmR]) {
-    const p = P(b), q = Q(b);
-    quatRotateVec(_v, 0, -0.27, 0, q[0], q[1], q[2], q[3]);
-    drawMesh(sphereMesh, p[0] + _v[0], p[1] + _v[1], p[2] + _v[2], q[0], q[1], q[2], q[3],
+  // Hands (+ skin wrist spheres at the forearm ends).
+  for (let i = 0; i < HAND_BONES.length; i++) {
+    const b = HAND_BONES[i], o = b * 3, qo = b * 4;
+    drawMesh(sphereMesh, bonePos[o] + ox, bonePos[o + 1] + oy, bonePos[o + 2] + oz,
+      boneQuat[qo], boneQuat[qo + 1], boneQuat[qo + 2], boneQuat[qo + 3],
+      0.05, 0.05, 0.05, ...SKIN);
+    quatRotateVec(_v, 0, -0.27, 0, boneQuat[qo], boneQuat[qo + 1], boneQuat[qo + 2], boneQuat[qo + 3]);
+    drawMesh(sphereMesh, bonePos[o] + ox + _v[0], bonePos[o + 1] + oy + _v[1], bonePos[o + 2] + oz + _v[2],
+      boneQuat[qo], boneQuat[qo + 1], boneQuat[qo + 2], boneQuat[qo + 3],
       0.05, 0.065, 0.05, ...SKIN);
   }
-  // Head + jaw.
-  const hp = P(B.head), hq = Q(B.head);
-  quatRotateVec(_v, 0, 0.09, 0.01, hq[0], hq[1], hq[2], hq[3]);
-  drawMesh(sphereMesh, hp[0] + _v[0], hp[1] + _v[1], hp[2] + _v[2], hq[0], hq[1], hq[2], hq[3],
+  // Nurse-only clinical details: teal scrubs under the white coat and a
+  // dark-grey stethoscope loop with a steel chestpiece on the chest.
+  if (!seated) {
+    quatRotateVec(_v, 0, 0.07, 0.115, cqx, cqy, cqz, cqw);
+    drawMesh(sphereMesh, chX + _v[0], chY + _v[1], chZ + _v[2], cqx, cqy, cqz, cqw,
+      0.105, 0.145, 0.055, ...TEAL_SCRUBS);
+    quatRotateVec(_v, STETH_LOCAL[0], STETH_LOCAL[1], STETH_LOCAL[2], cqx, cqy, cqz, cqw);
+    let px = chX + _v[0], py = chY + _v[1], pz = chZ + _v[2];
+    for (let i = 1; i < 6; i++) {
+      quatRotateVec(_v, STETH_LOCAL[i * 3], STETH_LOCAL[i * 3 + 1], STETH_LOCAL[i * 3 + 2], cqx, cqy, cqz, cqw);
+      const tx = chX + _v[0], ty = chY + _v[1], tz = chZ + _v[2];
+      drawSegment(px, py, pz, tx, ty, tz, 0.013, ...STETH_TUBE);
+      px = tx; py = ty; pz = tz;
+    }
+    quatMultiply(_q2, cqx, cqy, cqz, cqw, 0.70710678, 0, 0, 0.70710678);
+    drawMesh(cylMesh, px, py, pz, _q2[0], _q2[1], _q2[2], _q2[3],
+      0.038, 0.016, 0.038, ...STETH_STEEL);
+  }
+  // Head + face. Every feature is mounted directly on the front (+Z) of
+  // the head sphere in head-local space, so the whole face rotates
+  // smoothly with the head and can never float off the chin.
+  const eqx = boneQuat[B.head * 4], eqy = boneQuat[B.head * 4 + 1], eqz = boneQuat[B.head * 4 + 2], eqw = boneQuat[B.head * 4 + 3];
+  quatRotateVec(_v, 0, 0.09, 0.01, eqx, eqy, eqz, eqw);
+  drawMesh(sphereMesh, hdX + _v[0], hdY + _v[1], hdZ + _v[2], eqx, eqy, eqz, eqw,
     0.135, 0.155, 0.14, ...SKIN);
-  const jp = P(B.jaw), jq = Q(B.jaw);
-  drawMesh(boxMesh, jp[0], jp[1], jp[2], jq[0], jq[1], jq[2], jq[3],
-    0.10, 0.05, 0.09, ...SKIN);
-  // Procedural mouth/lip bar on the lower front of the head: width scale
-  // from wide, height from open (the smoothed jaw amount), protrusion
-  // from round (lips pushed forward and rounded for oh/ou/CH/RR).
-  quatRotateVec(_v, 0, 0.035, 0.125 + h.mouthRound * 0.03, hq[0], hq[1], hq[2], hq[3]);
-  drawMesh(boxMesh, hp[0] + _v[0], hp[1] + _v[1], hp[2] + _v[2], hq[0], hq[1], hq[2], hq[3],
-    0.05 + h.mouthWide * 0.08, 0.012 + h.jawAmp * 0.045, 0.025 + h.mouthRound * 0.045, ...LIP);
+  // Eyes + eyebrows: crisp dark beads with thin brows just above them.
+  for (let e = 0; e < 2; e++) {
+    const side = e === 0 ? -1 : 1;
+    quatRotateVec(_v, side * 0.052, 0.125, 0.135, eqx, eqy, eqz, eqw);
+    drawMesh(sphereMesh, hdX + _v[0], hdY + _v[1], hdZ + _v[2], eqx, eqy, eqz, eqw,
+      0.019, 0.021, 0.016, ...EYE);
+    quatRotateVec(_v, side * 0.052, 0.168, 0.128, eqx, eqy, eqz, eqw);
+    drawMesh(boxMesh, hdX + _v[0], hdY + _v[1], hdZ + _v[2], eqx, eqy, eqz, eqw,
+      0.05, 0.009, 0.012, ...BROW);
+  }
+  // Subtle nose on the centreline between/below the eyes.
+  quatRotateVec(_v, 0, 0.068, 0.142, eqx, eqy, eqz, eqw);
+  drawMesh(sphereMesh, hdX + _v[0], hdY + _v[1], hdZ + _v[2], eqx, eqy, eqz, eqw,
+    0.02, 0.03, 0.028, ...NOSE);
+  // Centred jaw/chin in head-local space (NOT the offset jaw bone, whose
+  // x+0.055 origin made the old jaw box drift off-centre when turning);
+  // it dips slightly with the smoothed jaw amount while speaking.
+  quatRotateVec(_v, 0, -0.028 - h.jawAmp * 0.014, 0.045, eqx, eqy, eqz, eqw);
+  drawMesh(sphereMesh, hdX + _v[0], hdY + _v[1], hdZ + _v[2], eqx, eqy, eqz, eqw,
+    0.085, 0.065, 0.085, ...SKIN);
+  // Curved lip rig driven by the active viseme: open -> mouth height/jaw
+  // dip, wide -> mouth width, round -> lip rounding/protrusion.
+  quatRotateVec(_v, 0, 0.02 - h.jawAmp * 0.012, 0.128 + h.mouthRound * 0.02, eqx, eqy, eqz, eqw);
+  drawMesh(sphereMesh, hdX + _v[0], hdY + _v[1], hdZ + _v[2], eqx, eqy, eqz, eqw,
+    0.018 + h.mouthWide * 0.034, 0.006 + h.jawAmp * 0.02, 0.011 + h.mouthRound * 0.016, ...LIP);
 }
 
 function drawRoom() {
-  // Floor + grid
-  drawBoxAt(0, -0.03, -0.4, 11, 0.06, 9, 0.13, 0.16, 0.20);
+  // Bright tile floor + grid. Sized/centred so that with sceneZ=-2.05 in
+  // VR it spans z +5..-7: under the viewer at the origin AND the actors.
+  drawBoxAt(0, -0.03, 1.05, 11, 0.06, 12, 0.80, 0.84, 0.86);
   gl.useProgram(lineProg);
   matIdentity(modelMat); modelMat[14] = sceneZ;
   matMultiply(_m, vpMat, modelMat);
   gl.uniformMatrix4fv(lMvp, false, _m);
-  gl.uniform3f(lColor, 0.25, 0.38, 0.42);
+  gl.uniform3f(lColor, 0.30, 0.50, 0.55);
   gl.bindVertexArray(gridMesh.vao);
   gl.drawArrays(gl.LINES, 0, gridMesh.count);
   gl.useProgram(prog);
-  // Back wall + vitals poster
-  drawBoxAt(0, 1.6, -2.3, 8, 3.2, 0.12, 0.20, 0.24, 0.30);
-  drawBoxAt(0.95, 1.85, -2.22, 0.85, 1.05, 0.04, 0.82, 0.86, 0.80);
-  drawBoxAt(0.95, 2.05, -2.19, 0.65, 0.07, 0.02, 0.75, 0.25, 0.20);
-  drawBoxAt(0.95, 1.85, -2.19, 0.65, 0.07, 0.02, 0.20, 0.60, 0.35);
-  drawBoxAt(0.95, 1.65, -2.19, 0.65, 0.07, 0.02, 0.25, 0.45, 0.85);
-  // Exam table (patient seated on its front edge) + pillow block
-  drawBoxAt(-0.45, 0.62, -0.35, 0.75, 0.10, 1.9, 0.55, 0.62, 0.68);
-  drawBoxAt(-0.45, 0.30, -0.35, 0.65, 0.55, 1.7, 0.30, 0.38, 0.44);
-  drawBoxAt(-0.45, 0.72, -1.05, 0.55, 0.12, 0.45, 0.88, 0.88, 0.84);
+  // Back + side walls + ceiling (bright clinical shell around the viewer)
+  drawBoxAt(0, 1.6, -2.3, 8, 3.2, 0.12, 0.84, 0.90, 0.92);
+  drawBoxAt(-2.6, 1.6, -0.4, 0.12, 3.2, 5.5, 0.76, 0.85, 0.89);
+  drawBoxAt(2.6, 1.6, -0.4, 0.12, 3.2, 5.5, 0.76, 0.85, 0.89);
+  drawBoxAt(0, 3.25, -0.4, 8, 0.12, 5.5, 0.92, 0.94, 0.95);
+  // In-VR 3D clinical wall monitor (CanvasTexture quad): 2.0m x 1.22m
+  // screen centred at x=0.35, y=2.12, z=-1.55+sceneZ (about 3.6m in
+  // front of the viewer in VR), mounted well above both the seated
+  // patient's and the standing nurse's heads so neither overlaps it.
+  // The HTML HUD is not visible inside the headset, so this panel carries
+  // phase/vitals/speaker/transcript; its texture uploads only on change.
+  drawBoxAt(0.35, 2.12, -1.585, 2.12, 1.34, 0.06, 0.10, 0.13, 0.17);
+  gl.useProgram(texProg);
+  matFromPosQuatScale(modelMat, 0.35, 2.12, -1.55 + sceneZ, 0, 0, 0, 1, 2.0, 1.22, 1);
+  matMultiply(mvpMat, vpMat, modelMat);
+  gl.uniformMatrix4fv(tMvp, false, mvpMat);
+  gl.bindTexture(gl.TEXTURE_2D, monitorTexture);
+  gl.bindVertexArray(quadMesh.vao);
+  gl.drawArrays(gl.TRIANGLES, 0, quadMesh.count);
+  gl.bindVertexArray(null);
+  gl.useProgram(prog);
+  // Exam table (patient seated on its front edge, centred at x=0) with a
+  // soft sheet, pillow and folded blanket.
+  drawBoxAt(0, 0.62, -0.35, 0.75, 0.10, 1.9, 0.88, 0.90, 0.92);
+  drawBoxAt(0, 0.30, -0.35, 0.65, 0.55, 1.7, 0.55, 0.66, 0.72);
+  drawBoxAt(0, 0.685, -0.35, 0.72, 0.035, 1.85, 0.84, 0.90, 0.94);
+  drawMesh(sphereMesh, 0, 0.735, -1.08, 0, 0, 0, 1, 0.27, 0.065, 0.21, 0.96, 0.96, 0.93);
+  drawBoxAt(0, 0.71, 0.32, 0.66, 0.05, 0.34, 0.55, 0.75, 0.85);
   // Stool + supply cart silhouettes
-  drawMesh(cylMesh, 1.15, 0.45, -0.9, 0, 0, 0, 1, 0.30, 0.12, 0.30, 0.35, 0.42, 0.48);
-  drawMesh(cylMesh, 1.15, 0.22, -0.9, 0, 0, 0, 1, 0.05, 0.40, 0.05, 0.30, 0.34, 0.38);
-  drawBoxAt(1.55, 0.55, 0.15, 0.55, 0.06, 0.45, 0.62, 0.66, 0.70);
-  drawBoxAt(1.55, 0.28, 0.15, 0.55, 0.06, 0.45, 0.45, 0.50, 0.55);
+  drawMesh(cylMesh, 1.15, 0.45, -0.9, 0, 0, 0, 1, 0.30, 0.12, 0.30, 0.45, 0.55, 0.62);
+  drawMesh(cylMesh, 1.15, 0.22, -0.9, 0, 0, 0, 1, 0.05, 0.40, 0.05, 0.40, 0.48, 0.55);
+  drawBoxAt(1.55, 0.55, 0.15, 0.55, 0.06, 0.45, 0.80, 0.84, 0.88);
+  drawBoxAt(1.55, 0.28, 0.15, 0.55, 0.06, 0.45, 0.60, 0.66, 0.72);
 }
 
 // ------------------------------------------------------------- colyseus link
@@ -791,6 +1029,7 @@ let lastGazeSendMs = 0;
 let visemeTrack = [];
 let visemeTrackVersion = 0;
 let lastVisemeHudCode = "";
+let lastVisemeHudHidden = null;
 const hudCache = { phase: "", actor: "", speaker: "", anim: "", line: "", transcriptSig: "", llm: "" };
 
 function escapeHtml(s) {
@@ -920,7 +1159,11 @@ function currentViseme(nowMs) {
 }
 
 function updateVisemeHud(speaking, viseme) {
-  hudVisemeEl.hidden = !speaking;
+  const hidden = !speaking;
+  if (hidden !== lastVisemeHudHidden) {
+    lastVisemeHudHidden = hidden;
+    hudVisemeEl.hidden = hidden;
+  }
   if (!speaking) {
     lastVisemeHudCode = "";
     return;
@@ -930,6 +1173,150 @@ function updateVisemeHud(speaking, viseme) {
     lastVisemeHudCode = code;
     hudVisemeCodeEl.textContent = code;
   }
+}
+
+// ------------------------------------------------- in-VR 3D wall monitor
+// The HTML HUD is invisible inside the headset, so the room carries a 3D
+// CanvasTexture monitor instead. updateMonitor runs once per frame from
+// prepareFrame but only compares cached primitives: when nothing changed
+// it returns immediately (zero allocations, zero texture uploads). The
+// canvas redraw + texture upload happen solely on a real state change
+// (phase/speaker/viseme/gaze/line/transcript), never per frame idle.
+
+let monPhase = null, monSpeaker = null, monGaze = null, monSpk = null;
+let monVisCode = null, monLine = null, monTrLen = -1, monTrLast = null;
+
+function wrapMonitorLines(text, maxWidth) {
+  const words = String(text).split(/\s+/).filter(Boolean);
+  const lines = [];
+  let cur = "";
+  for (const w of words) {
+    const trial = cur ? cur + " " + w : w;
+    if (cur && monitorCtx.measureText(trial).width > maxWidth) {
+      lines.push(cur);
+      cur = w;
+    } else {
+      cur = trial;
+    }
+  }
+  if (cur) lines.push(cur);
+  return lines;
+}
+
+function drawMonitorCanvas(speakingActor, visemeCode) {
+  const c = monitorCtx;
+  const phase = roomState?.examPhase || "";
+  const phaseLabel = (phase || "intro").toUpperCase();
+  c.fillStyle = "#0a141f";
+  c.fillRect(0, 0, 1024, 640);
+  // Header: title + exam-phase badge.
+  c.fillStyle = "#10344d";
+  c.fillRect(0, 0, 1024, 84);
+  c.fillStyle = "#eaf6ff";
+  c.font = "700 34px system-ui, sans-serif";
+  c.textBaseline = "middle";
+  c.textAlign = "left";
+  c.fillText("CLINICAL EXAM ROOM", 28, 44);
+  c.font = "700 28px system-ui, sans-serif";
+  const pw = c.measureText(phaseLabel).width + 36;
+  c.fillStyle = "#b45309";
+  c.fillRect(1024 - pw - 24, 16, pw, 52);
+  c.fillStyle = "#fff7ed";
+  c.textAlign = "center";
+  c.fillText(phaseLabel, 1024 - pw / 2 - 24, 44);
+  c.textAlign = "left";
+  // LOOKING AT: PATIENT / NURSE highlight pills.
+  c.font = "700 26px system-ui, sans-serif";
+  c.fillStyle = "#8fb8d8";
+  c.fillText("LOOKING AT:", 28, 128);
+  c.fillStyle = gazeActorCurrent === "patient" ? "#0284c7" : "#1e293b";
+  c.fillRect(256, 102, 192, 52);
+  c.fillStyle = gazeActorCurrent === "nurse" ? "#0284c7" : "#1e293b";
+  c.fillRect(464, 102, 168, 52);
+  c.fillStyle = gazeActorCurrent === "patient" ? "#ffffff" : "#7d94a8";
+  c.textAlign = "center";
+  c.fillText("PATIENT", 352, 128);
+  c.fillStyle = gazeActorCurrent === "nurse" ? "#ffffff" : "#7d94a8";
+  c.fillText("NURSE", 548, 128);
+  c.textAlign = "left";
+  // Live vitals strip: revealed values only in vitals/summary phases.
+  const vitalsRevealed = phase === "vitals" || phase === "summary";
+  c.fillStyle = vitalsRevealed ? "#14532d" : "#3a2f10";
+  c.fillRect(24, 168, 976, 52);
+  c.font = "700 28px system-ui, sans-serif";
+  c.fillStyle = vitalsRevealed ? "#bbf7d0" : "#fde68a";
+  c.fillText(
+    vitalsRevealed ? "BP 138/86 · HR 92 · SpO2 97% · Temp 36.8°C" : "Vitals: Ask Nurse",
+    40, 196,
+  );
+  // Active speaker + viseme badge.
+  c.fillStyle = "#1e293b";
+  c.fillRect(24, 232, 976, 52);
+  c.font = "700 28px system-ui, sans-serif";
+  if (speakingActor) {
+    c.fillStyle = "#e0f2fe";
+    c.fillText(speakingActor.toUpperCase() + " SPEAKING · [" + (visemeCode || "···") + "]", 40, 260);
+  } else {
+    c.fillStyle = "#7d94a8";
+    c.fillText("— no one speaking —", 40, 260);
+  }
+  // Last 4 transcript entries, word-wrapped (cap 6 visual lines).
+  c.font = "700 22px system-ui, sans-serif";
+  c.fillStyle = "#5f7c94";
+  c.fillText("TRANSCRIPT — LAST 4", 32, 312);
+  const lines = [];
+  const tr = roomState?.transcript;
+  if (tr && tr.length) {
+    const start = Math.max(0, tr.length - 4);
+    for (let i = start; i < tr.length; i++) {
+      const item = tr[i];
+      const role = String(item.role || "clinician");
+      const color = role === "patient" ? "#6ee7b7" : role === "nurse" ? "#fbbf24" : "#e8eef4";
+      const wrapped = wrapMonitorLines(role + ": " + (item.text || ""), 960);
+      for (const ln of wrapped) lines.push({ text: ln, color });
+    }
+  } else {
+    lines.push({ text: "No dialogue yet.", color: "#7d94a8" });
+  }
+  const visible = lines.slice(-6);
+  c.font = "600 26px system-ui, sans-serif";
+  for (let i = 0; i < visible.length; i++) {
+    c.fillStyle = visible[i].color;
+    c.fillText(visible[i].text, 32, 352 + i * 38);
+  }
+  // Footer hint.
+  c.fillStyle = "#0d2a40";
+  c.fillRect(0, 584, 1024, 56);
+  c.fillStyle = "#bfe3ff";
+  c.font = "600 22px system-ui, sans-serif";
+  c.textAlign = "center";
+  c.fillText("Trigger: Speak / Prompt  ·  Grip: Next Phase", 512, 614);
+  c.textAlign = "left";
+  c.strokeStyle = "#38bdf8";
+  c.lineWidth = 4;
+  c.strokeRect(2, 2, 1020, 636);
+}
+
+function updateMonitor(speakingActor, visemeCode) {
+  const phase = roomState?.examPhase || "";
+  const speaker = roomState?.activeActor || "";
+  const line = roomState?.activeLine || "";
+  const tr = roomState?.transcript;
+  const trLen = tr ? tr.length : 0;
+  const trLast = trLen ? (tr[trLen - 1]?.text || "") : "";
+  const spk = speakingActor || "";
+  const vc = spk ? (visemeCode || "···") : "";
+  if (phase === monPhase && speaker === monSpeaker && line === monLine &&
+      gazeActorCurrent === monGaze && spk === monSpk && vc === monVisCode &&
+      trLen === monTrLen && trLast === monTrLast) {
+    return; // idle: no redraw, no texture upload, no allocation
+  }
+  monPhase = phase; monSpeaker = speaker; monLine = line;
+  monGaze = gazeActorCurrent; monSpk = spk; monVisCode = vc;
+  monTrLen = trLen; monTrLast = trLast;
+  drawMonitorCanvas(spk, vc);
+  monitorDirty = true;
+  uploadMonitorTexture();
 }
 
 // Per-frame gaze targeting: refresh both actor head positions, pick the
@@ -967,7 +1354,11 @@ function sendMsg(kind, payload) {
   }).catch(() => {});
   if (kind === "utterance" || kind === "examinee_utterance") post("/hook/utterance", payload);
   else if (kind === "advance") post("/hook/advance", {});
-  else if (kind === "prompt") post("/hook/utterance", { role: "clinician", text: "Please describe your symptoms." });
+  else if (kind === "prompt") post("/hook/utterance", {
+    role: "examinee",
+    text: (payload && payload.text) || "Please describe your symptoms.",
+    gazeActor: (payload && payload.gazeActor) || gazeActorCurrent,
+  });
 }
 
 // Examinee (headset wearer) spoke: prefer the Colyseus
@@ -1120,6 +1511,41 @@ canvas.addEventListener("wheel", (ev) => {
 let xrSession = null;
 let xrRefSpace = null;
 
+// OpenCloudXR --url headless host detection: the urlbridge shim marks the
+// page (window.__opencloudxrUrlBridge / __opencloudxrShimInstalled /
+// __opencloudxrBridgeStats) and headless Chromium reports
+// navigator.webdriver; there is also no window.SpeechRecognition mic.
+function isUrlBridgeHost() {
+  const sr = window.SpeechRecognition || window.webkitSpeechRecognition;
+  return !!window.__opencloudxrUrlBridge || !!window.__opencloudxrShimInstalled ||
+    !!window.__opencloudxrBridgeStats || !sr || !!navigator.webdriver;
+}
+const VR_TRIGGER_QUESTIONS = [
+  "Where is the pain?",
+  "Nurse, what are the vitals?",
+  "Do you have any allergies?",
+  "Does the pain radiate?",
+  "Nurse, let us order an ECG",
+];
+let vrTriggerIdx = 0;
+// Trigger (selectstart): in the urlbridge host, immediately send 'prompt'
+// cycling through rich clinical questions so every pull gets an instant
+// in-character spoken reply + viseme lip-sync from the gazed-at humanoid.
+// With a real SpeechRecognition mic (desktop/Quest Browser) keep the
+// original push-to-talk toggleTalk() behaviour unchanged.
+function handleVrTrigger() {
+  if (!isUrlBridgeHost()) {
+    toggleTalk();
+    return;
+  }
+  try {
+    audioEl.play().catch(() => {}).finally(() => { audioEl.pause(); audioEl.currentTime = 0; });
+  } catch { /* audio unlock is best-effort */ }
+  const text = VR_TRIGGER_QUESTIONS[vrTriggerIdx % VR_TRIGGER_QUESTIONS.length];
+  vrTriggerIdx++;
+  sendMsg("prompt", { text, gazeActor: gazeActorCurrent });
+}
+
 async function enterVR() {
   if (!navigator.xr) {
     document.getElementById("hint").textContent =
@@ -1129,6 +1555,9 @@ async function enterVR() {
   try {
     const supported = await navigator.xr.isSessionSupported("immersive-vr").catch(() => false);
     if (!supported) throw new Error("immersive-vr not supported");
+    if (typeof gl.makeXRCompatible === "function") {
+      try { await gl.makeXRCompatible(); } catch { /* xrCompatible attr already set */ }
+    }
     xrSession = await navigator.xr.requestSession("immersive-vr", {
       optionalFeatures: ["local-floor"],
     });
@@ -1137,18 +1566,21 @@ async function enterVR() {
     });
     xrRefSpace = await xrSession.requestReferenceSpace("local-floor")
       .catch(() => xrSession.requestReferenceSpace("local"));
-    // Trigger toggles examinee listening (Web Speech / prompt fallback);
-    // squeeze advances the exam phase.
-    xrSession.addEventListener("selectstart", () => toggleTalk());
+    // Trigger speaks/prompts the gazed-at actor (handleVrTrigger: Web Speech
+    // push-to-talk where a mic exists, cycled 'prompt' questions in the
+    // urlbridge host); squeeze/grip advances the exam phase.
+    xrSession.addEventListener("selectstart", () => handleVrTrigger());
     xrSession.addEventListener("squeezestart", () => sendMsg("advance"));
     xrSession.addEventListener("end", () => {
       xrSession = null;
       xrRefSpace = null;
       sceneZ = 0;
+      gl.disable(gl.SCISSOR_TEST);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       resizeCanvas();
       requestAnimationFrame(frameLoop);
     });
-    sceneZ = -1.5;
+    sceneZ = -2.05; // patient -> (0, *, -1.6), nurse -> (0.85, *, -1.45) in VR
     xrSession.requestAnimationFrame(frameLoop);
   } catch (err) {
     document.getElementById("hint").textContent = `Could not start VR: ${err?.message || err}`;
@@ -1173,15 +1605,11 @@ window.addEventListener("resize", resizeCanvas);
 const eyePos = new Float32Array(3);
 const targetPos = new Float32Array([0, 1.05, 0]);
 
-function renderScene(nowMs) {
-  gl.enable(gl.DEPTH_TEST);
-  gl.enable(gl.CULL_FACE);
-  gl.clearColor(0.06, 0.08, 0.11, 1);
-  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-  matMultiply(vpMat, projMat, viewMat);
-  gl.useProgram(prog);
-  gl.bindVertexArray(null);
-
+// All CPU animation runs exactly ONCE per frame here, before any eye is
+// drawn: clip sampling, look-at, jaw smoothing, FK, gaze. The per-eye
+// draw (drawScene) is pure GL and never mutates pose state, so the two
+// stereo eyes cannot double-advance smoothing or redo FK/sample work.
+function prepareFrame(nowMs) {
   // Each humanoid slerps its own clip; per-actor fields fall back to the
   // mirrored currentAnim/actorState for older server states.
   const activeActor = roomState?.activeActor === "nurse" ? "nurse" : "patient";
@@ -1195,28 +1623,53 @@ function renderScene(nowMs) {
   const nurseSpeaking = !!roomState && (roomState.nurseState === "speaking" ||
     (activeActor === "nurse" && roomState.actorState === "speaking"));
   // Viseme track for the current TTS version only; before it loads the
-  // mouth falls back to the lip envelope (viseme = null in drawHumanoid).
+  // mouth falls back to the lip envelope (viseme = null in prepareJaw).
   const visemeReady = visemeTrackVersion > 0 &&
     visemeTrackVersion === (roomState?.ttsVersion || 0);
   const activeViseme = visemeReady ? currentViseme(nowMs) : null;
   updateVisemeHud(patientSpeaking || nurseSpeaking, activeViseme);
+  // In-VR wall monitor: redraws/uploads only when its content changed.
+  updateMonitor(patientSpeaking ? "patient" : nurseSpeaking ? "nurse" : "", activeViseme ? activeViseme.v : "");
   // Look-at-examinee: the gazed-at actor (else the active actor) turns
-  // neck+head toward the examinee head position.
+  // neck+head toward the examinee head position. Head positions here come
+  // from last frame's FK, which is exactly what applyLookAt wants.
   fillActorHeadPos(patientH, _patientHeadPos);
   fillActorHeadPos(nurseH, _nurseHeadPos);
   const lookTarget = gazeActorCurrent || activeActor;
   applyLookAt(patientH, _patientHeadPos, lookTarget === "patient");
   applyLookAt(nurseH, _nurseHeadPos, lookTarget === "nurse");
-  drawRoom();
-  drawHumanoid(patientH, { coat: GOWN, seated: true, speaking: patientSpeaking, lipAmp, viseme: patientSpeaking ? activeViseme : null });
-  drawHumanoid(nurseH, { coat: NURSE_COAT, seated: false, speaking: nurseSpeaking, lipAmp, viseme: nurseSpeaking ? activeViseme : null });
+  prepareJaw(patientH, patientSpeaking, lipAmp, patientSpeaking ? activeViseme : null);
+  prepareJaw(nurseH, nurseSpeaking, lipAmp, nurseSpeaking ? activeViseme : null);
+  forwardKinematics(patientH);
+  forwardKinematics(nurseH);
   // Refresh gaze targeting from this frame's FK head positions.
   updateGazeTarget(nowMs);
+}
+
+// Pure per-eye GL draw. Caller owns framebuffer binding, viewport,
+// scissor, clearing, and projMat/viewMat setup. No clears, no CPU sim.
+function drawScene() {
+  gl.enable(gl.DEPTH_TEST);
+  gl.enable(gl.CULL_FACE);
+  matMultiply(vpMat, projMat, viewMat);
+  gl.useProgram(prog);
+  gl.bindVertexArray(null);
+  drawRoom();
+  drawHumanoid(patientH, GOWN, true);
+  drawHumanoid(nurseH, NURSE_COAT, false);
   gl.bindVertexArray(null);
 }
 
+// Frame-loop HUD poll: Colyseus onStateChange already syncs immediately
+// on every state patch, so polling here only needs a 10 Hz safety net.
+// (Refreshing it per eye per frame was a needless DOM/string cost.)
+let lastHudSyncMs = -1000;
+
 function frameLoop(nowMs, frame) {
-  syncHud();
+  if (nowMs - lastHudSyncMs >= 100) {
+    lastHudSyncMs = nowMs;
+    syncHud();
+  }
   if (xrSession && frame) {
     const pose = frame.getViewerPose(xrRefSpace);
     if (pose) {
@@ -1226,18 +1679,29 @@ function frameLoop(nowMs, frame) {
       _headFwd[0] = -m[8]; _headFwd[1] = -m[9]; _headFwd[2] = -m[10];
       const hfl = Math.hypot(_headFwd[0], _headFwd[1], _headFwd[2]) || 1;
       _headFwd[0] /= hfl; _headFwd[1] /= hfl; _headFwd[2] /= hfl;
+      // CPU sim exactly once, before the eye loop (not once per eye).
+      prepareFrame(nowMs);
       const layer = xrSession.renderState.baseLayer;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.clearColor(0.72, 0.82, 0.88, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       for (const view of pose.views) {
         const vp = layer.getViewport(view);
         gl.viewport(vp.x, vp.y, vp.width, vp.height);
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(vp.x, vp.y, vp.width, vp.height);
         projMat.set(view.projectionMatrix);
         viewMat.set(view.transform.inverse.matrix);
-        renderScene(nowMs);
+        drawScene();
       }
+      gl.disable(gl.SCISSOR_TEST);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
     xrSession.requestAnimationFrame(frameLoop);
     return;
   }
+  if (xrSession) return;
   resizeCanvas();
   gl.viewport(0, 0, canvas.width, canvas.height);
   const aspect = canvas.width / Math.max(1, canvas.height);
@@ -1254,7 +1718,11 @@ function frameLoop(nowMs, frame) {
   const hfl = Math.hypot(_headFwd[0], _headFwd[1], _headFwd[2]) || 1;
   _headFwd[0] /= hfl; _headFwd[1] /= hfl; _headFwd[2] /= hfl;
   matLookAt(viewMat, eyePos, targetPos, [0, 1, 0]);
-  renderScene(nowMs);
+  prepareFrame(nowMs);
+  gl.disable(gl.SCISSOR_TEST);
+  gl.clearColor(0.72, 0.82, 0.88, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  drawScene();
   requestAnimationFrame(frameLoop);
 }
 
