@@ -25,8 +25,10 @@ make demo-doctor   # check the machine; prints the resolved profile
 make demo          # foreground: whole stack + viewer, talk to the actors
 ```
 
-For an automated recording, exit XR, leave just one idle viewer tab open
-and stop the interactive demo with Ctrl-C. You can also record directly
+Stop the interactive demo with Ctrl-C. Make may print `Error 130` for
+this intentional interrupt. Each interactive launch opens a viewer tab.
+Before recording, exit XR and close any extra demo tabs in Quest Browser
+so at most one idle viewer remains. You can also record directly
 after setup. Each take gets its own folder under
 `examples/clinical-exam-demo/.evidence/` with `capture.mp4` and
 `quest-voice-evidence.json`.
