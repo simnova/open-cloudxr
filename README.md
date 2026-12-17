@@ -120,7 +120,7 @@ Produces a single self-contained `arm64` Mach-O binary at `./bin/opencloudxr` wi
 
 ## Try the clinical exam on Quest 3
 
-The [bedside demo](examples/clinical-exam-demo/README.md) combines stereo rendering on Apple Silicon with local speech recognition, a local language model and two animated OpenClinXR actors. Look at the seated patient to ask about symptoms, then turn to the nurse for vital signs. The demo includes the actors, equipment, strand hair and headset driver. No OpenClinXR checkout is needed.
+The [bedside demo](examples/clinical-exam-demo/README.md) combines stereo rendering on Apple Silicon with local speech recognition, a local language model and two animated OpenClinXR actors. Look at the seated patient to ask about symptoms, then turn to the nurse for vital signs. The demo includes the actors, equipment, strand hair and headset driver. No OpenClinXR checkout is needed. [Watch the 31-second preview](examples/clinical-exam-demo/docs/bedside-rounds.mp4).
 
 On an Apple Silicon Mac with Apple Command Line Tools and Homebrew, connect an awake developer-mode Quest 3 over USB and join the same Wi-Fi network. From the repository root run
 

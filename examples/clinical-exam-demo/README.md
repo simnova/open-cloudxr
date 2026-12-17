@@ -9,6 +9,9 @@ to Quest Browser.
 This is a fictional training scenario. Use synthetic cases only. Generated
 answers can be wrong. The original procedural demo remains at `/basic.html`.
 
+[Watch 31 seconds of bedside rounds](docs/bedside-rounds.mp4) ·
+[Run the recorded scenario](QUEST-TEST.md) · [Asset credits](assets/NOTICE.md)
+
 ## Quickstart (Apple Silicon Mac)
 
 Use an Apple Silicon Mac with the Xcode command line tools and Homebrew.
@@ -61,6 +64,21 @@ GLBs, and the bundled strand-hair modules. Hashes are pinned in
 checkout is needed.** The Quest test harness is bundled too
 (`test/iwer_quest_host_inject.js` plus the `iwer` npm package); an external
 `IWSDK_HARNESS_DIR` is an optional override only — see `QUEST-TEST.md`.
+
+### Example run
+
+On an M1 Max and a physical Quest 3 over Wi-Fi, a clean checkout ran six
+synthetic questions with fresh speech synthesis. All six reached the
+intended actor and returned local Qwen replies with aligned visemes.
+The median delay from the end of the question to decoded audio on
+Quest was **1.31 s**, with a maximum of **1.40 s**. The Quest drew
+62.8 frames/s on average. The Mac recorded 65.2 frames/s at 2176 × 2176
+per eye. Both eyes shared all 7,023 timestamps. There were zero draw
+errors and five audio buffer underruns. These are measurements from one
+run. Hardware, network conditions and the questions affect the result.
+
+The linked preview shows the left eye at 800 × 800 and 30 fps with mixed
+audio. The full recording keeps both original HEVC streams.
 
 ### Profiles
 
@@ -127,9 +145,9 @@ restarting the host, reopen the viewer to refresh its connection details.
 
 - `make demo-doctor` — offline-first machine/profile check (starts no
   services, downloads nothing).
-- `QUEST-TEST.md` — the instrumented Quest harness, its assertions, and
+- [Quest recording guide](QUEST-TEST.md) — the instrumented Quest harness, its assertions, and
   the host/viewer diagnostic counters for stalls, underruns, and latency.
-- `ACTORS.md` — what the actor assets are and where they come from.
+- [Cast guide](ACTORS.md) — what the actor assets are and where they come from.
 
 ## Developer details (optional, external development only)
 
@@ -144,6 +162,7 @@ npm run bridge -- --demo-stdin         # type examinee lines, actors reply
 npm run clinic                         # supervisor: LLM/STT/TTS :18791/:18794/:18793, exam :2567, host :8080, voice bridge
 npm run quest                          # Quest Browser viewer (adb reverse)
 node --test test/demo.test.mjs test/quest-viewer.test.mjs test/server-voice-gaze.test.mjs
+python3 test/test_demo_models.py       # offline model installer checks
 python3 test/test_stt_service.py       # shared STT HTTP/PCM validation, no model
 node --test test/quest-proof.test.mjs  # static Quest-runner proof checks, no headset
 ```
