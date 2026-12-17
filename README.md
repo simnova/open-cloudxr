@@ -4,6 +4,8 @@
 
 Stream stereo 3D experiences from your desktop GPU directly to standalone VR headsets (Meta Quest 3 / 3S / Pro, Pico, Vision Pro, or any WebXR + WebCodecs browser) at **83–89 Hz (`1792 × 1792` per eye, `4× MSAA`)** — nearly **2× the frame rate and pixel throughput** of standalone Quest 3 (`~48 Hz`), with **zero sideloaded APKs** and **one self-contained native binary**.
 
+**[Run the clinical demo on Quest 3](#try-the-clinical-exam-on-quest-3)** · [Watch a bedside exchange](examples/clinical-exam-demo/docs/bedside-rounds.mp4)
+
 > **Platform Support & Roadmap:**
 > - **macOS (Apple Silicon `M1`–`M5+`):** Supported today (`v0.1`) via Metal + dual-engine VideoToolbox `hevc.rtvc` (`internal/encoder/encoder_darwin.go`).
 > - **Windows & Linux (`v0.2`):** The `!darwin` FFmpeg HEVC backend (`internal/encoder/encoder_other.go`: NVENC → VA-API → QSV → software libx265 → pure-Go fallback) covers Linux/Windows, and `make clinic-gate` cross-compiles/verifies `linux/amd64` + `windows/amd64` builds. The 90 Hz controller (`internal/controller`), HTTP/3 WebTransport server (`internal/transport`), and embedded WebXR/WebCodecs viewer (`internal/viewer`) are already 100% OS-agnostic.

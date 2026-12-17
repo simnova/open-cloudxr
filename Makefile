@@ -119,12 +119,19 @@ clean:
 
 # The live demo and scripted recordings share the Apple Silicon preset.
 DEMO_DIR := examples/clinical-exam-demo
-.PHONY: demo-setup demo-doctor demo demo-record
+.PHONY: demo-setup demo-doctor demo-check demo demo-record
 demo-setup:
 	bash $(DEMO_DIR)/demo-setup.sh
 
 demo-doctor:
 	cd $(DEMO_DIR) && $(NODE) demo-doctor.mjs $(DEMO_ARGS)
+
+# Verify the full pinned distribution without a headset or network.
+demo-check:
+	cd $(DEMO_DIR) && $(NODE) demo-assets.mjs --check
+	cd $(DEMO_DIR) && .venv-mlx/bin/python demo-models.py --check
+	cd $(DEMO_DIR) && .venv-mlx/bin/python test/test_demo_models.py
+	cd $(DEMO_DIR) && $(NODE) test/quest-voice-e2e.mjs --scenario scenarios/bedside-rounds/scenario.json --check
 
 demo:
 	cd $(DEMO_DIR) && exec $(NODE) demo-launch.mjs

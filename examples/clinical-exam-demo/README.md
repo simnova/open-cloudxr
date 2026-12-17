@@ -143,6 +143,10 @@ restarting the host, reopen the viewer to refresh its connection details.
 
 ## Diagnostics
 
+After setup, use `make demo-check` from the repository root to verify
+all nine staged assets, all seven model files, the installer and both
+question recordings. This works offline without a headset.
+
 - `make demo-doctor` — offline-first machine/profile check (starts no
   services, downloads nothing).
 - [Quest recording guide](QUEST-TEST.md) — the instrumented Quest harness, its assertions, and
