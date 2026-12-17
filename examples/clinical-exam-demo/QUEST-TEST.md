@@ -72,7 +72,7 @@ loopback only throughout):
 | `IWSDK_HARNESS_DIR` | bundled `test/` harness | optional external override only |
 | `CDP_URL` | `http://127.0.0.1:19222/json` | loopback only |
 | `HOST_BASE` / `EXAM_DEMO_URL` | `http://127.0.0.1:8080` / `:2567` | must stay `127.0.0.1` |
-| `EVIDENCE_DIR`\|`OUT_DIR` / `--out` | `<demo>/.evidence/quest-voice-e2e` | fresh dir per run recommended |
+| `EVIDENCE_DIR`\|`OUT_DIR` / `--out` | `<demo>/.evidence/quest-voice-e2e-*` | fresh dir per run recommended |
 | `FIX_VOICE` | system voice | `say -v` voice for fixtures |
 | `SKIP_FIXTURES=1` | off | reuse existing `fixture_*.wav` in out dir |
 | `QUEST_E2E_PAIRS` / `--pairs` | `smoke` | see question sets below |

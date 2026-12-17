@@ -32,7 +32,7 @@
 //   EXAM_DEMO_URL      default http://127.0.0.1:2567 (must stay loopback).
 //   WT_URL | OPENCLINXR_WT_URL | Q72B_URL  override WebTransport host;
 //                      default: live /api/status webtransportURL.
-//   EVIDENCE_DIR | OUT_DIR  output dir; default <demo>/.evidence/quest-voice-e2e
+//   EVIDENCE_DIR | OUT_DIR  output dir; default <demo>/.evidence/quest-voice-e2e-*
 //                      (gitignored; or any dir outside the repo).
 //   FIX_VOICE          say voice for fixtures (default system voice).
 //   SKIP_FIXTURES=1    reuse existing wavs in the output dir.
@@ -616,7 +616,7 @@ export function usage() {
     '',
     '  node test/quest-voice-e2e.mjs [--out <dir>] [--pairs smoke|extended|clinical] [--repeat N] [--long] [--idle <seconds>] [--raster N] [--max-response-ms <ms>]',
     '',
-    '  --out <dir>      evidence dir (default <demo>/.evidence/quest-voice-e2e)',
+    '  --out <dir>      evidence dir (default <demo>/.evidence/quest-voice-e2e-*)',
     '  --pairs <mode>   smoke (2 neutral, default) | extended (4 neutral) | clinical (symptom+vitals, gaze-only)',
     '  --scenario <json> ordered gaze + WAV turns instead of --pairs (path relative to cwd)',
     '  --check          prepare and validate scenario audio offline, without a device',
@@ -631,8 +631,12 @@ export function usage() {
 }
 
 function resolveOutDir(cliOut) {
-  const raw = cliOut || process.env.EVIDENCE_DIR || process.env.OUT_DIR
-    || path.join(DEMO_DIR, '.evidence', 'quest-voice-e2e');
+  const raw = cliOut || process.env.EVIDENCE_DIR || process.env.OUT_DIR;
+  if (!raw) {
+    const parent = path.join(DEMO_DIR, '.evidence');
+    fs.mkdirSync(parent, { recursive: true });
+    return fs.mkdtempSync(path.join(parent, 'quest-voice-e2e-'));
+  }
   const abs = path.isAbsolute(raw) ? raw : path.resolve(DEMO_DIR, raw);
   fs.mkdirSync(abs, { recursive: true });
   return abs;

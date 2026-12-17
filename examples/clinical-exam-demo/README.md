@@ -11,13 +11,25 @@ answers can be wrong. The original procedural demo remains at `/basic.html`.
 
 ## Quickstart (Apple Silicon Mac)
 
-Run everything from the **repository root** (not this directory):
+Use an Apple Silicon Mac with the Xcode command line tools and Homebrew.
+Enable Developer Mode on Quest 3, connect a USB data cable, and accept the
+USB debugging prompt inside the headset. Keep both devices on the same
+trusted Wi-Fi network. Run these commands from the **repository root**.
 
 ```sh
 make demo-setup    # one-time: tools, pinned models, bundled assets
 make demo-doctor   # check the machine; prints the resolved profile
 make demo          # foreground: whole stack + viewer, talk to the actors
-make demo-record   # foreground: whole stack + viewer, then six synthetic turns
+```
+
+For an automated recording, exit XR, leave just one idle viewer tab open
+and stop the interactive demo with Ctrl-C. You can also record directly
+after setup. Each take gets its own folder under
+`examples/clinical-exam-demo/.evidence/` with `capture.mp4` and
+`quest-voice-evidence.json`.
+
+```sh
+make demo-record
 ```
 
 `make demo-record` plays the two-turn bedside-rounds scenario three times
