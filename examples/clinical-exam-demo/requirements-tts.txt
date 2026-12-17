@@ -1,0 +1,18 @@
+# Warmed local TTS deps for examples/clinical-exam-demo/tts-local.py.
+#
+# The shared box already has these in ~/.openclinxr-tools/kokoro/venv
+# (kokoro 0.9.4, torch CPU, numpy, espeak-ng 1.52.0 via Homebrew, cached
+# hexgrad/Kokoro-82M weights). Prefer that venv; this file pins versions
+# for a fresh setup only. No global installs: create a venv and install here.
+#
+#   python3 -m venv .venv-tts
+#   .venv-tts/bin/pip install -r requirements-tts.txt
+#   # CPU torch (much smaller than the default CUDA wheel):
+#   .venv-tts/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   # English G2P (build-time only, GPL-3.0, never shipped):
+#   brew install espeak-ng
+#   # Weights (Apache-2.0) are fetched on first run into $HF_HOME.
+
+kokoro==0.9.4
+numpy
+torch

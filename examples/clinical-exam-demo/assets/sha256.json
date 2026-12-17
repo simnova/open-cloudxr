@@ -1,0 +1,11 @@
+{
+  "actors/mpfb-clinical-nurse-adult.cxrhair": "88361e842addb7ab81893ceceb5a0c91f5cfcf3e8937ba2bd162ee68fafaf60a",
+  "actors/mpfb-clinical-nurse-adult.glb": "df788a62c1d64a7a0d3a3575cad4bc37ce52e1d2808fea6850495ba227dd2618",
+  "actors/mpfb-gown-ed-robert-hayes.cxrhair": "0dac924b4c4610651fba299bfa827e99ebdf4cc0ac93d5293638d6bf7ef8e4a0",
+  "actors/mpfb-gown-ed-robert-hayes.glb": "d25d9c41e2bbc52a7c83f9b2f862ed5e9f7b14e9e6040c875fa52d5343f16dfe",
+  "actors/strand-hair.json": "62b360a2d486244c106af4b813ec5115294125f079ed6269082acc88e034b0b5",
+  "equipment/ecg-cart-12-lead.glb": "01e11ed0cb790f532d010026c3d0ede770c54f17ddb25740c4c3a5dc3e6e9266",
+  "equipment/iv-pole-with-pump.glb": "778b1173cc6c8732e55c4949c24789a517fe993c6f3a46f1f80fb1ff5f829c2c",
+  "strands/index.js": "479aa2290a91d8a73acfe48ff9606020c3893a92ae16a565a4934b37970bc2c5",
+  "strands/strand-hair-worker.js": "e32eedce1f045a6f809f6f29ef51f43a6edc4244cda7e16b3ec2d7d97aad82d0"
+}

@@ -1,0 +1,8 @@
+# Offline local STT for the clinical-exam demo (stt-local.py).
+# Install into an isolated venv, e.g.:
+#   uv venv .venv-stt --python 3.13
+#   VIRTUAL_ENV=$PWD/.venv-stt uv pip install -r examples/clinical-exam-demo/requirements-stt.txt
+# Tested with Python 3.13 on macOS arm64 (CPU, int8).
+# The service decodes WAV with the stdlib and passes float32 arrays to
+# faster-whisper, so no ffmpeg / PyAV decode path is exercised at runtime.
+faster-whisper==1.2.1

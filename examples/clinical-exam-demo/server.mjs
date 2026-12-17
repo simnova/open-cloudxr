@@ -19,6 +19,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { Server, Room } from "@colyseus/core";
 import { WebSocketTransport } from "@colyseus/ws-transport";
 import { Schema, type, ArraySchema } from "@colyseus/schema";
+import { caseProgress } from "./case-progress.mjs";
 import { respond } from "./responder.mjs";
 import { replyWithFallback, routeActor } from "./llm-actor.mjs";
 import { normalizeGazeActor } from "./gaze.mjs";
@@ -37,6 +38,33 @@ export const PHASE_ANIMS = {
 export const ANIM_NAMES = ["idle", "breathe", "nod", "cough", "point_chest", "wave"];
 const MAX_TRANSCRIPT = 200;
 const THINKING_MS = 200;
+
+// Bounded per-holder conversation history passed into replyWithFallback as
+// history: [{ actor, question, answer }]. Role-safe (actor is always
+// 'patient' | 'nurse') and length/char capped so prompts cannot grow
+// without bound. Turns are serialized through holder.turnChain so
+// concurrent utterances cannot interleave snapshot/push races.
+export const MAX_HISTORY_TURNS = 10;
+export const HISTORY_TURN_CHARS = 200;
+
+// Voice pipeline stages reported by the bridge/desktop client via
+// POST /hook/voice-status. 'offline' persists until replaced; every other
+// stage expires after VOICE_TTL_MS and falls back to ''.
+export const VOICE_STAGES = [
+  "listening",
+  "capturing",
+  "transcribing",
+  "thinking",
+  "synthesizing",
+  "speaking",
+  "offline",
+];
+export const VOICE_TTL_MS = 15000;
+
+// Per-client gaze entries expire when the client disconnects (onLeave) or
+// goes quiet; desktop (non-immersive) entries never override an active
+// immersive (XR) client.
+export const GAZE_TTL_MS = 15000;
 
 // ---------------------------------------------------------------- schema
 
@@ -65,6 +93,8 @@ export class ExamState extends Schema {
   constructor() {
     super();
     this.examPhase = "intro";
+    this.chartVitals = "";
+    this.ecgRequested = false;
     this.actorState = "idle";
     this.currentAnim = "wave";
     this.activeLine = "";
@@ -76,9 +106,15 @@ export class ExamState extends Schema {
     this.nurseState = "idle";
     this.gazeActor = "";
     this.lastLlmStats = new LlmStats();
+    this.voiceStage = "";
+    this.voiceActor = "";
+    this.voiceEngine = "";
+    this.replySource = "";
   }
 }
 type("string")(ExamState.prototype, "examPhase");
+type("string")(ExamState.prototype, "chartVitals");
+type("boolean")(ExamState.prototype, "ecgRequested");
 type("string")(ExamState.prototype, "actorState");
 type("string")(ExamState.prototype, "currentAnim");
 type([TranscriptLine])(ExamState.prototype, "transcript");
@@ -96,6 +132,12 @@ type("string")(ExamState.prototype, "nurseState");
 // resolves ambiguous examinee follow-ups to the gazed-at actor.
 type("string")(ExamState.prototype, "gazeActor");
 type(LlmStats)(ExamState.prototype, "lastLlmStats");
+// Voice pipeline mirror (POST /hook/voice-status): stage/actor/engine
+// plus the last reply origin ('llm' | 'replay' | 'scripted' | '').
+type("string")(ExamState.prototype, "voiceStage");
+type("string")(ExamState.prototype, "voiceActor");
+type("string")(ExamState.prototype, "voiceEngine");
+type("string")(ExamState.prototype, "replySource");
 
 // ---------------------------------------------------------------- WAV utils
 
@@ -201,6 +243,22 @@ export function createExamHolder() {
     // directly by the bridge from the /hook/utterance response instead.
     pendingTts: [],
     utteranceSeq: 0,
+    // Bounded role-safe conversation history for replyWithFallback:
+    // [{ actor: 'patient'|'nurse', question, answer }].
+    history: [],
+    findings: new Map(),
+    transcriptTotal: 0,
+    // Serializes whole utterance turns so concurrent calls cannot
+    // interleave history snapshot/push or transcript/reply races.
+    turnChain: Promise.resolve(),
+    // Last reply origin ('llm' | 'replay' | 'scripted' | '') mirrored to state.
+    replySource: "",
+    // Voice pipeline status from POST /hook/voice-status:
+    // { stage, actor, engine, updatedAt }.
+    voice: { stage: "", actor: "", engine: "", updatedAt: 0 },
+    // Per-client gaze reports keyed by Colyseus sessionId:
+    // Map<sessionId, { gaze: ''|'patient'|'nurse', immersive: bool, t: ms }>.
+    gazeClients: new Map(),
   };
 }
 
@@ -223,6 +281,175 @@ function setLastLlmStats(state, stats) {
   if (stats.tokPerSec !== undefined) state.lastLlmStats.tokPerSec = Number(stats.tokPerSec) || 0;
 }
 
+// ------------------------------------------------------- turn serialization
+
+// Enqueue fn behind holder.turnChain so concurrent utterance turns run one
+// at a time (snapshot history -> reply -> push history -> transcript). The
+// chain never rejects; each caller still receives its own result/error.
+export function runTurn(holder, fn) {
+  const run = holder.turnChain.then(() => fn(), () => fn());
+  holder.turnChain = run.catch(() => {});
+  return run;
+}
+
+// ------------------------------------------------------------- history store
+
+function normalizeHistoryActor(actor) {
+  return actor === "nurse" ? "nurse" : "patient";
+}
+
+export function normalizeHistoryTurn(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  const question = String(entry.question ?? "").slice(0, HISTORY_TURN_CHARS);
+  const answer = String(entry.answer ?? "").slice(0, HISTORY_TURN_CHARS);
+  if (!question && !answer) return null;
+  return { actor: normalizeHistoryActor(entry.actor), question, answer };
+}
+
+// Append a completed turn; keeps only the last MAX_HISTORY_TURNS entries.
+export function pushHistory(holder, actor, question, answer) {
+  const turn = normalizeHistoryTurn({ actor, question, answer });
+  if (!turn) return holder.history;
+  holder.history = holder.history || [];
+  holder.history.push(turn);
+  // Keep only the case's bounded set of disclosed findings after old dialogue
+  // rolls off the model context. A manual phase change cannot reveal a value.
+  const chart = holder.findings ??= new Map();
+  for (const { label, value } of caseProgress([turn]).timeline) {
+    if (label === "Vitals") {
+      const prior = chart.get(label)?.split(", ") ?? [];
+      chart.set(label, [...new Set([...prior, ...value.split(", ")])].join(", "));
+    } else chart.set(label, value);
+  }
+  if (holder.state) {
+    const { state } = holder;
+    state.chartVitals = chart.get("Vitals") ?? "";
+    state.ecgRequested = chart.has("ECG");
+    const history = [...chart.keys()].some(k => k !== "Vitals" && k !== "ECG");
+    const phase = state.chartVitals ? (history ? "summary" : "vitals") : (history ? "history" : "intro");
+    if (PHASES.indexOf(phase) > PHASES.indexOf(state.examPhase)) state.examPhase = phase;
+  }
+  while (holder.history.length > MAX_HISTORY_TURNS) holder.history.shift();
+  return holder.history;
+}
+
+// Copy for passing into replyWithFallback (callers must not mutate holder).
+export function getHistory(holder) {
+  return (holder.history || []).map((t) => ({ ...t }));
+}
+
+// ---------------------------------------------------------------- gaze store
+
+function normalizeImmersive(value) {
+  if (value === true) return true;
+  if (value === false) return false;
+  if (typeof value === "string") {
+    const v = value.trim().toLowerCase();
+    if (v === "true" || v === "1" || v === "xr" || v === "immersive") return true;
+    if (v === "false" || v === "0" || v === "" || v === "desktop") return false;
+  }
+  if (typeof value === "number") return value !== 0;
+  return false;
+}
+
+// Accept the gaze payload shapes sent by old + new clients:
+//   'patient' | { gazeActor } | { gaze } | { actor } | { id } with optional
+//   { immersive: boolean }. Returns { gaze, immersive }.
+export function parseGazePayload(payload) {
+  const obj = payload && typeof payload === "object" ? payload : null;
+  const gaze = normalizeGazeActor(obj ?? payload);
+  const immersive = normalizeImmersive(
+    obj?.immersive ?? obj?.isImmersive ?? obj?.xr ?? false,
+  );
+  return { gaze, immersive };
+}
+
+function pruneGazeClients(holder, now = Date.now()) {
+  if (!holder.gazeClients) holder.gazeClients = new Map();
+  for (const [id, entry] of holder.gazeClients) {
+    if (!entry || now - (entry.t || 0) > GAZE_TTL_MS) holder.gazeClients.delete(id);
+  }
+}
+
+// Effective live gaze: when at least one immersive (XR) client is active,
+// desktop reports are ignored entirely so a stale desktop gaze can never
+// override XR; the most recent immersive report wins ('' included, i.e.
+// looking away clears). With no immersive client present, the most recent
+// desktop report wins. Prunes entries older than GAZE_TTL_MS.
+export function recomputeGaze(holder, now = Date.now()) {
+  pruneGazeClients(holder, now);
+  const entries = [...(holder.gazeClients?.values() ?? [])];
+  const immersive = entries.filter((e) => e && e.immersive);
+  const pool = immersive.length > 0
+    ? immersive
+    : entries.filter((e) => e && !e.immersive);
+  let best = null;
+  for (const e of pool) {
+    if (!best || (e.t || 0) >= (best.t || 0)) best = e;
+  }
+  const gaze = best ? normalizeGazeActor(best.gaze) : "";
+  holder.state.gazeActor = gaze;
+  return gaze;
+}
+
+export function setClientGaze(holder, sessionId, payload, now = Date.now()) {
+  if (!holder.gazeClients) holder.gazeClients = new Map();
+  const { gaze, immersive } = parseGazePayload(payload);
+  const id = String(sessionId ?? "anon");
+  holder.gazeClients.set(id, { gaze, immersive, t: now });
+  return recomputeGaze(holder, now);
+}
+
+export function removeClientGaze(holder, sessionId, now = Date.now()) {
+  holder.gazeClients?.delete(String(sessionId ?? "anon"));
+  return recomputeGaze(holder, now);
+}
+
+// ------------------------------------------------------------ voice status
+
+export function normalizeVoiceActor(actor) {
+  return actor === "patient" || actor === "nurse" ? actor : "";
+}
+
+export function isVoiceStage(stage) {
+  return VOICE_STAGES.includes(stage);
+}
+
+// Record a voice pipeline status (POST /hook/voice-status) and mirror it
+// into schema state. Throws on unknown stage / bad shape.
+export function setVoiceStatus(holder, { stage, actor = "", engine = "" } = {}, now = Date.now()) {
+  if (!isVoiceStage(stage)) {
+    throw new Error(`unknown voice stage: ${String(stage ?? "")}`);
+  }
+  const a = normalizeVoiceActor(actor);
+  const e = String(engine ?? "").slice(0, 120);
+  holder.voice = { stage, actor: a, engine: e, updatedAt: now };
+  holder.state.voiceStage = stage;
+  holder.state.voiceActor = a;
+  holder.state.voiceEngine = e;
+  return { ...holder.voice };
+}
+
+// Expire stale non-offline stages back to ''. 'offline' persists until
+// replaced. Called on /health and before broadcasting state.
+export function refreshVoiceStatus(holder, now = Date.now()) {
+  const v = holder.voice || { stage: "", actor: "", engine: "", updatedAt: 0 };
+  if (v.stage && v.stage !== "offline" && now - (v.updatedAt || 0) > VOICE_TTL_MS) {
+    holder.voice = { stage: "", actor: "", engine: "", updatedAt: 0 };
+    holder.state.voiceStage = "";
+    holder.state.voiceActor = "";
+    holder.state.voiceEngine = "";
+  }
+  return { ...holder.voice };
+}
+
+export function setReplySource(holder, source) {
+  const s = source === "llm" || source === "scripted" || source === "replay" ? source : "";
+  holder.replySource = s;
+  holder.state.replySource = s;
+  return s;
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function appendTranscript(holder, role, text) {
@@ -232,6 +459,7 @@ function appendTranscript(holder, role, text) {
   line.text = text;
   line.t = Date.now() / 1000;
   state.transcript.push(line);
+  holder.transcriptTotal++;
   while (state.transcript.length > MAX_TRANSCRIPT) state.transcript.shift();
   return line;
 }
@@ -301,37 +529,48 @@ function speakLine(holder, text, anim, durationMs, actor = "patient") {
 // Patient replies to a clinician prompt for the current phase (scripted).
 // Sets 'thinking' first, waits briefly, then speaks the scripted line.
 export async function applyPatientReply(holder, clinicianText, { thinkingDelayMs = THINKING_MS } = {}) {
-  const { state } = holder;
-  setActorThinking(holder, "patient");
-  if (thinkingDelayMs > 0) await sleep(thinkingDelayMs);
-  const reply = respond(clinicianText, state.examPhase);
-  appendTranscript(holder, "patient", reply.text);
-  speakLine(holder, reply.text, reply.anim, estimateSpeechMs(reply.text), "patient");
-  return reply;
+  return runTurn(holder, async () => {
+    const { state } = holder;
+    setActorThinking(holder, "patient");
+    if (thinkingDelayMs > 0) await sleep(thinkingDelayMs);
+    const reply = respond(clinicianText, state.examPhase);
+    appendTranscript(holder, "patient", reply.text);
+    pushHistory(holder, "patient", clinicianText, reply.text);
+    setReplySource(holder, "scripted");
+    speakLine(holder, reply.text, reply.anim, estimateSpeechMs(reply.text), "patient");
+    return reply;
+  });
 }
 
 // Routed actor reply to an examinee utterance: local-llama / mlx-lm when
 // OPENCLINXR_LOCAL_LLAMA_BASE_URL is configured, scripted responder
 // otherwise (llm-actor.replyWithFallback never throws).
-export async function applyActorReply(holder, examineeText, { thinkingDelayMs = THINKING_MS, gazeActor, lastActor } = {}) {
+export function applyActorReply(holder, examineeText, opts = {}) {
+  return runTurn(holder, () => generateReply(holder, examineeText, opts));
+}
+
+// Called inside the per-room turn chain. Never enqueue a nested turn.
+async function generateReply(holder, text, opts) {
   const { state } = holder;
-  // Explicit per-utterance gaze wins; otherwise fall back to the latest
-  // client-reported gaze target held in ExamState.gazeActor.
-  const resolvedGaze = normalizeGazeActor(gazeActor) || normalizeGazeActor(state.gazeActor) || undefined;
-  const actor = routeActor(examineeText, state.examPhase, {
-    gazeActor: resolvedGaze,
-    lastActor,
+  const gazeActor = normalizeGazeActor(opts.gazeActor ?? opts.gaze) ||
+    normalizeGazeActor(state.gazeActor) || undefined;
+  const lastActor = normalizeGazeActor(opts.lastActor) || undefined;
+  const phase = state.examPhase;
+  const actor = routeActor(text, phase, {
+    preferGaze: opts.source === "voice-bridge" || opts.updateLiveGaze === false,
+    gazeActor, lastActor,
   });
   setActorThinking(holder, actor);
   const reply = await replyWithFallback({
-    text: examineeText,
-    phase: state.examPhase,
-    actor,
-    gazeActor: resolvedGaze,
-    lastActor,
+    text, phase, actor, gazeActor, lastActor, history: getHistory(holder),
   });
-  if (reply.source !== "llm" && thinkingDelayMs > 0) await sleep(thinkingDelayMs);
+  const delay = opts.thinkingDelayMs ?? THINKING_MS;
+  // Scripted lines keep the short thinking beat; live LLM streams already
+  // take real time and deterministic replays answer instantly.
+  if (reply.source === "scripted" && delay > 0) await sleep(delay);
   appendTranscript(holder, reply.actor, reply.text);
+  pushHistory(holder, reply.actor, text, reply.text);
+  setReplySource(holder, reply.source);
   if (reply.llmStats) setLastLlmStats(state, reply.llmStats);
   speakLine(holder, reply.text, reply.anim, estimateSpeechMs(reply.text), reply.actor);
   return reply;
@@ -344,34 +583,41 @@ export async function applyActorReply(holder, examineeText, { thinkingDelayMs = 
 // originated examinee utterances queue a pending-TTS job for voice-bridge
 // (unless opts.source === 'voice-bridge', where the bridge synthesizes
 // speech itself from the returned reply).
+//
+// Gaze handling: an explicit per-utterance gaze target routes this turn
+// only. It is written to live ExamState.gazeActor solely for the HTTP hook
+// path (opts.updateLiveGaze !== false with an explicit non-empty target,
+// preserving the long-standing hook contract). Colyseus ws utterance
+// messages pass updateLiveGaze: false so stale per-message targets can
+// never overwrite the immersive-preferring live gaze tracked via the
+// 'gaze' channel (see setClientGaze/recomputeGaze).
 export async function applyUtterance(holder, role, text, opts = {}) {
-  const cleanText = String(text ?? "").slice(0, 2000);
-  const { state } = holder;
-  const gaze = normalizeGazeActor(opts?.gazeActor ?? opts?.gaze);
-  if (gaze) state.gazeActor = gaze;
-  if (role === "patient" || role === "nurse") {
-    appendTranscript(holder, role, cleanText);
-    state.activeActor = role;
-    return { reply: null };
-  }
-  const storedRole = role === "examinee" ? "examinee" : "clinician";
-  appendTranscript(holder, storedRole, cleanText);
-  const reply = await applyActorReply(holder, cleanText, {
-    gazeActor: gaze || undefined,
-    lastActor: opts?.lastActor === "patient" || opts?.lastActor === "nurse" ? opts.lastActor : undefined,
+  return runTurn(holder, async () => {
+    const cleanText = String(text ?? "").slice(0, 2000);
+    const { state } = holder;
+    const gaze = normalizeGazeActor(opts?.gazeActor ?? opts?.gaze);
+    if (opts?.updateLiveGaze !== false && gaze) state.gazeActor = gaze;
+    if (role === "patient" || role === "nurse") {
+      appendTranscript(holder, role, cleanText);
+      state.activeActor = role;
+      return { reply: null };
+    }
+    const storedRole = role === "examinee" ? "examinee" : "clinician";
+    appendTranscript(holder, storedRole, cleanText);
+    const reply = await generateReply(holder, cleanText, opts);
+    if (opts?.source !== "voice-bridge") {
+      holder.pendingTts = holder.pendingTts || [];
+      holder.pendingTts.push({
+        id: ++holder.utteranceSeq,
+        actor: reply.actor,
+        text: reply.text,
+        anim: reply.anim,
+        llmStats: reply.llmStats || null,
+      });
+      while (holder.pendingTts.length > 20) holder.pendingTts.shift();
+    }
+    return { reply };
   });
-  if (opts?.source !== "voice-bridge") {
-    holder.pendingTts = holder.pendingTts || [];
-    holder.pendingTts.push({
-      id: ++holder.utteranceSeq,
-      actor: reply.actor,
-      text: reply.text,
-      anim: reply.anim,
-      llmStats: reply.llmStats || null,
-    });
-    while (holder.pendingTts.length > 20) holder.pendingTts.shift();
-  }
-  return { reply };
 }
 
 export function applyAdvance(holder) {
@@ -388,7 +634,7 @@ export function applyAdvance(holder) {
 // Store a WAV, bump ttsVersion and compute the 30 Hz lip envelope.
 // Optional actor ('patient' | 'nurse') selects which humanoid speaks /
 // lip-syncs; optional ttftMs/tokPerSec update lastLlmStats for the HUD.
-export function applySpeak(holder, { actor = "patient", text = "", anim = "nod", wavBase64, ttftMs, tokPerSec, visemes } = {}) {
+export function applySpeak(holder, { actor = "patient", text = "", anim = "nod", wavBase64, ttftMs, tokPerSec, visemes, replySource, source } = {}) {
   if (!wavBase64 || typeof wavBase64 !== "string") {
     throw new Error("wavBase64 is required");
   }
@@ -417,6 +663,15 @@ export function applySpeak(holder, { actor = "patient", text = "", anim = "nod",
     visemes: track,
   };
   speakLine(holder, String(text).slice(0, 2000), anim, durationMs, a);
+  // Explicit provenance only when the caller supplies it (bridge
+  // clarification speaks send replySource "scripted" so a previous LLM
+  // origin does not persist). A normal /hook/speak with no source leaves
+  // the last utterance replySource untouched. applySpeak never touches
+  // transcript or history/chart findings.
+  const explicitSource = replySource ?? source;
+  if (explicitSource === "llm" || explicitSource === "scripted" || explicitSource === "replay") {
+    setReplySource(holder, explicitSource);
+  }
   if (ttftMs !== undefined || tokPerSec !== undefined) {
     setLastLlmStats(state, {
       provider: plainLlmStats(state).provider || "local-llama",
@@ -441,7 +696,10 @@ function broadcastExaminee(holder, payload, result) {
   const message = {
     role: "examinee",
     text: String(payload?.text ?? ""),
-    gazeActor: normalizeGazeActor(payload?.gazeActor ?? payload?.gaze) || normalizeGazeActor(holder.state.gazeActor),
+    // The utterance's own routing target only. Never fall back to live
+    // ExamState.gazeActor here: that would broadcast a stale gaze as if it
+    // were this utterance's target.
+    gazeActor: normalizeGazeActor(payload?.gazeActor ?? payload?.gaze),
     reply: result?.reply ?? null,
   };
   for (const room of holder.rooms) {
@@ -467,7 +725,10 @@ export function createExamRoomClass(holder) {
           // reply routes by content/gaze to patient or nurse with
           // speaking state, TTS job and viseme lip-sync attached.
           const gazeActor = typeof payload === "string" ? undefined : (payload?.gazeActor ?? payload?.gaze);
-          const result = await applyUtterance(holder, "examinee", String(text), { gazeActor });
+          const result = await applyUtterance(holder, "examinee", String(text), {
+            gazeActor,
+            updateLiveGaze: false,
+          });
           broadcastExaminee(holder, { text: String(text), gazeActor }, result);
           return;
         }
@@ -478,14 +739,18 @@ export function createExamRoomClass(holder) {
         applyAdvance(holder);
       });
       // Head-gaze target from the client (throttled ~5 Hz, sent on
-      // change): '' when neither actor is inside the gaze cone.
-      this.onMessage("gaze", (_client, payload = {}) => {
-        holder.state.gazeActor = normalizeGazeActor(payload);
+      // change): '' when neither actor is inside the gaze cone. Newer
+      // clients also send { immersive: true } from XR sessions; while any
+      // immersive client is active, desktop (non-immersive) reports are
+      // ignored so a stale desktop gaze can never override XR.
+      this.onMessage("gaze", (client, payload = {}) => {
+        setClientGaze(holder, client?.sessionId, payload);
       });
       this.onMessage("utterance", async (_client, payload = {}) => {
         const result = await applyUtterance(holder, payload?.role, payload?.text, {
           gazeActor: payload?.gazeActor ?? payload?.gaze,
           lastActor: payload?.lastActor,
+          updateLiveGaze: false,
         });
         broadcastExaminee(holder, payload, result);
       });
@@ -501,9 +766,20 @@ export function createExamRoomClass(holder) {
         const result = await applyUtterance(holder, "examinee", text, {
           gazeActor,
           lastActor: typeof payload === "string" ? undefined : payload?.lastActor,
+          updateLiveGaze: false,
         });
         broadcastExaminee(holder, { text, gazeActor }, result);
       });
+    }
+    onJoin(client) {
+      // No gaze assumed until the client reports; ensures a newly joined
+      // desktop tab cannot inherit (or impose) a stale target.
+      void client;
+    }
+    onLeave(client) {
+      // Drop this client's gaze report so a disconnected desktop tab can
+      // never pin (or clear) the live gaze of a remaining XR client.
+      removeClientGaze(holder, client?.sessionId);
     }
     onDispose() {
       holder.rooms.delete(this);
@@ -543,12 +819,25 @@ const STATIC_TYPES = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
   ".mjs": "text/javascript; charset=utf-8",
+  ".cjs": "text/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".jsonl": "application/json; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".wav": "audio/wav",
   ".png": "image/png",
   ".svg": "image/svg+xml",
+  ".glb": "model/gltf-binary",
+  ".gltf": "model/gltf+json",
+  ".bin": "application/octet-stream",
+  ".wasm": "application/wasm",
 };
+
+// MIME lookup for static responses (exported for tests): Three.js ships as
+// plain .js/.mjs modules (text/javascript); binary XR assets (.glb/.gltf)
+// must not be served as application/octet-stream.
+export function mimeForExt(ext) {
+  return STATIC_TYPES[String(ext ?? "").toLowerCase()] ?? "application/octet-stream";
+}
 
 async function serveStatic(req, res, pathname) {
   const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
@@ -559,7 +848,7 @@ async function serveStatic(req, res, pathname) {
   }
   try {
     const data = await readFile(filePath);
-    const type = STATIC_TYPES[path.extname(filePath)] ?? "application/octet-stream";
+    const type = mimeForExt(path.extname(filePath));
     res.writeHead(200, {
       "Content-Type": type,
       "Content-Length": data.length,
@@ -579,14 +868,18 @@ export function createRequestHandler(holder) {
       const { state } = holder;
 
       if (req.method === "GET" && pathname === "/health") {
+        refreshVoiceStatus(holder);
+        if (holder.gazeClients?.size) recomputeGaze(holder);
         sendJson(res, 200, {
           ok: true,
           phase: state.examPhase,
+          findings: Object.fromEntries(holder.findings),
           actorState: state.actorState,
           currentAnim: state.currentAnim,
           activeLine: state.activeLine,
           ttsVersion: state.ttsVersion,
           transcriptLength: state.transcript.length,
+          transcriptTotal: holder.transcriptTotal,
           activeActor: state.activeActor,
           gazeActor: state.gazeActor || "",
           patientAnim: state.patientAnim,
@@ -594,6 +887,10 @@ export function createRequestHandler(holder) {
           nurseAnim: state.nurseAnim,
           nurseState: state.nurseState,
           lastLlmStats: plainLlmStats(state),
+          voiceStage: state.voiceStage || "",
+          voiceActor: state.voiceActor || "",
+          voiceEngine: state.voiceEngine || "",
+          replySource: state.replySource || "",
         });
         return;
       }
@@ -602,6 +899,7 @@ export function createRequestHandler(holder) {
         const body = await readJsonBody(req);
         const { reply } = await applyUtterance(holder, body?.role, body?.text, {
           source: body?.source,
+          updateLiveGaze: body?.source !== "voice-bridge" && !holder.gazeClients?.size,
           gazeActor: body?.gazeActor ?? body?.gaze,
           lastActor: body?.lastActor,
         });
@@ -609,10 +907,30 @@ export function createRequestHandler(holder) {
         return;
       }
 
+      if (req.method === "POST" && pathname === "/hook/voice-status") {
+        const body = await readJsonBody(req);
+        const stage = String(body?.stage ?? "");
+        const actor = String(body?.actor ?? "");
+        const engine = body?.engine !== undefined ? String(body.engine) : "";
+        if (!stage) throw new Error("stage is required");
+        if (body?.actor !== undefined && body.actor !== "" && actor !== "patient" && actor !== "nurse") {
+          throw new Error(`unknown voice actor: ${actor}`);
+        }
+        const saved = setVoiceStatus(holder, { stage, actor, engine });
+        sendJson(res, 200, {
+          ok: true,
+          voiceStage: saved.stage,
+          voiceActor: saved.actor,
+          voiceEngine: saved.engine,
+        });
+        return;
+      }
+
       // Pending actor replies for voice-bridge TTS synthesis (browser /
       // headset-originated utterances). Drains the queue.
       if (req.method === "GET" && pathname === "/hook/pending-tts") {
-        const jobs = (holder.pendingTts || []).splice(0);
+        const queue = holder.pendingTts || [];
+        const jobs = queue.splice(0, url.searchParams.get("limit") === "1" ? 1 : queue.length);
         sendJson(res, 200, { ok: true, jobs });
         return;
       }
@@ -703,8 +1021,8 @@ export function createExamServer({ holder = createExamHolder(), greet = false } 
     get port() {
       return port;
     },
-    async listen(p = 2567) {
-      await server.listen(p);
+    async listen(p = 2567, host = "127.0.0.1") {
+      await server.listen(p, host);
       const addr = httpServer.address();
       port = addr && typeof addr === "object" ? addr.port : p;
       return port;

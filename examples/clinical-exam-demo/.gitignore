@@ -1,2 +1,14 @@
 node_modules/
 /public/vendor/colyseus.js
+
+/public/actors/
+/public/vendor/three/
+__pycache__/
+.venv*/
+/public/vendor/gaze.mjs
+/.evidence/
+
+/.models/
+
+/public/xr-assets/medical-equipment/
+/public/vendor/strand-hair/

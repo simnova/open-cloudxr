@@ -1,36 +1,120 @@
 // Pure scripted patient responder for the clinical exam demo.
-// Maps a clinician utterance (+ current exam phase) to the next patient
-// line from clips/clinical-script.json. No I/O beyond loading the script
-// once at module init; createResponder(script) allows injection in tests.
+// Maps a clinician utterance (+ current exam phase, + optional bounded
+// conversation history) to the next patient line from
+// clips/clinical-script.json. No I/O beyond loading the script once at
+// module init; createResponder(script) allows injection in tests.
+//
+// History contract (shared with llm-actor.mjs): an optional array of
+// { actor, question, answer } turns passed alongside `text` in the same
+// input. Only the last MAX_HISTORY turns are consulted, so follow-ups
+// ("how long?", "does it spread?", "and the breathing?") resolve against
+// recent context without unbounded growth. Bare-follow-up echoing is scoped
+// to the patient's own turns so nurse vitals are never echoed as patient
+// speech.
 import { readFileSync } from "node:fs";
 
 export const DEFAULT_SCRIPT = JSON.parse(
   readFileSync(new URL("./clips/clinical-script.json", import.meta.url), "utf8"),
 );
 
-const VITALS_RE = /(blood\s*pressure|\bvitals?\b|\bpulse\b|\bheart\b|\bbp\b)/i;
+export const MAX_HISTORY = 6;
+export const MAX_TURN_CHARS = 200;
+
+const VITALS_RE = /(blood\s*pressure|\bvitals?\b|\bpulse\b|heart\s*rate|\bbp\b)/i;
 const PAIN_RE = /(pain|pressure|ache|aching|hurt|sore|chest|tightness)/i;
 const BREATH_RE = /(breath|breathing|shortness|winded|wheeze|oxygen)/i;
+const SWEAT_RE = /(sweat\w*|diaphor\w*|clammy|perspir\w*)/i;
 const MEDS_RE =
   /(meds|medications?|medicine|pills?|tablets?|prescription|drugs?|take any|taking)/i;
+// Follow-up / grounding patterns (all map onto existing script lines so
+// long-standing expectations stay stable).
+const RADIATE_RE = /(radiat\w*|spread\w* (to|into)|jaw|neck|arm|shoulder)/i;
+const ALLERGY_RE = /(allerg\w*|penicillin|rash|hives|reaction)/i;
+const ONSET_RE = /(how long|since when|when did|started|onset|yesterday|today|duration)/i;
+const SEVERITY_RE = /(how (bad|much|severe)|scale|out of (ten|10)|severity|rate .* pain)/i;
 
 function pick(line) {
   return { text: line.text, anim: line.anim };
 }
 
-// respond(text, phase) -> { text, anim }
-// Keyword matches win in this order: vitals, summary phase, pain, breath,
-// meds, intro phase, vitals phase, then the history default.
+// Keep only the last MAX_HISTORY well-formed turns; truncate long fields
+// so a runaway transcript cannot blow up prompts or latency.
+export function normalizeHistory(history) {
+  if (!Array.isArray(history)) return [];
+  return history
+    .filter((h) => h && (h.question != null || h.answer != null))
+    .slice(-MAX_HISTORY)
+    .map((h) => ({
+      actor: h.actor === "nurse" ? "nurse" : "patient",
+      question: String(h.question ?? "").slice(0, MAX_TURN_CHARS),
+      answer: String(h.answer ?? "").slice(0, MAX_TURN_CHARS),
+    }));
+}
+
+// Accept both legacy positional args and the object form:
+//   respond(text, phase, history?)
+//   respond({ text, phase, history })
+function parseRespondArgs(text, phase, history) {
+  if (text && typeof text === "object" && !Array.isArray(text)) {
+    return {
+      text: text.text ?? "",
+      phase: text.phase ?? "history",
+      history: normalizeHistory(text.history),
+    };
+  }
+  const ph = phase && typeof phase === "object" && !Array.isArray(phase)
+    ? (phase.phase ?? "history")
+    : (phase ?? "history");
+  const hist = Array.isArray(phase?.history)
+    ? normalizeHistory(phase.history)
+    : normalizeHistory(history);
+  return { text: text ?? "", phase: ph, history: hist };
+}
+
+// respond(text, phase, history?) -> { text, anim }
+// Keyword matches win in this order: vitals, summary phase, pain /
+// severity / radiate, breath, meds / allergy, onset-duration, intro phase,
+// vitals phase, history-grounded fallback, then the history default.
+//
+// History only refines ambiguous follow-ups (pronouns, "how long?", "and
+// that?"); it never changes a direct keyword hit, so existing callers see
+// identical output when history is omitted.
 export function createResponder(script = DEFAULT_SCRIPT) {
-  return function respond(text = "", phase = "history") {
-    const t = String(text ?? "");
+  return function respond(text = "", phase = "history", history) {
+    const args = parseRespondArgs(text, phase, history);
+    const t = String(args.text ?? "");
+    const ph = args.phase;
+    const hist = args.history;
     if (VITALS_RE.test(t)) return pick(script.vitals);
-    if (phase === "summary") return pick(script.summary);
-    if (PAIN_RE.test(t)) return pick(script.history.pain);
+    if (ph === "summary") return pick(script.summary);
+    if (PAIN_RE.test(t) || SEVERITY_RE.test(t)) return pick(script.history.pain);
+    // Radiation / jaw follow-ups belong to the pain story. A bare "does it
+    // spread?" is only meaningful after pain context; without any pain
+    // context in history we still answer the pain line (clinically safest
+    // grounded default), keeping the reply short and consistent.
+    if (RADIATE_RE.test(t)) return pick(script.history.pain);
     if (BREATH_RE.test(t)) return pick(script.history.breath);
+    // Sweating/diaphoresis is hidden truth: disclose only when asked.
+    if (SWEAT_RE.test(t)) return { text: "Yes, I've been sweaty with this pressure.", anim: "nod" };
     if (MEDS_RE.test(t)) return pick(script.history.meds);
-    if (phase === "intro") return pick(script.intro);
-    if (phase === "vitals") return pick(script.vitals);
+    // Allergy is hidden truth: disclose only when explicitly asked.
+    if (ALLERGY_RE.test(t)) return { text: "Penicillin gives me a rash.", anim: "nod" };
+    if (ONSET_RE.test(t)) return pick(script.history.default);
+    if (ph === "intro") return pick(script.intro);
+    if (ph === "vitals") return pick(script.vitals);
+    // Bare follow-ups ("and then?", "how about that?") stay grounded in
+    // the most recent same-speaker (patient) answer instead of jumping
+    // topics or echoing the nurse's vitals through the patient's mouth.
+    // If there is no patient history, fall back to the neutral default
+    // rather than repeating the other actor's vitals as patient speech.
+    if (hist.length > 0 && /^(and|what about|how about|then|else|again)\b/i.test(t.trim())) {
+      const own = hist.filter((h) => h.actor !== "nurse");
+      if (own.length > 0) {
+        const last = own[own.length - 1].answer.trim();
+        if (last) return { text: last, anim: "nod" };
+      }
+      return pick(script.history.default);
+    }
     return pick(script.history.default);
   };
 }

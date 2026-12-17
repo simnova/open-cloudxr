@@ -44,6 +44,11 @@ type Config struct {
 	// (0=off, 1=on, 2=paused), and the 1s sliding-window FPS / GPU percentiles
 	// (×10). Nil-safe. Not a control input — the loop lives in the shim.
 	OnHostDRS func(scalePct, autoMode uint8, fpsX10, p50X10, p90X10 uint16)
+	// OnCaptureViews is the shim's scripted-camera echo (0x08): the actual
+	// left/right camera-to-world and projection matrices for a pairID,
+	// sent before that pair's frames so the transport can stamp the real
+	// capture matrices used for reprojection.
+	OnCaptureViews func(pairID uint64, views [64]float32)
 }
 
 // Bridge manages the host Chromium process, CDP injection, and binary pose/HEVC
@@ -370,6 +375,23 @@ func (b *Bridge) replayRenderControl() {
 	_ = ws.WriteBinary(pkt[:])
 }
 
+// captureViewsMessageLen is the exact size of a 0x08 scripted-camera echo:
+// 8-byte header, u64 pairID @ 8, then 64 float32 matrices @ 16
+// (leftC2W, leftProj, rightC2W, rightProj).
+const captureViewsMessageLen = 272
+
+func parseCaptureViewsMessage(msg []byte) (uint64, [64]float32, bool) {
+	var views [64]float32
+	if len(msg) != captureViewsMessageLen || msg[0] != 0x08 || msg[1] != 1 {
+		return 0, views, false
+	}
+	pairID := binary.LittleEndian.Uint64(msg[8:16])
+	for i := range views {
+		views[i] = math.Float32frombits(binary.LittleEndian.Uint32(msg[16+i*4 : 20+i*4]))
+	}
+	return pairID, views, true
+}
+
 // Handler returns the HTTP handler for /api/url-bridge WebSocket connections.
 func (b *Bridge) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -439,6 +461,13 @@ func (b *Bridge) Handler() http.Handler {
 						binary.LittleEndian.Uint16(msg[6:8]),
 						binary.LittleEndian.Uint16(msg[8:10]),
 					)
+				}
+				continue
+			}
+			// 0x08: scripted camera echo for the pair about to be framed.
+			if msg[0] == 0x08 {
+				if pairID, views, ok := parseCaptureViewsMessage(msg); ok && b.cfg.OnCaptureViews != nil {
+					b.cfg.OnCaptureViews(pairID, views)
 				}
 				continue
 			}
@@ -622,7 +651,8 @@ func (b *Bridge) Start(ctx context.Context) error {
 		fmt.Sprintf("--window-size=%d,%d", b.cfg.EyeWidth*2, b.cfg.EyeHeight),
 	}
 	if runtime.GOOS == "darwin" {
-		args = append(args, "--use-gl=angle", "--use-angle=metal")
+		// The disposable host profile has no need for the user's login Keychain.
+		args = append(args, "--use-gl=angle", "--use-angle=metal", "--use-mock-keychain", "--password-store=basic")
 	}
 	if !b.cfg.Visible {
 		args = append(args, "--headless=new")

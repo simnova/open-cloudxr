@@ -1,0 +1,52 @@
+{
+  "patient": {
+    "file": "mpfb-gown-ed-robert-hayes.cxrhair",
+    "color": "#8a7f74",
+    "headBone": "head",
+    "headLocalToBone": [
+      0.999996,
+      0,
+      0.00273,
+      0.000174,
+      0.000008,
+      1,
+      -0.002831,
+      0.060989,
+      -0.00273,
+      0.002831,
+      0.999992,
+      0.007706,
+      0,
+      0,
+      0,
+      1
+    ],
+    "source": "short_cut.py crop, grown on the actor's own head",
+    "sha256": "0dac924b4c4610651fba299bfa827e99ebdf4cc0ac93d5293638d6bf7ef8e4a0"
+  },
+  "nurse": {
+    "file": "mpfb-clinical-nurse-adult.cxrhair",
+    "color": "#927a5e",
+    "headBone": "head",
+    "headLocalToBone": [
+      0.999968,
+      0,
+      -0.007978,
+      0.000067,
+      -0.0004,
+      0.998742,
+      -0.050139,
+      0.060205,
+      0.007968,
+      0.050141,
+      0.99871,
+      0.009354,
+      0,
+      0,
+      0,
+      1
+    ],
+    "source": "hairbox (procedural, CPU) from the text request: shoulder-length straight light brown hair with a side part",
+    "sha256": "88361e842addb7ab81893ceceb5a0c91f5cfcf3e8937ba2bd162ee68fafaf60a"
+  }
+}

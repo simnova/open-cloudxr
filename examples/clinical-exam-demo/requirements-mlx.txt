@@ -1,0 +1,8 @@
+# Fast local STT for the clinical-exam demo (stt-mlx.py, Apple Silicon).
+# Install into an isolated venv, e.g.:
+#   uv venv .venv-mlx --python 3.13
+#   VIRTUAL_ENV=$PWD/.venv-mlx uv pip install -r requirements-mlx.txt
+# Tested with Python 3.13 on macOS arm64 (MLX, whisper-base.en-mlx).
+# The service decodes WAV with the stdlib and passes float32 arrays to
+# mlx-whisper, so no ffmpeg decode path is exercised at runtime.
+mlx-whisper==0.4.3

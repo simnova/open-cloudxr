@@ -179,11 +179,16 @@ checkAuth();
 syncStatus();
 
 let v = null;
+let metricsIv = null;
+let startSeq = 0;
 const log = (s) => { $('log').textContent += s + '\n'; $('log').scrollTop = $('log').scrollHeight; };
 $('turnMode').onchange = () => { v?.setTurnMode($('turnMode').value); };
 
 // Request immersive XR and unlock AudioContext synchronously inside user click.
 $('start').onclick = () => {
+  const seq = ++startSeq;
+  if (metricsIv) { clearInterval(metricsIv); metricsIv = null; }
+  $('metrics').textContent = '';
   const mode = $('mode').value;
   const enableAudio = $('audioSpeaker').checked;
   const enableMic = $('audioMic').checked;
@@ -253,13 +258,23 @@ $('start').onclick = () => {
       xrSessionPromise: sessionPromise,
     });
     v = viewer;
-    try { await v.start(); log('started ' + v.mode + ' fovK=' + (window.__q72Fov?.kx ?? 0)); }
+    try {
+      await v.start();
+      if (seq !== startSeq || v !== viewer) return;
+      log('started ' + v.mode + ' fovK=' + (window.__q72Fov?.kx ?? 0));
+      if (metricsIv) clearInterval(metricsIv);
+      const iv = setInterval(() => {
+        if (seq !== startSeq || v !== viewer || !viewer.running) {
+          clearInterval(iv);
+          if (metricsIv === iv) metricsIv = null;
+          return;
+        }
+        $('metrics').textContent = JSON.stringify(viewer.metricsSummary());
+      }, 500);
+      metricsIv = iv;
+    }
     catch (e) { log('start FAILED: ' + e.message); $('start').disabled = false; $('stop').disabled = true; }
   })();
-  const iv = setInterval(() => {
-    if (!v || !v.running) { clearInterval(iv); return; }
-    $('metrics').textContent = JSON.stringify(v.metricsSummary());
-  }, 500);
 };
 
 $('stop').onclick = async () => {

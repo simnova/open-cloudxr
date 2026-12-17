@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Apple-Silicon MLX Kokoro speech backend for the clinical-exam demo.
+
+Production option selected with ``SPEECH_TTS_DEVICE=mlx`` (or
+``tts-local.py --device mlx``). One persistent mlx-audio Kokoro model plus a
+``KokoroPipeline(lang_code='a')`` for real English G2P stays in memory, so
+novel text is phonemized live (misaki + espeak-ng fallback, same stack as
+the torch ``KPipeline``) and synthesized with per-chunk ``pred_dur`` that
+feeds the unchanged ``kokoro_alignment.aligned_visemes`` path.
+
+Model dir (env ``KOKORO_MLX_DIR``, default ``.models/kokoro-8bit`` relative
+to this file's demo dir; a relative value is resolved against the demo
+dir)::
+
+    config.json + kokoro-v1_0.safetensors + voices/{af_heart,am_adam}.safetensors
+
+Provenance: ``mlx-community/Kokoro-82M-8bit`` (Apache-2.0 weights, local
+copy only -- no downloads at runtime). Offline once provisioned:
+``HF_HUB_OFFLINE=1`` is honored, voices resolve from the local model dir
+first, and espeak-ng is a local binary. Imports of mlx/misaki happen exactly
+once per process (first ``ensure_loaded()`` call under a lock); per-request
+work is G2P + forward only.
+"""
+
+from __future__ import annotations
+
+import os
+import random
+import threading
+from pathlib import Path
+
+SAMPLE_RATE_HZ = 24000
+ENGINE = "mlx"
+MODEL_REPO = "mlx-community/Kokoro-82M-8bit"
+G2P_DESC = "misaki-en (trf=False) + espeak-ng fallback, lang_code='a'"
+DEMO_DIR = Path(__file__).resolve().parent
+DEFAULT_MODEL_DIR = DEMO_DIR / ".models" / "kokoro-8bit"
+
+_lock = threading.Lock()
+_backend = None  # (model, pipeline) once loaded
+_backend_dir: str | None = None
+
+
+def resolve_model_dir(explicit: str | None = None) -> Path:
+    raw = explicit if explicit is not None else os.environ.get("KOKORO_MLX_DIR", "")
+    raw = (raw or "").strip()
+    if not raw:
+        return DEFAULT_MODEL_DIR
+    p = Path(raw)
+    if not p.is_absolute():
+        p = DEMO_DIR / p
+    return p
+
+
+def model_ready(model_dir: Path | None = None) -> tuple[bool, str]:
+    d = Path(model_dir) if model_dir is not None else resolve_model_dir()
+    weights = d / "kokoro-v1_0.safetensors"
+    if not weights.is_file():
+        return False, f"missing weights {weights}"
+    missing = [
+        v for v in ("af_heart", "am_adam")
+        if not (d / "voices" / f"{v}.safetensors").is_file()
+    ]
+    if missing:
+        return False, f"missing voices {missing} in {d / 'voices'}"
+    return True, "ok"
+
+
+def resolve_voices(model_dir: Path | None = None) -> list[str]:
+    d = Path(model_dir) if model_dir is not None else resolve_model_dir()
+    vdir = d / "voices"
+    try:
+        found = sorted(p.stem for p in vdir.glob("*.safetensors"))
+    except OSError:
+        found = []
+    return found or ["af_heart", "am_adam"]
+
+
+def _load_once(model_dir: Path):
+    global _backend, _backend_dir
+    if _backend is not None and _backend_dir == str(model_dir):
+        return _backend
+    # Imports happen once per process, under the backend lock: no repeated
+    # imports on the serving path.
+    from mlx_audio.tts.models.kokoro.pipeline import KokoroPipeline
+    from mlx_audio.tts.utils import load_model
+
+    model = load_model(str(model_dir))
+    pipeline = KokoroPipeline(
+        lang_code="a",
+        model=model,
+        repo_id=MODEL_REPO,
+        model_path=str(model_dir),
+    )
+    _backend = (model, pipeline)
+    _backend_dir = str(model_dir)
+    return _backend
+
+
+def ensure_loaded(model_dir: Path | None = None):
+    d = Path(model_dir) if model_dir is not None else resolve_model_dir()
+    ok, reason = model_ready(d)
+    if not ok:
+        raise RuntimeError(f"MLX Kokoro model not ready: {reason}")
+    with _lock:
+        return _load_once(d)
+
+
+def is_loaded(model_dir: Path | None = None) -> bool:
+    d = Path(model_dir) if model_dir is not None else resolve_model_dir()
+    return _backend is not None and _backend_dir == str(d)
+
+
+def synth_text(
+    text: str,
+    voice: str,
+    seed: int | None = None,
+    model_dir: Path | None = None,
+) -> tuple[list, list]:
+    """Synthesize novel text -> (pipeline Results, [float32 mono chunks]).
+
+    Results carry ``graphemes``/``phonemes``/``tokens``/``pred_dur`` and are
+    passed unchanged to ``kokoro_alignment.aligned_visemes``. Audio is
+    eagerly evaluated (``mx.eval``) and converted to numpy here so callers
+    never touch lazy MLX buffers.
+    """
+    import numpy as np
+
+    cleaned = (text or "").strip()
+    if not cleaned:
+        raise ValueError("text is required")
+    _, pipeline = ensure_loaded(model_dir)
+    if voice not in resolve_voices(model_dir):
+        raise ValueError(f"unknown voice {voice!r}")
+    with _lock:
+        # Seed only while holding the inference lock, immediately before
+        # pipeline(): random/np/mx seeds are process-global, so seeding
+        # outside the lock lets overlapping nurse/patient lines steal each
+        # other's seed.
+        if seed is not None:
+            random.seed(seed)
+            np.random.seed(seed)
+            try:
+                import mlx.core as mx
+
+                mx.random.seed(seed)
+            except Exception:
+                pass
+        results = list(pipeline(cleaned, voice=voice))
+        import mlx.core as mx
+
+        chunks = []
+        for r in results:
+            audio = r.output.audio if r.output is not None else None
+            pred_dur = r.output.pred_dur if r.output is not None else None
+            if audio is None:
+                continue
+            mx.eval(audio) if pred_dur is None else mx.eval(audio, pred_dur)
+            if pred_dur is not None:
+                # Materialize host durations while locked so later
+                # alignment never touches lazy MLX memory.
+                try:
+                    [int(round(float(v))) for v in pred_dur.tolist()]
+                except Exception:
+                    pass
+            chunks.append(
+                np.array(audio, dtype=np.float32, copy=True).reshape(-1)
+            )
+    if not chunks:
+        raise RuntimeError("mlx kokoro produced no audio chunks")
+    return results, chunks
+
+
+def warm(voices: list[str] | None = None, text: str = "Hello.") -> dict[str, float]:
+    """Pre-compile one short line per voice; returns {voice: seconds}."""
+    import time
+
+    done: dict[str, float] = {}
+    for voice in voices or ["af_heart", "am_adam"]:
+        t0 = time.perf_counter()
+        synth_text(text, voice, seed=0)
+        done[voice] = time.perf_counter() - t0
+    return done

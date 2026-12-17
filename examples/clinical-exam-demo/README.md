@@ -1,180 +1,173 @@
-# Clinical Exam Demo (Colyseus + Voice + WebXR)
+# Bedside rounds on Quest 3
 
-Self-contained demo: a Colyseus exam room drives two 12-bone procedural
-humanoids — the patient (seated on the exam table) and the nurse
-(standing bedside to the right, bright clinical coat) — through
-intro → history → vitals → summary. The examinee (the person wearing
-the Quest 3 headset) can speak, and both humanoids answer in character
-via a local OpenAI-compatible LLM endpoint (thinking strictly off,
-hidden-truth guardrail) or the scripted responder fallback.
-No Go files touched; everything lives in this directory.
+Face Robert Hayes, the seated patient, or Maria Alvarez, the nurse beside
+him. When speech starts, the Mac uses your head direction to select the
+speaker, renders the room and both animated actors, transcribes locally,
+generates an in-character reply, and returns synchronized audio and video
+to Quest Browser.
 
-## Quickstart
+This is a fictional training scenario. Use synthetic cases only. Generated
+answers can be wrong. The original procedural demo remains at `/basic.html`.
 
-```sh
-cd examples/clinical-exam-demo
-npm install
-npm run vendor   # copy colyseus.js browser bundle into public/vendor/
-npm start        # http://127.0.0.1:2567/  (PORT env to override)
-npm run bridge -- --demo-stdin   # type clinician lines, patient replies
-# in Quest Browser (via the OpenCloudXR host):
-opencloudxr serve --url http://127.0.0.1:2567/
-npm test         # offline: VAD, responder, anims, server hooks
-```
+## Quickstart (Apple Silicon Mac)
 
-Desktop: drag to orbit, use the buttons (Simulate Clinician Speech with
-preset questions, Simulate Patient/Nurse Speech, Advance Phase), or tap
-**Talk (Mic)** and speak. In VR, trigger (select) toggles listening,
-squeeze = advance.
-
-## Examinee speaks (Quest 3 headset + desktop)
-
-- Browser **Talk (Mic)** toggle / push-to-talk uses the Web Speech API
-  (`window.SpeechRecognition || window.webkitSpeechRecognition`) so the
-  headset wearer can talk directly — no whisper binary required. The
-  utterance goes over Colyseus `examinee_utterance` (or
-  `POST /hook/utterance` `{role:"examinee"|"clinician", text}`; the two
-  roles are identical). The server routes it (`routeActor` in
-  `llm-actor.mjs`): vitals/ECG/chart/labs/orders → nurse;
-  symptoms/history/pain/meds → patient.
-- The room broadcasts `examinee_utterance` and queues the actor reply;
-  `voice-bridge.mjs` drains it via `GET /hook/pending-tts`, synthesizes
-  speech, and posts `/hook/speak {actor, text, anim, wavBase64, ttftMs,
-  tokPerSec}` — only the speaking humanoid lip-syncs to
-  `/tts/current.wav?v=<ttsVersion>`.
-- VR bindings: controller **selectstart** toggles listening (or falls
-  back to `prompt()` when SpeechRecognition is unavailable in the
-  browser), **squeezestart** advances the phase.
-- **Head-gaze targeting** (`gaze.mjs`, mirrored inline in the page): the
-  client computes head position/forward every frame (XR `viewerPose` in
-  VR, orbit eye/target on desktop), picks the patient/nurse inside a
-  0.85-dot gaze cone, and sends `gaze {gazeActor}` (~5 Hz, on change;
-  HUD shows `Gaze: Patient/Nurse/—`). Utterance payloads also carry
-  `gazeActor`, so `routeActor` resolves ambiguous follow-ups ("how
-  long…?") to whoever the examinee is looking at (explicit names and
-  strong vitals/symptom keywords still win). Both humanoids then make
-  hierarchical eye-to-eye gaze (`applyLookAt` in `public/index.html`,
-  every frame, zero allocation): a speaking actor — or one the examinee
-  is looking at — locks onto the examinee's eyes (`_headPos`); when the
-  other humanoid is speaking, the listener turns body+head+pupils to the
-  speaker's eyes instead; otherwise both keep gentle examinee awareness
-  (0.35 gain). The yaw is distributed spine/chest first (patient 18% to
-  ±22°, standing nurse 28% to ±38°, Y-only, so shoulders turn too), then
-  neck/head carry the remainder (clamped ±35° yaw / ±18° pitch), and any
-  residual shifts the iris/pupil discs on white sclera spheres (clamped
-  ±18° yaw / ±12° pitch) — pupils centred means the head turn locked on.
-- **Viseme lip-sync** (`visemes.mjs`, OVR codes): `POST /hook/speak`
-  auto-generates phoneme-timestamped visemes from text + WAV RMS (quiet
-  regions snap to `sil`) and serves the track at
-  `GET /tts/visemes.json?v=<ttsVersion>` (`{ttsVersion, actor,
-  durationSec, visemes}`; 404 before the first speak). External engines
-  (speech.cpp / Rhubarb / Piper) can instead POST
-  `/hook/speak {visemes: [{t, v, open?, wide?, round?}]}` — values are
-  validated/clamped and the track is preserved for the mouth bar.
-- ExamState keeps the backward-compatible fields (`examPhase`,
-  `actorState`, `currentAnim`, `transcript`, `activeLine`, `lipAmps`,
-  `ttsVersion` — mirroring the active actor) and adds `activeActor`
-  (`patient`|`nurse`), per-actor `patientAnim`/`patientState` +
-  `nurseAnim`/`nurseState`, and `lastLlmStats {provider, model, ttftMs,
-  tokPerSec}` (also exposed in `GET /health`; the HUD shows live
-  local-llama latency when active).
-
-## Local LLM actor dialogue (thinking strictly off)
-
-Set the base URL (server and/or bridge process). Unset/unreachable →
-clean fallback to `clips/clinical-script.json` with zero crash.
+Run everything from the **repository root** (not this directory):
 
 ```sh
-# Option A: llama.cpp server (Qwen3-4B-Q4_K_M, qwen3-8b, ...)
-llama-server -m Qwen3-4B-Q4_K_M.gguf --port 8081 --host 127.0.0.1
-export OPENCLINXR_LOCAL_LLAMA_BASE_URL=http://127.0.0.1:8081
-export OPENCLINXR_LOCAL_LLAMA_MODEL=qwen3-8b
-
-# Option B: mlx-lm server (Qwen3.6-35B-A3B 4-bit)
-python -m mlx_lm.server \
-  --model mlx-community/Qwen3.6-35B-A3B-4bit --port 8081 --host 127.0.0.1
-export OPENCLINXR_LOCAL_LLAMA_BASE_URL=http://127.0.0.1:8081/v1
-export OPENCLINXR_LOCAL_LLAMA_MODEL=mlx-community/Qwen3.6-35B-A3B-4bit
+make demo-setup    # one-time: tools, pinned models, bundled assets
+make demo-doctor   # check the machine; prints the resolved profile
+make demo          # foreground: whole stack + viewer, talk to the actors
+make demo-record   # foreground: whole stack + viewer, then six synthetic turns
 ```
 
-- Base URL accepts `http://127.0.0.1:8081`, `.../v1`, or the full
-  `.../v1/chat/completions`; it normalizes to `<base>/v1/chat/completions`.
-- Model: `$OPENCLINXR_LOCAL_LLAMA_MODEL || $LOCAL_LLM_MODEL || qwen3-8b`
-  (identical wiring for llama.cpp GGUF and mlx-lm 4-bit models).
-- Thinking OFF, three ways: request body sends
-  `chat_template_kwargs: { enable_thinking: false }`, Qwen user turns get
-  a trailing `/no_think`, and any stray `<think>...</think>` block is
-  stripped from the streamed reply before it is spoken.
-- Streaming SSE measures exact TTFT (first content token, ms) and tok/s
-  (completion tokens / decode duration), surfaced as `lastLlmStats`.
-- Hidden-truth guardrail (system prompts in `llm-actor.mjs`): the
-  patient prompt carries the private ground truth (58yo, exertional
-  substernal chest pressure radiating to left jaw, diaphoresis,
-  lisinopril, penicillin allergy; possible NSTEMI/ACS) and the nurse
-  prompt holds chart vitals (BP 138/86, HR 92, SpO2 97%, temp 36.8C,
-  ECG only when ordered). Neither reveals diagnosis, hidden symptoms,
-  allergies, or vitals/results unless explicitly asked/ordered; both
-  answer in 1–2 spoken sentences (≤35 words) for immediate TTS and pick
-  an animation tag from `[idle, breathe, nod, cough, point_chest, wave]`.
-- macOS `/usr/bin/say` voices per actor: nurse `Samantha`, patient
-  `Daniel` (override with `$OPENCLINXR_NURSE_VOICE` /
-  `$OPENCLINXR_PATIENT_VOICE`; missing named voices fall back to the
-  default voice).
+`make demo-record` plays the two-turn bedside-rounds scenario three times
+(six synthetic turns) with `--record --repeat 3 --max-response-ms 2000`.
+Pass extra runner options through `DEMO_ARGS`, always with a fresh absolute
+output directory per take:
 
-## Voice bridge
+```sh
+DEMO_ARGS='--out /absolute/freshdir' make demo-record
+```
 
-`npm run bridge` (default mode) streams
-`GET ${OPENCLOUDXR_BASE_URL:-http://127.0.0.1:8080}/api/mic/stream?rate=16000`
-with `Authorization: Bearer $OPENCLOUDXR_TOKEN`, VAD-segments speech
-(20 ms frames, RMS > 0.02, 400 ms hang, 300 ms minimum), and replies via
-the exam server. On 401/refused it logs once and keeps running.
+### What `make demo-setup` does
 
-Optional pluggable pieces (all degrade gracefully):
+Prerequisites you install yourself first: an **arm64 Mac**, **Homebrew**,
+and the **Xcode command line tools** (`xcode-select --install`).
 
-- `SPEECH_CPP_BIN` / `MULTIMODAL_CPP_BIN` / `whisper-cli` on PATH — STT,
-  spawned as `[bin, -f, utt.wav]` with an 8 s timeout
-  (`STT_ARGS_JSON` overrides the arg template, `{wav}` placeholder);
-  or `$STT_BASE_URL` → `POST <base>/v1/audio/transcriptions`
-  (`$STT_MODEL` optional).
-- `OPENCLINXR_LOCAL_LLAMA_BASE_URL` + model (see above) — streamed
-  local-llama/mlx-lm actor dialogue via `llm-actor.mjs`; unreachable or
-  unset falls back to `clips/clinical-script.json`. Legacy `LLAMA_MODEL`
-  + `/opt/homebrew/bin/llama-cli` one-shot is only used when the exam
-  server is unreachable and no HTTP endpoint is configured.
-- `SPEECH_TTS_BIN` (`[bin, -o, out.wav, text]`, or `TTS_ENABLED=1` +
-  `TTS_ARGS_JSON` with `{wav}`/`{text}` for speech.cpp-style bins);
-  otherwise macOS `/usr/bin/say -o … --data-format=LEI16@22050`, else a
-  generated tone WAV.
+Setup then installs anything missing automatically with Homebrew:
+Node.js 22+ (with npm), Go 1.26, `uv` (which provides standalone Python
+3.13 environments), `ffmpeg`, `adb`, `espeak-ng`, `llama.cpp`, and Chrome.
+Set `DEMO_NO_BREW=1` to disable Homebrew installs (missing tools then fail
+loudly instead of being installed).
 
-## Animations
+Setup downloads **≈2.93 GB of pinned model files** (see
+`demo-models.json`: the Qwen3 LLM, MLX Whisper, and Kokoro voices) plus
+script/npm/Python dependencies, and copies the pinned assets in `assets/`
+into the runtime locations: actor GLBs and `.cxrhair` grooms, equipment
+GLBs, and the bundled strand-hair modules. Hashes are pinned in
+`assets/sha256.json`; terms are in `assets/NOTICE.md`. **No OpenClinXR
+checkout is needed.** The Quest test harness is bundled too
+(`test/iwer_quest_host_inject.js` plus the `iwer` npm package); an external
+`IWSDK_HARNESS_DIR` is an optional override only — see `QUEST-TEST.md`.
 
-Drop-in replacements: overwrite any `public/anims/{idle,breathe,nod,
-cough,point_chest,wave}.json` with a clip in the same format
-(`{name, fps: 30, bones: [12 names], frames: [{q: [[x,y,z,w] ×12]}]}`,
-local unit quaternions, Y-up right-handed) — e.g. exported from
-kimodo-mlx — and reload the page. No code changes needed.
+### Profiles
 
-### Kimodo-MLX clips + additive gaze layer
+`DEMO_PROFILE` selects the render/stream profile; `make demo-doctor`
+reports the resolved values for your Mac:
 
-Integration path: export from Kimodo-MLX to `public/anims/<name>.json`
-in the format above (same 12-bone order as `BONE_NAMES`), add the name
-to `loadClips()` in `public/index.html` if it is a new clip, and reload.
-The eye-to-eye gaze layer is clip-agnostic and never fights the clip:
-`sampleClip` slerps clip quaternions into each bone's `localQuat`, then
-`applyLookAt` post-multiplies a small finite yaw/pitch turn onto
-spine/chest/neck/head (`clipQuat * turnQuat`, `quatNormalize`-guarded,
-NaN samples recover to identity), and `drawHumanoid` offsets the
-iris/pupil discs by the residual eye angle. Pre-baked clips and
-Kimodo-MLX JSON therefore blend cleanly through the same code path.
+| profile | per-eye raster | bitrate/eye | host pacing |
+|---|---|---|---|
+| `high` | 2176 | 15 Mbps | 72 Hz |
+| `balanced` | 2048 | 15 Mbps | 72 Hz |
+| `light` | 1792 | 15 Mbps | 72 Hz |
+
+```sh
+DEMO_PROFILE=high make demo        # or balanced | light
+```
+
+`auto` (the default) picks a profile from chip and RAM. Explicit
+`CLINIC_RASTER` / `CLINIC_BITRATE` / `CLINIC_HOST_HZ` overrides win over
+the profile.
+
+### In the headset
+
+Connect the Quest by USB (the viewer is served over `adb reverse` on
+localhost; media uses WebTransport to the Mac — keep the headset awake, on
+the same LAN, and allow UDP 4433). Press **Enter XR / Connect**, grant
+microphone access, look at whoever you are addressing until the marker
+appears by their shoulder, then speak: ask Robert “Where does it hurt and
+how bad is it?”, then turn to Maria for “What are his latest vital signs?”.
+If it stays silent, check the marker, the microphone, and Wi-Fi. After
+restarting the host, reopen the viewer to refresh its connection details.
+
+## How the demo is used
+
+- **Desktop:** drag to orbit, type in the Ask box, optionally pin **Speak
+  to** (empty = head direction). Enter VR when ready; squeeze advances
+  the phase.
+- **Headset:** look at whoever you are addressing and hold them briefly.
+  The status line shows `gaze · voice-stage`, e.g. `patient · listening`.
+- **Routing** (`routeActor` in `llm-actor.mjs`): explicit names/directives
+  first (“Nurse, …”, trailing “… nurse”); then the gaze lock; then strong
+  clinical-topic words (vitals/ECG/chart/labs/orders → nurse;
+  symptoms/history/pain/meds → patient); then head gaze for ambiguous
+  follow-ups; then last actor / `vitals` phase / patient default.
+- **Speech in:** the headset mic arrives over the viewer connection; the
+  bridge VAD-segments it, snapshots gaze at speech **onset** (a mid-
+  utterance look-away cannot re-route), transcribes via STT, and posts to
+  the room. With `CLINIC_REQUIRE_GAZE=1` (set by the supervisor), mic
+  utterances without a real onset gaze snapshot are skipped before STT;
+  typed text is never gated.
+- **Speech out:** the bridge drains pending TTS, synthesizes speech, and
+  posts it back; only the speaking humanoid lip-syncs. While a reply plays,
+  mic input is inhibited (plus a tail, `BRIDGE_ECHO_TAIL_MS`), so the bridge
+  never transcribes its own voice. The viewer taps only the page
+  `AudioContext` — do not add a second system tap.
+- **Fallback:** if the LLM is unset/unreachable, scripted lines from
+  `clips/clinical-script.json` answer instead. `replySource`
+  (`llm`|`scripted`, in state and `/health`) always says which answered.
+- **Privacy:** speech services stay on loopback, the host runs with
+  `--no-trace`, and no audio is persisted by the services. The test harness
+  writes its evidence (fixtures, transcripts, metrics, screenshots) to its
+  output directory — inform participants before enabling microphones.
+
+## Diagnostics
+
+- `make demo-doctor` — offline-first machine/profile check (starts no
+  services, downloads nothing).
+- `QUEST-TEST.md` — the instrumented Quest harness, its assertions, and
+  the host/viewer diagnostic counters for stalls, underruns, and latency.
+- `ACTORS.md` — what the actor assets are and where they come from.
+
+## Developer details (optional, external development only)
+
+None of this is needed for the quickstart above; it is for working on the
+demo itself or with external checkouts.
+
+Run pieces individually from this directory:
+
+```sh
+npm start                              # exam server, http://127.0.0.1:2567/
+npm run bridge -- --demo-stdin         # type examinee lines, actors reply
+npm run clinic                         # supervisor: LLM/STT/TTS :18791/:18794/:18793, exam :2567, host :8080, voice bridge
+npm run quest                          # Quest Browser viewer (adb reverse)
+node --test test/demo.test.mjs test/quest-viewer.test.mjs test/server-voice-gaze.test.mjs
+python3 test/test_stt_service.py       # shared STT HTTP/PCM validation, no model
+node --test test/quest-proof.test.mjs  # static Quest-runner proof checks, no headset
+```
+
+Speech legs (all loopback): MLX Whisper STT (`STT-MLX.md`, port 18794;
+CPU fallback in `STT.md`, port 18792) and Kokoro TTS (`SPEECH.md`). The
+bridge is pointed with `STT_BASE_URL` / `SPEECH_LOCAL_URL`; without STT,
+mic audio is ignored and typed/browser speech still works.
+
+Useful overrides: `STT_MODEL` (e.g. the Small English Whisper model —
+cache it before offline startup), `CLINIC_EARLY_STT=1` (transcribe during
+trailing silence), `CLINIC_FAST_DIALOG=1` (stable per-actor prompt reuse),
+`CLINIC_HOST_HZ=60|72|90` (host pacing; 90/omitted = pose-driven),
+`CLINIC_LOW_LATENCY` / `CLINIC_DRAFT=0`, `SPEECH_CACHE=0` (time fresh
+synthesis), `CLINIC_WARMUP=0` (skip supervisor priming), `STT_CLINICAL_VOCAB=0`
+(disable the Whisper vocabulary hint). Higher per-eye rasters sharpen text
+but cost GPU/transport headroom; reduce the raster if head turns become
+uneven, and check actual layer dimensions in viewer metrics. The bedside
+monitor uses mipmaps, larger labels, and thicker traces.
+
+Optional external development only: regenerating actors/equipment/strands
+from a separate OpenClinXR checkout (`prepare-actors.mjs`,
+`prepare-equipment.mjs`, `prepare-strands.mjs`, selected via
+`OPENCLINXR_RUNTIME_CHECKOUT` / `OPENCLINXR_HUMANOIDS_DIR`), and the
+offscreen stereo-throughput comparison (`node test/stereo/serve-throughput.mjs`,
+same page on Mac and Quest; excludes transport, speech, and inference).
+The normal setup path needs none of this — see `ACTORS.md`.
 
 ## Files
 
-`server.mjs` Colyseus room (multi-humanoid ExamState) + HTTP hooks +
-static host · `llm-actor.mjs` local-llama/mlx-lm patient+nurse dialogue
-(guardrail, thinking-off, TTFT/tok-s, scripted fallback) ·
-`responder.mjs` + `clips/clinical-script.json` scripted lines ·
-`vad.mjs` energy VAD · `gaze.mjs` head-gaze targeting · `visemes.mjs`
-text/WAV + external phoneme-timestamp visemes · `voice-bridge.mjs` mic/stdin/browser bridge
-(per-actor say voices, pending-TTS drain) ·
-`public/index.html` WebXR client (patient + nurse, Talk (Mic)) ·
-`test/demo.test.mjs` offline tests (incl. mocked SSE LLM server).
+`server.mjs` room + HTTP hooks + static host · `llm-actor.mjs` local-LLM
+dialogue (thinking strictly off, hidden-truth guardrail, scripted fallback)
+· `responder.mjs` + `clips/clinical-script.json` · `vad.mjs` · `gaze.mjs` ·
+`visemes.mjs` · `voice-bridge.mjs` · `start-clinic.mjs` supervisor ·
+`clinic-profile.mjs` · `demo-doctor.mjs` · `demo-launch.mjs` foreground
+launcher · `quest-viewer.mjs` · `public/bedside.mjs` default scene ·
+`public/basic.html` original procedural scene · `public/clinical-cast.mjs` +
+`clinical-room.mjs` · `public/bedside-audio.mjs` · `test/` offline + harness
+tests · `assets/` pinned runtime assets (see `assets/NOTICE.md`).

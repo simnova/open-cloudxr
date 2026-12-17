@@ -21,6 +21,13 @@ import (
 	"github.com/simnova/open-cloudxr/internal/urlbridge"
 )
 
+func resolveBitrateMbpsPerEye(targetURL string, bitrate int, bitrateSet bool) int {
+	if targetURL != "" && !bitrateSet {
+		return 35
+	}
+	return bitrate
+}
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	httpAddr := fs.String("http", ":8080", "TCP address for embedded WebXR viewer and /api/status")
@@ -114,6 +121,14 @@ func runServe(args []string) error {
 	var sysAudioTap *audio.SystemTap
 	var urlAudioSeq atomic.Uint32
 	var lastNativeBps atomic.Uint32
+	// URL mode defaults to 35 Mbps/eye, but an explicit --bitrate (including 15) is respected.
+	bitrateSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "bitrate" {
+			bitrateSet = true
+		}
+	})
+	*bitrate = resolveBitrateMbpsPerEye(*targetURL, *bitrate, bitrateSet)
 	lastNativeBps.Store(uint32(*bitrate) * 1_000_000)
 
 	if *enableAudio && *systemAudio {
@@ -140,9 +155,6 @@ func runServe(args []string) error {
 		encW, encH = encoder.FoveatedEncodeWH, encoder.FoveatedEncodeWH
 	}
 	if *targetURL != "" {
-		if *bitrate == 15 {
-			*bitrate = 35
-		}
 		bridge, err = urlbridge.New(urlbridge.Config{
 			TargetURL:         *targetURL,
 			ChromeBin:         *chromeBin,
@@ -169,6 +181,11 @@ func runServe(args []string) error {
 					Flags:        flags,
 					SamplesPerCh: samplesPerCh,
 				}, payload)
+			},
+			OnCaptureViews: func(pairID uint64, views [64]float32) {
+				if srv != nil {
+					srv.SetCaptureViews(pairID, views)
+				}
 			},
 			OnHostDRS: func(scalePct, autoMode uint8, fpsX10, p50X10, p90X10 uint16) {
 				if srv != nil {

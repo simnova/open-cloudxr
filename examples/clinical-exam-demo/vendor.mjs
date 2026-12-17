@@ -31,3 +31,16 @@ console.log(
   `[vendor] copied ${srcRel} -> public/vendor/colyseus.js ` +
     `(${statSync(dest).size} bytes)`,
 );
+
+// Keep browser dependencies local and ship only the loader modules we use.
+for (const file of [
+  "build/three.module.min.js", "build/three.core.min.js",
+  "examples/jsm/loaders/GLTFLoader.js", "examples/jsm/utils/BufferGeometryUtils.js",
+  "examples/jsm/utils/SkeletonUtils.js", "examples/jsm/libs/meshopt_decoder.module.js",
+  "LICENSE",
+]) {
+  const dst = path.join(destDir, "three", file);
+  mkdirSync(path.dirname(dst), { recursive: true });
+  copyFileSync(path.join(here, "node_modules/three", file), dst);
+}
+copyFileSync(path.join(here, "gaze.mjs"), path.join(destDir, "gaze.mjs"));

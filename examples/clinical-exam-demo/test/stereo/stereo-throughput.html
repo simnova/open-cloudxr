@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Clinical stereo throughput</title>
+<link rel="icon" href="data:,">
+<style>
+html,body{margin:0;height:100%;background:#0b1114;overflow:hidden}
+button{margin:90px 12px;padding:12px 24px;font:600 16px system-ui;border-radius:8px;background:#83e7ce;color:#062921;border:none}
+#gl{position:fixed;left:0;top:0;width:16px;height:16px}
+#status{position:fixed;left:12px;top:12px;color:#9fd8cb;font:13px/1.4 system-ui,sans-serif;background:#000a;padding:8px 12px;border-radius:8px;white-space:pre-wrap;max-width:60ch}
+</style>
+<script type="importmap">
+{"imports":{"three":"/vendor/three/build/three.module.min.js","three/addons/":"/vendor/three/examples/jsm/"}}
+</script>
+</head>
+<body>
+<button id="run" disabled>Run stereo test</button><canvas id="gl"></canvas>
+<div id="status">booting…</div>
+<script type="module">
+import * as THREE from "three";
+import {createClinic} from "/clinical-scene.mjs";
+import { glActuals, collectThroughput, RT_WIDTH, RT_HEIGHT, RT_SAMPLES } from "./stereo-throughput.mjs";
+
+// Mic-permission tripwire: this page must never request microphone access.
+let micRequested = false;
+try {
+  const md = navigator.mediaDevices;
+  if (md && md.getUserMedia) {
+    md.getUserMedia = async (...args) => {
+      micRequested = true;
+      throw new Error("qualbench throughput: getUserMedia is blocked by design");
+    };
+  }
+} catch { /* mediaDevices unavailable: also fine, nothing to trip */ }
+
+// Fixed stereo workload: two 1792x1792 views/pair; one offscreen target, independent eye viewports.
+const EYE = 1792;
+const FOV_DEG = 96;
+const IPD = 0.063;
+const HEAD = new THREE.Vector3(0, 1.55, 0.65);
+const LOOK = new THREE.Vector3(-0.05, 1.25, -1.7);
+
+const canvas = document.getElementById("gl");
+const statusEl = document.getElementById("status");
+let contextLost = false;
+canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); contextLost = true; });
+const gl = canvas.getContext("webgl2", { alpha: false, antialias: false });
+if (!gl) { statusEl.textContent = "WebGL2 unavailable"; throw new Error("WebGL2 unavailable"); }
+const renderer = new THREE.WebGLRenderer({ canvas, context: gl, alpha: false, antialias: false });
+renderer.autoClear = false;
+renderer.info.autoReset = false; // collector resets info once per stereo pair
+renderer.toneMapping = THREE.ACESFilmicToneMapping; // same as bedside.mjs
+renderer.toneMappingExposure = 1.04;
+renderer.setSize(16, 16, false); // canvas never presented; all pixels go to the RT
+
+// Single-resolve MSAA: the canvas is not antialiased, this RT is the only
+// 4x buffer. Both devices apply ACES and write linear sRGB into the same
+// offscreen format, without a display transfer or headset compositor.
+const target = new THREE.WebGLRenderTarget(RT_WIDTH, RT_HEIGHT, { samples: RT_SAMPLES, colorSpace: THREE.LinearSRGBColorSpace });
+target.isXRRenderTarget = true;
+
+const scene = new THREE.Scene();
+const clinic = await createClinic(scene,renderer);
+const eyes = [0,1].map(i => {
+  const c = new THREE.PerspectiveCamera(FOV_DEG,1,.035,50);
+  c.position.copy(HEAD); c.position.x += (i-.5)*IPD; c.lookAt(LOOK);
+  c.viewport = new THREE.Vector4(i*EYE,0,EYE,EYE); c.updateMatrixWorld(); return c;
+});
+const stereo = new THREE.ArrayCamera(eyes);
+stereo.position.copy(HEAD); stereo.lookAt(LOOK);
+stereo.projectionMatrix.copy(eyes[0].projectionMatrix);
+stereo.projectionMatrixInverse.copy(eyes[0].projectionMatrixInverse);
+let buffer = null;
+
+const frame = { time: 0, dt: 1 / 72, head: HEAD, gazeActor: "patient", speaking: false, state: null, anim: "idle", viseme: "sil", amplitude: 0 };
+
+function renderPair(i) {
+  frame.time = i / 72; // same motion time series as the perfkit frame bench
+  clinic.update(frame);
+  renderer.info.reset(); // once per pair: calls/triangles sum both eyes
+  renderer.setRenderTarget(target);
+  renderer.setScissorTest(false);
+  renderer.clear();
+  if (!buffer) buffer = glActuals(gl);
+
+  renderer.render(scene,stereo);
+}
+
+function snapshot() {
+  return {
+    workload: {
+      buffer, actualSamples:buffer.samples, eyeWidth: EYE, eyeHeight: EYE, views: 2, fovDeg: FOV_DEG, ipdMeters: IPD,
+      antialias: true, msaa: { renderTarget: true, requestedSamples: RT_SAMPLES, canvasAntialias: false, singleResolve: true },
+      toneMapping: "ACESFilmic", targetWidth: RT_WIDTH, targetHeight: RT_HEIGHT, cameraFixed: true,
+      sceneModules: ["clinical-scene"],
+      threeRevision: THREE.REVISION,
+    },
+    environment: {
+      userAgent: navigator.userAgent,
+      hardwareConcurrency: navigator.hardwareConcurrency || null,
+      deviceMemoryGB: navigator.deviceMemory || null,
+      webglRenderer: (() => {
+        try {
+          const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+          return dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+        } catch { return null; }
+      })(),
+      micRequested,
+    },
+  };
+}
+
+window.__bench = {
+  version: 2,
+  ready: true,
+  async run(opts = {}) {
+    statusEl.textContent = "running…";
+    if (micRequested) throw new Error("mic tripwire tripped before run");
+    if (contextLost) throw new Error("WebGL context lost before run");
+    const collected = await collectThroughput({
+      renderPair, renderer, gl, target, ...(opts || {}),
+      onProgress: (p) => { statusEl.textContent = `batch ${p.batch + 1}/${p.batches}`; },
+    });
+    if (micRequested) throw new Error("mic tripwire tripped during run");
+    if (contextLost) throw new Error("WebGL context lost during run");
+    statusEl.textContent = `done: ${collected.throughput.measuredPairs} pairs`;
+    if(buffer?.samples !== RT_SAMPLES) throw Error("Target did not provide 4× MSAA");
+    return { ...snapshot(), ...collected, run: { finishedAt: new Date().toISOString(), micRequested, contextLost } };
+  },
+};
+statusEl.textContent = "Ready · 1792² per eye · 4× MSAA · offscreen WebGL 2";
+const button=document.getElementById("run");
+button.disabled=false;
+button.onclick=async()=>{
+  button.disabled=true;
+  try {
+    const r=await window.__bench.run();
+    statusEl.textContent=r.environment.webglRenderer+" · "+r.workload.actualSamples+
+      "× MSAA\n"+r.throughput.pairsPerSecAvg.toFixed(1)+" stereo pairs/s · "+
+      r.throughput.measuredPairs+" pairs · excludes headset compositor and transport";
+  } catch(error){statusEl.textContent=error.message}
+  finally {button.disabled=false}
+};
+</script>
+</body>
+</html>

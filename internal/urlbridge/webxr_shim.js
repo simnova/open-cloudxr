@@ -15,6 +15,32 @@
   // never suffer a rhythmic 3-second metronome IDR spike; recovery IDRs remain instant.
   const GOP_FRAMES = 5400;
 
+  // Optional host pacing: ?ocxrHostHz=72|60 evenly paces pose-driven pumpNextFrame.
+  // Default (absent/invalid) is 0 = untouched immediate coalesced 90 Hz pump.
+  function readHostHz() {
+    try {
+      const search = (typeof window !== 'undefined' && window.location && typeof window.location.search === 'string')
+        ? window.location.search : '';
+      const v = new URLSearchParams(search || '').get('ocxrHostHz');
+      if (v === '72' || v === '60') return Number(v);
+    } catch { /* noop */ }
+    const c = Number(cfg.hostHz);
+    if (c === 72 || c === 60) return c;
+    return 0;
+  }
+  const HOST_HZ = readHostHz();
+  const HOST_PERIOD_MS = HOST_HZ > 0 ? 1000 / HOST_HZ : 0;
+  // Extra headroom: busy+inference drops 36 Hz -> 24 Hz only under heavy
+  // encoder-gate backpressure measured at the recent nonbusy cadence.
+  const HEADROOM_BUSY_MS = 1000 / 36;
+  const HEADROOM_EXTRA_MS = 1000 / 24;
+  const HEADROOM_HEAVY_RATIO = 0.12;
+  const HEADROOM_STARTUP_MS = 1000;
+  const HEADROOM_IDLE_MS = 2000;
+  let hostNextAt = 0;
+  let hostTimer = null;
+  let hostTimerArmed = false;
+
   // ---- 1. Hook WebGL context creation so stereo canvas stays high-performance & XR-compatible ----
   const origGetContext = HTMLCanvasElement.prototype.getContext;
   HTMLCanvasElement.prototype.getContext = function hookedGetContext(type, attrs) {
@@ -226,6 +252,12 @@
   let skippedSize = 0;
   let encodeCalls = 0;
   const tsToPair = new Map();
+  // Encode-time performance.now() (ms) per stereo pair, keyed by the same
+  // artificial encoder timestamp as tsToPair and pruned identically (<=128).
+  const tsToRenderMs = new Map();
+  // Optional host-only tap: window.__ocxrMovieTap(buf, renderMs) after ws.send.
+  // Absent/throwing taps must never affect streaming (see sendEncodedChunk).
+  window.__ocxrMovieKeyframe = () => { pendingKey[0] = true; pendingKey[1] = true; };
   let statsT0 = performance.now();
 
   const defaultProj = new Float32Array([
@@ -430,12 +462,18 @@
       if (pct && requestAutoScale(pct, now, -1)) return;
     }
     if (!full || full.span < DRS_WIN_MS - 80 || full.n < Math.min(DRS_MIN_N, 5)) return;
-    const wantDown = full.fps < DRS_DOWN_FPS || full.p90 > DRS_DOWN_P90_MS;
+    // Paced host cadence (72/60 Hz) is an operator choice, not GPU distress:
+    // scale the FPS gates to the target so a healthy paced stream neither
+    // ratchets down nor gets stuck (up gate must stay reachable). True FPS
+    // telemetry (drsLastFPS) is untouched.
+    const downFps = HOST_HZ > 0 ? HOST_HZ * 0.85 : DRS_DOWN_FPS;
+    const upFps = HOST_HZ > 0 ? HOST_HZ * 0.96 : DRS_UP_FPS;
+    const wantDown = full.fps < downFps || full.p90 > DRS_DOWN_P90_MS;
     if (wantDown && now - drsLastStep >= DRS_COOLDOWN_DOWN_MS) {
       const pct = nextRung(renderScalePct, -1);
       if (pct && requestAutoScale(pct, now, -1)) return;
     }
-    const wantUp = full.fps >= DRS_UP_FPS && upAffordable(renderScalePct, full.p50, full.p90);
+    const wantUp = full.fps >= upFps && upAffordable(renderScalePct, full.p50, full.p90);
     if (wantUp && now - drsLastStep >= DRS_COOLDOWN_UP_MS && now - drsLastDown >= DRS_COOLDOWN_UP_MS) {
       const pct = nextRung(renderScalePct, 1);
       if (pct) requestAutoScale(pct, now, 1);
@@ -528,6 +566,11 @@
       return;
     }
     ws.send(buf);
+    try {
+      const tap = window.__ocxrMovieTap;
+      const renderMs = tsToRenderMs.get(tsKey);
+      if (typeof tap === 'function' && Number.isFinite(renderMs)) tap(buf, renderMs);
+    } catch { /* host movie tap must never break streaming */ }
     encodedFrames[eye]++;
     if (activeSession && pendingPairID !== 0n) {
       schedulePump();
@@ -569,7 +612,7 @@
     return drsCanvas;
   }
 
-  function captureAndEncodeStereo(pairID) {
+  function captureAndEncodeStereo(pairID, overrideRenderMs) {
     if (!activeLayer || !activeLayer._gl) return;
     if (skipEncodeAfterResize) {
       skipEncodeAfterResize = false;
@@ -595,9 +638,15 @@
     }
 
     encodeCalls++;
+    // Captured once per stereo pair at encode time; shared by both eyes.
+    // A movie-camera override supplies its step-start time instead, so the
+    // tap timestamp matches the motion the camera hook actually rendered.
+    const renderMs = Number.isFinite(overrideRenderMs) ? overrideRenderMs : performance.now();
     const ts = encodeCalls * 11111;
     tsToPair.set(ts, pairID);
+    tsToRenderMs.set(ts, renderMs);
     if (tsToPair.size > 128) tsToPair.delete(tsToPair.keys().next().value);
+    if (tsToRenderMs.size > 128) tsToRenderMs.delete(tsToRenderMs.keys().next().value);
     for (let eye = 0; eye < 2; eye++) {
       const isKey = pendingKey[eye] || (frameCounters[eye] % GOP_FRAMES === 0);
       pendingKey[eye] = false;
@@ -629,8 +678,10 @@
       if (gl && gl.canvas) {
         gl.canvas.width = renderW * 2;
         gl.canvas.height = renderH;
-        gl.canvas.style.width = '100vw';
-        gl.canvas.style.height = '100vh';
+        if (gl.canvas.style) {
+          gl.canvas.style.width = '100vw';
+          gl.canvas.style.height = '100vh';
+        }
       }
       activeLayer = this;
     }
@@ -742,6 +793,27 @@
   }
 
   class VirtualXRSession extends EventTarget {
+    // Opt-in compute headroom for local inference. Only change the host
+    // deadline, never the headset clock, eye dimensions or stereo pairing.
+    // setHostComputeBusy(busy): busy stretches paced host Hz to 36 Hz.
+    // setHostComputeBusy(true, true): additionally stretches to 24 Hz, but
+    // only while heavy pressure held from the recent nonbusy block applies.
+    setHostComputeBusy(busy, inference = false) {
+      if (this !== activeSession || !HOST_HZ) return;
+      const nextBusy = busy === true;
+      const nextInference = nextBusy && inference === true;
+      if ((this._computeBusy === true) === nextBusy &&
+          (this._computeInference === true) === nextInference) return;
+      if (nextInference && !this._computeInference) this._inferenceUntil = performance.now() + 2000;
+      this._computeBusy = nextBusy;
+      this._computeInference = nextInference;
+      // Pause the current block during speech. Discarding partial blocks
+      // could keep the pressure flag set across rapid back-to-back turns.
+      // Restore the shorter deadline immediately when the hint relaxes
+      // (busy off, or inference off) during a frame or while awaiting a pose.
+      restoreHostDeadline(hostPeriodMs(this));
+    }
+
     constructor(mode) {
       super();
       this._mode = mode;
@@ -754,6 +826,15 @@
       this._rafId = 1;
       this._rafQueue = new Map();
       this._ended = false;
+      // Session-local extra-headroom state (see notePressureOpportunity).
+      this._computeBusy = false;
+      this._computeInference = false;
+      this._pressureHeavy = false;
+      this._pressureOpp = 0;
+      this._pressureSkip = 0;
+      this._pressureStartedAt = null;
+      this._inferenceUntil = 0;
+      this._pressureLastAt = 0;
       this._inputs = [makeInputSource(0), makeInputSource(1)];
       // Last announced per-hand source/mode, so 'inputsourceschange' fires on
       // connect, disconnect, and controller<->hand transitions exactly once.
@@ -768,6 +849,8 @@
       this.onsqueezeend = null;
       this.oninputsourceschange = null;
       activeSession = this;
+      // Paced mode: first pose after (re)connect renders immediately.
+      resetHostPacing();
       connectBridge();
     }
     get inputSources() {
@@ -827,7 +910,13 @@
     end() {
       if (this._ended) return Promise.resolve();
       this._ended = true;
+      this._computeBusy = false;
+      this._computeInference = false;
+      resetPressureState(this);
       activeSession = null;
+      // Paced mode: drop the deadline timer and any coalesced pose at session end.
+      pendingPairID = 0n;
+      resetHostPacing();
       const ev = new Event('end');
       this.dispatchEvent(ev);
       if (typeof this.onend === 'function') this.onend(ev);
@@ -847,6 +936,36 @@
       const projL = new Float32Array(state.leftProj);
       const c2wR = new Float32Array(state.rightC2W);
       const projR = new Float32Array(state.rightProj);
+      // Optional movie camera: only in movie mode (both host hooks present)
+      // may a local hook rewrite these per-frame copies (never `state`).
+      // A `true` return sends the exact rewritten matrices to Go (0x08)
+      // before any video for this pair is encoded, and reuses this
+      // step-start renderMs as the tap timestamp (see captureAndEncodeStereo).
+      let cameraOverrideMs;
+      if (typeof window.__ocxrMovieTap === 'function' && typeof window.__ocxrMovieCamera === 'function') {
+        const bak = [c2wL.slice(), projL.slice(), c2wR.slice(), projR.slice()];
+        const restore = () => { c2wL.set(bak[0]); projL.set(bak[1]); c2wR.set(bak[2]); projR.set(bak[3]); };
+        try {
+          const mMs = performance.now();
+          if (window.__ocxrMovieCamera(mMs, c2wL, projL, c2wR, projR) === true) {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                const buf = new ArrayBuffer(272);
+                const dv = new DataView(buf);
+                dv.setUint8(0, 0x08);
+                dv.setUint8(1, 1);
+                dv.setBigUint64(8, typeof pairID === 'bigint' ? pairID : BigInt(pairID), true);
+                let off = 16;
+                for (const m of [c2wL, projL, c2wR, projR]) {
+                  for (let i = 0; i < 16; i++) { dv.setFloat32(off, m[i], true); off += 4; }
+                }
+                ws.send(buf);
+                cameraOverrideMs = mMs;
+            } else restore();
+          } else {
+            restore();
+          }
+        } catch { restore(); cameraOverrideMs = undefined; }
+      }
       const midC2W = new Float32Array(c2wL);
       midC2W[12] = 0.5 * (c2wL[12] + c2wR[12]);
       midC2W[13] = 0.5 * (c2wL[13] + c2wR[13]);
@@ -936,7 +1055,7 @@
         try { cb(now, frame); } catch (e) { console.error('[opencloudxr-urlbridge] rAF error:', e); }
       }
       renderedFrames++;
-      captureAndEncodeStereo(pairID);
+      captureAndEncodeStereo(pairID, cameraOverrideMs);
     }
   }
 
@@ -966,7 +1085,68 @@
   let pendingPairID = 0n;
   let pumpScheduled = false;
   let pumpChannel = null;
-  function schedulePump() {
+  // Pressure blocks are session-local and counted only at nonbusy paced pump
+  // opportunities in pumpNextFrame (gate-pass or gate-skip per paced tick);
+  // captureAndEncodeStereo skips are deliberately not counted, avoiding
+  // double-counting the same backpressure episode.
+  function resetPressureBlock(session, clearHeavy) {
+    if (!session) return;
+    session._pressureOpp = 0;
+    session._pressureSkip = 0;
+    if (clearHeavy) session._pressureHeavy = false;
+  }
+  function resetPressureState(session) {
+    resetPressureBlock(session, true);
+    if (!session) return;
+    session._pressureLastAt = 0;
+    session._pressureStartedAt = null;
+  }
+  function isExtraHeadroom(session) {
+    return !!(HOST_HZ && session && session === activeSession &&
+      session._computeBusy && session._computeInference &&
+      session._pressureHeavy && !autoDRS && performance.now() < session._inferenceUntil);
+  }
+  function hostPeriodMs(session) {
+    if (!HOST_HZ || !session || !session._computeBusy || autoDRS) return HOST_PERIOD_MS;
+    if (isExtraHeadroom(session)) return Math.max(HOST_PERIOD_MS, HEADROOM_EXTRA_MS);
+    return Math.max(HOST_PERIOD_MS, HEADROOM_BUSY_MS);
+  }
+  function restoreHostDeadline(periodMs) {
+    if (!HOST_HZ || !activeSession) return;
+    const now = performance.now();
+    if (hostNextAt > now + periodMs) {
+      resetHostPacing();
+      hostNextAt = now + periodMs;
+      schedulePacedPump();
+    }
+  }
+  function notePressureOpportunity(session, skipped, now) {
+    if (!session || !HOST_HZ) return;
+    // A long gap between paced opportunities is idle/reconnect: stale.
+    if (session._pressureLastAt && now - session._pressureLastAt > HEADROOM_IDLE_MS) {
+      resetPressureState(session);
+    }
+    session._pressureStartedAt ??= now;
+    session._pressureLastAt = now;
+    if (autoDRS) { resetPressureBlock(session, true); return; }
+    if (session._computeBusy) return; // hold heavy through the busy turn
+    if (now - session._pressureStartedAt < HEADROOM_STARTUP_MS) return;
+    session._pressureOpp++;
+    if (skipped) session._pressureSkip++;
+    if (session._pressureOpp < HOST_HZ) return;
+    session._pressureHeavy =
+      session._pressureSkip / session._pressureOpp >= HEADROOM_HEAVY_RATIO;
+    resetPressureBlock(session, false);
+  }
+  function resetHostPacing() {
+    hostNextAt = 0;
+    if (hostTimer !== null) {
+      try { clearTimeout(hostTimer); } catch { /* noop */ }
+      hostTimer = null;
+    }
+    hostTimerArmed = false;
+  }
+  function schedulePumpImmediate() {
     if (pumpScheduled) return;
     pumpScheduled = true;
     if (!pumpChannel && typeof MessageChannel === 'function') {
@@ -979,10 +1159,37 @@
       setTimeout(pumpNextFrame, 0);
     }
   }
+  // Paced path (?ocxrHostHz=72|60): deadline scheduling against HOST_PERIOD_MS.
+  // Latest pose always wins (pendingPairID overwrite); a single timer fires at
+  // most once per period, never bursts, never busy-waits, never drops the tail.
+  function schedulePacedPump() {
+    if (!activeSession) return;
+    if (pendingPairID === 0n && pendingScalePct === 0 && pendingBitrateBps === 0) return;
+    if (pumpScheduled || hostTimerArmed) return;
+    const now = performance.now();
+    if (hostNextAt === 0 || now >= hostNextAt) {
+      schedulePumpImmediate();
+      return;
+    }
+    const delay = Math.max(0, hostNextAt - now);
+    hostTimerArmed = true;
+    hostTimer = setTimeout(() => {
+      hostTimerArmed = false;
+      hostTimer = null;
+      pumpNextFrame();
+    }, delay);
+  }
+  function schedulePump() {
+    if (HOST_HZ > 0) {
+      schedulePacedPump();
+      return;
+    }
+    schedulePumpImmediate();
+  }
 
   function pumpNextFrame() {
     pumpScheduled = false;
-    if (!activeSession || pendingPairID === 0n) return;
+    if (!activeSession) return;
     // Apply pending live DRS render scale cleanly at the pump boundary without
     // touching the HEVC VideoEncoder (skip 1 encode tick so cleared GL buffer isn't sent).
     if (pendingScalePct > 0) {
@@ -1018,14 +1225,17 @@
           pendingKey[1] = true;
         } catch { /* keep existing session */ }
         // Skip encoding this tick so VideoToolbox finishes parameter update cleanly
-        if (!pumpScheduled) {
+        clearDRSWindow();
+        if (pendingPairID !== 0n && !pumpScheduled) {
           pumpScheduled = true;
           setTimeout(pumpNextFrame, 4);
         }
-        clearDRSWindow();
         return;
       }
     }
+    if (pendingPairID === 0n) return;
+    // Auto-DRS measures achieved FPS and owns pacing when enabled.
+    const period = hostPeriodMs(activeSession);
     // Gate WebGL rendering on VideoEncoder queue depth so heavy scenes never
     // starve Chromium's GPU process from draining hardware VideoToolbox frames!
     // Encoder backpressure is NOT a GPU-fill signal — clear the window
@@ -1033,17 +1243,36 @@
     if ((encoders[0] && encoders[1] && (encoders[0].encodeQueueSize >= 2 || encoders[1].encodeQueueSize >= 2)) ||
         (ws && ws.bufferedAmount > 4 * 1024 * 1024)) {
       skippedQueue++;
+      notePressureOpportunity(activeSession, true, performance.now());
       clearDRSWindow();
+      // Paced mode: advance the deadline before rearming so sustained pressure
+      // waits one period instead of busy-spinning immediate pumps.
+      if (HOST_HZ > 0) {
+        hostNextAt = performance.now() + period;
+        schedulePacedPump();
+      }
       return;
     }
     const pid = pendingPairID;
     pendingPairID = 0n;
     const t0 = performance.now();
+    notePressureOpportunity(activeSession, false, t0);
+    if (HOST_HZ > 0) {
+      // Advance the deadline once per rendered frame. If we fell behind by a
+      // full period (or the clock jumped), re-anchor instead of bursting.
+      if (hostNextAt === 0 || t0 >= hostNextAt + period || hostNextAt > t0 + period) {
+        hostNextAt = t0 + period;
+      } else {
+        hostNextAt += period;
+      }
+    }
     activeSession._stepFrame(pid);
     const t1 = performance.now();
     noteDRSFrame(t0, t1);
     evalAutoDRS(t1);
     sendDRSTelemetry(t1, false);
+    // A newer pose may have arrived mid-render: arm the next deadline.
+    if (HOST_HZ > 0 && pendingPairID !== 0n) schedulePacedPump();
   }
 
   function handleControlMessage(buf) {
@@ -1091,6 +1320,9 @@
         sendDRSTelemetry(performance.now(), true);
       }
     }
+    // Flush operator scale/bitrate even with no pose pending so it takes
+    // effect without waiting for the next pose.
+    if ((pendingScalePct > 0 || pendingBitrateBps > 0) && activeSession) schedulePump();
   }
 
   function handlePoseMessage(buf) {
@@ -1611,6 +1843,7 @@
     ws = sock;
     sock.onopen = () => {
       if (gen !== wsGen) return;
+      resetPressureState(activeSession);
       console.log('[opencloudxr-urlbridge] connected to Go bridge:', WS_URL);
     };
     sock.onmessage = (ev) => {
@@ -1663,6 +1896,9 @@
       renderH,
       configureForcesKey,
       wsReady: ws ? ws.readyState === WebSocket.OPEN : false,
+      hostHz: HOST_HZ,
+      computeBusy: !!activeSession?._computeBusy,
+      extraHeadroom: isExtraHeadroom(activeSession),
     };
   };
 })();

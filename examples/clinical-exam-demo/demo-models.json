@@ -1,0 +1,58 @@
+[
+  {
+    "path": "Qwen3-4B-Q4_K_M.gguf",
+    "repo": "Qwen/Qwen3-4B-GGUF",
+    "revision": "bc640142c66e1fdd12af0bd68f40445458f3869b",
+    "file": "Qwen3-4B-Q4_K_M.gguf",
+    "sha256": "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
+    "size": 2497280256
+  },
+  {
+    "path": "whisper-base.en-mlx/config.json",
+    "repo": "mlx-community/whisper-base.en-mlx",
+    "revision": "aa0678c3466ed62c5c6114ec600a0e1f96820089",
+    "file": "config.json",
+    "sha256": "b0f55e86f8092c1188306dc346742253f759aecea0da7b00ae526e566fd53b14",
+    "size": 262
+  },
+  {
+    "path": "whisper-base.en-mlx/weights.npz",
+    "repo": "mlx-community/whisper-base.en-mlx",
+    "revision": "aa0678c3466ed62c5c6114ec600a0e1f96820089",
+    "file": "weights.npz",
+    "sha256": "b6c8ee500656e04e8e57c2949a5253f0dda002ba36cd1561846574dbcf01132e",
+    "size": 143723132
+  },
+  {
+    "path": "kokoro-8bit/config.json",
+    "repo": "mlx-community/Kokoro-82M-8bit",
+    "revision": "7e173a214392b1e0cb397e71c9745cbd14c06063",
+    "file": "config.json",
+    "sha256": "cbaf369ae48c0af854c12af1f23d8db7dadc7cc885123bee5b829bc3f8b9c1b7",
+    "size": 2089
+  },
+  {
+    "path": "kokoro-8bit/kokoro-v1_0.safetensors",
+    "repo": "mlx-community/Kokoro-82M-8bit",
+    "revision": "7e173a214392b1e0cb397e71c9745cbd14c06063",
+    "file": "kokoro-v1_0.safetensors",
+    "sha256": "fb2b8f22b906f2e70e7dae4c337457784b079fb44142d8f4da93d8a9ace905ed",
+    "size": 289324650
+  },
+  {
+    "path": "kokoro-8bit/voices/af_heart.safetensors",
+    "repo": "mlx-community/Kokoro-82M-8bit",
+    "revision": "7e173a214392b1e0cb397e71c9745cbd14c06063",
+    "file": "voices/af_heart.safetensors",
+    "sha256": "4e40b08984cd84a86b4d07960939bd85bb6b3747dd747b7de48dca3aaeab37ca",
+    "size": 522339
+  },
+  {
+    "path": "kokoro-8bit/voices/am_adam.safetensors",
+    "repo": "mlx-community/Kokoro-82M-8bit",
+    "revision": "7e173a214392b1e0cb397e71c9745cbd14c06063",
+    "file": "voices/am_adam.safetensors",
+    "sha256": "1dff8c742132e77fcee65886ede701eeed36de8d36a055f07c1bd2598c9228ce",
+    "size": 522339
+  }
+]

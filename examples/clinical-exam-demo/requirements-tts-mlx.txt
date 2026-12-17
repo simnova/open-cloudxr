@@ -1,0 +1,30 @@
+# Apple-Silicon MLX Kokoro deps for examples/clinical-exam-demo/kokoro_mlx.py
+# (device mlx path in tts-local.py). Provisioned with uv, no global installs:
+#
+#   uv venv .venv-tts-mlx --python 3.13
+#   uv pip install --python .venv-tts-mlx/bin/python -r requirements-tts-mlx.txt
+#   VIRTUAL_ENV=$PWD/.venv-tts-mlx .venv-tts-mlx/bin/python \
+#       -m spacy download en_core_web_sm
+#   brew install espeak-ng   # English G2P, build-time only, never shipped
+#
+# Then copy (once) the local 8-bit weights + two voices into the ignored
+# demo/.models/kokoro-8bit dir (config.json, kokoro-v1_0.safetensors,
+# voices/af_heart.safetensors, voices/am_adam.safetensors; Apache-2.0,
+# provenance mlx-community/Kokoro-82M-8bit). Runtime is offline:
+# HF_HUB_OFFLINE=1 works from the local dir + spacy model + espeak-ng.
+#
+# Deliberately torch-free: only the misaki `en` runtime imports are pinned
+# (trf=False path -- no transformers/spacy-curated-transformers needed at
+# runtime even though mlx-audio pulls transformers as a library dep).
+
+en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+espeakng-loader==0.2.4
+misaki==0.9.4
+mlx-audio==0.6.11
+mlx==0.32.5
+num2words==0.5.14
+numpy==2.5.5
+phonemizer-fork==3.3.2
+safetensors==0.8.0
+scipy==1.18.1
+spacy==3.8.21

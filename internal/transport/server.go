@@ -98,9 +98,18 @@ type StatusSnapshot struct {
 	FeedbackPackets  uint64    `json:"feedbackPackets"`
 	FramesSent       [2]uint64 `json:"framesSent"`
 	FramesDropped    [2]uint64 `json:"framesDropped"`
-	AudioDownPackets uint64    `json:"audioDownPackets"`
-	AudioMicPackets  uint64    `json:"audioMicPackets"`
-	AudioSource      string    `json:"audioSource,omitempty"`
+	SendQueueDepth   [2]int    `json:"sendQueueDepth"`
+	EyeWaitingKey    [2]bool   `json:"eyeWaitingKey"`
+	// FramesDropped by cause; the five causes sum to FramesDropped.
+	FramesDroppedQueue     [2]uint64 `json:"framesDroppedQueue"`
+	FramesDroppedAwaitKey  [2]uint64 `json:"framesDroppedAwaitKey"`
+	FramesDroppedAdmission [2]uint64 `json:"framesDroppedAdmission"`
+	FramesDroppedBadHeader [2]uint64 `json:"framesDroppedBadHeader"`
+	FramesDroppedNet       [2]uint64 `json:"framesDroppedNet"`
+	SoloIDRRetries         [2]uint64 `json:"soloIDRRetries"`
+	AudioDownPackets       uint64    `json:"audioDownPackets"`
+	AudioMicPackets        uint64    `json:"audioMicPackets"`
+	AudioSource            string    `json:"audioSource,omitempty"`
 	// Microphone uplink negotiation + rich telemetry.
 	MicCodec              string  `json:"micCodec"`
 	AudioMicLastCodec     uint8   `json:"audioMicLastCodec"`
@@ -185,6 +194,13 @@ type Server struct {
 	prevSeq          [2]uint32
 	eyeNeedsIDR      [2]bool
 	lossGen          [2]uint64
+	// lastSoloIDR/soloCount implement the bounded prompt solo retry for a
+	// unilaterally stalled eye on the single-eye hook path (OnEyeIDR != nil,
+	// see markEyeNeedsIDRMode). soloIDRTotal is the
+	// lightweight evidence counter incremented on every solo re-request.
+	lastSoloIDR      [2]time.Time
+	soloCount        [2]uint8
+	soloIDRTotal     [2]atomic.Uint64
 	sendCh           [2]chan encoder.EncodedFrame
 	poseNotify       chan struct{}
 	lastCtrlState    string
@@ -198,6 +214,11 @@ type Server struct {
 	feedbackPackets  atomic.Uint64
 	framesSent       [2]atomic.Uint64
 	framesDropped    [2]atomic.Uint64
+	dropsQueue       [2]atomic.Uint64 // sendCh / severe-backlog pressure
+	dropsAwaitKey    [2]atomic.Uint64 // P-frame discarded while eye waits for IDR
+	dropsAdmission   [2]atomic.Uint64 // stale seq / lapped pairMeta rejection
+	dropsBadHeader   [2]atomic.Uint64 // FrameHeader.Encode validation failure
+	dropsNet         [2]atomic.Uint64 // QUIC stream open / magic / write failure
 	netDrops         [2]atomic.Uint64 // actual QUIC open/write/close drops (excludes IDR-wait P discards)
 	audioDownPackets atomic.Uint64
 	audioMicPackets  atomic.Uint64
@@ -1086,6 +1107,7 @@ func (s *Server) Status() StatusSnapshot {
 	ctrlState := s.lastCtrlState
 	fovTier := s.lastFovTier
 	fovK := s.lastFovK
+	waitingKey := s.eyeNeedsIDR
 	s.mu.RUnlock()
 
 	// Uptime is derived read-only from the connect timestamp; a disconnected
@@ -1127,42 +1149,50 @@ func (s *Server) Status() StatusSnapshot {
 		certMode = "ca"
 	}
 	return StatusSnapshot{
-		Version:               "0.1.0",
-		CertHash:              s.cert.FingerprintHex,
-		CertMode:              certMode,
-		CaTrusted:             s.cert.CATrusted,
-		WebTransportURL:       fmt.Sprintf("https://%s:%d/q72b", host, wtPort),
-		PairingURLs:           urls,
-		ActiveURL:             activeURL,
-		CanSwitchURL:          s.cfg.OnSwitchURL != nil,
-		RenderScalePct:        uint16(s.renderScalePct.Load()),
-		AutoDRS:               s.autoDRSStatus(),
-		HostFPS:               float64(s.hostFPSX10.Load()) / 10,
-		HostGpuMsP50:          float64(s.hostP50X10.Load()) / 10,
-		HostGpuMsP90:          float64(s.hostP90X10.Load()) / 10,
-		Connected:             connected,
-		SessionUptimeSec:      uptimeSec,
-		AuthMode:              s.cfg.AuthSource,
-		WiFiHealth:            s.wifiHealth.get(),
-		PosesReceived:         s.posesReceived.Load(),
-		InputsReceived:        s.inputsReceived.Load(),
-		FeedbackPackets:       s.feedbackPackets.Load(),
-		FramesSent:            [2]uint64{s.framesSent[0].Load(), s.framesSent[1].Load()},
-		FramesDropped:         [2]uint64{s.framesDropped[0].Load(), s.framesDropped[1].Load()},
-		AudioDownPackets:      s.audioDownPackets.Load(),
-		AudioMicPackets:       s.audioMicPackets.Load(),
-		AudioSource:           s.cfg.AudioSource,
-		MicCodec:              s.cfg.PreferredMicCodec,
-		AudioMicLastCodec:     uint8(s.audioMicLastCodec.Load()),
-		AudioMicVoicedPackets: s.audioMicVoicedPackets.Load(),
-		AudioMicBytesWritten:  s.audioMicBytesWritten.Load(),
-		AudioMicMuted:         s.MicMuted(),
-		AudioMicRMS:           s.MicRMS(),
-		HapticsSent:           s.hapticsSent.Load(),
-		TargetBitrateBps:      s.targetBitrateBps.Load(),
-		ControllerState:       ctrlState,
-		FoveationTier:         fovTier,
-		FoveationK:            fovK,
+		Version:                "0.1.0",
+		CertHash:               s.cert.FingerprintHex,
+		CertMode:               certMode,
+		CaTrusted:              s.cert.CATrusted,
+		WebTransportURL:        fmt.Sprintf("https://%s:%d/q72b", host, wtPort),
+		PairingURLs:            urls,
+		ActiveURL:              activeURL,
+		CanSwitchURL:           s.cfg.OnSwitchURL != nil,
+		RenderScalePct:         uint16(s.renderScalePct.Load()),
+		AutoDRS:                s.autoDRSStatus(),
+		HostFPS:                float64(s.hostFPSX10.Load()) / 10,
+		HostGpuMsP50:           float64(s.hostP50X10.Load()) / 10,
+		HostGpuMsP90:           float64(s.hostP90X10.Load()) / 10,
+		Connected:              connected,
+		SessionUptimeSec:       uptimeSec,
+		AuthMode:               s.cfg.AuthSource,
+		WiFiHealth:             s.wifiHealth.get(),
+		PosesReceived:          s.posesReceived.Load(),
+		InputsReceived:         s.inputsReceived.Load(),
+		FeedbackPackets:        s.feedbackPackets.Load(),
+		FramesSent:             [2]uint64{s.framesSent[0].Load(), s.framesSent[1].Load()},
+		FramesDropped:          [2]uint64{s.framesDropped[0].Load(), s.framesDropped[1].Load()},
+		SendQueueDepth:         [2]int{len(s.sendCh[0]), len(s.sendCh[1])},
+		EyeWaitingKey:          waitingKey,
+		FramesDroppedQueue:     [2]uint64{s.dropsQueue[0].Load(), s.dropsQueue[1].Load()},
+		FramesDroppedAwaitKey:  [2]uint64{s.dropsAwaitKey[0].Load(), s.dropsAwaitKey[1].Load()},
+		FramesDroppedAdmission: [2]uint64{s.dropsAdmission[0].Load(), s.dropsAdmission[1].Load()},
+		FramesDroppedBadHeader: [2]uint64{s.dropsBadHeader[0].Load(), s.dropsBadHeader[1].Load()},
+		FramesDroppedNet:       [2]uint64{s.dropsNet[0].Load(), s.dropsNet[1].Load()},
+		SoloIDRRetries:         [2]uint64{s.soloIDRTotal[0].Load(), s.soloIDRTotal[1].Load()},
+		AudioDownPackets:       s.audioDownPackets.Load(),
+		AudioMicPackets:        s.audioMicPackets.Load(),
+		AudioSource:            s.cfg.AudioSource,
+		MicCodec:               s.cfg.PreferredMicCodec,
+		AudioMicLastCodec:      uint8(s.audioMicLastCodec.Load()),
+		AudioMicVoicedPackets:  s.audioMicVoicedPackets.Load(),
+		AudioMicBytesWritten:   s.audioMicBytesWritten.Load(),
+		AudioMicMuted:          s.MicMuted(),
+		AudioMicRMS:            s.MicRMS(),
+		HapticsSent:            s.hapticsSent.Load(),
+		TargetBitrateBps:       s.targetBitrateBps.Load(),
+		ControllerState:        ctrlState,
+		FoveationTier:          fovTier,
+		FoveationK:             fovK,
 	}
 }
 
@@ -1470,7 +1500,7 @@ func (s *Server) SendEyeFrame(f encoder.EncodedFrame) {
 	select {
 	case s.sendCh[f.Eye] <- f:
 	default:
-		s.framesDropped[f.Eye].Add(1)
+		s.countDrop(f.Eye, dropCauseQueue, 1)
 		s.netDrops[f.Eye].Add(1)
 		s.markEyeNeedsIDR(f.Eye)
 	}
@@ -1483,6 +1513,7 @@ func (s *Server) markEyeNeedsIDR(eye int) {
 func (s *Server) markEyeNeedsIDRMode(eye int, realLoss bool) {
 	now := time.Now()
 	need := false
+	solo := false
 	pairedBump := false
 	s.mu.Lock()
 	wasNeeded := s.eyeNeedsIDR[eye]
@@ -1495,9 +1526,10 @@ func (s *Server) markEyeNeedsIDRMode(eye int, realLoss bool) {
 		// Already waiting for an IDR on this eye: wait >= 1500 ms before re-bumping
 		// CodecEpoch so both eyes' keyframes cleanly cross high-jitter Wi-Fi bursts
 		// without being invalidated mid-flight by a newer epoch.
-		cooldown = 1500 * time.Millisecond
+		cooldown = pairedIDRCooldown
 	}
-	if (s.cfg.OnEyeIDR != nil || s.cfg.OnIDRRequest != nil) && now.Sub(s.lastIDRTime) >= cooldown {
+	hasHook := s.cfg.OnEyeIDR != nil || s.cfg.OnIDRRequest != nil
+	if hasHook && now.Sub(s.lastIDRTime) >= cooldown {
 		s.lastIDRTime = now
 		need = true
 		pairedBump = s.cfg.OnEyeIDR == nil
@@ -1510,17 +1542,85 @@ func (s *Server) markEyeNeedsIDRMode(eye int, realLoss bool) {
 			s.lossGen[1]++
 			s.drainSendChLocked(0)
 			s.drainSendChLocked(1)
+			s.soloCount = [2]uint8{}
+			s.lastSoloIDR = [2]time.Time{}
 		} else if !realLoss {
 			s.lossGen[eye]++
 		}
+		// A fresh full request starts a new recovery episode for this eye.
+		s.soloCount[eye] = 0
+		s.lastSoloIDR[eye] = time.Time{}
+	} else if s.cfg.OnEyeIDR != nil && wasNeeded && !s.eyeNeedsIDR[1-eye] &&
+		s.soloCount[eye] < soloIDRMaxPerEpisode &&
+		now.Sub(s.lastIDRTime) >= soloIDRCooldown &&
+		now.Sub(s.lastSoloIDR[eye]) >= soloIDRCooldown &&
+		(s.lastIDRTime.IsZero() || now.Sub(s.lastIDRTime) < pairedIDRCooldown-soloIDRCooldown) {
+		// Unilateral stall on the single-eye hook path (OnEyeIDR != nil): this
+		// eye is still waiting for its recovery keyframe while the sibling
+		// flows cleanly. Fire a bounded prompt solo re-request for the lagging
+		// eye only: no paired epoch bump, no sibling invalidation or drain.
+		// lossGen only moves when this discard reports real loss (realLoss=true
+		// bumps lossGen[eye] above); expected pre-key discards (realLoss=false)
+		// leave it unchanged. Strictly gated on OnEyeIDR so the paired
+		// fallback path can never emit OnIDRRequest without an epoch bump
+		// (that would re-request paired keys without invalidating either
+		// eye). Spaced >= 250 ms and capped per episode so a persistently deaf
+		// eye can never storm the encoder, and suppressed when <250 ms remains
+		// until the paired backstop so a solo key request never races
+		// generation invalidation; the full request above remains the backstop
+		// once its 1500 ms cooldown expires.
+		s.lastSoloIDR[eye] = now
+		s.soloCount[eye]++
+		solo = true
 	}
 	s.mu.Unlock()
-	if need {
+	if need || solo {
 		if s.cfg.OnEyeIDR != nil {
 			s.cfg.OnEyeIDR(eye)
 		} else if s.cfg.OnIDRRequest != nil {
 			s.cfg.OnIDRRequest()
 		}
+		if solo {
+			s.soloIDRTotal[eye].Add(1)
+		}
+	}
+}
+
+// SoloIDRRetries reports the per-eye evidence counters for bounded prompt solo
+// IDR re-requests fired while the sibling eye stayed healthy.
+func (s *Server) SoloIDRRetries() [2]uint64 {
+	return [2]uint64{s.soloIDRTotal[0].Load(), s.soloIDRTotal[1].Load()}
+}
+
+// dropCause identifies one FramesDropped accounting bucket. Every
+// framesDropped increment goes through countDrop with exactly one cause so the
+// five cause counters always sum to FramesDropped.
+type dropCause uint8
+
+const (
+	dropCauseQueue dropCause = iota
+	dropCauseAwaitKey
+	dropCauseAdmission
+	dropCauseBadHeader
+	dropCauseNet
+)
+
+// countDrop records one drop site consistently: FramesDropped plus exactly one
+// cause bucket. It never touches netDrops or IDR state; call sites keep their
+// existing netDrops/IDR behavior unchanged. Lock-free via atomics.
+func (s *Server) countDrop(eye int, cause dropCause, n uint64) {
+	s.framesDropped[eye].Add(n)
+	switch cause {
+	case dropCauseQueue:
+		s.dropsQueue[eye].Add(n)
+	case dropCauseAwaitKey:
+		s.dropsAwaitKey[eye].Add(n)
+	case dropCauseAdmission:
+		s.dropsAdmission[eye].Add(n)
+	case dropCauseBadHeader:
+		s.dropsBadHeader[eye].Add(n)
+	case dropCauseNet:
+		s.dropsNet[eye].Add(n)
 	}
 }
 
@@ -1562,7 +1662,7 @@ func (s *Server) pairSendLoop() {
 		}
 	drained:
 		if skipped > 0 && !f.IsKey {
-			s.framesDropped[eye].Add(uint64(skipped + 1))
+			s.countDrop(eye, dropCauseQueue, uint64(skipped+1))
 			s.markEyeNeedsIDR(eye)
 			return f, true
 		}
@@ -1829,10 +1929,11 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 		if r.silent || rejectedStale {
 			continue
 		}
-		s.framesDropped[r.f.Eye].Add(1)
 		if r.dirtyPre {
+			s.countDrop(r.f.Eye, dropCauseAwaitKey, 1)
 			s.markEyeNeedsIDRMode(r.f.Eye, false)
 		} else {
+			s.countDrop(r.f.Eye, dropCauseAdmission, 1)
 			s.markEyeNeedsIDR(r.f.Eye)
 		}
 	}
@@ -1861,7 +1962,7 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 		rawHdr, err := hdr.Encode()
 		if err != nil {
 			if !s.sessGenStale(capturedGen) {
-				s.framesDropped[a.f.Eye].Add(1)
+				s.countDrop(a.f.Eye, dropCauseBadHeader, 1)
 				s.markEyeNeedsIDR(a.f.Eye)
 			}
 			continue
@@ -1910,7 +2011,7 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 		if openErr != nil {
 			if !s.sessGenStale(capturedGen) {
 				for _, a := range admitted {
-					s.framesDropped[a.f.Eye].Add(1)
+					s.countDrop(a.f.Eye, dropCauseNet, 1)
 					s.netDrops[a.f.Eye].Add(1)
 					s.markEyeNeedsIDR(a.f.Eye)
 				}
@@ -1922,7 +2023,7 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 			str.CancelWrite(1)
 			if !s.sessGenStale(capturedGen) {
 				for _, a := range admitted {
-					s.framesDropped[a.f.Eye].Add(1)
+					s.countDrop(a.f.Eye, dropCauseNet, 1)
 					s.netDrops[a.f.Eye].Add(1)
 					s.markEyeNeedsIDR(a.f.Eye)
 				}
@@ -1958,7 +2059,7 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 		*curStream = nil
 		if !s.sessGenStale(capturedGen) {
 			for _, a := range admitted {
-				s.framesDropped[a.f.Eye].Add(1)
+				s.countDrop(a.f.Eye, dropCauseNet, 1)
 				s.netDrops[a.f.Eye].Add(1)
 				s.markEyeNeedsIDR(a.f.Eye)
 			}
@@ -1975,6 +2076,9 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 			s.prevSeq[a.f.Eye] = a.poseSeq
 			if a.f.IsKey && s.lossGen[a.f.Eye] == a.genBefore {
 				s.eyeNeedsIDR[a.f.Eye] = false
+				// Recovery episode over for this eye: restore its solo budget.
+				s.soloCount[a.f.Eye] = 0
+				s.lastSoloIDR[a.f.Eye] = time.Time{}
 			}
 		}
 	}
@@ -2417,6 +2521,8 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	s.lastFb = controller.Feedback{}
 	s.prevSeq = [2]uint32{}
 	s.eyeNeedsIDR = [2]bool{true, true}
+	s.soloCount = [2]uint8{}
+	s.lastSoloIDR = [2]time.Time{}
 	// Keep s.nextPoseSeq strictly monotonic across reconnects so no in-flight
 	// encoder pair can ever jump prevSeq ahead of subsequent post-connect frames.
 	s.lastIDRTime = time.Now()
@@ -2505,6 +2611,8 @@ func (s *Server) handleClientIDRFlag(sessGen uint64, flags uint32) {
 		s.eyeNeedsIDR = [2]bool{true, true}
 		s.lossGen[0]++
 		s.lossGen[1]++
+		s.soloCount = [2]uint8{}
+		s.lastSoloIDR = [2]time.Time{}
 		s.drainSendChLocked(0)
 		s.drainSendChLocked(1)
 		need = true
@@ -2661,6 +2769,21 @@ const (
 	idrCongestedBelowBps = 8_000_000
 )
 
+// Solo IDR retry budget for a unilaterally stalled eye on the single-eye
+// hook path (OnEyeIDR != nil). While one eye flows cleanly and the other
+// still waits for its recovery keyframe, the lagging eye re-requests promptly
+// every 250 ms (up to 3 per recovery episode) instead of starving for the full
+// paired re-bump cooldown. Suppressed when <250 ms remains until that
+// backstop so a solo key request never races generation invalidation. On the
+// paired fallback path (OnEyeIDR == nil) solos never fire: unilateral
+// discards wait for the paired backstop so a paired OnIDRRequest is never
+// emitted without its epoch bump.
+const (
+	soloIDRCooldown      = 250 * time.Millisecond
+	soloIDRMaxPerEpisode = 3
+	pairedIDRCooldown    = 1500 * time.Millisecond
+)
+
 // poseIDRCooldown returns the pose-flag IDR cooldown for the current per-eye
 // target bitrate: 600 ms at >= 8 Mbps/eye (healthy), 2000 ms below it.
 func (s *Server) poseIDRCooldown() time.Duration {
@@ -2698,6 +2821,8 @@ func (s *Server) handlePose(sessGen uint64, pose PoseDatagram) {
 			s.eyeNeedsIDR = [2]bool{true, true}
 			s.lossGen[0]++
 			s.lossGen[1]++
+			s.soloCount = [2]uint8{}
+			s.lastSoloIDR = [2]time.Time{}
 			s.drainSendChLocked(0)
 			s.drainSendChLocked(1)
 			needIDR = true
@@ -2707,6 +2832,8 @@ func (s *Server) handlePose(sessGen uint64, pose PoseDatagram) {
 		s.eyeNeedsIDR = [2]bool{true, true}
 		s.lossGen[0]++
 		s.lossGen[1]++
+		s.soloCount = [2]uint8{}
+		s.lastSoloIDR = [2]time.Time{}
 		s.drainSendChLocked(0)
 		s.drainSendChLocked(1)
 		needIDR = true

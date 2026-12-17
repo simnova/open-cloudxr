@@ -118,7 +118,15 @@ async function waitFor(fn, timeoutMs = 3000) {
   }
 }
 
-test("(5) ephemeral server: health, utterance flow, speak + TTS wav", async () => {
+test("(5) ephemeral server: health, utterance flow, speak + TTS wav", async (t) => {
+  // This test asserts the exact scripted line and animation, even when the
+  // developer has a local model configured for the separate live replay.
+  const key = "OPENCLINXR_LOCAL_LLAMA_BASE_URL";
+  const saved = process.env[key];
+  delete process.env[key];
+  t.after(() => {
+    if (saved !== undefined) process.env[key] = saved;
+  });
   const app = createExamServer();
   const port = await app.listen(0);
   assert.ok(port > 0, "ephemeral port must be assigned");

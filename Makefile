@@ -116,3 +116,18 @@ bench:
 
 clean:
 	rm -rf bin build bench/fov_rtvc_bench bench/FOV-RTVC-RESULT.json
+
+# The live demo and scripted recordings share the Apple Silicon preset.
+DEMO_DIR := examples/clinical-exam-demo
+.PHONY: demo-setup demo-doctor demo demo-record
+demo-setup:
+	bash $(DEMO_DIR)/demo-setup.sh
+
+demo-doctor:
+	cd $(DEMO_DIR) && $(NODE) demo-doctor.mjs $(DEMO_ARGS)
+
+demo:
+	cd $(DEMO_DIR) && exec $(NODE) demo-launch.mjs
+
+demo-record:
+	cd $(DEMO_DIR) && exec $(NODE) demo-launch.mjs --record $(DEMO_ARGS)

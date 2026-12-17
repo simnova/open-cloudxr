@@ -1,0 +1,20 @@
+{
+  "title": "Bedside rounds — chest pressure",
+  "turns": [
+    {
+      "name": "symptom",
+      "target": "patient",
+      "wav": "symptom.wav",
+      "text": "Where does it hurt and how bad is the pressure right now?",
+      "expect": ["chest", "pressure"],
+      "pauseMs": 500
+    },
+    {
+      "name": "vitals",
+      "target": "nurse",
+      "wav": "vitals.wav",
+      "text": "What are the latest vitals and pulse?",
+      "expect": ["138", "86", "92"]
+    }
+  ]
+}

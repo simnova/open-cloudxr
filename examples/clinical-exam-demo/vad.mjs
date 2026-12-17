@@ -10,6 +10,13 @@ export const FRAME_SAMPLES = 320; // 20 ms @ 16 kHz
 export const RMS_THRESHOLD = 0.02;
 export const HANG_MS = 400;
 export const MIN_UTTERANCE_MS = 300;
+// Hot-mic tuning: short pre-roll so plosives at speech onset are not
+// clipped (low latency), plus a hard upper bound so a stuck mic /
+// continuous noise can never build an unbounded utterance buffer.
+export const PRE_ROLL_MS = 160;
+export const PRE_ROLL_FRAMES = Math.round(PRE_ROLL_MS / FRAME_MS); // 8
+export const MAX_UTTERANCE_MS = 10000;
+export const MAX_UTTERANCE_FRAMES = Math.round(MAX_UTTERANCE_MS / FRAME_MS); // 500
 
 // RMS of one frame of int16 samples, normalized to 0..1 full scale.
 export function frameRms(samples) {
@@ -25,7 +32,7 @@ export function frameRms(samples) {
 // Decode a Buffer/Uint8Array of little-endian PCM16 into Int16Array,
 // carrying a trailing odd byte in `pending` (returned for the next chunk).
 export function pcmBytesToInt16(bytes, pending = null) {
-  let buf = bytes;
+  let buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (pending && pending.length > 0) {
     buf = Buffer.concat([Buffer.from(pending), Buffer.from(bytes)]);
   }
@@ -44,41 +51,93 @@ export class VadSegmenter {
     threshold = RMS_THRESHOLD,
     hangFrames = Math.round(HANG_MS / FRAME_MS),
     minFrames = Math.round(MIN_UTTERANCE_MS / FRAME_MS),
+    preRollFrames = PRE_ROLL_FRAMES,
+    maxFrames = MAX_UTTERANCE_FRAMES,
+    onSpeechStart = null,
+    onSpeechDiscard = null,
   } = {}) {
     this.frameSamples = frameSamples;
     this.threshold = threshold;
     this.hangFrames = hangFrames;
     this.minFrames = minFrames;
+    this.preRollFrames = Math.max(0, preRollFrames | 0);
+    this.maxFrames = Math.max(1, maxFrames | 0);
+    this.onSpeechStart = typeof onSpeechStart === "function" ? onSpeechStart : null;
+    this.onSpeechDiscard = typeof onSpeechDiscard === "function" ? onSpeechDiscard : null;
     this.reset();
   }
 
   reset() {
+    const wasCapturing = this.inSpeech;
     this.inSpeech = false;
     this.frames = [];
     this.speechFrames = 0;
     this.silenceRun = 0;
     this.leftover = null; // Int16Array tail shorter than one frame
+    this.preRoll = []; // ring of recent silence frames for onset pre-roll
+    // A reset while capturing discards an in-progress utterance (e.g. the
+    // mic loop dropping busy/suppressed audio): notify so a queued onset
+    // snapshot can be dropped instead of leaking into the next turn.
+    if (wasCapturing) this._fireSpeechDiscard();
+  }
+
+  // True while an utterance is being captured (drives "capturing" status).
+  get capturing() {
+    return this.inSpeech;
+  }
+
+  _fireSpeechStart() {
+    if (!this.onSpeechStart) return;
+    try {
+      this.onSpeechStart();
+    } catch {
+      // a gaze-snapshot / status hook must never break segmentation
+    }
+  }
+
+  _fireSpeechDiscard() {
+    if (!this.onSpeechDiscard) return;
+    try {
+      this.onSpeechDiscard();
+    } catch {
+      // snapshot bookkeeping must never break segmentation
+    }
   }
 
   // Feed one frame; returns a completed utterance (Int16Array) or null.
   pushFrame(frame) {
     const rms = frameRms(frame);
     if (!this.inSpeech) {
-      if (rms <= this.threshold) return null;
+      if (rms <= this.threshold) {
+        // Silence: keep a bounded pre-roll ring for the next onset.
+        if (this.preRollFrames > 0) {
+          this.preRoll.push(frame.slice());
+          if (this.preRoll.length > this.preRollFrames) this.preRoll.shift();
+        }
+        return null;
+      }
       this.inSpeech = true;
-      this.frames = [frame.slice()];
+      // Prepend pre-roll so the first ~160 ms are not clipped, then
+      // start counting real speech frames from this trigger frame.
+      this.frames = [...this.preRoll.map((f) => f.slice()), frame.slice()];
+      this.preRoll = [];
       this.speechFrames = 1;
       this.silenceRun = 0;
+      this._fireSpeechStart();
+      if (this.frames.length >= this.maxFrames) return this._close();
       return null;
     }
     this.frames.push(frame.slice());
     if (rms > this.threshold) {
       this.speechFrames++;
       this.silenceRun = 0;
-      return null;
+    } else {
+      this.silenceRun++;
+      if (this.silenceRun >= this.hangFrames) return this._close();
     }
-    this.silenceRun++;
-    if (this.silenceRun >= this.hangFrames) return this._close();
+    // Bounded length: force-close a runaway utterance instead of
+    // buffering mic audio without limit.
+    if (this.frames.length >= this.maxFrames) return this._close();
     return null;
   }
 
@@ -110,6 +169,23 @@ export class VadSegmenter {
     return this._close();
   }
 
+  // Snapshot of the voiced portion so far (frames minus the trailing
+  // silence run), without mutating capture state. Used only by optional
+  // early-STT speculation; segmentation (_close) is unchanged.
+  snapshotVoiced() {
+    if (!this.inSpeech || !this.frames || this.frames.length === 0) return null;
+    const keep = this.frames.length - this.silenceRun;
+    if (keep <= 0) return null;
+    const width = this.framesFrameLen(this.frames);
+    const out = new Int16Array(keep * width);
+    let off = 0;
+    for (let i = 0; i < keep; i++) {
+      out.set(this.frames[i], off);
+      off += this.frames[i].length;
+    }
+    return out;
+  }
+
   _close() {
     const keep = this.frames.length - this.silenceRun;
     const speechFrames = this.speechFrames;
@@ -118,7 +194,10 @@ export class VadSegmenter {
     this.frames = [];
     this.speechFrames = 0;
     this.silenceRun = 0;
-    if (speechFrames < this.minFrames || keep <= 0) return null;
+    if (speechFrames < this.minFrames || keep <= 0) {
+      this._fireSpeechDiscard();
+      return null;
+    }
     const out = new Int16Array(keep * this.framesFrameLen(frames));
     let off = 0;
     for (let i = 0; i < keep; i++) {

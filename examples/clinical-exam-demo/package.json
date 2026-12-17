@@ -5,19 +5,28 @@
   "type": "module",
   "description": "Self-contained Colyseus + voice + WebXR clinical exam demo for OpenCloudXR",
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "scripts": {
     "vendor": "node vendor.mjs",
     "start": "node server.mjs",
     "bridge": "node voice-bridge.mjs",
-    "test": "node --test test/demo.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "actors": "node prepare-actors.mjs",
+    "strands": "node prepare-strands.mjs",
+    "equipment": "node prepare-equipment.mjs",
+    "clinic": "node start-clinic.mjs",
+    "clinic:rounds": "node start-clinic.mjs --rounds",
+    "quest:rounds": "node test/quest-voice-e2e.mjs --scenario scenarios/bedside-rounds/scenario.json",
+    "quest": "node quest-viewer.mjs --url http://127.0.0.1:2567/"
   },
   "dependencies": {
-    "colyseus": "^0.16.5",
     "@colyseus/core": "^0.16.0",
     "@colyseus/schema": "^3.0.0",
     "@colyseus/ws-transport": "^0.16.0",
-    "colyseus.js": "^0.16.22"
+    "colyseus.js": "^0.16.22",
+    "iwer": "2.9.2",
+    "three": "0.184.0",
+    "ws": "^8.23.2"
   }
 }

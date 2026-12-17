@@ -191,7 +191,8 @@ export function decodeQ72M(u8) {
 
 // Pure-JS adaptive playout ring matching Q72PlayoutProcessor (exported for Node tests).
 // Features: device sampleRate compensation, proportional PLL drift tracking, adaptive
-// jitter target (30..50 ms), and 64-sample raised-cosine anti-bloat trim (zero clicks/overruns).
+// jitter target (45 ms default, 40..110 ms base, up to 180 ms on sustained underruns
+// only), and 64-sample raised-cosine anti-bloat trim (zero clicks/overruns).
 export class PlayoutRing {
   constructor(outputSampleRate = AUDIO_SAMPLE_RATE) {
     this.cap = 16384; // ~341 ms @ 48 kHz
@@ -203,7 +204,11 @@ export class PlayoutRing {
     this.frac = 0;
     this.baseStep = AUDIO_SAMPLE_RATE / (outputSampleRate > 8000 ? outputSampleRate : AUDIO_SAMPLE_RATE);
     this.minTarget = 1920;  // 40 ms (fast LAN floor)
-    this.maxTarget = 5280;  // 110 ms (absorbs 100 ms Android Wi-Fi DTIM power-save bursts)
+    this.maxTarget = 5280;  // 110 ms base cap (absorbs 100 ms Android Wi-Fi DTIM power-save bursts)
+    this.extMax = 8640;     // 180 ms sustained-burst cap (Quest 130-160 ms RTT p95 stalls)
+    this.sustainWindow = 1875; // ~5 s of 128-sample pulls; gap below this = sustained
+    this.sustainCount = 0;
+    this.pullsSinceUnderrun = 0; // saturating gap; cleanTicks wraps on decay, this does not
     this.targetFill = 2160; // 45 ms initial target
     this.maxLatency = 8640; // 180 ms anti-bloat trim threshold (above Wi-Fi DTIM burst size)
     this.started = false;
@@ -218,6 +223,27 @@ export class PlayoutRing {
     this.xfadePos = 0;
     this.xfadeOldL = new Float32Array(64);
     this.xfadeOldR = new Float32Array(64);
+  }
+  // Sustained-only extension: isolated underruns bump +10 ms up to the 110 ms
+  // base cap (clean-session latency unchanged). Only underruns arriving with a
+  // short clean gap (~<5 s) increment sustainCount, and only once 3 such
+  // underruns accumulate may targetFill grow past 110 ms, up to 180 ms.
+  // Never decreases targetFill; decay path below restores it when clean.
+  _onUnderrun() {
+    const gap = this.pullsSinceUnderrun;
+    if (gap < this.sustainWindow) this.sustainCount++;
+    else this.sustainCount = 0;
+    this.underruns++;
+    this.inUnderrun = true;
+    this.started = false;
+    this.cleanTicks = 0;
+    this.pullsSinceUnderrun = 0;
+    this.frac = 0;
+    if (this.targetFill < this.maxTarget) {
+      this.targetFill = Math.min(this.maxTarget, this.targetFill + 480);
+    } else if (gap < this.sustainWindow && this.sustainCount >= 2) {
+      this.targetFill = Math.min(this.extMax, this.targetFill + 480);
+    }
   }
   push(l, r) {
     const n = l.length;
@@ -274,12 +300,7 @@ export class PlayoutRing {
     const n = outL.length;
     if (!this.started || this.avail < 2) {
       if (this.started && !this.inUnderrun) {
-        this.underruns++;
-        this.inUnderrun = true;
-        this.started = false;
-        this.cleanTicks = 0;
-        this.frac = 0;
-        this.targetFill = Math.min(this.maxTarget, this.targetFill + 480);
+        this._onUnderrun();
       }
       for (let i = 0; i < n; i++) {
         this.lastL *= 0.92;
@@ -302,12 +323,7 @@ export class PlayoutRing {
     for (let i = 0; i < n; i++) {
       if (this.avail < 2) {
         if (!this.inUnderrun) {
-          this.underruns++;
-          this.inUnderrun = true;
-          this.started = false;
-          this.cleanTicks = 0;
-          this.frac = 0;
-          this.targetFill = Math.min(this.maxTarget, this.targetFill + 480);
+          this._onUnderrun();
         }
         this.lastL *= 0.92;
         this.lastR *= 0.92;
@@ -338,10 +354,15 @@ export class PlayoutRing {
       }
     }
     this.cleanTicks++;
-    // After ~10 s (3750 blocks of 128 samples @ 48 kHz) without underruns, relax targetFill toward 30 ms.
+    if (this.pullsSinceUnderrun < 1073741824) this.pullsSinceUnderrun++;
+    // Decay when clean: ~10 s (3750 pulls) per step. Extended region
+    // (>110 ms) decays 4x faster (-480) so burst latency is shed quickly;
+    // base region decays slowly (-120) toward the 40 ms floor.
     if (this.cleanTicks >= 3750) {
       this.cleanTicks = 0;
-      if (this.targetFill > this.minTarget) {
+      if (this.targetFill > this.maxTarget) {
+        this.targetFill = Math.max(this.maxTarget, this.targetFill - 480);
+      } else if (this.targetFill > this.minTarget) {
         this.targetFill = Math.max(this.minTarget, this.targetFill - 120);
       }
     }
@@ -362,7 +383,11 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
     this.frac = 0;
     this.baseStep = 48000 / (typeof sampleRate === 'number' && sampleRate > 8000 ? sampleRate : 48000);
     this.minTarget = 1920;  // 40 ms
-    this.maxTarget = 5280;  // 110 ms (absorbs 100 ms Android Wi-Fi DTIM bursts)
+    this.maxTarget = 5280;  // 110 ms base cap (absorbs 100 ms Android Wi-Fi DTIM bursts)
+    this.extMax = 8640;     // 180 ms sustained-burst cap
+    this.sustainWindow = 1875; // ~5 s of pulls; shorter gap = sustained
+    this.sustainCount = 0;
+    this.pullsSinceUnderrun = 0; // saturating gap; cleanTicks wraps on decay, this does not
     this.targetFill = 2160; // 45 ms adaptive jitter target
     this.maxLatency = 8640; // 180 ms anti-bloat crossfade trim cap
     this.started = false;
@@ -430,6 +455,22 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
       }
     };
   }
+  _onUnderrun() {
+    const gap = this.pullsSinceUnderrun;
+    if (gap < this.sustainWindow) this.sustainCount++;
+    else this.sustainCount = 0;
+    this.underruns++;
+    this.inUnderrun = true;
+    this.started = false;
+    this.cleanTicks = 0;
+    this.pullsSinceUnderrun = 0;
+    this.frac = 0;
+    if (this.targetFill < this.maxTarget) {
+      this.targetFill = Math.min(this.maxTarget, this.targetFill + 480);
+    } else if (gap < this.sustainWindow && this.sustainCount >= 2) {
+      this.targetFill = Math.min(this.extMax, this.targetFill + 480);
+    }
+  }
   process(_inputs, outputs) {
     const out = outputs[0];
     if (!out || out.length === 0) return true;
@@ -438,12 +479,7 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
     const n = outL.length;
     if (!this.started || this.avail < 2) {
       if (this.started && !this.inUnderrun) {
-        this.underruns++;
-        this.inUnderrun = true;
-        this.started = false;
-        this.cleanTicks = 0;
-        this.frac = 0;
-        this.targetFill = Math.min(this.maxTarget, this.targetFill + 480);
+        this._onUnderrun();
       }
       for (let i = 0; i < n; i++) {
         this.lastL *= 0.92;
@@ -462,12 +498,7 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
     for (let i = 0; i < n; i++) {
       if (this.avail < 2) {
         if (!this.inUnderrun) {
-          this.underruns++;
-          this.inUnderrun = true;
-          this.started = false;
-          this.cleanTicks = 0;
-          this.frac = 0;
-          this.targetFill = Math.min(this.maxTarget, this.targetFill + 480);
+          this._onUnderrun();
         }
         this.lastL *= 0.92;
         this.lastR *= 0.92;
@@ -498,9 +529,11 @@ class Q72PlayoutProcessor extends AudioWorkletProcessor {
       }
     }
     this.cleanTicks++;
+    if (this.pullsSinceUnderrun < 1073741824) this.pullsSinceUnderrun++;
     if (this.cleanTicks >= 3750) {
       this.cleanTicks = 0;
-      if (this.targetFill > this.minTarget) this.targetFill = Math.max(this.minTarget, this.targetFill - 120);
+      if (this.targetFill > this.maxTarget) this.targetFill = Math.max(this.maxTarget, this.targetFill - 480);
+      else if (this.targetFill > this.minTarget) this.targetFill = Math.max(this.minTarget, this.targetFill - 120);
     }
     this.ticks++;
     if ((this.ticks & 63) === 0) {

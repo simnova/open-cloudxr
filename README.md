@@ -118,6 +118,20 @@ Produces a single self-contained `arm64` Mach-O binary at `./bin/opencloudxr` wi
 
 ---
 
+## Try the clinical exam on Quest 3
+
+The [bedside demo](examples/clinical-exam-demo/README.md) combines stereo rendering on Apple Silicon with local speech recognition, a local language model and two animated OpenClinXR actors. Look at the seated patient to ask about symptoms, then turn to the nurse for vital signs. The demo includes the actors, equipment, strand hair and headset driver. No OpenClinXR checkout is needed.
+
+On an Apple Silicon Mac with Apple Command Line Tools and Homebrew, connect an awake developer-mode Quest 3 over USB and join the same Wi-Fi network. From the repository root run
+
+```sh
+make demo-setup   # install missing tools, build the host and fetch verified model files
+make demo-doctor  # check the Mac and headset
+make demo         # enter XR in Quest Browser, allow microphone access and speak
+```
+
+Stop with Ctrl-C before running `make demo-record` for six automated turns and a stereo recording. The [setup and troubleshooting guide](examples/clinical-exam-demo/README.md) explains hardware presets and how to skip automatic Homebrew installs.
+
 ## Why `opencloudxr`?
 
 NVIDIA CloudXR excels on Windows/Linux RTX servers, but Apple Silicon's hardware VideoToolbox stack behaves very differently from NVENC (no public cyclic intra-refresh, no per-CTU QP maps, no AV1 encode, and synchronous per-session blocking in low-latency mode). `opencloudxr` is engineered from empirical Apple Silicon measurements:

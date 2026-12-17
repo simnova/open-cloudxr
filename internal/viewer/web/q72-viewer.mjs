@@ -3,6 +3,8 @@
 // SRGB8_ALPHA8 @90 with rotational reprojection, paced no-XR mode, ring export.
 // Browser-only (WebTransport / WebCodecs / WebXR / WebGL). Pure logic in
 // q72-wire.mjs + q72-reproject.mjs (unit-tested under node).
+import { DeliveryPhase } from './delivery-phase.mjs';
+import { canDrainStillBurst, poseStill } from './still-burst.mjs';
 import {
   POSE_LEN, FRAME_HDR_LEN, HVCC_CAP, AU_CAP,
   encodePose, encodeRtt, decodeRtt, decodeFrameHeader, ageMs, rttEchoValid,
@@ -81,10 +83,18 @@ const RTT_READY_WAIT_MS = 100; // opt-in ping-only readiness bound
 const RTS_MS = 1000;         // RTT ping cadence
 const MAX_STREAMS = 32;      // bounded concurrent uni streams (absorbs Wi-Fi micro-bursts at 180 streams/s)
 const PENDING_CAP = 32;      // bounded decode-flight map per eye
+// A single active stereo pair and room for a brief burst. Only slots
+// actually used acquire full-sized GPU storage.
+const XR_TEXTURE_SLOT_COUNT = 7;
+const eyeSlots = init => Array.from({ length: XR_TEXTURE_SLOT_COUNT }, init);
 const PING_CAP = 64;         // bounded outstanding RTT pings
+export const MIC_INFLIGHT_CAP = 10; // bounded pending mic datagrams (~10 x 10ms = 100ms voice)
 const VEC_CAP = 512;         // bounded telemetry vectors (rtts/gaps)
 const SUBMIT_CAP = 16384;    // bounded paired-submit ring (120 s @90 Hz = 10800)
 const IDENT_H = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+// Shared read-only fallback FOV for drawEye (never mutated there): avoids
+// allocating a fresh object per eye per XR frame when window.__q72Fov is unset.
+const DEFAULT_FOV = Object.freeze({ cx: 0.5, cy: 0.5, kx: 0, ky: 0 });
 
 function hexToBytes(hex) {
   const s = hex.replace(/[^0-9a-fA-F]/g, '');
@@ -241,6 +251,49 @@ export function evalFreezeWatchdog(opts = {}) {
   if (!(lastReceiptMs > 0)) return 'none';       // no receipt clock yet
   if (!(nowMs - lastReceiptMs >= thresholdMs)) return 'none';
   return (strikes > 0) ? 'reconnect' : 'probe_idr';
+}
+
+// ---- Lean per-eye stall telemetry (pure, node-testable) ----
+// Age since the latest decoded OUTPUT for one eye on the local clock.
+// atMs <= 0 (or non-finite nowMs) means "no output yet this session" -> 0,
+// never negative. Scalar only: no allocations, no image/mic data.
+export function eyeDecodedAgeMs(atMs, nowMs) {
+  if (!(atMs > 0) || !Number.isFinite(nowMs)) return 0;
+  const d = nowMs - atMs;
+  return d > 0 ? d : 0;
+}
+
+// ---- Bounded-FIFO keep rule for the 2-entry pre-upload queue ----
+// Transport and decode can consume the entire 60 ms pose-age budget
+// before upload. Give a close pair of new arrivals one refresh to drain
+// in order. Never wait for another frame. slotCount defaults to the
+// legacy 3-slot ring (slots 0..2, so slot 3 is prohibited); the XR draw
+// path passes the actual ring length.
+export function shouldKeepQueuedPair(front, next, now, slotCount = 3) {
+  if (!front || !next || !Number.isFinite(now)) return false;
+  if (!Number.isInteger(slotCount) || slotCount < 1) return false;
+  for (const pair of [front, next]) {
+    const { preUploadedSlot: slot, queuedAtMs, sampleMs, poseSeq } = pair;
+    if (!Number.isInteger(slot) || slot < 0 || slot >= slotCount || !Number.isInteger(poseSeq)) return false;
+    if (!Number.isFinite(queuedAtMs) || !Number.isFinite(sampleMs) ||
+        !(sampleMs > 0 && sampleMs <= queuedAtMs && queuedAtMs <= now)) return false;
+  }
+  // PrepareStereoPair increments poseSeq per render even when two
+  // animation frames used the same most recent headset sample.
+  const gap = next.sampleMs - front.sampleMs;
+  const queuedAgeMs = now - front.queuedAtMs;
+  const frontPoseAgeMs = now - front.sampleMs;
+  const nextPoseAgeMs = now - next.sampleMs;
+  // 15 ms remains the general bound (with 250 ms / 24 ms limits). It widens
+  // to 22 ms only for a fresh, tightly-sampled pair: both pose ages <=150 ms
+  // and sample gap <=12 ms.
+  const withinQueuedAge = queuedAgeMs <= 15 ||
+    (queuedAgeMs <= 22 && frontPoseAgeMs <= 150 && nextPoseAgeMs <= 150 && gap <= 12);
+  return front.preUploadedSlot !== next.preUploadedSlot &&
+    Number.isInteger(front.epoch) && front.epoch === next.epoch &&
+    next.poseSeq > front.poseSeq && gap >= 0 && gap <= 24 &&
+    front.queuedAtMs <= next.queuedAtMs && withinQueuedAge &&
+    frontPoseAgeMs <= 250;
 }
 
 // ---- HEVC codec derivation from wire hvcC (ISO 14496-15) ----
@@ -474,6 +527,53 @@ export async function readPairStream(stream, opts = {}) {
   }
 }
 
+// Optional projection-layer resolution: ?layerScale=1.22 (URL) or
+// opts.layerScale (override wins). Validated to [1.0, 1.35]; default 1.10
+// unchanged. Pure (node-testable): no DOM/WebXR/WebTransport access.
+export const LAYER_SCALE_DEFAULT = 1.10;
+export const LAYER_SCALE_MIN = 1.0;
+export const LAYER_SCALE_MAX = 1.35;
+
+export function parseLayerScale(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = typeof value === 'number' ? value : Number(String(value).trim());
+  if (!Number.isFinite(n)) return null;
+  if (n < LAYER_SCALE_MIN || n > LAYER_SCALE_MAX) return null;
+  return n;
+}
+
+export function resolveLayerScale(opts = {}, search) {
+  const rawOpts = opts?.layerScale;
+  const hasExplicitOpts = rawOpts !== undefined && rawOpts !== null && rawOpts !== '';
+  if (hasExplicitOpts) {
+    const fromOpts = parseLayerScale(rawOpts);
+    // Explicit but invalid never falls through to URL: safe default.
+    if (fromOpts !== null) return fromOpts;
+    return LAYER_SCALE_DEFAULT;
+  }
+  let raw = null;
+  try {
+    const s = search ?? globalThis.location?.search ?? '';
+    raw = new URLSearchParams(s || '').get('layerScale');
+  } catch { raw = null; }
+  return parseLayerScale(raw) ?? LAYER_SCALE_DEFAULT;
+}
+
+// Ordered projection-layer scaleFactor attempts: the validated request
+// first, then the existing 1.10 default, then native, then 1.0. De-duplicated
+// (epsilon 1e-9) with non-finite/non-positive entries dropped. For the
+// default request (1.10) this reduces to the historical [1.10, native, 1.0].
+export function layerScaleCandidates(requested, nativeScale) {
+  const req = parseLayerScale(requested) ?? LAYER_SCALE_DEFAULT;
+  const out = [];
+  for (const v of [req, LAYER_SCALE_DEFAULT, Number(nativeScale), 1.0]) {
+    if (!Number.isFinite(v) || !(v > 0)) continue;
+    if (out.some((e) => Math.abs(e - v) < 1e-9)) continue;
+    out.push(v);
+  }
+  return out;
+}
+
 // Synchronously request the immersive session in the click handler BEFORE any
 // await (user activation). Returns the promise; the viewer awaits it later.
 // Call this as the FIRST statement of the Start-button onclick.
@@ -496,6 +596,7 @@ export class Q72Viewer {
     this.token = resolveAuthToken(opts);
     if (this.caTrusted) this.certHashHex = '';
     this.overscan = opts.overscan ?? 0.07;
+    this.layerScale = resolveLayerScale(opts);
     this.mode = opts.mode ?? 'xr'; // 'xr' | 'noxr'
     this.turnMode = opts.turnMode ?? 'snap';
     this.enableAudio = opts.enableAudio ?? true;
@@ -508,11 +609,11 @@ export class Q72Viewer {
     this.micCodec = qMicCodec === 'mulaw' || qMicCodec === 'opus' ? qMicCodec : null;
     this.aec = opts.aec ?? (micQs.get('aec') === '1');
     this.audio = opts.audioEngine ?? new Q72AudioEngine({
-      onMicPacket: (dg) => this.sendLatest(dg),
+      onMicPacket: (dg) => this.sendMic(dg),
       onLog: (s) => this.log(s),
     });
     if (opts.audioEngine) {
-      this.audio.onMicPacket = (dg) => this.sendLatest(dg);
+      this.audio.onMicPacket = (dg) => this.sendMic(dg);
       this.audio.onLog = (s) => this.log(s);
     }
     this.locomotor = new IWSDKInputLocomotor({ turnMode: this.turnMode });
@@ -521,9 +622,9 @@ export class Q72Viewer {
     this.combinedBuf = new Uint8Array(COMBINED_LEN);
     this.texDims = [[2048, 2048], [2048, 2048]];
     this.texAllocated = [[0, 0], [0, 0]];
-    this.rtexRing = null; // 3-slot ring [[texL0,texR0],[texL1,texR1],[texL2,texR2]]
-    this.texAllocatedRing = [[[0, 0], [0, 0]], [[0, 0], [0, 0]], [[0, 0], [0, 0]]];
-    this.texTopDownRing = [[false, false], [false, false], [false, false]];
+    this.rtexRing = null; // 7-slot ring: 1 active + up to 6 pending [[texL,texR] x7]; GL storage allocated on first use per slot
+    this.texAllocatedRing = eyeSlots(() => [[0, 0], [0, 0]]);
+    this.texTopDownRing = eyeSlots(() => [false, false]);
     this.activeTexSlot = 0;
     this.layerWidth = 0;
     this.layerHeight = 0;
@@ -577,6 +678,11 @@ export class Q72Viewer {
     this.rttSent = 0;       // writes submitted to the datagram writer
     this.rttRejected = 0;   // async write rejections (post-submit promise reject)
     this.rttEchoes = 0;     // valid echoes total (unbounded count; rtts vector is p95 window)
+    this.micSent = 0;        // mic datagrams submitted to the local writer
+    this.micRejected = 0;   // asynchronously rejected by the current writer
+    this.micDropped = 0;     // mic local admission drops (in-flight cap full / no transport)
+    this._micInflight = 0;   // pending mic write promises (bounded MIC_INFLIGHT_CAP, never awaited)
+    this._micEpoch = 0;      // bumped on teardown/reset: stale write settles never touch the new run
     this.rttReady = new URLSearchParams(globalThis.location?.search).get('rttReady') !== '0';
     this.fastSubmitIndex = new URLSearchParams(globalThis.location?.search).get('fastSubmitIndex') === '1';
     // Opt-in diagnostic pair-stream: explicit wire-only query pairStream=1,
@@ -624,8 +730,26 @@ export class Q72Viewer {
     this.pairedCount = 0;
     this.submittedPairs = 0;
     this.freshUploads = 0;    // fresh GPU uploads (once per new pair identity)
+    this.preservedQueuedPairs = 0; // fronts kept by shouldKeepQueuedPair/Triple over the >60ms drain
+    this.deliveryPhase = new DeliveryPhase();
+    this.lastFreshAt = 0;
+    this.pacedRepeats = 0;
+    this.stillBurstDraws = 0;
+    this.queueOverflowDrops = 0;   // retainPair: oldest pending evicted/reused when pending slots are full
+    this.queueAgeShedDrops = 0;    // drawTrackedPair: stale or motion-incompatible fronts shed
     this.reprojectDraws = 0;  // every-RAF reprojection draws from cached textures
     this.decodedCount = [0, 0];
+    // Lean per-eye stall telemetry: scalar numbers only (no frames, no
+    // image/mic bytes). Decoded* tracks the latest decoder OUTPUT per eye;
+    // Presented* tracks the latest pair submitted to the app draw path per
+    // eye (2D canvas or XR layer upload) — NOT a compositor vsync/display
+    // claim. Zero means "none yet this session"; resetEyeTelemetry() clears
+    // on every fresh start().
+    this.eyeDecodedAtMs = [0, 0]; // Window-clock performance.now() of latest decoded output per eye
+    this.eyeDecodedPoseSeq = [0, 0]; // source pair ID of latest decoded output per eye
+    this.eyeDecodedSampleMs = [0, 0]; // source capture sampleMs of latest decoded output per eye
+    this.eyePresentedPoseSeq = [0, 0]; // source pair ID last submitted to app draw per eye
+    this.eyePresentedSampleMs = [0, 0]; // source capture sampleMs last submitted to app draw per eye
     this.orphanOutputs = 0;
     this.reconfigs = 0;
     this.drawErrors = 0;
@@ -664,7 +788,7 @@ export class Q72Viewer {
     this.xrFBO = null;         // private reusable FBO for texture-type layers
     this.rvao = null;          // WebGL2 VAO for the reproject fullscreen triangle (null = fallback path)
     this._boundXrColorTex = null; // colorTexture currently attached to xrFBO (TBDR flush avoidance)
-    this.pairQueue = [];      // bounded 2-slot FIFO jitter buffer (absorbs +/-5ms Wi-Fi/decode jitter without pulldown stutter)
+    this.pairQueue = [];      // bounded FIFO pending queue: up to 6 pre-uploaded pairs (7-slot ring, 1 active) absorbs decode bursts
     this.cachedPair = null;   // uploaded GPU textures: {poseSeq,epoch,capC2W_L,capProj_L,capC2W_R,capProj_R,sampleMs,recvMs,decodeMs}
     this.poseMats = null;     // latest local pose matrices for uplink
     this.rafTimes = new TimeRing(SUBMIT_CAP);  // XR RAF timestamps (O(1) ring, zero splice)
@@ -677,6 +801,18 @@ export class Q72Viewer {
   setTurnMode(mode) {
     this.turnMode = mode === 'smooth' ? 'smooth' : 'snap';
     if (this.locomotor) this.locomotor.turnMode = this.turnMode;
+  }
+
+  resetEyeTelemetry() {
+    // Fresh session: clear per-eye stall telemetry in place (no allocation).
+    // Ages read as 0 = "no decoded output yet" until the first output lands.
+    for (let eye = 0; eye < 2; eye++) {
+      this.eyeDecodedAtMs[eye] = 0;
+      this.eyeDecodedPoseSeq[eye] = 0;
+      this.eyeDecodedSampleMs[eye] = 0;
+      this.eyePresentedPoseSeq[eye] = 0;
+      this.eyePresentedSampleMs[eye] = 0;
+    }
   }
 
   log(...a) {
@@ -702,6 +838,7 @@ export class Q72Viewer {
     this._stoppedNotified = false;
     this._reconnectAttempt = 0;
     this._freezeStrikes = 0;
+    this.resetEyeTelemetry(); // fresh session: stale per-eye ages/IDs must not leak across runs
     if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
     this._starting = true;
     try {
@@ -882,6 +1019,7 @@ export class Q72Viewer {
     this.pendingDecode[0].clear(); this.pendingDecode[1].clear();
     this.keyHvcc[0].clear(); this.keyHvcc[1].clear();
     this.pingAt.clear();
+    this._resetMicInflight(); // stale mic write settles must not touch the rebound transport
     try { this.asm._setNeedKey(performance.now()); } catch { this.asm.needKey = true; }
   }
 
@@ -998,6 +1136,10 @@ export class Q72Viewer {
     if (dropped) this.log(`eye${eye} superseded close poseSeq=${h.poseSeq}`);
     this.asm.decoded(h);
     this.decodedCount[eye]++;
+    // Per-eye stall telemetry: latest decoder OUTPUT per eye (scalar stores only).
+    this.eyeDecodedAtMs[eye] = now;
+    this.eyeDecodedPoseSeq[eye] = h.poseSeq;
+    this.eyeDecodedSampleMs[eye] = h.sampleMs || 0;
     const rowIndex = this.ring.n;
     if (this.ring.push([h.poseSeq, h.sampleMs, h._recvMs, now, 0, h.auLen, h.isKey ? 1 : 0, eye]) && this.fastSubmitIndex) {
       frame._ringIdx = rowIndex;
@@ -1006,6 +1148,8 @@ export class Q72Viewer {
   }
 
   closePairQueue() {
+    this.deliveryPhase.reset();
+    this.lastFreshAt = 0;
     while (this.pairQueue.length > 0) {
       const p = this.pairQueue.shift();
       // Handles both raw VideoFrame entries ({L,R}) and lightweight
@@ -1017,8 +1161,8 @@ export class Q72Viewer {
 
   // Ratchet #40: worker-decoded pairs enter here directly (pairOverride);
   // the main-thread decode path keeps the legacy asm.pairReady(now) source.
-  // Everything downstream (3-slot rtexRing pre-upload, pairQueue depth <= 2)
-  // is shared unchanged by both paths.
+  // Everything downstream (7-slot rtexRing pre-upload, pairQueue depth <= 6
+  // pending on a 7-slot ring) is shared unchanged by both paths.
   retainPair(now, pairOverride = null) {
     const pair = pairOverride || this.asm.pairReady(now);
     if (!pair) return;
@@ -1036,65 +1180,44 @@ export class Q72Viewer {
     this.lastPairMs = now;
     if (this.mode === 'xr') {
       // Ratchet #6 (Grok r06): NEVER upload VideoFrames inside the XR RAF.
-      // 3-slot ring guarantees a free non-active, non-queued slot: while
-      // activeTexSlot is displayed and pairQueue holds <=2 pre-uploaded
-      // entries, at least... (3 total - 1 active - <=2 queued) — with the
-      // evict-oldest bound below there is ALWAYS a free slot to pre-upload
-      // into immediately here in retainPair (decode task, outside the RAF).
+      // The ring holds 1 active slot plus up to 6 pending pre-uploads.
+      // Pick a free slot that is neither activeTexSlot nor referenced by
+      // a queued entry; when no such slot exists, evict the OLDEST
+      // pending entry (closing any VideoFrames it still holds) and reuse
+      // a freed non-active slot. The active slot is never overwritten.
       // Frames are closed immediately (zero VideoFrame backlog); only
       // lightweight metadata enters pairQueue, so drawTrackedPair only flips
       // the active slot (ZERO texSubImage2D inside the XR RAF).
       if (this.glReady && this.rtexRing) {
-        // Bound the queue first: evict oldest, reuse its slot when full.
-        let reuseSlot = -1;
-        if (this.pairQueue.length >= 2) {
+        const slotCount = this.rtexRing.length;
+        if (this.pairQueue.length >= slotCount - 1 && this.pairQueue.length) {
           const evicted = this.pairQueue.shift();
-          if (evicted && Number.isInteger(evicted.preUploadedSlot)) reuseSlot = evicted.preUploadedSlot;
+          this.queueOverflowDrops++;
           try { evicted?.L?.close(); } catch { /* noop */ }
           try { evicted?.R?.close(); } catch { /* noop */ }
         }
-        // Find a free slot: !== active AND not referenced by a queued entry.
-        const queued = new Set();
+        // At most six reservations plus the active slot. No Set or
+        // per-frame array allocations on this path.
+        let pinned = 1 << this.activeTexSlot;
         for (const e of this.pairQueue) {
-          if (e && Number.isInteger(e.preUploadedSlot)) queued.add(e.preUploadedSlot);
-          // Legacy raw entries (pre-GL-ready) pin the active slot only; they
-          // hold no slot reservation beyond backpressure already applied.
+          if (Number.isInteger(e.preUploadedSlot)) pinned |= 1 << e.preUploadedSlot;
         }
-        let slot = reuseSlot;
-        if (!Number.isInteger(slot) || slot < 0 || slot > 2 ||
-            slot === (this.activeTexSlot | 0) || queued.has(slot)) {
-          slot = -1;
-          for (let s = 0; s < 3; s++) {
-            if (s !== (this.activeTexSlot | 0) && !queued.has(s)) { slot = s; break; }
-          }
-          // Defensive: if somehow all pinned (stale raw entries), evict the
-          // oldest again and reuse the front entry's slot.
-          if (slot < 0) {
-            const evicted = this.pairQueue.shift();
-            if (evicted && Number.isInteger(evicted.preUploadedSlot)) slot = evicted.preUploadedSlot;
-            try { evicted?.L?.close(); } catch { /* noop */ }
-            try { evicted?.R?.close(); } catch { /* noop */ }
-            if (!Number.isInteger(slot) || slot < 0 || slot > 2) {
-              slot = (1 - (this.activeTexSlot | 0) + 3) % 3;
-              if (queued.has(slot) || slot === (this.activeTexSlot | 0)) {
-                for (let s = 0; s < 3; s++) {
-                  if (s !== (this.activeTexSlot | 0)) { slot = s; break; }
-                }
-              }
-            }
-          }
-        }
+        let slot = 0;
+        while (slot < slotCount && (pinned & (1 << slot))) slot++;
         let uploaded = false;
-        try {
-          this.uploadEyeTextureToSlot(0, pair.L, slot);
-          this.uploadEyeTextureToSlot(1, pair.R, slot);
-          uploaded = true;
-        } catch { uploaded = false; }
+        if (slot < slotCount) {
+          try {
+            this.uploadEyeTextureToSlot(0, pair.L, slot);
+            this.uploadEyeTextureToSlot(1, pair.R, slot);
+            uploaded = true;
+          } catch { uploaded = false; }
+        }
         try { pair.L.close(); } catch { /* noop */ }
         try { pair.R.close(); } catch { /* noop */ }
         if (uploaded) {
           const meta = {
             preUploadedSlot: slot,
+            queuedAtMs: performance.now(), // successful pre-upload stamp (Window clock)
             poseSeq: pair.poseSeq, epoch: pair.epoch,
             sampleMs: pair.L?._sampleMs || 0, recvMs: pair.L?._recvMs || 0,
             ringIdxL: pair.L?._ringIdx, ringIdxR: pair.R?._ringIdx,
@@ -1104,12 +1227,8 @@ export class Q72Viewer {
             capProj_R: pair.R?._capProj ?? null,
             topDownL: !!pair.L?._topDown, topDownR: !!pair.R?._topDown,
           };
+          this.deliveryPhase.observe(meta.queuedAtMs);
           this.pairQueue.push(meta);
-          while (this.pairQueue.length > 2) {
-            const dropped = this.pairQueue.shift();
-            try { dropped?.L?.close(); } catch { /* noop */ }
-            try { dropped?.R?.close(); } catch { /* noop */ }
-          }
         }
         // Upload failed: frames already closed above, pair dropped (never
         // queue raw VideoFrames while glReady, so the XR RAF stays upload-free).
@@ -1129,6 +1248,12 @@ export class Q72Viewer {
       try { pair.L.close(); } catch { /* noop */ }
       try { pair.R.close(); } catch { /* noop */ }
       this.submittedPairs++;
+      // Per-eye presented source IDs: submitted to the 2D app draw path here,
+      // NOT a compositor/display vsync claim.
+      this.eyePresentedPoseSeq[0] = pair.poseSeq;
+      this.eyePresentedPoseSeq[1] = pair.poseSeq;
+      this.eyePresentedSampleMs[0] = pair.L._sampleMs || 0;
+      this.eyePresentedSampleMs[1] = pair.R._sampleMs || 0;
       // Mark first submit by exact identity: indexed fast path when carried,
       // scan fallback otherwise (same row snapshot as the XR path).
       this.ring.markSubmit(pair.poseSeq, 0, now, pair.L._ringIdx);
@@ -1260,7 +1385,7 @@ export class Q72Viewer {
   // ---- Ratchet #40: dedicated decode worker lifecycle ----
   // XR-only lazy worker (q72-decode-worker.mjs): owns consumeEyeStream +
   // per-eye VideoDecoders + StereoAssembler; this thread keeps transport,
-  // XR rendering (3-slot rtexRing / pairQueue unchanged), pose/RTT/feedback
+  // XR rendering (7-slot rtexRing / bounded pairQueue), pose/RTT/feedback
   // loops, and a stats mirror so every counter stays exact. Any failure
   // latches _workerFailed for the session and the main-thread path above
   // (handleStream/onWireFrame/submitEncoded/onDecoded) takes over cleanly.
@@ -1412,6 +1537,12 @@ export class Q72Viewer {
             (data.eye === 0 || data.eye === 1)) {
           const idx = this.ring.n;
           if (this.ring.push(row)) this._setWorkerRingIdx(data.poseSeq, data.eye, idx);
+          // Worker decode output per eye: mirror the stall telemetry the
+          // main-thread onDecoded path maintains. row[3] is the worker's
+          // Window-clock decode stamp; row[1] the source sampleMs.
+          this.eyeDecodedAtMs[data.eye] = (Number.isFinite(row[3]) && row[3] > 0) ? row[3] : performance.now();
+          this.eyeDecodedPoseSeq[data.eye] = data.poseSeq;
+          this.eyeDecodedSampleMs[data.eye] = row[1] || 0;
         }
         return;
       }
@@ -1470,6 +1601,25 @@ export class Q72Viewer {
     }
     this._workerRingIdx.delete(`${meta.poseSeq}:0`);
     this._workerRingIdx.delete(`${meta.poseSeq}:1`);
+    // Backfill stall telemetry when a 'decoded' event never arrived for an
+    // eye (ring-full drop): meta carries both eyes' Window-clock decode
+    // stamps. Never clobbers a newer eye record with an older pair: only a
+    // strictly newer source pair ID backfills (stale/duplicate pairs keep
+    // the newer decode age and IDs intact).
+    if (Number.isInteger(meta.poseSeq) &&
+        Number.isFinite(meta.decodeMsL) && meta.decodeMsL > 0 &&
+        (this.eyeDecodedPoseSeq[0] === 0 || this.eyeDecodedPoseSeq[0] < meta.poseSeq)) {
+      this.eyeDecodedAtMs[0] = meta.decodeMsL;
+      this.eyeDecodedPoseSeq[0] = meta.poseSeq;
+      this.eyeDecodedSampleMs[0] = meta.sampleMs || 0;
+    }
+    if (Number.isInteger(meta.poseSeq) &&
+        Number.isFinite(meta.decodeMsR) && meta.decodeMsR > 0 &&
+        (this.eyeDecodedPoseSeq[1] === 0 || this.eyeDecodedPoseSeq[1] < meta.poseSeq)) {
+      this.eyeDecodedAtMs[1] = meta.decodeMsR;
+      this.eyeDecodedPoseSeq[1] = meta.poseSeq;
+      this.eyeDecodedSampleMs[1] = meta.sampleMs || 0;
+    }
     // Frame expandos do not reliably survive transfer: rebuild every field
     // retainPair/drawTrackedPair reads from meta (all Window-clock stamps).
     try {
@@ -1561,6 +1711,52 @@ export class Q72Viewer {
       this.dgWriter.write(dg).catch((e) => { try { onRejected?.(e); } catch { /* noop */ } });
       return true;
     } catch { return false; /* never gates media path */ }
+  }
+
+  // Poses go stale, but dropping consecutive 10 ms mic packets loses
+  // syllables. Submit in capture order, bounding the pending audio at 100 ms.
+  sendMic(dg) {
+    if (!(dg instanceof Uint8Array) || !dg.length) return false;
+    if (this._micInflight >= MIC_INFLIGHT_CAP) {
+      this.micDropped++;
+      return false;
+    }
+    const epoch = this._micEpoch;
+    const cached = this.dgWriter;
+    let writer;
+    const release = () => {
+      if (!cached) {
+        try { writer?.releaseLock(); } catch { /* transport already closed */ }
+      }
+    };
+    try {
+      writer = cached ?? this.transport.datagrams.writable.getWriter();
+      const pending = writer.write(dg);
+      // A queued write belongs to the stream. Release a temporary lock now
+      // so the next mic packet or pose can submit while this write drains.
+      release();
+      this.micSent++;
+      this._micInflight++;
+      const settle = (failed) => {
+        if (epoch === this._micEpoch) {
+          this._micInflight--;
+          if (failed) this.micRejected++;
+        }
+      };
+      Promise.resolve(pending).then(() => settle(false), () => settle(true));
+      return true;
+    } catch {
+      release();
+      this.micDropped++;
+      return false;
+    }
+  }
+
+  // Generation-safe mic reset: drop pending count, invalidate stale write
+  // settles. Cumulative micSent/micDropped are preserved (like rttSent).
+  _resetMicInflight() {
+    this._micEpoch++;
+    this._micInflight = 0;
   }
 
   sampleAndSendPose(sampleMs, mats, inputDg = null) {
@@ -1920,16 +2116,18 @@ export class Q72Viewer {
     if (!this.gl) throw new Error('webgl2 unavailable');
     await this.gl.makeXRCompatible();
     this.xrBinding = new XRWebGLBinding(session, this.gl);
-    // Target 1.10x (~1848x1936 per eye — >1:1 match to our 1792x1792 foveated
+    // Target 1.10x default (~1848x1936 per eye — >1:1 match to our 1792x1792 foveated
     // stream while cutting Adreno 740 fill-rate 23% vs 1.25x so Quest 3's
     // onXRFrame and HW HEVC decoder stay locked at 90.0 Hz without dropped VSYNCs).
+    // Optional sharpness experiment: ?layerScale=1.22 | 1.30 (validated
+    // 1.0..1.35, opts.layerScale wins) for 2048/2176-class streams.
     let nativeScale = 1.0;
     try {
       if (typeof XRWebGLLayer !== 'undefined' && typeof XRWebGLLayer.getNativeFramebufferScaleFactor === 'function') {
         nativeScale = XRWebGLLayer.getNativeFramebufferScaleFactor(session) || 1.0;
       }
     } catch { /* noop */ }
-    const candidates = [Math.min(1.10, Math.max(nativeScale, 1.10)), nativeScale, 1.0];
+    const candidates = layerScaleCandidates(this.layerScale, nativeScale);
     this.projLayer = null;
     for (const sf of candidates) {
       if (!(sf > 0)) continue;
@@ -2044,7 +2242,10 @@ export class Q72Viewer {
       }
     }
     this._boundXrColorTex = null;
-    this.rtexRing = [[gl.createTexture(), gl.createTexture()], [gl.createTexture(), gl.createTexture()], [gl.createTexture(), gl.createTexture()]];
+    // 7 texture slots (1 active + up to 6 pending). Only texture objects
+    // and sampler params are created here; GL storage (texImage2D) stays
+    // unallocated until a slot's first upload (texAllocatedRing zeros).
+    this.rtexRing = eyeSlots(() => [gl.createTexture(), gl.createTexture()]);
     for (const slot of this.rtexRing) {
       for (const tx of slot) {
         gl.bindTexture(gl.TEXTURE_2D, tx);
@@ -2056,9 +2257,9 @@ export class Q72Viewer {
     }
     this.activeTexSlot = 0;
     this.rtex = this.rtexRing[0]; // legacy alias: active slot
-    this.texAllocatedRing = [[[0, 0], [0, 0]], [[0, 0], [0, 0]], [[0, 0], [0, 0]]];
+    this.texAllocatedRing = eyeSlots(() => [[0, 0], [0, 0]]);
     this.texAllocated = this.texAllocatedRing[0]; // legacy alias: active slot
-    this.texTopDownRing = [[false, false], [false, false], [false, false]];
+    this.texTopDownRing = eyeSlots(() => [false, false]);
     this.texTopDown = this.texTopDownRing[0]; // legacy alias: active slot
     try {
       if ('unpackColorSpace' in gl) gl.unpackColorSpace = 'srgb'; // decode once
@@ -2259,22 +2460,51 @@ export class Q72Viewer {
     const now = performance.now();
     let fresh = null;
     try {
-      // Age-gated low-watermark drain: keep the 2-slot queue's 1-frame jitter
-      // cushion while healthy, but shed a stale queued pair (>60 ms old) if a
-      // Wi-Fi burst leaves two frames backed up so latency never stays elevated.
-      while (this.pairQueue.length >= 2) {
+      // Preserve animation in short bursts when the head is still. During
+      // motion, shed the extra depth and use the original two-pair rule.
+      const slotCount = this.rtexRing?.length ?? 3;
+      // Only pace known periodic outages. Use the existing cached stereo
+      // reprojection for a repeat, never mark it as a fresh submission.
+      const until = this.deliveryPhase.until(now);
+      const left = worldMats?.[0] ?? views[0]?.transform?.matrix;
+      const right = worldMats?.[1] ?? views[1]?.transform?.matrix;
+      const cached = this.cachedPair;
+      const pacing = until < 230 && this.glReady && cached &&
+        cached.epoch === this.pairQueue[0]?.epoch &&
+        poseStill(cached.capC2W_L, left) && poseStill(cached.capC2W_R, right) &&
+        canDrainStillBurst(this.pairQueue, now, slotCount, left, right, true);
+      // Ease into a predicted gap, then divide the remaining time among
+      // the available frames. Limit the interval and reserve at most three
+      // pairs so a false prediction cannot fill all six pending slots.
+      const pending = this.pairQueue.length;
+      const interval = pacing && until < 110
+        ? Math.min(36, Math.max(19, until / pending)) : 24;
+      const hold = pacing && pending < 4 &&
+        now - this.lastFreshAt < interval &&
+        now - this.pairQueue[0].queuedAtMs < 89 && now - cached.sampleMs < 189;
+      if (hold) this.pacedRepeats++;
+      while (!pacing && this.pairQueue.length >= 2) {
         const front = this.pairQueue[0];
-        const frontSampleMs = front?.L?._sampleMs ?? front?.sampleMs ?? 0;
-        const frontAge = (frontSampleMs > 0) ? (now - frontSampleMs) : 0;
-        if (frontAge > 60 && frontAge < 2000) {
-          this.pairQueue.shift();
-          try { front?.L?.close(); } catch { /* noop */ }
-          try { front?.R?.close(); } catch { /* noop */ }
-        } else {
+        const sample = front?.L?._sampleMs ?? front?.sampleMs ?? 0;
+        const age = sample > 0 ? now - sample : 0;
+        if (this.pairQueue.length === 2 &&
+            (!(age > 60 && age < 2000) ||
+             shouldKeepQueuedPair(front, this.pairQueue[1], now, slotCount))) {
+          if (age > 60 && age < 2000) this.preservedQueuedPairs++;
           break;
         }
+        if (slotCount > 3 && canDrainStillBurst(this.pairQueue, now, slotCount,
+            worldMats?.[0] ?? views[0]?.transform?.matrix,
+            worldMats?.[1] ?? views[1]?.transform?.matrix)) {
+          this.stillBurstDraws++;
+          break;
+        }
+        this.pairQueue.shift();
+        try { front?.L?.close(); } catch { /* noop */ }
+        try { front?.R?.close(); } catch { /* noop */ }
+        this.queueAgeShedDrops++;
       }
-      while (this.pairQueue.length > 0) {
+      while (!hold && this.pairQueue.length > 0) {
         const cand = this.pairQueue.shift();
         if (!this.cachedPair || cand.poseSeq !== this.cachedPair.poseSeq) {
           fresh = cand;
@@ -2285,7 +2515,7 @@ export class Q72Viewer {
       }
       if (fresh) {
         if (fresh.preUploadedSlot !== undefined) {
-          // Pre-RAF double-buffered fast path: textures already uploaded
+          // Pre-RAF multi-buffered fast path: textures already uploaded
           // outside the RAF into rtexRing[preUploadedSlot]. ZERO
           // texSubImage2D inside the XR RAF: simply flip the active slot.
           this.activeTexSlot = fresh.preUploadedSlot;
@@ -2332,11 +2562,18 @@ export class Q72Viewer {
             gl.disable(gl.SCISSOR_TEST);
             if (this.rvao && typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
           }
+          this.lastFreshAt = now;
           this.submittedPairs++;
           this.freshUploads++;
           this.reprojectDraws++;
           this.ring.markSubmit(fresh.poseSeq, 0, now, fresh.ringIdxL);
           this.ring.markSubmit(fresh.poseSeq, 1, now, fresh.ringIdxR);
+          // Per-eye presented source IDs: pre-uploaded slot flipped to active
+          // for the XR app draw path here, NOT a compositor/display claim.
+          this.eyePresentedPoseSeq[0] = fresh.poseSeq;
+          this.eyePresentedPoseSeq[1] = fresh.poseSeq;
+          this.eyePresentedSampleMs[0] = fresh.sampleMs || 0;
+          this.eyePresentedSampleMs[1] = fresh.sampleMs || 0;
           this.submitRing.push([fresh.poseSeq, fresh.epoch, fresh.sampleMs, fresh.recvMs, now, now]);
           this.drawTimes.push(now);
           this.cachedPair = {
@@ -2397,6 +2634,12 @@ export class Q72Viewer {
         this.reprojectDraws++;
         this.ring.markSubmit(fresh.poseSeq, 0, now, fresh.L._ringIdx);
         this.ring.markSubmit(fresh.poseSeq, 1, now, fresh.R._ringIdx);
+        // Per-eye presented source IDs: uploaded + drawn on the XR app path
+        // here, NOT a compositor/display claim.
+        this.eyePresentedPoseSeq[0] = fresh.poseSeq;
+        this.eyePresentedPoseSeq[1] = fresh.poseSeq;
+        this.eyePresentedSampleMs[0] = fresh.L._sampleMs || 0;
+        this.eyePresentedSampleMs[1] = fresh.R._sampleMs || 0;
         this.submitRing.push([fresh.poseSeq, fresh.epoch, fresh.L._sampleMs, fresh.L._recvMs, now, now]);
         this.drawTimes.push(now);
         this.cachedPair = {
@@ -2468,14 +2711,15 @@ export class Q72Viewer {
   uploadEyeTextureToSlot(eye, frame, slot) {
     const gl = this.gl;
     if (!gl || !this.rtexRing) throw new Error('GL textures not ready');
-    if (slot !== 0 && slot !== 1 && slot !== 2) throw new Error('slot 0/1/2');
+    const slotCount = this.rtexRing.length;
+    if (!Number.isInteger(slot) || slot < 0 || slot >= slotCount) throw new Error(`slot 0..${slotCount - 1}`);
     const fw = (frame && frame.displayWidth > 0) ? frame.displayWidth : this.texDims[eye][0];
     const fh = (frame && frame.displayHeight > 0) ? frame.displayHeight : this.texDims[eye][1];
     this.texDims[eye][0] = fw;
     this.texDims[eye][1] = fh;
     this.texTopDownRing[slot][eye] = !!(frame && (frame._topDown ?? (slot === this.activeTexSlot ? this.texTopDown?.[eye] : false)));
     // When uploading into the active slot keep the legacy alias coherent;
-    // pre-RAF uploads target the NEXT slot so the alias flips on draw.
+    // pre-RAF uploads target a free pending slot so the alias flips on draw.
     if (slot === this.activeTexSlot) {
       this.texTopDown = this.texTopDownRing[slot];
       this.texAllocated = this.texAllocatedRing[slot];
@@ -2555,7 +2799,16 @@ export class Q72Viewer {
       void 0;
     }
     if (!this.xrFBO) throw new Error('private XR FBO not ready');
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.xrFBO);
+    // Deferred stereo pass: eye 1 runs immediately after eye 0 with no
+    // intervening GL call in drawTrackedPair, so eye 0's FBO binding (and
+    // below: program, VAO, texture unit, depth, FOV uniforms) is still in
+    // effect. Re-issuing identical binds/uniforms on Adreno only adds
+    // driver state-validation churn between the two eye draws, so the
+    // pass-start state is issued once (eye 0, or any standalone draw).
+    // Per-eye state (viewport, colorTexture attach, texture, uFlipY, H)
+    // is still issued for every eye; error checks above are unchanged.
+    const eyePassStart = eye === 0 || !deferHud;
+    if (eyePassStart) gl.bindFramebuffer(gl.FRAMEBUFFER, this.xrFBO);
     // Attach the XR color texture only when it changed (reusable FBO, no
     // per-frame alloc). Both eyes often share one side-by-side texture
     // within a frame; re-attaching mid-frame forces an Adreno TBDR tile
@@ -2575,16 +2828,12 @@ export class Q72Viewer {
     }
     const vp = sub.viewport;
     gl.viewport(vp.x, vp.y, vp.width, vp.height);
-    // In a deferred stereo pass, eye 1 inherits eye 0's program, texture
-    // unit, sampler uniform and depth state: only re-issue them for the
-    // first eye (or whenever this call stands alone, !deferHud).
-    const eyePassStart = eye === 0 || !deferHud;
     if (eyePassStart) {
       try { gl.disable(gl.DEPTH_TEST); } catch { /* inactive depth */ }
       gl.useProgram(this.rprog);
     }
     if (this.rvao && typeof gl.bindVertexArray === 'function') {
-      gl.bindVertexArray(this.rvao);
+      if (eyePassStart) gl.bindVertexArray(this.rvao);
     } else {
       gl.bindBuffer(gl.ARRAY_BUFFER, this.rquad);
       gl.enableVertexAttribArray(this.rloc.p);
@@ -2594,9 +2843,13 @@ export class Q72Viewer {
     gl.bindTexture(gl.TEXTURE_2D, (this.rtexRing ? this.rtexRing[this.activeTexSlot | 0][eye] : this.rtex[eye])); // cached upload, no VideoFrame here
     if (eyePassStart) gl.uniform1i(this.rloc.t, 0);
     try {
-      const _fov = (typeof window !== 'undefined' && window.__q72Fov) || { cx: 0.5, cy: 0.5, kx: 0, ky: 0 };
-      if (this.rloc.uFovCenter) gl.uniform2f(this.rloc.uFovCenter, _fov.cx ?? 0.5, _fov.cy ?? 0.5);
-      if (this.rloc.uFovK) gl.uniform2f(this.rloc.uFovK, _fov.kx ?? 0, _fov.ky ?? 0);
+      // FOV uniforms are program-global (window.__q72Fov): eye 0 sets them
+      // for the pass; eye 1 would re-upload identical values.
+      if (eyePassStart) {
+        const _fov = (typeof window !== 'undefined' && window.__q72Fov) || DEFAULT_FOV;
+        if (this.rloc.uFovCenter) gl.uniform2f(this.rloc.uFovCenter, _fov.cx ?? 0.5, _fov.cy ?? 0.5);
+        if (this.rloc.uFovK) gl.uniform2f(this.rloc.uFovK, _fov.kx ?? 0, _fov.ky ?? 0);
+      }
       if (this.rloc.uFlipY) gl.uniform1f(this.rloc.uFlipY, (this.texTopDown && this.texTopDown[eye]) ? 1.0 : 0.0);
       gl.uniformMatrix3fv(this.rloc.H, false, H);
     } catch (e) { throw new Error(`homography uniform eye${eye}: ${(e && e.message) || e}`); }
@@ -2648,7 +2901,7 @@ export class Q72Viewer {
   ensureNoxrGl() {
     // One real hidden existing #q72gl WebGL2 sRGB context for the upload-only
     // arm. Reuses the current buildReprojectGL() (exact SRGB8_ALPHA8
-    // texImage2D helper + two persistent textures). No XR session/binding,
+    // texImage2D helper + persistent texture ring). No XR session/binding,
     // no makeXRCompatible, no drawing here. Renderer census via
     // WEBGL_debug_renderer_info when present (adapter string only, NOT a
     // hardware decode/copy claim).
@@ -2791,14 +3044,33 @@ export class Q72Viewer {
   metricsSummary() {
     const q = (a, p) => { if (!a.length) return 0; const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
     const drawHz = this.drawTimes.hz();
+    const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     return {
       paired: this.pairedCount,
       submitted: this.submittedPairs,
       freshUploads: this.freshUploads,
+      preservedQueuedPairs: this.preservedQueuedPairs, // >60ms fronts kept by shouldKeepQueuedPair/Triple
+      queueOverflowDrops: this.queueOverflowDrops | 0, // retainPair oldest-pending evictions when slots full
+      pacedRepeats: this.pacedRepeats,
+      stillBurstDraws: this.stillBurstDraws,
+      queueAgeShedDrops: this.queueAgeShedDrops | 0, // stale or motion-incompatible draw fronts
       reprojectDraws: this.reprojectDraws,
       appDrawHz: drawHz, // actual app draw cadence, distinct from RAF
       decodedL: this.decodedCount[0],
       decodedR: this.decodedCount[1],
+      // Per-eye stereo-stall telemetry (scalars only, no image/mic data).
+      // eyeDecodedAgeMs: ms since the latest decoded OUTPUT per eye on the
+      // local clock (0 = none yet this session). Presented IDs are the last
+      // source pair submitted to the app draw path per eye — NOT a
+      // compositor/display vsync claim.
+      eyeDecodedAgeMs: [
+        eyeDecodedAgeMs(this.eyeDecodedAtMs[0], nowMs),
+        eyeDecodedAgeMs(this.eyeDecodedAtMs[1], nowMs),
+      ],
+      eyeDecodedPoseSeq: [this.eyeDecodedPoseSeq[0], this.eyeDecodedPoseSeq[1]],
+      eyeDecodedSampleMs: [this.eyeDecodedSampleMs[0], this.eyeDecodedSampleMs[1]],
+      eyePresentedPoseSeq: [this.eyePresentedPoseSeq[0], this.eyePresentedPoseSeq[1]],
+      eyePresentedSampleMs: [this.eyePresentedSampleMs[0], this.eyePresentedSampleMs[1]],
       orphanOutputs: this.orphanOutputs,
       reconfigures: this.reconfigs,
       decodeWorker: !!this.decodeWorker, // Ratchet #40: dedicated worker active (false = main-thread fallback)
@@ -2813,6 +3085,10 @@ export class Q72Viewer {
       rttRejected: this.rttRejected,
       rttEchoes: this.rttEchoes,
       rttEvicted: this.rttEvicted,
+      micSent: this.micSent, // admitted mic datagrams (in-order, backpressure-immune)
+      micRejected: this.micRejected,
+      micDropped: this.micDropped, // local mic drops (in-flight cap / no transport)
+      micInflight: this._micInflight, // current pending mic writes (bounded MIC_INFLIGHT_CAP)
       fastSubmitIndex: this.fastSubmitIndex,
       rttReady: this.rttReady,
       rttReadyWaited: this.rttReadyWaited,
@@ -2910,6 +3186,7 @@ export class Q72Viewer {
     this.pendingDecode[0].clear(); this.pendingDecode[1].clear();
     this.keyHvcc[0].clear(); this.keyHvcc[1].clear();
     this.pingAt.clear();
+    this._resetMicInflight(); // stale mic write settles must not touch the rebound transport
     try { this.transport?.close(); } catch { /* noop */ }
     this.transport = null;
     try {
@@ -2930,6 +3207,12 @@ export class Q72Viewer {
     this.hudTex = null; this.hudQuad = null; this.hudProg = null; this.hudLoc = null;
     this.rtex = null; this.rtexRing = null; this.rquad = null; this.rprog = null; this.rloc = null; this.rvao = null;
     this.activeTexSlot = 0;
+    // Ring textures deleted above (generic loop covers all 4 slots);
+    // reset per-slot bookkeeping so no stale allocation dims survive.
+    this.texAllocatedRing = eyeSlots(() => [[0, 0], [0, 0]]);
+    this.texAllocated = this.texAllocatedRing[0];
+    this.texTopDownRing = eyeSlots(() => [false, false]);
+    this.texTopDown = this.texTopDownRing[0];
     this.glReady = false;
     // Upload-only arm cleanup (generation-guarded via stop's gen++ above):
     if (this.noxrGlUpload && this.glUploadReady) {
