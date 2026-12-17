@@ -423,10 +423,16 @@ def main() -> int:
         f"mpsAvailable={MPS_AVAILABLE})",
         flush=True,
     )
+    # The supervisor sends SIGTERM. Follow the same cleanup path as Ctrl-C
+    # so Python also releases multiprocessing semaphores on interpreter exit.
+    import signal
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        server.server_close()
     return 0
 
 

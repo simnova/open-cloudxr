@@ -378,6 +378,10 @@ def main(argv=None):
     server.daemon_threads = True
     log("ready on http://%s:%d (model=%s backend=mlx-whisper max=%.0fMB/%.0fs)" % (
         args.host, args.port, STATE.model_id, args.max_mb, args.max_seconds))
+    # The supervisor sends SIGTERM. Follow the same cleanup path as Ctrl-C
+    # so Python also releases multiprocessing semaphores on interpreter exit.
+    import signal
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
