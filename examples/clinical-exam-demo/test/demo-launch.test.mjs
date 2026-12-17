@@ -323,6 +323,7 @@ test("non-record: clinic+viewer, SIGINT stops clinic (130), removes own reverse 
   const h = makeHarness();
   const p = main([], h.deps);
   await waitFor(() => h.spawnedScripts().includes("quest-viewer.mjs"));
+  assert.equal(h.calls.spawn[0].opts.detached, true, "terminal SIGINT must not reach supervised services directly");
   // viewer exits on its own; launcher stays foreground with the clinic
   await waitFor(() => h.execArgs().some((a) => a.includes("reverse tcp:8080 tcp:8080")));
   h.signals.emit("SIGINT");

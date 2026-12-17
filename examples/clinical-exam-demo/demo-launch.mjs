@@ -506,7 +506,11 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     throwIfStopping();
 
     out.write(`[demo-launch] starting clinic (--rounds, CLINIC_RASTER=${raster})${opts.record ? " + record" : ""}\n`);
+    // Keep the supervisor referenced and its pipes open, but give it a
+    // separate process group. Otherwise Ctrl-C hits llama-server directly
+    // and again via the supervisor, aborting Metal cleanup on the second signal.
     const clinic = spawnFn(process.execPath, ["start-clinic.mjs", "--rounds"], {
+      detached: true,
       cwd: demoDir, env: childEnv, stdio: ["ignore", "pipe", "pipe"],
     });
     clinicRec = trackChild(clinic);
