@@ -43,6 +43,38 @@ export const SUPERVISOR_FILES = Object.freeze([
   "vendor.mjs",
 ]);
 export const DEFAULT_WHISPER_MODEL = "mlx-community/whisper-base.en-mlx";
+// Staged runtime copies of the pinned bundles in assets/sha256.json, as
+// staged by demo-assets.mjs: actors/*.glb -> public/actors/{patient,nurse}.glb,
+// equipment/* -> public/xr-assets/medical-equipment/*,
+// strands/* -> public/vendor/strand-hair/*. A missing staged file is a hard
+// failure: the clinic cannot render the cast, grooms, equipment or strand
+// renderer without them.
+export const STAGED_ACTOR_FILES = Object.freeze([
+  "public/actors/patient.glb",
+  "public/actors/nurse.glb",
+]);
+export const STAGED_GROOM_FILES = Object.freeze([
+  "public/actors/mpfb-gown-ed-robert-hayes.cxrhair",
+  "public/actors/mpfb-clinical-nurse-adult.cxrhair",
+  "public/actors/strand-hair.json",
+]);
+export const STAGED_EQUIPMENT_FILES = Object.freeze([
+  "public/xr-assets/medical-equipment/ecg-cart-12-lead.glb",
+  "public/xr-assets/medical-equipment/iv-pole-with-pump.glb",
+]);
+export const STAGED_RENDERER_FILES = Object.freeze([
+  "public/vendor/strand-hair/index.js",
+  "public/vendor/strand-hair/strand-hair-worker.js",
+]);
+export const STAGED_BUNDLED_FILES = Object.freeze([
+  ...STAGED_ACTOR_FILES,
+  ...STAGED_GROOM_FILES,
+  ...STAGED_EQUIPMENT_FILES,
+  ...STAGED_RENDERER_FILES,
+]);
+// The local .models/whisper-base.en-mlx copy staged by make demo-setup
+// (demo-models.json) is only usable with BOTH of these files present.
+export const LOCAL_WHISPER_REQUIRED_FILES = Object.freeze(["weights.npz", "config.json"]);
 const HOST_HZ_VALUES = [60, 72, 90];
 const SECRET_KEY_RE = /(TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL)/i;
 
@@ -202,20 +234,26 @@ function hfHubRoot(env) {
 
 // Locate the MLX Whisper model the supervisor will load: STT_MODEL_PATH,
 // then the shipped .models/whisper-base.en-mlx copy, then the HF cache
-// snapshot for STT_MODEL (default whisper-base.en-mlx). Read-only.
+// snapshot for STT_MODEL (default whisper-base.en-mlx). Read-only. The
+// local .models copy needs BOTH weights.npz and config.json; a partial
+// copy left by an interrupted setup must not shadow a complete HF-cache
+// snapshot (run make demo-setup to re-provision the local models).
 export function findWhisperModel({ demoDir = DEMO_DIR, env = process.env, exists = existsSync, readdir = readdirSync } = {}) {
   const ok = (p) => { try { return !!exists(p); } catch { return false; } };
+  const local = join(demoDir, ".models", "whisper-base.en-mlx");
+  const localComplete = LOCAL_WHISPER_REQUIRED_FILES.every((f) => ok(join(local, f)));
+  const norm = (p) => s(p).replace(/\/+$/, "");
+  const usable = (p) => ok(p) && (norm(p) !== norm(local) || localComplete);
   const modelPath = s(env.STT_MODEL_PATH);
   if (modelPath) {
     const p = resolveDemoPath(demoDir, modelPath);
-    return ok(p) ? { path: p, source: "STT_MODEL_PATH" } : null;
+    return usable(p) ? { path: p, source: "STT_MODEL_PATH" } : null;
   }
-  const local = join(demoDir, ".models", "whisper-base.en-mlx");
-  if (ok(local)) return { path: local, source: ".models/whisper-base.en-mlx" };
+  if (localComplete) return { path: local, source: ".models/whisper-base.en-mlx" };
   const repo = s(env.STT_MODEL) || DEFAULT_WHISPER_MODEL;
   if (repo.includes("/") && (repo.startsWith(".") || repo.startsWith("/") || ok(resolveDemoPath(demoDir, repo)))) {
     const p = resolveDemoPath(demoDir, repo);
-    if (ok(p)) return { path: p, source: `STT_MODEL=${repo}` };
+    if (usable(p)) return { path: p, source: `STT_MODEL=${repo}` };
   }
   const cacheDir = join(hfHubRoot(env), `models--${repo.replace(/\//g, "--")}`, "snapshots");
   let snapshots = [];
@@ -381,13 +419,13 @@ export async function runDoctor(opts = {}) {
   }
   if (llmError) {
     add("llm-model", "LLM model (.models GGUF)", "fail", llmError,
-      "Provision .models/Qwen3-4B-Q4_K_M.gguf (or the cached Qwen3-4B / .models/Qwen3-30B-A3B-Q4_K_M.gguf on >=48GB Macs), or set CLINIC_GGUF to a local file. Doctor downloads nothing.");
+      "Run make demo-setup from the repository root to provision the missing local models. Or provision .models/Qwen3-4B-Q4_K_M.gguf (or the cached Qwen3-4B / .models/Qwen3-30B-A3B-Q4_K_M.gguf on >=48GB Macs), or set CLINIC_GGUF to a local file. Doctor downloads nothing.");
   } else {
     let local4b = "";
     try { local4b = exists(join(demoDir, ".models", "Qwen3-4B-Q4_K_M.gguf")) ? "local 4B present; " : ""; } catch { local4b = ""; }
     add("llm-model", "LLM model (.models GGUF)", "pass",
       `${local4b}selected ${llmSelection.alias} (${llmSelection.size}) at ${llmSelection.gguf} [${llmSelection.reason}]`,
-      "Provision .models/Qwen3-4B-Q4_K_M.gguf (or the cached Qwen3-4B / .models/Qwen3-30B-A3B-Q4_K_M.gguf on >=48GB Macs), or set CLINIC_GGUF to a local file. Doctor downloads nothing.");
+      "Run make demo-setup from the repository root to provision the missing local models. Or provision .models/Qwen3-4B-Q4_K_M.gguf (or the cached Qwen3-4B / .models/Qwen3-30B-A3B-Q4_K_M.gguf on >=48GB Macs), or set CLINIC_GGUF to a local file. Doctor downloads nothing.");
   }
 
   const kokoroComplete = (() => { try { return mlxModelComplete({ env, demoDir, exists }); } catch { return false; } })();
@@ -395,20 +433,37 @@ export async function runDoctor(opts = {}) {
   const kokoroStatus = kokoroComplete ? "pass" : (ttsSelection?.device === "mlx" || ttsError) ? "fail" : "warn";
   add("kokoro-model", "Kokoro TTS model (.models/kokoro-8bit)", kokoroStatus,
     kokoroComplete ? `${kokoroDir} complete (kokoro-v1_0.safetensors + voices/af_heart + voices/am_adam)` : `${kokoroDir} incomplete or missing`,
-    "Provision .models/kokoro-8bit with kokoro-v1_0.safetensors and voices/{af_heart,am_adam}.safetensors (see SPEECH.md), or keep the legacy Kokoro venv working.");
+    "Run make demo-setup from the repository root to provision the missing local models. Or provision .models/kokoro-8bit with kokoro-v1_0.safetensors and voices/{af_heart,am_adam}.safetensors (see SPEECH.md), or keep the legacy Kokoro venv working.");
 
   const whisper = findWhisperModel({ demoDir, env, exists, readdir });
   const whisperRepo = s(env.STT_MODEL) || DEFAULT_WHISPER_MODEL;
+  let whisperDetail;
+  if (whisper) {
+    whisperDetail = `${whisper.path} [${whisper.source}]`;
+  } else {
+    const localDir = join(demoDir, ".models", "whisper-base.en-mlx");
+    let localMissing = [];
+    try {
+      if (exists(localDir)) {
+        localMissing = LOCAL_WHISPER_REQUIRED_FILES.filter((f) => {
+          try { return !exists(join(localDir, f)); } catch { return true; }
+        });
+      }
+    } catch { localMissing = []; }
+    whisperDetail = localMissing.length
+      ? `.models/whisper-base.en-mlx incomplete (missing: ${localMissing.join(", ")}); no complete model found for ${whisperRepo}`
+      : `no local model found for ${whisperRepo}`;
+  }
   add("whisper-model", "Whisper STT model (whisper-base.en-mlx)", whisper ? "pass" : "fail",
-    whisper ? `${whisper.path} [${whisper.source}]` : `no local model found for ${whisperRepo}`,
-    `Pre-fetch ${whisperRepo} into the local HF cache (see STT-MLX.md), or copy it to .models/whisper-base.en-mlx and set STT_MODEL_PATH=.models/whisper-base.en-mlx. Runtime stays offline.`);
+    whisperDetail,
+    `Run make demo-setup from the repository root to provision the missing local models, including .models/whisper-base.en-mlx with both weights.npz and config.json. Or pre-fetch ${whisperRepo} into the local HF cache (see STT-MLX.md), or copy it to .models/whisper-base.en-mlx and set STT_MODEL_PATH=.models/whisper-base.en-mlx. Runtime stays offline.`);
 
-  const missingActors = ["public/actors/patient.glb", "public/actors/nurse.glb"].filter((f) => {
+  const missingStaged = STAGED_BUNDLED_FILES.filter((f) => {
     try { return !exists(join(demoDir, f)); } catch { return true; }
   });
-  add("actor-assets", "Staged actor assets", missingActors.length ? "warn" : "pass",
-    missingActors.length ? `missing: ${missingActors.join(", ")}` : "patient.glb + nurse.glb present",
-    "Run make demo-setup from the repository root.");
+  add("actor-assets", "Staged bundled assets (actors, grooms, equipment, renderer)", missingStaged.length ? "fail" : "pass",
+    missingStaged.length ? `missing: ${missingStaged.join(", ")}` : `${STAGED_BUNDLED_FILES.length} staged files present (actors, grooms, equipment, strand renderer)`,
+    "Run make demo-setup from the repository root to stage the pinned bundled assets (assets/sha256.json) into public/.");
 
   const ffmpegPath = which("ffmpeg");
   add("ffmpeg", "ffmpeg binary", ffmpegPath ? "pass" : "warn",

@@ -2,12 +2,13 @@
 // No services, no network, no adb/headset, no port binds.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DEMO_PROFILES,
   REQUIRED_PORTS,
+  STAGED_BUNDLED_FILES,
   chooseProfile,
   demoEnv,
   findWhisperModel,
@@ -30,6 +31,13 @@ function provisionedDemo() {
     "voice-bridge.mjs", "server.mjs", "tts-local.py", "stt-mlx.py",
     "public/clinical-cast.mjs", "public/clinical-room.mjs", "vendor.mjs",
     "public/actors/patient.glb", "public/actors/nurse.glb",
+    "public/actors/mpfb-gown-ed-robert-hayes.cxrhair",
+    "public/actors/mpfb-clinical-nurse-adult.cxrhair",
+    "public/actors/strand-hair.json",
+    "public/xr-assets/medical-equipment/ecg-cart-12-lead.glb",
+    "public/xr-assets/medical-equipment/iv-pole-with-pump.glb",
+    "public/vendor/strand-hair/index.js",
+    "public/vendor/strand-hair/strand-hair-worker.js",
     ".models/Qwen3-30B-A3B-Q4_K_M.gguf", ".models/Qwen3-4B-Q4_K_M.gguf",
     ".models/kokoro-8bit/kokoro-v1_0.safetensors",
     ".models/kokoro-8bit/voices/af_heart.safetensors",
@@ -154,6 +162,7 @@ test("findWhisperModel: STT_MODEL_PATH, .models copy, and HF cache snapshot", ()
 
   const local = provisionedDemo();
   touch(join(local.demoDir, ".models", "whisper-base.en-mlx", "config.json"));
+  touch(join(local.demoDir, ".models", "whisper-base.en-mlx", "weights.npz"));
   assert.equal(
     findWhisperModel({ demoDir: local.demoDir, env: { ...local.env, HF_HUB_CACHE: local.demoDir } }).source,
     ".models/whisper-base.en-mlx",
@@ -167,6 +176,57 @@ test("findWhisperModel: STT_MODEL_PATH, .models copy, and HF cache snapshot", ()
   assert.equal(findWhisperModel({ demoDir: viaPath.demoDir, env: { STT_MODEL_PATH: ".models/nope" } }), null);
 });
 
+test("findWhisperModel: local .models copy needs BOTH weights.npz and config.json", () => {
+  // config only -> incomplete: with no HF cache fallback it is not usable.
+  const configOnly = provisionedDemo();
+  touch(join(configOnly.demoDir, ".models", "whisper-base.en-mlx", "config.json"));
+  assert.equal(
+    findWhisperModel({ demoDir: configOnly.demoDir, env: { ...configOnly.env, HF_HUB_CACHE: configOnly.demoDir } }),
+    null,
+  );
+
+  // weights only -> incomplete: must not shadow a complete HF cache snapshot...
+  const weightsOnly = provisionedDemo();
+  touch(join(weightsOnly.demoDir, ".models", "whisper-base.en-mlx", "weights.npz"));
+  assert.equal(
+    findWhisperModel({ demoDir: weightsOnly.demoDir, env: weightsOnly.env }).source,
+    "HF cache mlx-community/whisper-base.en-mlx",
+  );
+  // ...and with no cache it is null, never the partial local copy.
+  assert.equal(
+    findWhisperModel({ demoDir: weightsOnly.demoDir, env: { ...weightsOnly.env, HF_HUB_CACHE: weightsOnly.demoDir } }),
+    null,
+  );
+
+  // An explicit STT_MODEL_PATH at the local copy is held to the same rule.
+  assert.equal(
+    findWhisperModel({ demoDir: weightsOnly.demoDir, env: { STT_MODEL_PATH: ".models/whisper-base.en-mlx" } }),
+    null,
+  );
+  touch(join(weightsOnly.demoDir, ".models", "whisper-base.en-mlx", "config.json"));
+  assert.equal(
+    findWhisperModel({ demoDir: weightsOnly.demoDir, env: { STT_MODEL_PATH: ".models/whisper-base.en-mlx" } }).source,
+    "STT_MODEL_PATH",
+  );
+});
+
+test("staged bundled files mirror the pinned assets/sha256.json staging (actors, grooms, equipment, renderer)", () => {
+  assert.deepEqual([...STAGED_BUNDLED_FILES], [
+    "public/actors/patient.glb",
+    "public/actors/nurse.glb",
+    "public/actors/mpfb-gown-ed-robert-hayes.cxrhair",
+    "public/actors/mpfb-clinical-nurse-adult.cxrhair",
+    "public/actors/strand-hair.json",
+    "public/xr-assets/medical-equipment/ecg-cart-12-lead.glb",
+    "public/xr-assets/medical-equipment/iv-pole-with-pump.glb",
+    "public/vendor/strand-hair/index.js",
+    "public/vendor/strand-hair/strand-hair-worker.js",
+  ]);
+  // One staged output per pinned input in assets/sha256.json (demo-assets.mjs).
+  const pinned = JSON.parse(readFileSync(new URL("../assets/sha256.json", import.meta.url), "utf8"));
+  assert.equal(Object.keys(pinned).length, STAGED_BUNDLED_FILES.length);
+});
+
 test("offline doctor passes a fully provisioned temp demo and skips headset/network checks", async () => {
   const opts = doctorOpts();
   const result = await runDoctor(opts);
@@ -177,6 +237,7 @@ test("offline doctor passes a fully provisioned temp demo and skips headset/netw
   assert.equal(checks["kokoro-model"].status, "pass");
   assert.equal(checks["whisper-model"].status, "pass");
   assert.equal(checks["host-binary"].status, "pass");
+  assert.equal(checks["actor-assets"].status, "pass");
   assert.equal(checks["profile-env"].status, "pass");
   assert.match(checks["profile-env"].detail, /CLINIC_RASTER=2176/);
   assert.equal(checks["lan-address"].status, "skip");
@@ -204,14 +265,72 @@ test("offline doctor reports missing provisioned paths with remediation, without
   });
   const checks = byId(result);
   assert.equal(result.ok, false);
-  for (const id of ["supervisor-files", "host-binary", "stt-python", "llama-server", "llm-model", "whisper-model"]) {
+  for (const id of ["supervisor-files", "host-binary", "stt-python", "llama-server", "llm-model", "whisper-model", "actor-assets"]) {
     assert.equal(checks[id].status, "fail", id);
     assert.match(checks[id].remediation, /./, `${id} needs remediation`);
   }
   assert.match(checks["llm-model"].detail, /Qwen3-4B|No local LLM/i);
+  assert.match(checks["llm-model"].remediation, /make demo-setup/);
   assert.match(checks["whisper-model"].detail, /whisper-base\.en-mlx/);
+  assert.match(checks["whisper-model"].remediation, /make demo-setup/);
+  assert.match(checks["whisper-model"].remediation, /weights\.npz/);
+  assert.match(checks["whisper-model"].remediation, /config\.json/);
+  assert.match(checks["actor-assets"].detail, /patient\.glb/);
+  assert.match(checks["actor-assets"].detail, /medical-equipment/);
+  assert.match(checks["actor-assets"].detail, /vendor\/strand-hair/);
+  assert.match(checks["actor-assets"].remediation, /make demo-setup/);
   assert.equal(checks["ffmpeg"].status, "warn");
   assert.match(checks["ffmpeg"].remediation, /ffmpeg/);
+});
+
+test("doctor fails (not warns) when a staged actor, groom, equipment or renderer file is missing", async () => {
+  for (const missing of [
+    "public/actors/nurse.glb",
+    "public/actors/mpfb-gown-ed-robert-hayes.cxrhair",
+    "public/xr-assets/medical-equipment/ecg-cart-12-lead.glb",
+    "public/vendor/strand-hair/strand-hair-worker.js",
+  ]) {
+    const opts = doctorOpts();
+    rmSync(join(opts.__base.demoDir, missing));
+    const result = await runDoctor(opts);
+    const checks = byId(result);
+    assert.equal(result.ok, false, missing);
+    assert.equal(checks["actor-assets"].status, "fail", missing);
+    assert.match(checks["actor-assets"].detail, new RegExp(missing.replace(/\//g, "\\/")), missing);
+    assert.match(checks["actor-assets"].remediation, /make demo-setup/, missing);
+  }
+});
+
+test("doctor fails when the local Whisper copy is incomplete, naming the missing file", async () => {
+  for (const present of ["weights.npz", "config.json"]) {
+    const { demoDir, env } = provisionedDemo();
+    touch(join(demoDir, ".models", "whisper-base.en-mlx", present));
+    const hf = mkdtempSync(join(tmpdir(), "demo-hf-empty-"));
+    const result = await runDoctor({
+      demoDir,
+      env: { ...env, HF_HUB_CACHE: hf },
+      offline: true,
+      platformName: "darwin",
+      archName: "arm64",
+      nodeVersion: "v22.11.0",
+      chip: "Apple M1 Max",
+      ramGB: 64,
+      which: (n) => `/fake/bin/${n}`,
+      checkPort: async () => true,
+    });
+    const checks = byId(result);
+    assert.equal(result.ok, false, present);
+    assert.equal(checks["whisper-model"].status, "fail", present);
+    assert.match(checks["whisper-model"].detail, /incomplete/, present);
+    assert.match(
+      checks["whisper-model"].detail,
+      present === "weights.npz" ? /missing: config\.json/ : /missing: weights\.npz/,
+      present,
+    );
+    assert.match(checks["whisper-model"].remediation, /make demo-setup/, present);
+    assert.match(checks["whisper-model"].remediation, /weights\.npz/, present);
+    assert.match(checks["whisper-model"].remediation, /config\.json/, present);
+  }
 });
 
 test("doctor flags wrong platform/arch/Node and invalid profile env as failures", async () => {

@@ -24,9 +24,9 @@
 //      [--idle <seconds>] [--max-response-ms <ms>]  (scenario runs only)
 //   3. Read <out>/quest-voice-evidence.json + <out>/quest-voice-turn*.png.
 //
-// Env (all optional; no hardedded machine paths):
+// Env (all optional; no machine-specific paths):
 //   IWSDK_HARNESS_DIR  dir containing node_modules/iwer/build/iwer.min.js and
-//                      iwer_quest_host_inject.js (required; never hardcoded).
+//                      iwer_quest_host_inject.js (optional override for the bundled driver).
 //   CDP_URL            default http://127.0.0.1:19222/json (loopback only).
 //   HOST_BASE          default http://127.0.0.1:8080 (must stay loopback).
 //   EXAM_DEMO_URL      default http://127.0.0.1:2567 (must stay loopback).
@@ -996,7 +996,7 @@ async function main() {
   const wsImpl = loadWsImpl();
   for (const f of [IWER_BUNDLE, HOST_INJECT]) {
     if (!fs.existsSync(f)) {
-      throw new Error(`missing harness file ${f} (set IWSDK_HARNESS_DIR to the iwer harness dir)`);
+      throw new Error(`missing harness file ${f} (run make demo-setup and check any IWSDK_HARNESS_DIR override)`);
     }
   }
 

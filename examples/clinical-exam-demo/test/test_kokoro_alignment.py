@@ -30,7 +30,7 @@ import wave
 from pathlib import Path
 from types import SimpleNamespace
 
-HOME = Path(os.environ.get("HOME", "/Users/patrick"))
+HOME = Path.home()
 os.environ.setdefault(
     "HF_HOME", str(HOME / ".openclinxr-tools" / "kokoro" / "hf-cache")
 )

@@ -4,11 +4,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   parseArgs, buildRunnerArgs, effectiveRaster, redactLogText,
   parseAdbForwardList, forwardDecision, buildForwardArgs, buildForwardRemoveArgs,
   buildReverseRemoveArgs, viewerTabs, uniqueViewerTab, main,
   RUNNER_BASE_ARGS, FORWARD_LOCAL, FORWARD_REMOTE, REVERSE_SPEC,
+  KILL_GRACE_MS, isMainModule,
 } from "../demo-launch.mjs";
 
 // ---------------------------------------------------------------- fakes
@@ -65,24 +70,28 @@ FakeWebSocket.idle = true;
 
 // Builds injected deps with recording spawn/exec. behaviord:
 function makeHarness(over = {}) {
-  const calls = { spawn: [], exec: [] };
+  const calls = { spawn: [], exec: [], events: [] };
   const children = [];
-  const clinic =
-    over.clinic ??
-    (() => {
-      const c = new FakeChild("clinic");
-      if (over.clinicExitBeforeReady != null) {
-        queueMicrotask(() => c.emitClose(over.clinicExitBeforeReady, null));
-      } else {
-        queueMicrotask(() => c.stdout.emit("data", Buffer.from("warm\nClinical services ready. Run npm run quest\n")));
-      }
-      return c;
-    })();
+  const clinicIsDefault = over.clinic == null;
+  const clinic = over.clinic ?? new FakeChild("clinic");
 
   const spawnFn = (cmd, args, opts) => {
     calls.spawn.push({ cmd, args: [...args], opts });
+    calls.events.push(`spawn:${args[0]}`);
     let child;
-    if (args[0] === "start-clinic.mjs") child = clinic;
+    if (args[0] === "start-clinic.mjs") {
+      child = clinic;
+      // A real child only produces output/closes once spawned, so defer the
+      // fake clinic's ready/exit until spawn (the launcher now awaits adb
+      // preflight execs before spawning it).
+      if (clinicIsDefault) {
+        if (over.clinicExitBeforeReady != null) {
+          queueMicrotask(() => clinic.emitClose(over.clinicExitBeforeReady, null));
+        } else {
+          queueMicrotask(() => clinic.stdout.emit("data", Buffer.from("warm\nClinical services ready. Run npm run quest\n")));
+        }
+      }
+    }
     else if (args[0] === "quest-viewer.mjs") {
       child = new FakeChild("viewer");
       if (!over.viewerStaysOpen) queueMicrotask(() => child.emitClose(over.viewerExit ?? 0, null));
@@ -96,6 +105,7 @@ function makeHarness(over = {}) {
 
   const execFn = async (file, args) => {
     calls.exec.push([file, [...args]]);
+    calls.events.push(`exec:${args.join(" ")}`);
     const a = args.join(" ");
     if (a === "devices -l") return { stdout: over.devices ?? "List of devices attached\nSERIAL1\tdevice product:x model:Quest_3\n", stderr: "" };
     if (a.endsWith("shell getprop ro.product.model")) return { stdout: over.model ?? "Quest 3\n", stderr: "" };
@@ -181,6 +191,28 @@ test("effectiveRaster: rounds default 2176, explicit validated, same as host", (
   assert.throws(() => effectiveRaster({ CLINIC_RASTER: "abc" }), /CLINIC_RASTER/);
 });
 
+test("KILL_GRACE_MS exceeds start-clinic's 5s graceful SIGKILL escalation", () => {
+  // start-clinic.mjs close() SIGKILLs its own children after 5s; the
+  // launcher must give it longer than that before SIGKILLing the clinic.
+  assert.ok(KILL_GRACE_MS > 5000, `KILL_GRACE_MS=${KILL_GRACE_MS}`);
+});
+
+test("isMainModule follows symlinks to the real module file", () => {
+  const real = fileURLToPath(new URL("../demo-launch.mjs", import.meta.url));
+  const metaUrl = pathToFileURL(real).href;
+  const dir = mkdtempSync(join(tmpdir(), "demo-launch-main-"));
+  try {
+    const link = join(dir, "demo-launch-link.mjs");
+    symlinkSync(real, link);
+    assert.equal(isMainModule(link, metaUrl), true);
+    assert.equal(isMainModule(real, metaUrl), true);
+    assert.equal(isMainModule(join(dir, "nope.mjs"), metaUrl), false);
+    assert.equal(isMainModule(undefined, metaUrl), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("redactLogText strips token params and userinfo", () => {
   const s = "GET http://127.0.0.1:8080/?token=SECRET&mode=xr and https://u:p@h/x?access_token=SECRET2";
   const r = redactLogText(s);
@@ -250,6 +282,41 @@ test("main invalid CLINIC_RASTER: exit 2 before spawn", async () => {
   const h = makeHarness({ env: { CLINIC_RASTER: "1234" } });
   assert.equal(await main([], h.deps), 2);
   assert.equal(h.calls.spawn.length, 0);
+  assert.equal(h.calls.exec.length, 0, "raster validation precedes adb preflight");
+});
+
+test("preflight ordering: adb devices + Quest confirm before clinic spawn; reverse creation after clinic spawn", async () => {
+  const h = makeHarness();
+  const p = main([], h.deps);
+  await waitFor(() => h.spawnedScripts().includes("quest-viewer.mjs"));
+  h.signals.emit("SIGINT");
+  assert.equal(await p, 130);
+  const ev = h.calls.events;
+  const devicesIdx = ev.indexOf("exec:devices -l");
+  const modelIdx = ev.findIndex((e) => e.endsWith("shell getprop ro.product.model"));
+  const clinicIdx = ev.indexOf("spawn:start-clinic.mjs");
+  const revCreateIdx = ev.indexOf("exec:-s SERIAL1 reverse tcp:8080 tcp:8080");
+  assert.ok(devicesIdx >= 0 && modelIdx > devicesIdx && clinicIdx > modelIdx,
+    `preflight must precede clinic spawn: ${ev.join(";")}`);
+  assert.ok(revCreateIdx > clinicIdx,
+    `mapping creation must stay after clinic spawn/ready: ${ev.join(";")}`);
+});
+
+test("no ready Quest: fails before clinic spawn (devices probe only, no getprop/mappings/viewer)", async () => {
+  const h = makeHarness({ devices: "List of devices attached\nSERIAL1\tunauthorized\n" });
+  assert.equal(await main([], h.deps), 1);
+  assert.equal(h.calls.spawn.length, 0, "clinic must not spawn without a Quest");
+  assert.deepEqual(h.execArgs(), ["devices -l"]);
+  assert.match(h.err(), /no ready Quest/);
+});
+
+test("non-Quest device: model check fails before clinic spawn (no viewer/mappings)", async () => {
+  const h = makeHarness({ model: "Pixel 8\n" });
+  assert.equal(await main([], h.deps), 1);
+  assert.equal(h.calls.spawn.length, 0, "clinic must not spawn without a Quest");
+  assert.match(h.err(), /is not a Quest headset/);
+  assert.ok(!h.execArgs().some((a) => a.includes("reverse") || a.includes("forward")),
+    `no mapping creation: ${h.execArgs().join(";")}`);
 });
 
 test("non-record: clinic+viewer, SIGINT stops clinic (130), removes own reverse only, no forward/runner", async () => {
@@ -290,19 +357,25 @@ test("ANDROID_SERIAL selects among multiple ready devices", async () => {
   assert.ok(h.execArgs().some((a) => a.startsWith("-s SERIAL2 reverse")));
 });
 
-test("multiple devices without ANDROID_SERIAL: fail closed, clinic stopped, no viewer", async () => {
+test("multiple devices without ANDROID_SERIAL: fail closed before clinic spawn, no viewer", async () => {
   const h = makeHarness({ devices: "List of devices attached\nS1\tdevice\nS2\tdevice\n" });
   assert.equal(await main([], h.deps), 1);
-  assert.deepEqual(h.spawnedScripts(), ["start-clinic.mjs"]);
-  assert.ok(h.clinic.kills.includes("SIGTERM"));
+  assert.equal(h.calls.spawn.length, 0, "clinic must not spawn when no serial is selected");
   assert.match(h.err(), /multiple ready devices/);
+  assert.ok(!h.execArgs().some((a) => a.includes("getprop")), "no serial selected, no Quest confirm");
+  assert.ok(!h.execArgs().some((a) => a.includes("reverse")), "no mapping creation");
 });
 
-test("clinic exits before ready: propagates code, no adb/viewer", async () => {
+test("clinic exits before ready: propagates code, adb preflight only, no mappings/viewer", async () => {
   const h = makeHarness({ clinicExitBeforeReady: 3 });
   assert.equal(await main([], h.deps), 3);
   assert.deepEqual(h.spawnedScripts(), ["start-clinic.mjs"]);
-  assert.equal(h.calls.exec.length, 0);
+  // Preflight (devices + Quest confirm) runs before the clinic spawn; the
+  // clinic dying before ready means no mapping creation and no viewer.
+  assert.deepEqual(h.execArgs(), [
+    "devices -l",
+    "-s SERIAL1 shell getprop ro.product.model",
+  ]);
 });
 
 test("viewer failure: propagates code, clinic stopped, own reverse removed", async () => {
@@ -340,7 +413,7 @@ test("record: pre-existing unique viewer tab is reused (no duplicate viewer spaw
 test("record: exact pre-existing forward+reverse are reused and NOT removed", async () => {
   const h = makeHarness({
     tabs: () => [VIEWER_TAB],
-    reverseList: "SERIAL1 tcp:8080 tcp:8080\n",
+    reverseList: "UsbFfs tcp:8080 tcp:8080\n",
     forwardList: `SERIAL1 ${FORWARD_LOCAL} ${FORWARD_REMOTE}\n`,
   });
   assert.equal(await main(["--record"], h.deps), 0);
@@ -363,7 +436,7 @@ test("record: forward collision fails closed before viewer/runner, nothing remov
 });
 
 test("record: reverse collision fails closed (viewer check preserved)", async () => {
-  const h = makeHarness({ reverseList: "SERIAL1 tcp:8080 tcp:1234\n" });
+  const h = makeHarness({ reverseList: "UsbFfs tcp:8080 tcp:1234\n" });
   assert.equal(await main(["--record"], h.deps), 1);
   assert.deepEqual(h.spawnedScripts(), ["start-clinic.mjs"]);
   assert.match(h.err(), /refusing to steal/);
@@ -424,7 +497,7 @@ test("record: adb mappings changed after creation are NOT removed", async () => 
     tabs: () => [VIEWER_TAB],
     // first --list (creation decision): free -> created by us;
     // later --list (cleanup): spec now points elsewhere -> hands off
-    reverseList: () => (++revLists === 1 ? "" : "SERIAL1 tcp:8080 tcp:9999\n"),
+    reverseList: () => (++revLists === 1 ? "" : "UsbFfs tcp:8080 tcp:9999\n"),
     forwardList: () => (++fwdLists === 1 ? "" : `SERIAL1 ${FORWARD_LOCAL} tcp:9999\n`),
   });
   assert.equal(await main(["--record"], h.deps), 0);

@@ -14,16 +14,21 @@ install_missing() {
   fi
   brew install "$@"
 }
-for pair in node:node npm:node uv:uv go:go llama-server:llama.cpp espeak-ng:espeak-ng ffmpeg:ffmpeg ffprobe:ffmpeg; do
+command -v node >/dev/null || install_missing node
+if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 && process.arch === "arm64" ? 0 : 1)'; then
+  echo "Select an arm64 Node.js 22 or newer on PATH before setup (current: $(command -v node))." >&2
+  exit 1
+fi
+for pair in npm:node uv:uv go:go llama-server:llama.cpp espeak-ng:espeak-ng ffmpeg:ffmpeg ffprobe:ffmpeg; do
   command -v "${pair%%:*}" >/dev/null || install_missing "${pair#*:}"
 done
 command -v adb >/dev/null || install_missing --cask android-platform-tools
 [[ -x '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' ]] || install_missing --cask google-chrome
-node -e 'if (+process.versions.node.split(".")[0]<22) {console.error("Select Node.js 22 or later.");process.exit(1)}'
 make -C ../.. build
 npm ci --no-audit --no-fund --ignore-scripts
 npm run vendor
 node demo-assets.mjs
+node demo-assets.mjs --check
 for env in mlx tts-mlx; do
   dir=".venv-$env"
   if [[ ! -x "$dir/bin/python" ]]; then

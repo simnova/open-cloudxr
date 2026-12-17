@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-// demo-launch.mjs — single foreground launcher: clinic (--rounds) -> Quest
-// viewer -> (with --record) unique-idle check -> quest-voice-e2e runner.
+// demo-launch.mjs — single foreground launcher: adb Quest preflight ->
+// clinic (--rounds) -> Quest viewer -> (with --record) unique-idle check ->
+// quest-voice-e2e runner. The preflight runs before the clinic so an
+// expensive startup never happens with no headset connected.
 //
 //   node demo-launch.mjs [--record] [runner options]
 //
@@ -10,7 +12,8 @@
 // tabs are never closed or navigated by this launcher (the runner itself
 // restores its own tab). Logs are teed through with token params redacted.
 import { spawn, execFile } from "node:child_process";
-import { dirname } from "node:path";
+import { realpathSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   parseAdbDevices, selectSerial, confirmQuestDevice,
@@ -22,7 +25,10 @@ export const READY_LINE = "Clinical services ready";
 export const LAUNCH_READY_TIMEOUT_MS = 5 * 60 * 1000;
 export const VIEWER_WAIT_TIMEOUT_MS = 120 * 1000;
 export const VIEWER_POLL_MS = 1000;
-export const KILL_GRACE_MS = 5000;
+// Longer than start-clinic.mjs close()'s own 5s SIGTERM->SIGKILL escalation
+// for its children, so this launcher never SIGKILLs the clinic (cutting off
+// its graceful cleanup) at the exact moment the clinic is escalating.
+export const KILL_GRACE_MS = 10000;
 export const CLINIC_URL = "http://127.0.0.1:2567/";
 export const VIEWER_HTTP_PORT = 8080;
 export const REVERSE_SPEC = `tcp:${VIEWER_HTTP_PORT}`;
@@ -471,7 +477,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         let changed = false;
         try {
           const list = await execFn(ADB, ["-s", serial, "reverse", "--list"]);
-          changed = parseAdbReverseList(list.stdout).some(
+          changed = parseAdbReverseList(list.stdout, serial).some(
             (e) => e.serial === serial && e.hostSpec === spec && e.targetSpec !== spec,
           );
         } catch { changed = true; }
@@ -483,7 +489,22 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
 
   let exitCode = 0;
   let clinicRec = null;
+  let serial = null;
   try {
+    // Preflight BEFORE starting the clinic: pick the adb serial and confirm
+    // it is a Quest, so an expensive clinic startup (model loads, warmup)
+    // never happens with no headset connected. Actual adb mapping creation
+    // (reverse/forward below) deliberately stays after the clinic is ready.
+    // Device selection: $ANDROID_SERIAL wins, else exactly one ready device.
+    const devOut = await execFn(ADB, ["devices", "-l"]);
+    throwIfStopping();
+    serial = selectSerial(
+      parseAdbDevices(devOut.stdout),
+      String(env.ANDROID_SERIAL ?? "").trim() || undefined,
+    );
+    await confirmQuestDevice(execFn, ADB, serial);
+    throwIfStopping();
+
     out.write(`[demo-launch] starting clinic (--rounds, CLINIC_RASTER=${raster})${opts.record ? " + record" : ""}\n`);
     const clinic = spawnFn(process.execPath, ["start-clinic.mjs", "--rounds"], {
       cwd: demoDir, env: childEnv, stdio: ["ignore", "pipe", "pipe"],
@@ -496,20 +517,11 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     throwIfStopping();
     if (clinicRec.closed) throw fail(1, "clinic stopped right after becoming ready");
 
-    // Device selection: $ANDROID_SERIAL wins, else exactly one ready device.
-    const devOut = await execFn(ADB, ["devices", "-l"]);
-    const serial = selectSerial(
-      parseAdbDevices(devOut.stdout),
-      String(env.ANDROID_SERIAL ?? "").trim() || undefined,
-    );
-    await confirmQuestDevice(execFn, ADB, serial);
-    throwIfStopping();
-
     // Reverse tcp:8080 — create only when free, reuse exact, never steal.
     // Done here (before quest-viewer) so ownership is unambiguous; the
     // viewer then sees its own "skip" decision for the spec.
     const revList = await execFn(ADB, ["-s", serial, "reverse", "--list"]);
-    const revDecision = reverseDecision(parseAdbReverseList(revList.stdout), serial, REVERSE_SPEC);
+    const revDecision = reverseDecision(parseAdbReverseList(revList.stdout, serial), serial, REVERSE_SPEC);
     if (revDecision === "create") {
       await execFn(ADB, buildReverseArgs(serial, REVERSE_SPEC));
       state.ownedReverse = { serial, spec: REVERSE_SPEC };
@@ -588,7 +600,19 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   return exitCode;
 }
 
-const isMain = process.argv[1] != null && import.meta.url === pathToFileURL(process.argv[1]).href;
+// Entrypoint check that follows symlinks: Node resolves import.meta.url to
+// the real file, so comparing it against a symlinked argv[1] (e.g. a bin
+// symlink) would silently never run main. Compare realpaths on both sides.
+export function isMainModule(entryPath, metaUrl = import.meta.url) {
+  if (entryPath == null) return false;
+  try {
+    return realpathSync(resolve(String(entryPath))) === realpathSync(fileURLToPath(metaUrl));
+  } catch {
+    try { return pathToFileURL(resolve(String(entryPath))).href === metaUrl; } catch { return false; }
+  }
+}
+
+const isMain = isMainModule(process.argv[1]);
 if (isMain) {
   const {demoEnv} = await import("./demo-doctor.mjs");
   process.exitCode = await main(process.argv.slice(2), {env: demoEnv()});

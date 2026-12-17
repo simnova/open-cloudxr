@@ -564,12 +564,17 @@ export async function confirmQuestDevice(execFn, adb, serial) {
   return model;
 }
 
-export function parseAdbReverseList(text) {
+export function parseAdbReverseList(text, selectedSerial) {
+  // Unlike "forward --list", "adb -s SERIAL reverse --list" is scoped
+  // to one device. Its first field can be a transport name (e.g. UsbFfs).
   const out = [];
   for (const line of String(text ?? "").split("\n")) {
     const t = line.trim();
     if (!t) continue;
-    const [serial, hostSpec, targetSpec] = t.split(/\s+/);
+    const parts = t.split(/\s+/);
+    if (parts.length !== 3 && parts.length !== 2) continue;
+    const [hostSpec, targetSpec] = parts.slice(-2);
+    const serial = selectedSerial || (parts.length === 3 && parts[0]);
     if (serial && hostSpec && targetSpec) out.push({ serial, hostSpec, targetSpec });
   }
   return out;
@@ -701,7 +706,7 @@ export async function planView(opts, deps = {}) {
     serial = selectSerial(parseAdbDevices(devOut.stdout), opts.serial);
     await confirmQuestDevice(execFn, adb, serial);
     const revOut = await execFn(adb, ["-s", serial, "reverse", "--list"]);
-    reverse = reverseDecision(parseAdbReverseList(revOut.stdout), serial, spec);
+    reverse = reverseDecision(parseAdbReverseList(revOut.stdout, serial), serial, spec);
     if (reverse === "create") {
       commands.push([adb, ...buildReverseArgs(serial, spec)]);
       await execFn(adb, buildReverseArgs(serial, spec));
@@ -715,7 +720,7 @@ export async function planView(opts, deps = {}) {
       const devOut = await execFn(adb, ["devices", "-l"]);
       serial = selectSerial(parseAdbDevices(devOut.stdout), opts.serial);
       const revOut = await execFn(adb, ["-s", serial, "reverse", "--list"]);
-      reverse = reverseDecision(parseAdbReverseList(revOut.stdout), serial, spec);
+      reverse = reverseDecision(parseAdbReverseList(revOut.stdout, serial), serial, spec);
     } catch (err) {
       warnings.push(`dry-run adb probe skipped: ${err?.message ?? err}`);
       serial = opts.serial || "<quest-serial>";

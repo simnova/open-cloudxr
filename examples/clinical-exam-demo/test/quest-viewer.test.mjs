@@ -618,3 +618,11 @@ test("(qv28) calibratedDimsOk takes explicit raster: square tex, projection laye
     false,
   );
 });
+
+test("adb reverse lists are scoped to the requested Quest even with a USB transport label", () => {
+  for (const prefix of ["UsbFfs ", ""]) {
+    const parse = target => parseAdbReverseList(prefix + "tcp:8080 " + target, "QUEST");
+    assert.equal(reverseDecision(parse("tcp:8080"), "QUEST", "tcp:8080"), "skip");
+    assert.throws(() => reverseDecision(parse("tcp:9999"), "QUEST", "tcp:8080"), /occupied/);
+  }
+});
