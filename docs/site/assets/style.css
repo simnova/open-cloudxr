@@ -875,6 +875,52 @@ td.num, th.num { text-align: right; font-family: var(--font-mono); }
   .cards-grid { grid-template-columns: 1fr; }
   .vs-grid { grid-template-columns: 1fr; }
   .steps-strip { grid-template-columns: 1fr; }
-  .fov-demo { grid-template-columns: 1fr; }
+  .fov-demo { grid-template-columns: minmax(0, 1fr); }
+  .fov-canvas { max-width: 100%; height: auto; aspect-ratio: 1; }
   .compare-highlights { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* First-run guides */
+html { scroll-padding-top: 76px; }
+.sample-link, .sample-intro {
+  display: flex;
+  gap: 24px;
+  align-items: center;
+  margin: 0 0 28px;
+  color: var(--text);
+}
+.sample-link {
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-subtle);
+}
+.sample-link:hover { border-color: var(--accent); text-decoration: none; }
+.sample-link img, .sample-intro video { display: block; border-radius: 8px; }
+.sample-link p { margin: 4px 0; color: var(--text-muted); }
+.sample-link span { color: var(--accent); font-size: .92rem; }
+.sample-link strong { font-size: 1.1rem; }
+.sample-intro video { width: 43%; max-width: 380px; aspect-ratio: 1; }
+.sample-intro h1 { text-wrap: balance; font-size: clamp(2rem, 4vw, 3rem); margin: 0; line-height: 1.12; letter-spacing: -.04em; }
+.sample-intro p { color: var(--text-muted); }
+.content details { padding: 14px 0; border-bottom: 1px solid var(--border); }
+.content summary { font-weight: 600; cursor: pointer; }
+.content summary::marker { color: var(--accent); }
+@media (max-width: 980px) {
+  .topbar { flex-wrap: wrap; height: auto; padding: 8px 16px; gap: 6px; }
+  .topnav { overflow-x: auto; white-space: nowrap; max-width: 100%; }
+  .topnav a { padding: 6px; }
+  html { scroll-padding-top: 106px; }
+}
+@media (max-width: 680px) {
+  .sample-intro { flex-direction: column; gap: 8px; }
+  .sample-intro video { width: 100%; }
+  .sample-link { flex-direction: column; gap: 12px; align-items: start; }
+  .sample-link img { width: 100%; height: 150px; object-fit: cover; }
+  .content { overflow-wrap: anywhere; }
+  .hero { padding: 20px; margin-bottom: 18px; }
+  .hero h1 { font-size: 1.85rem; }
+  .tab-panel { padding: 14px; }
+  .topnav .icon-btn { position: absolute; right: 16px; top: 6px; }
+  .brand .badge { display: none; }
 }

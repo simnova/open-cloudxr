@@ -17,6 +17,7 @@
     <nav class="topnav">
       <a class="active" href="./index.html">Overview</a>
       <a href="./quickstart.html">Quickstart</a>
+      <a href="./bedside.html">Bedside demo</a>
       <a href="./architecture.html">Architecture</a>
       <a href="./cloudxr-js.html">vs. CloudXR.js</a>
       <a href="https://github.com/simnova/open-cloudxr" target="_blank" rel="noopener">GitHub</a>
@@ -31,7 +32,8 @@
         <a class="active" href="./index.html">Overview</a>
         <a href="#quest-vs-unlocked">Raw vs. Unlocked</a>
         <a href="#visual-compare">Visual Comparison</a>
-        <a href="./quickstart.html">Quickstart (3 min)</a>
+        <a href="./quickstart.html">Quickstart</a>
+        <a href="./bedside.html">Bedside demo</a>
         <a href="./quickstart.html#cli">CLI Reference</a>
       </div>
       <div class="sidebar-group">
@@ -51,25 +53,20 @@
 
     <main class="content">
       <section class="hero">
-        <div class="hero-eyebrow">
-          <span class="badge blue">macOS Apple Silicon Today · Windows &amp; Linux Planned</span>
-          <span class="badge green">HTTP/3 WebTransport + WebCodecs</span>
-          <span class="badge">Single 8 MB Native Binary</span>
-        </div>
-        <h1>Desktop-grade 90 Hz VR on any Meta Quest 3 — right inside stock Quest Browser.</h1>
-        <p class="lead">
-          <code>opencloudxr</code> turns your <strong>Apple Silicon Mac</strong> into a desktop VR rig that streams to a
-          stock <strong>Meta Quest 3</strong> at <strong>87.3–88.6 Hz live over Wi-Fi 6</strong> — with
-          <strong>zero sideloaded APKs, zero cables, zero Docker, zero Node, zero Xcode setup</strong>. If you can run
-          one binary on your Mac and scan a QR code in Quest Browser, you are in VR in under 30 seconds.
-        </p>
+        <div class="hero-eyebrow"><span class="badge green">Apple Silicon</span><span class="badge blue">WebXR</span></div>
+        <h1>Render on your Mac. Step into VR on Quest.</h1>
+        <p class="lead">OpenCloudXR streams a stereo view over Wi-Fi to Quest Browser. Try the test pattern on your Mac, or run a bedside simulation and talk to a patient and nurse.</p>
         <div class="cta-row">
-          <a class="btn primary" href="https://github.com/simnova/open-cloudxr/releases/tag/v0.1.0-alpha.2" target="_blank" rel="noopener">Download v0.1.0-alpha.2 (macOS arm64) &darr;</a>
-          <a class="btn secondary" href="./quickstart.html">Quickstart Guide &rarr;</a>
-          <a class="btn secondary" href="./architecture.html">Interactive Architecture</a>
-          <a class="btn secondary" href="./cloudxr-js.html">vs. CloudXR.js</a>
+          <a class="btn primary" href="./quickstart.html">Start on Mac &rarr;</a>
+          <a class="btn secondary" href="./bedside.html">Try the Quest 3 demo &rarr;</a>
         </div>
       </section>
+      <a class="sample-link" href="./bedside.html">
+        <img src="./assets/bedside.jpg" alt="Robert and Maria in the virtual exam room" width="128" height="128">
+        <div><strong>Bedside rounds</strong>
+        <p>Look at Robert and ask about his pain. Turn to Maria for his vital signs. Your Mac handles speech and generates their replies locally.</p>
+        <span>Watch the 31-second preview and get started &rarr;</span></div>
+      </a>
 
       <div class="stats-grid">
         <div class="stat-card">
@@ -291,47 +288,11 @@
         </div>
       </div>
 
-      <h2>Try It in 30 Seconds (Zero Prerequisites)</h2>
-      <p>
-        Download the single 3.35 MB release archive on any Apple Silicon Mac — no Go, Xcode, Docker, or Node
-        required — and verify live dual-eye VideoToolbox encoding even before putting on a headset.
-      </p>
-
-      <div class="steps-strip" aria-label="Three steps, zero headset installs">
-        <div class="step-card">
-          <span class="step-num">1</span>
-          <div><strong>Launch 1 binary on Mac</strong><p>Run <code>opencloudxr serve</code> — cert, dashboard &amp; QR appear instantly.</p></div>
-        </div>
-        <div class="step-card">
-          <span class="step-num">2</span>
-          <div><strong>Scan QR in Quest Browser</strong><p>No APKs, no ADB, no cables — stock Meta Quest Browser only.</p></div>
-        </div>
-        <div class="step-card">
-          <span class="step-num">3</span>
-          <div><strong>Step into 90 Hz desktop VR</strong><p>Local PBR or any <code>--url</code> WebXR site, live in under 30s.</p></div>
-        </div>
-      </div>
-      <p><strong>3 Steps. Zero Headset Installs.</strong></p>
-
-      <div class="code-wrap">
-        <div class="code-head">
-          <span>macOS 14+ · Apple Silicon · Prebuilt v0.1.0-alpha.2</span>
-          <button class="copy-btn" type="button">Copy</button>
-        </div>
-        <pre><code>curl -LO https://github.com/simnova/open-cloudxr/releases/download/v0.1.0-alpha.2/opencloudxr_0.1.0-alpha.2_darwin_arm64.tar.gz
-tar -xzf opencloudxr_0.1.0-alpha.2_darwin_arm64.tar.gz
-xattr -d com.apple.quarantine ./opencloudxr
-./opencloudxr probe &amp;&amp; ./opencloudxr serve --test-pattern</code></pre>
-      </div>
-
-      <div class="callout green">
-        <strong>Zero-ADB Quest Browser pairing &amp; QR Code Dashboard</strong>
-        <p>
-          Running <code>opencloudxr serve</code> mints an in-memory 7-day ECDSA P-256 certificate, discovers your
-          Mac's LAN IP, and serves a scannable <strong>ISO QR code</strong> at <code>http://&lt;mac-ip&gt;:8080/dashboard</code>
-          (with a 1-click toggle to enable the opt-in <code>?hud=1</code> in-VR stereo telemetry HUD) — zero ADB,
-          zero sideloaded APKs.
-        </p>
+      <h2>Try your first stream</h2>
+      <p>Start with a test pattern on your Mac, or try a conversation in a virtual exam room. The bedside sample uses a USB connection to open Quest Browser and Wi-Fi to carry the stream.</p>
+      <div class="cta-row">
+        <a class="btn primary" href="./quickstart.html">Run the Mac app &rarr;</a>
+        <a class="btn secondary" href="./bedside.html">Run bedside rounds &rarr;</a>
       </div>
 
       <h2 id="external-webxr">Stream Any External WebXR URL on Your Mac GPU (<code>--url</code>)</h2>

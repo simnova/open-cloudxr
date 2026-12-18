@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bedside demo — opencloudxr</title>
+  <meta name="description" content="Talk to a virtual patient and nurse on Quest 3 using local speech and AI on your Apple Silicon Mac.">
+  <link rel="stylesheet" href="./assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./index.html">
+      <span class="brand-mark">OX</span>
+      <span>opencloudxr</span>
+      <span class="badge green">v0.1 · MIT</span>
+    </a>
+    <nav class="topnav">
+      <a href="./index.html">Overview</a>
+      <a href="./quickstart.html">Quickstart</a>
+      <a class="active" href="./bedside.html">Bedside demo</a>
+      <a href="./architecture.html">Architecture</a>
+      <a href="./cloudxr-js.html">vs. CloudXR.js</a>
+      <a href="https://github.com/simnova/open-cloudxr" target="_blank" rel="noopener">GitHub</a>
+      <button id="theme-toggle" class="icon-btn" type="button">Light</button>
+    </nav>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="sidebar-group">
+        <div class="sidebar-title">Getting Started</div>
+        <a href="./index.html">Overview</a>
+        <a href="./quickstart.html">Quickstart</a>
+        <a class="active" href="./bedside.html">Bedside demo</a>
+        <a href="#before">What you need</a>
+        <a href="#setup">Set up once</a>
+        <a href="#try">Talk to the team</a>
+        <a href="#record">Record a run</a>
+        <a href="#troubleshooting">Troubleshooting</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <section class="sample-intro">
+        <div>
+          <h1>Bedside rounds on Quest 3</h1>
+          <p>Look at Robert to ask where it hurts. Turn to Maria to check his vital signs. Your Mac renders the room, listens and generates their spoken replies locally.</p>
+          <p>Watch the 31-second preview or try the fictional case yourself. Use made-up details only.</p>
+        </div>
+        <video aria-label="A clinician asks Robert about his pain and Maria about his vital signs" controls playsinline preload="metadata" poster="./assets/bedside.jpg" src="./assets/bedside.mp4"><track default kind="captions" srclang="en" label="English" src="./assets/bedside.vtt"></video>
+      </section>
+
+      <h2 id="before">Before you start</h2>
+      <ul>
+        <li>An Apple Silicon Mac running macOS 14 or later</li>
+        <li>A Quest 3 on the same trusted Wi-Fi as your Mac</li>
+        <li>A USB data cable and <strong>Developer Mode</strong> enabled on your Quest</li>
+        <li><a href="https://brew.sh">Homebrew</a> on your Mac</li>
+      </ul>
+
+      <details>
+        <summary>How do I enable Developer Mode?</summary>
+        <p>Follow <a href="https://developers.meta.com/vr/documentation/android-apps/enable-developer-mode/">Meta’s device setup guide</a> to verify your developer account. In the Meta Horizon phone app, choose your headset, then <strong>Headset Settings → Developer Mode</strong>. Turn it on before connecting the cable.</p>
+      </details>
+      <h2 id="setup">Set up once</h2>
+      <p>Open <strong>Terminal</strong> on your Mac. Paste each block in order and press Return. The standalone Mac download only includes the streaming app. The source project below includes the room and characters. No separate OpenClinXR checkout is needed.</p>
+
+      <h3>Install Apple’s command line tools</h3>
+      <p>Wait for the installer to finish. If the tools are already installed, continue.</p>
+      <div class="code-wrap">
+        <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button">Copy</button></div>
+        <pre><code>xcode-select --install</code></pre>
+      </div>
+
+      <h3>Get the project</h3>
+      <p>If you already have the source, open Terminal in the folder containing the Makefile and skip this block.</p>
+      <div class="code-wrap">
+        <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button">Copy</button></div>
+        <pre><code>git clone https://github.com/simnova/open-cloudxr.git &amp;&amp; cd open-cloudxr</code></pre>
+      </div>
+
+      <h3>Download the demo files</h3>
+      <p>Setup builds the app, installs missing tools with Homebrew and downloads about 3 GB of AI models plus dependencies. Wait for <strong>Ready</strong>.</p>
+      <div class="code-wrap">
+        <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button">Copy</button></div>
+        <pre><code>make demo-setup</code></pre>
+      </div>
+
+      <h3>Check your Mac</h3>
+      <p>Connect the Quest by USB and put it on. Accept the USB debugging prompt when it appears, which may be after you run the check below. If so, run the check again. Keep the cable connected. Check for a ready Quest and <strong>0 fail</strong> in the summary.</p>
+      <div class="code-wrap">
+        <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button">Copy</button></div>
+        <pre><code>make demo-doctor</code></pre>
+      </div>
+
+      <h2 id="try">Talk to the patient and nurse</h2>
+      <p>With your Quest awake, run this from the same folder. Leave Terminal open.</p>
+      <div class="code-wrap">
+        <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button">Copy</button></div>
+        <pre><code>make demo</code></pre>
+      </div>
+
+      <h3>What success looks like</h3>
+      <p>Quest Browser opens. Press <strong>Enter XR / Connect</strong> and allow microphone access. You should see Robert seated on the bed and Maria beside him.</p>
+      <p>Look at whoever you address until a marker shows by their shoulder.</p>
+      <ul>
+        <li>Ask the patient "Where does it hurt and how bad is it?"</li>
+        <li>Ask the nurse "What are his latest vital signs?"</li>
+      </ul>
+      <p>To stop, exit XR and press <strong>Control-C</strong> in Terminal. An intentional stop may print <code>Error 130</code>. Next time, run only <code>make demo</code> from the project folder.</p>
+
+      <details>
+        <summary>Check the files offline</summary>
+        <p>After setup this checks the downloaded files without a headset or a network connection.</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>make demo-check</code></pre>
+        </div>
+      </details>
+
+      <details id="record">
+        <summary>Record a practice run</summary>
+        <p>Stop the interactive demo first. Close extra viewer tabs so at most one idle viewer remains. Keep the headset connected and awake. The Mac records six automated exchanges using prerecorded questions.</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>make demo-record</code></pre>
+        </div>
+        <p>Find <code>capture.mp4</code> in the new folder under <code>examples/clinical-exam-demo/.evidence/</code>. Press Command-Shift-Period in Finder to show hidden folders.</p>
+      </details>
+
+      <h2 id="troubleshooting">Troubleshooting</h2>
+      <ul>
+        <li>No reply? Check microphone permission and wait for the shoulder marker before speaking.</li>
+        <li>Black screen? Use a shared Wi-Fi network that lets devices communicate. Guest networks and VPNs can block the stream. Check that the Mac firewall allows OpenCloudXR on UDP port 4433.</li>
+        <li>Quest missing? Check the cable supports data, accept USB debugging and repeat <code>make demo-doctor</code>.</li>
+      </ul>
+
+      <footer class="footer">
+        <span>opencloudxr</span>
+        <span><a href="./quickstart.html">Quickstart</a></span>
+      </footer>
+    </main>
+  </div>
+  <script src="./assets/app.js"></script>
+</body>
+</html>

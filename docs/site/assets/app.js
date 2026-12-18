@@ -284,3 +284,14 @@ document.querySelectorAll('.tabs').forEach((tabs) => {
     setPos(50);
   });
 })();
+
+// The release and source build put the executable in different folders.
+const installOptions = document.querySelectorAll('#host-install .tab-btn');
+installOptions.forEach((button, index) => {
+  button.addEventListener('click', () => {
+    const binary = index === 1 ? './bin/opencloudxr' : './opencloudxr';
+    document.querySelectorAll('#paths ~ .tabs pre code').forEach(code => {
+      code.textContent = code.textContent.replace(/^\.\/(?:bin\/)?opencloudxr\b/gm, binary);
+    });
+  });
+});

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Quickstart — opencloudxr</title>
-  <meta name="description" content="Get up and running with opencloudxr in 3 minutes — with or without a VR headset. Single binary, zero Docker, zero sideloaded APKs.">
+  <meta name="description" content="Start OpenCloudXR on an Apple Silicon Mac, preview a test stream in Chrome or run the bedside sample on Quest 3.">
   <link rel="stylesheet" href="./assets/style.css">
 </head>
 <body>
@@ -17,6 +17,7 @@
     <nav class="topnav">
       <a href="./index.html">Overview</a>
       <a class="active" href="./quickstart.html">Quickstart</a>
+      <a href="./bedside.html">Bedside demo</a>
       <a href="./architecture.html">Architecture</a>
       <a href="./cloudxr-js.html">vs. CloudXR.js</a>
       <a href="https://github.com/simnova/open-cloudxr" target="_blank" rel="noopener">GitHub</a>
@@ -29,9 +30,10 @@
       <div class="sidebar-group">
         <div class="sidebar-title">Getting Started</div>
         <a href="./index.html">Overview</a>
-        <a class="active" href="./quickstart.html">Quickstart (3 min)</a>
-        <a href="#install">Download &amp; Install</a>
-        <a href="#paths">Choose Your Path</a>
+        <a class="active" href="./quickstart.html">Quickstart</a>
+        <a href="./bedside.html">Bedside demo</a>
+        <a href="#install">Get the Mac app</a>
+        <a href="#paths">Start streaming</a>
         <a href="#production">Production TLS, Auth &amp; Privacy</a>
         <a href="#cli">CLI Reference</a>
         <a href="#troubleshooting">Troubleshooting</a>
@@ -50,48 +52,35 @@
     </aside>
 
     <main class="content">
-      <h1 class="page-title">Quickstart</h1>
-      <p class="page-subtitle">
-        Go from download to live Apple Silicon hardware HEVC streaming in under 60 seconds — no NVIDIA account,
-        no Docker daemon, no <code>npm install</code>, and no sideloaded Quest APK.
-      </p>
-
-      <h2 id="install">1. Download &amp; Install</h2>
-      <div class="tabs">
+      <h1 class="page-title">Start on your Mac</h1>
+      <p class="page-subtitle">Use an Apple Silicon Mac running macOS 14 or later. You can see your first stream in Chrome without a headset.</p>
+      <a class="sample-link" href="./bedside.html">
+        <img src="./assets/bedside.jpg" width="96" height="96" alt="">
+        <div><strong>Here for the Quest 3 bedside demo?</strong>
+        <p>The sample includes the room, characters and local speech tools. It has its own setup.</p>
+        <span>Go straight to the demo &rarr;</span></div>
+      </a>
+      <h2 id="install">1. Get the Mac app</h2>
+      <p>Open <strong>Terminal</strong> on your Mac. Copy the commands below, paste them into Terminal and press Return. Keep this window open for the next step.</p>
+      <div class="tabs" id="host-install">
         <div class="tab-bar" role="tablist">
-          <button class="tab-btn active" type="button">Prebuilt Release (v0.1.0-alpha.2 · Recommended)</button>
-          <button class="tab-btn" type="button">Build from Source (Contributors)</button>
+          <button class="tab-btn active" type="button">Download the app</button>
+          <button class="tab-btn" type="button">Build from source</button>
         </div>
-
         <div class="tab-panel active">
-          <p>
-            <strong>Zero build tools required</strong> — works on any Apple Silicon Mac (<code>M1</code>–<code>M5+</code>)
-            running macOS 14+. Includes embedded Metal shaders and the WebXR viewer in one binary.
-          </p>
-          <div class="cta-row" style="margin-bottom: 14px;">
-            <a class="btn primary" href="https://github.com/simnova/open-cloudxr/releases/download/v0.1.0-alpha.2/opencloudxr_0.1.0-alpha.2_darwin_arm64.tar.gz">Download opencloudxr_0.1.0-alpha.2_darwin_arm64.tar.gz (3.35 MB) &darr;</a>
-            <a class="btn secondary" href="https://github.com/simnova/open-cloudxr/releases/tag/v0.1.0-alpha.2" target="_blank" rel="noopener">Release Notes &amp; SHA256SUMS</a>
-          </div>
+          <p>This downloads the <a href="https://github.com/simnova/open-cloudxr/releases/tag/v0.1.0-alpha.2">unsigned Mac release</a> into a new folder, checks the archive and prints the version.</p>
           <div class="code-wrap">
-            <div class="code-head"><span>shell · download, verify, and install</span><button class="copy-btn" type="button">Copy</button></div>
-            <pre><code># 1. Download and extract
-curl -LO https://github.com/simnova/open-cloudxr/releases/download/v0.1.0-alpha.2/opencloudxr_0.1.0-alpha.2_darwin_arm64.tar.gz
-tar -xzf opencloudxr_0.1.0-alpha.2_darwin_arm64.tar.gz
-
-# 2. Clear macOS Gatekeeper quarantine (unsigned alpha binary)
-xattr -d com.apple.quarantine ./opencloudxr
-
-# 3. Verify version (or optionally move onto your PATH)
-./opencloudxr version
-# sudo mv ./opencloudxr /usr/local/bin/opencloudxr</code></pre>
+            <div class="code-head"><span>Terminal · one-time install</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code>mkdir -p ~/opencloudxr-mac &amp;&amp; cd ~/opencloudxr-mac &amp;&amp;
+release=https://github.com/simnova/open-cloudxr/releases/download/v0.1.0-alpha.2 &amp;&amp;
+file=opencloudxr_0.1.0-alpha.2_darwin_arm64.tar.gz &amp;&amp;
+curl -fLO "$release/$file" &amp;&amp;
+curl -fLO "$release/SHA256SUMS.txt" &amp;&amp;
+shasum -a 256 -c SHA256SUMS.txt &amp;&amp;
+tar -xzf "$file" &amp;&amp;
+./opencloudxr version</code></pre>
           </div>
-          <div class="callout amber">
-            <strong>Optional SHA-256 verification</strong>
-            <p>
-              To verify archive integrity, download <code>SHA256SUMS.txt</code> alongside the tarball and run
-              <code>shasum -a 256 -c SHA256SUMS.txt</code>.
-            </p>
-          </div>
+          <p>Look for <strong>OK</strong> and a version number. If verification fails, stop and download the archive again.</p>
         </div>
 
         <div class="tab-panel">
@@ -110,52 +99,35 @@ make build
         </div>
       </div>
 
-      <h2 id="paths">2. Choose Your Path</h2>
+      <h2 id="paths">2. Start streaming</h2>
 
       <div class="tabs">
         <div class="tab-bar" role="tablist">
-          <button class="tab-btn active" type="button">Try on Your Mac (No Headset, 1 min)</button>
-          <button class="tab-btn" type="button">Stream to Meta Quest 3 (Zero ADB, 2 min)</button>
-          <button class="tab-btn" type="button">Stream Your Own 3D Scene (5 min)</button>
+          <button class="tab-btn active" type="button">Mac only</button>
+          <button class="tab-btn" type="button">Quest over Wi-Fi</button>
+          <button class="tab-btn" type="button">Your own scene</button>
         </div>
-
-        <!-- Tab 1: No headset -->
         <div class="tab-panel active">
-          <p>
-            Don't have a headset plugged in right now? Probe your Apple Silicon Media Engines and run a live
-            90 Hz dual-eye <code>hevc.rtvc</code> hardware encode test directly from the downloaded binary.
-          </p>
+          <p>In the same Terminal window, start the test pattern. Leave the server running while you watch.</p>
+          <div class="code-wrap">
+            <div class="code-head"><span>Terminal · start the host</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code>./opencloudxr serve --test-pattern</code></pre>
+          </div>
           <ol class="steps">
-            <li>
-              <strong>Probe your Mac's Metal &amp; VideoToolbox capabilities</strong>
-              <div class="code-wrap">
-                <div class="code-head"><span>shell</span><button class="copy-btn" type="button">Copy</button></div>
-                <pre><code>./opencloudxr probe</code></pre>
-              </div>
-              <p style="color: var(--text-muted); font-size: 0.88rem; margin-top: -8px;">
-                Prints your exact CPU/GPU cores, <code>SupportsBaseFrameQP</code>, <code>EnableLTR</code>, and live
-                <code>dual_engine_parallel</code> vs <code>single_engine_sbs</code> topology timings.
-              </p>
-            </li>
-            <li>
-              <strong>Verify live 90 Hz dual-eye <code>hevc.rtvc</code> encoding</strong>
-              <div class="code-wrap">
-                <div class="code-head"><span>shell</span><button class="copy-btn" type="button">Copy</button></div>
-                <pre><code>./opencloudxr encode-check --pairs 45</code></pre>
-              </div>
-            </li>
-            <li>
-              <strong>Optional: preview dual-eye WebCodecs decode in desktop Chrome</strong>
-              <div class="code-wrap">
-                <div class="code-head"><span>shell</span><button class="copy-btn" type="button">Copy</button></div>
-                <pre><code>./opencloudxr serve --test-pattern</code></pre>
-              </div>
-              <p style="color: var(--text-muted); font-size: 0.88rem; margin-top: -8px;">
-                Open <code>http://127.0.0.1:8080/</code> in Chrome, switch Mode to <code>noxr</code>, and click
-                <strong>Enter XR / Connect</strong>.
-              </p>
-            </li>
+            <li>Open <a href="http://127.0.0.1:8080/?mode=noxr">the local viewer in Chrome</a> on this Mac.</li>
+            <li>Set <strong>Mode</strong> to <strong>noxr</strong> and click <strong>Enter XR / Connect</strong>. Look for two test images and rising <code>decodedL</code> and <code>decodedR</code> frame counts.</li>
+            <li>To stop, return to Terminal and press <strong>Control-C</strong>. Stop the host before starting the <a href="./bedside.html">bedside demo</a>.</li>
           </ol>
+          <details>
+            <summary>Viewer stuck on one frame?</summary>
+            <p>The alpha release can show a decoder error after the first frame in Chrome.</p>
+            <p>Reload the viewer. Wait for the server address and certificate fields to fill in, then click <strong>Enter XR / Connect</strong> again. If both counters still read 1, stop the host with Control-C, repeat the start command above and refresh the page.</p>
+            <p>To test your Mac’s stereo encoder separately, stop the host and run the command below. Look for <strong>encode-check PASS</strong>. This tests the Mac hardware only.</p>
+            <div class="code-wrap">
+              <div class="code-head"><span>Terminal · check the encoder</span><button class="copy-btn" type="button">Copy</button></div>
+              <pre><code>./opencloudxr encode-check --pairs 45</code></pre>
+            </div>
+          </details>
         </div>
 
         <!-- Tab 2: Meta Quest 3 -->
