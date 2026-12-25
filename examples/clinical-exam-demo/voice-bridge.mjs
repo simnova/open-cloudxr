@@ -1990,11 +1990,7 @@ export async function streamMicOnce(signal, hooks = {}) {
   const offlineMs = offlineAfterMs();
   const stallMs = stallReconnectAfterMs();
   const cancelReader = () => {
-    let pendingCancel;
-    try {
-      pendingCancel = reader.cancel();
-    } catch { /* closing */ return; }
-    if (pendingCancel && typeof pendingCancel.catch === "function") pendingCancel.catch(() => {});
+    Promise.resolve().then(() => reader.cancel()).catch(() => {});
   };
   const onAbort = () => cancelReader();
   if (signal) {

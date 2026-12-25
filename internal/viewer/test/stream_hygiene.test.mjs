@@ -38,6 +38,32 @@ test('Q72Viewer.stop swallows sync throws and async rejections from stream teard
   await new Promise((resolve) => setImmediate(resolve));
 });
 
+test('Q72Viewer._teardownTransportForRebind swallows sync throws and async rejections cleanly', async () => {
+  const v = makeViewer();
+  let closed = false;
+  v.uniReader = {
+    cancel: () => Promise.reject(new Error('uni cancel failed')),
+    releaseLock: () => { throw new Error('uni release threw'); },
+  };
+  v.dgReader = {
+    cancel: () => Promise.reject(new Error('dg cancel failed')),
+    releaseLock: () => { throw new Error('dg release threw'); },
+  };
+  v.dgWriter = {
+    releaseLock: () => Promise.reject(new Error('writer release failed')),
+  };
+  v.transport = {
+    close: () => { closed = true; throw new Error('wt close threw'); },
+  };
+  v._teardownTransportForRebind();
+  assert.equal(closed, true);
+  assert.equal(v.uniReader, null);
+  assert.equal(v.dgReader, null);
+  assert.equal(v.dgWriter, null);
+  assert.equal(v.transport, null);
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
 test('decode worker ignores messages from a different origin and handles same/missing origin', async () => {
   const listeners = [];
   const posted = [];
