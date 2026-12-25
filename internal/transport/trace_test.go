@@ -254,6 +254,18 @@ func TestSaveSnapshotAndHandleTraceSaveErrors(t *testing.T) {
 		t.Fatal("SaveSnapshot under a file path succeeded, want mkdir error")
 	}
 
+	// Read-only existing directory causes os.CreateTemp to fail (unless running as root).
+	if os.Geteuid() != 0 {
+		roDir := filepath.Join(base, "readonly-dir")
+		if err := os.Mkdir(roDir, 0o500); err != nil {
+			t.Fatalf("Mkdir roDir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
+		if _, _, err := tr.SaveSnapshot(filepath.Join(roDir, "snap.jsonl.gz")); err == nil {
+			t.Fatal("SaveSnapshot in read-only dir succeeded, want CreateTemp error")
+		}
+	}
+
 	// Rename onto an existing directory fails after the temp file is written.
 	targetDir := filepath.Join(base, "target-dir")
 	if err := os.Mkdir(targetDir, 0o700); err != nil {
