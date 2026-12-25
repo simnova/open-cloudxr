@@ -64,6 +64,32 @@ test('Q72Viewer._teardownTransportForRebind swallows sync throws and async rejec
   await new Promise((resolve) => setImmediate(resolve));
 });
 
+test('Q72Viewer._watchTransportClosed handles replaced close and normal reconnect scheduling', async () => {
+  const v = makeViewer();
+  v.running = true;
+  v._stopping = false;
+  v._starting = false;
+  let stoppedReason = null;
+  v.stop = async (reason) => { stoppedReason = reason; };
+  const replaced = { closed: Promise.resolve({ closeCode: 1, reason: 'replaced by newer client' }) };
+  v._watchTransportClosed(replaced, v._transportGen);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(v._replacedFatal, true);
+  assert.equal(stoppedReason, 'replaced');
+
+  const v2 = makeViewer();
+  v2.running = true;
+  v2._stopping = false;
+  v2._starting = false;
+  let rebindCalled = false;
+  v2._rebindTransport = async () => { rebindCalled = true; };
+  v2._onTransportClosed(v2._transportGen, { closeCode: 0, reason: 'network drop' });
+  assert.ok(v2._reconnectTimer !== null);
+  clearTimeout(v2._reconnectTimer);
+  v2._reconnectTimer = null;
+  assert.equal(rebindCalled, false);
+});
+
 test('decode worker ignores messages from a different origin and handles same/missing origin', async () => {
   const listeners = [];
   const posted = [];
