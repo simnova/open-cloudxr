@@ -120,11 +120,11 @@ export class WgpuLiveProbe {
       }
     } catch { /* diagnostic only */ }
     try {
-      if (device.lost) {
+      if (device.lost != null) {
         Promise.resolve(device.lost).then(
           (info) => { this.lostCount++; this.lostReason = String((info && info.reason) || 'lost'); },
           () => { this.lostCount++; this.lostReason = 'lost-rejected'; },
-        );
+        ).catch(() => {});
       }
     } catch { /* diagnostic only */ }
     try {
@@ -243,7 +243,7 @@ export class WgpuLiveProbe {
       q.onSubmittedWorkDone().then(
         () => { this.healthPending = false; this.healthN++; },
         () => { this.healthPending = false; },
-      );
+      ).catch(() => { this.healthPending = false; });
     } catch {
       this.healthPending = false;
     }

@@ -81,6 +81,13 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
 
 async function main() {
   const url = `${baseUrl}/api/mic/stream?rate=${rate}`;
+  const parsed = new URL(url);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`--url must use http: or https:, got ${parsed.protocol}`);
+  }
+  if (!parsed.hostname) {
+    throw new Error("--url must include a non-empty hostname");
+  }
   const resp = await fetch(url, { headers, signal: controller.signal });
   if (!resp.ok || !resp.body) {
     // The server returns a bodyless 401 for bad/missing credentials, so

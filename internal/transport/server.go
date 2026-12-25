@@ -2340,7 +2340,17 @@ func (s *Server) handleTraceSave(w http.ResponseWriter, r *http.Request) {
 	if outPath == "" {
 		dir := s.cfg.TraceSnapshotDir
 		if dir == "" {
-			dir = filepath.Join(os.TempDir(), "opencloudxr-traces")
+			// Private per-snapshot temp dir (0700): never a predictable path in
+			// the shared temp directory.
+			tmpDir, err := os.MkdirTemp("", "opencloudxr-traces-*")
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			dir = tmpDir
+		} else if err := os.MkdirAll(dir, 0o700); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
 		}
 		outPath = filepath.Join(dir, fmt.Sprintf("motion-trace-%s.jsonl.gz", time.Now().Format("20060102-150405")))
 	}

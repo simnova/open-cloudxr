@@ -101,7 +101,7 @@
   <h2>Live External WebXR World Switcher (Zero Reconnect)</h2>
   <div class="sub" id="activeUrlText" style="margin-bottom:10px;">Active URL: —</div>
   <div class="row">
-    <input id="customUrl" type="url" placeholder="Paste any WebXR URL or superspl.at/scene/... link">
+    <input id="customUrl" type="url" placeholder="Paste any WebXR URL or superspl.at/scene/... link" aria-label="WebXR URL">
     <button id="switchBtn" class="primary" type="button">Switch Live</button>
   </div>
   <div class="presets">
@@ -136,19 +136,19 @@
 <section class="panel">
   <h2>Live Bitrate &amp; Dynamic Resolution Scale (DRS)</h2>
   <div class="row" style="margin-bottom:10px;">
-    <span style="min-width:110px; font-size:0.85rem; color:var(--muted);">Bitrate / eye</span>
+    <label for="bpsSlider" style="min-width:110px; font-size:0.85rem; color:var(--muted);">Bitrate / eye</label>
     <input id="bpsSlider" type="range" min="4" max="60" value="24" style="flex:1; min-width:180px;">
     <strong id="bpsLabel" style="font-family:ui-monospace,monospace; min-width:84px;">24 Mbps</strong>
     <button id="applyBpsBtn" type="button">Apply</button>
   </div>
   <div class="row" id="drsRow" style="display:none;">
-    <span style="min-width:110px; font-size:0.85rem; color:var(--muted);">Render Scale</span>
+    <label for="scaleSlider" style="min-width:110px; font-size:0.85rem; color:var(--muted);">Render Scale</label>
     <input id="scaleSlider" type="range" min="50" max="125" step="5" value="100" style="flex:1; min-width:180px;">
     <strong id="scaleLabel" style="font-family:ui-monospace,monospace; min-width:84px;">100%</strong>
     <button id="applyScaleBtn" type="button">Apply</button>
   </div>
   <div class="row" id="drsAutoRow" style="display:none; margin-top:8px;">
-    <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.85rem; color:var(--muted); cursor:pointer; min-width:110px;">
+    <label for="autoDrs" style="display:inline-flex; align-items:center; gap:6px; font-size:0.85rem; color:var(--muted); cursor:pointer; min-width:110px;">
       <input id="autoDrs" type="checkbox" style="width:auto; margin:0;"> Auto-DRS
     </label>
     <span id="autoDrsState" style="font-family:ui-monospace,monospace; font-size:0.78rem; color:var(--muted);">off · 60–100, one rung, no encoder touch</span>
@@ -173,7 +173,7 @@
   <div style="display:flex; flex-wrap:wrap; gap:18px; align-items:flex-start;">
     <div id="qrBox" style="background:#fff; padding:8px; border-radius:10px; min-width:176px; min-height:176px; display:flex; align-items:center; justify-content:center;"></div>
     <div style="flex:1; min-width:240px;">
-      <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.85rem; color:var(--muted); margin-bottom:10px; cursor:pointer;">
+      <label for="qrHudToggle" style="display:inline-flex; align-items:center; gap:6px; font-size:0.85rem; color:var(--muted); margin-bottom:10px; cursor:pointer;">
         <input id="qrHudToggle" type="checkbox" style="width:auto; margin:0;"> Include In-VR Telemetry HUD (<code>?hud=1</code>)
       </label>
       <div id="pairingList"></div>

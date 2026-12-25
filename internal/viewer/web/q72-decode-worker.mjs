@@ -560,6 +560,7 @@ export class DecodeWorkerEngine {
 if (typeof self !== 'undefined' && typeof self.addEventListener === 'function' && typeof self.postMessage === 'function') {
   const engine = new DecodeWorkerEngine((msg, transfer) => { self.postMessage(msg, transfer); });
   self.addEventListener('message', (ev) => {
+    if (ev.origin && self.location?.origin && ev.origin !== self.location.origin) return;
     try {
       engine.handleMessage((ev && ev.data) || {});
     } catch (e) {

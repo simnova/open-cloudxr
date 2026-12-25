@@ -96,6 +96,18 @@ const IDENT_H = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 // allocating a fresh object per eye per XR frame when window.__q72Fov is unset.
 const DEFAULT_FOV = Object.freeze({ cx: 0.5, cy: 0.5, kx: 0, ky: 0 });
 
+// Fire-and-forget stream teardown operation: swallow synchronous throws and
+// async rejections without awaiting (teardown must stay synchronous).
+function ignoreStreamOp(op) {
+  let result;
+  try {
+    result = op();
+  } catch {
+    return;
+  }
+  if (result && typeof result.catch === 'function') result.catch(() => {});
+}
+
 function hexToBytes(hex) {
   const s = hex.replace(/[^0-9a-fA-F]/g, '');
   if (s.length !== 64) throw new Error('cert hash must hold 32 SHA-256 bytes');
@@ -921,10 +933,10 @@ export class Q72Viewer {
       this.dgReader = this.transport.datagrams.readable.getReader();
       this.dgWriter = this.transport.datagrams.writable.getWriter();
     } catch { /* datagrams optional-degraded: poseLoop falls back per-packet */ }
-    this.recvDatagrams(gen);
-    this.acceptStreams(gen);
-    this.rttLoop(gen);
-    this.feedbackLoop(gen);
+    this.recvDatagrams(gen).catch(() => {});
+    this.acceptStreams(gen).catch(() => {});
+    this.rttLoop(gen).catch(() => {});
+    this.feedbackLoop(gen).catch(() => {});
     if (this.enableAudio || this.enableMic) {
       this.audio.start({
         enableSpeaker: this.enableAudio,
@@ -938,7 +950,7 @@ export class Q72Viewer {
       this.poseFromRafOnly = true; // uplink driven by XR RAF (latest-only)
       await this.startXR(gen);
     } else {
-      this.poseLoop(gen);
+      this.poseLoop(gen).catch(() => {});
       this.noxrLoop();
     }
     if (this.xrSession) {
@@ -948,7 +960,7 @@ export class Q72Viewer {
         if (this._stopping) return;
         // Quest sleep / Oculus button exit ends the XRSession without a Stop
         // click: tear down and let the UI offer one-tap Resume VR.
-        this.stop('xr-end');
+        this.stop('xr-end').catch(() => {});
       }, { once: true });
     }
   }
@@ -960,7 +972,7 @@ export class Q72Viewer {
   _watchTransportClosed(transport, transportGen) {
     if (!transport || !transport.closed || typeof transport.closed.then !== 'function') return;
     const onClosed = (info) => this._onTransportClosed(transportGen, info);
-    try { transport.closed.then(onClosed, onClosed); } catch { /* noop */ }
+    try { transport.closed.then(onClosed, onClosed).catch(() => {}); } catch { /* noop */ }
   }
 
   _onTransportClosed(transportGen, info) {
@@ -971,7 +983,7 @@ export class Q72Viewer {
       this._replacedFatal = true;
       this.log('session replaced by newer client — auto-reconnect disabled');
       // Phase 8: a takeover ends this client's run so the UI can offer Resume.
-      this.stop('replaced');
+      this.stop('replaced').catch(() => {});
       return;
     }
     if (this.running) this._scheduleTransportReconnect('transport closed');
@@ -987,7 +999,7 @@ export class Q72Viewer {
     this.log(`transport reconnect in ${delay}ms (${reason})`);
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
-      this._rebindTransport(reason);
+      this._rebindTransport(reason).catch(() => {});
     }, delay);
   }
 
@@ -996,11 +1008,11 @@ export class Q72Viewer {
   // alive so the headset never leaves immersive mode or re-requests a session.
   _teardownTransportForRebind() {
     this._transportGen++; // old transport's closed handler is now stale
-    try { this.uniReader?.cancel?.(); } catch { /* noop */ }
-    try { this.uniReader?.releaseLock?.(); } catch { /* noop */ }
-    try { this.dgReader?.cancel?.(); } catch { /* noop */ }
-    try { this.dgReader?.releaseLock?.(); } catch { /* noop */ }
-    try { this.dgWriter?.releaseLock?.(); } catch { /* noop */ }
+    ignoreStreamOp(() => this.uniReader?.cancel?.());
+    ignoreStreamOp(() => this.uniReader?.releaseLock?.());
+    ignoreStreamOp(() => this.dgReader?.cancel?.());
+    ignoreStreamOp(() => this.dgReader?.releaseLock?.());
+    ignoreStreamOp(() => this.dgWriter?.releaseLock?.());
     this.uniReader = this.dgReader = this.dgWriter = null;
     const old = this.transport;
     this.transport = null;
@@ -1073,8 +1085,8 @@ export class Q72Viewer {
       this.setupDecoders();
       // Restart ONLY the transport-fed loops on the existing gen/session;
       // rtt/feedback/pose/XR loops never stopped.
-      this.recvDatagrams(this.gen);
-      this.acceptStreams(this.gen);
+      this.recvDatagrams(this.gen).catch(() => {});
+      this.acceptStreams(this.gen).catch(() => {});
       this.log(`transport rebound (${reason})`);
     } catch (e) {
       this.log(`transport rebind failed: ${(e && e.message) || e}`);
@@ -1814,7 +1826,7 @@ export class Q72Viewer {
         const nonce = this.pingSeq++ >>> 0;
         const genAtSend = gen;
         const writer = this.dgWriter;
-        if (this.rttReady && writer?.desiredSize <= 0 && writer.ready) {
+        if (this.rttReady && writer && writer.desiredSize <= 0 && writer.ready != null) {
           // Only the low-rate probe waits. The pose writer still drops stale
           // datagrams without awaiting capacity.
           const started = performance.now();
@@ -3168,11 +3180,11 @@ export class Q72Viewer {
     try { await this.audio?.stop(); } catch { /* noop */ }
     const s = this.xrSession; this.xrSession = null;
     try { await s?.end(); } catch { /* noop */ }
-    try { this.uniReader?.cancel?.(); } catch { /* noop */ }
-    try { this.uniReader?.releaseLock?.(); } catch { /* noop */ }
-    try { this.dgReader?.cancel?.(); } catch { /* noop */ }
-    try { this.dgReader?.releaseLock?.(); } catch { /* noop */ }
-    try { this.dgWriter?.releaseLock?.(); } catch { /* noop */ }
+    ignoreStreamOp(() => this.uniReader?.cancel?.());
+    ignoreStreamOp(() => this.uniReader?.releaseLock?.());
+    ignoreStreamOp(() => this.dgReader?.cancel?.());
+    ignoreStreamOp(() => this.dgReader?.releaseLock?.());
+    ignoreStreamOp(() => this.dgWriter?.releaseLock?.());
     this.uniReader = this.dgReader = this.dgWriter = null;
     for (const d of this.decoders) try { d?.close(); } catch { /* noop */ }
     this.decoders = [null, null];

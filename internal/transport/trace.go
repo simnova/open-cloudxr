@@ -224,15 +224,26 @@ func (tr *TraceRecorder) Status() TraceStatus {
 // (.jsonl or .jsonl.gz) atomically via a temp file rename.
 func (tr *TraceRecorder) SaveSnapshot(path string) (int, float64, error) {
 	meta, samples := tr.Snapshot()
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if dir == "" {
+		dir = "."
+	}
+	if dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return 0, 0, fmt.Errorf("trace: mkdir %s: %w", dir, err)
 		}
 	}
-	tmp := path + ".tmp"
-	f, err := os.Create(tmp)
+	// Unpredictable temp name (os.CreateTemp uses O_EXCL) with owner-only 0600
+	// permissions, then atomically renamed into place.
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
 	if err != nil {
-		return 0, 0, fmt.Errorf("trace: create %s: %w", tmp, err)
+		return 0, 0, fmt.Errorf("trace: create temp file in %s: %w", dir, err)
+	}
+	tmp := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return 0, 0, fmt.Errorf("trace: chmod %s: %w", tmp, err)
 	}
 	var gz *gzip.Writer
 	var w io.Writer = f

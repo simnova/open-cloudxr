@@ -25,7 +25,8 @@
     <application
         android:allowBackup="false"
         android:hasCode="false"
-        android:label="OpenCloudXR Native OpenXR Bench">
+        android:label="OpenCloudXR Native OpenXR Bench"
+        android:usesCleartextTraffic="false">
 
         <meta-data android:name="com.oculus.supportedDevices" android:value="quest2|questpro|quest3|quest3s" />
         <meta-data android:name="com.oculus.vr.focusaware" android:value="true" />

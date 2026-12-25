@@ -22,6 +22,17 @@ COMP_DTYPE = {
 TYPE_COUNT = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
 
 
+def _resolve_asset_path(base_dir, uri):
+    """Resolve a glTF external URI and reject paths escaping base_dir."""
+    if not isinstance(uri, str) or not uri:
+        raise ValueError(f"invalid glTF asset URI: {uri!r}")
+    base = os.path.realpath(base_dir)
+    resolved = os.path.realpath(os.path.join(base, uri))
+    if os.path.commonpath([base, resolved]) != base:
+        raise ValueError(f"glTF asset URI escapes base directory: {uri!r}")
+    return resolved
+
+
 def quat_to_mat4(q):
     x, y, z, w = q
     return np.array([
@@ -130,10 +141,11 @@ class SceneBaker:
         self.idx_count = 0
 
     def add_texture(self, img_path, srgb):
-        key = (os.path.abspath(img_path), int(srgb))
+        key = (os.path.realpath(img_path), int(srgb))
         if key in self.tex_cache:
             return self.tex_cache[key]
-        im = Image.open(img_path).convert("RGBA")
+        with Image.open(key[0]) as src:
+            im = src.convert("RGBA")
         lim = self.max_albedo if srgb else self.max_aux
         w, h = im.size
         if max(w, h) > lim:
@@ -196,9 +208,14 @@ class SceneBaker:
         self.idx_count += int(idx.size)
 
     def add_gltf(self, gltf_path, root_xform):
-        gltf = json.load(open(gltf_path))
+        gltf_path = os.path.realpath(gltf_path)
+        with open(gltf_path, encoding="utf-8") as f:
+            gltf = json.load(f)
         base_dir = os.path.dirname(gltf_path)
-        bufs = [open(os.path.join(base_dir, b["uri"]), "rb").read() for b in gltf["buffers"]]
+        bufs = []
+        for b in gltf["buffers"]:
+            with open(_resolve_asset_path(base_dir, b["uri"]), "rb") as bf:
+                bufs.append(bf.read())
 
         # Map glTF materials into global material table
         mat_map = []
@@ -211,7 +228,7 @@ class SceneBaker:
             tidx = tex_info["index"]
             src = textures_def[tidx]["source"]
             uri = images_def[src]["uri"]
-            return self.add_texture(os.path.join(base_dir, uri), srgb)
+            return self.add_texture(_resolve_asset_path(base_dir, uri), srgb)
 
         for m in gltf.get("materials", []):
             pbr = m.get("pbrMetallicRoughness", {})
@@ -301,9 +318,10 @@ class SceneBaker:
             walk(r, root_xform)
 
     def write(self, out_path):
+        resolved_out = os.path.realpath(out_path)
         all_v = np.ascontiguousarray(np.vstack(self.verts), dtype=np.float32)
         all_i = np.ascontiguousarray(np.concatenate(self.indices), dtype=np.uint32)
-        with open(out_path, "wb") as f:
+        with open(resolved_out, "wb") as f:
             f.write(struct.pack("<4s7I", b"CXRS", 1, self.vert_count, self.idx_count,
                                 len(self.draws), len(self.materials), len(self.textures), 0))
             f.write(all_v.tobytes())
@@ -317,7 +335,7 @@ class SceneBaker:
             for w, h, srgb, data in self.textures:
                 f.write(struct.pack("<4I", w, h, srgb, len(data)))
                 f.write(data)
-        sz_mb = os.path.getsize(out_path) / (1024 * 1024)
+        sz_mb = os.path.getsize(resolved_out) / (1024 * 1024)
         print(f"Baked {out_path}: {self.vert_count:,} verts, {self.idx_count//3:,} tris, "
               f"{len(self.draws)} draws, {len(self.materials)} mats, {len(self.textures)} textures ({sz_mb:.1f} MB)")
 
