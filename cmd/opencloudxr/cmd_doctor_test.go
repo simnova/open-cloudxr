@@ -329,3 +329,20 @@ func TestCheckAuthTokenFilePermissions(t *testing.T) {
 		t.Fatalf("world-readable token file = %s (%s), want WARN", c.Status, c.Detail)
 	}
 }
+
+func TestDoctorCheckADBAndMacOSVersionPaths(t *testing.T) {
+	// Exercise macOSProductVersion (returns version on macOS, error on Linux).
+	_, _ = macOSProductVersion(time.Second)
+
+	// Exercise checkADB with a stub adb binary on PATH (portable across Linux/macOS).
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "adb")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\necho 'List of devices attached'\necho 'FAKE123\tdevice model:Quest_3'\n"), 0o700); err != nil {
+		t.Fatalf("write stub adb: %v", err)
+	}
+	t.Setenv("PATH", dir)
+	c := checkADB(2 * time.Second)
+	if c.Status != doctorPass {
+		t.Fatalf("checkADB with stub = %s (%s), want PASS", c.Status, c.Detail)
+	}
+}
