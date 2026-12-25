@@ -412,12 +412,12 @@ func checkMacOSVersion() doctorCheck {
 func macOSProductVersion(timeout time.Duration) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	if out, err := exec.CommandContext(ctx, "sw_vers", "-productVersion").Output(); err == nil {
+	if out, err := exec.CommandContext(ctx, "/usr/bin/sw_vers", "-productVersion").Output(); err == nil {
 		if v := strings.TrimSpace(string(out)); v != "" {
 			return v, nil
 		}
 	}
-	out, err := exec.CommandContext(ctx, "sysctl", "-n", "kern.osproductversion").Output()
+	out, err := exec.CommandContext(ctx, "/usr/sbin/sysctl", "-n", "kern.osproductversion").Output()
 	if err != nil {
 		return "", err
 	}
@@ -447,13 +447,14 @@ func parseMacOSVersion(s string) (major, minor, patch int, err error) {
 
 // checkADB is informational only: it never returns FAIL.
 func checkADB(timeout time.Duration) doctorCheck {
-	if _, err := exec.LookPath("adb"); err != nil {
+	adbPath, err := exec.LookPath("adb")
+	if err != nil {
 		return doctorCheck{ID: "adb", Name: "ADB headset",
 			Status: doctorWarn, Detail: "adb not on PATH (optional; Quest Browser pairing needs no ADB)"}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "adb", "devices", "-l").Output()
+	out, err := exec.CommandContext(ctx, adbPath, "devices", "-l").Output()
 	if err != nil {
 		var ee *exec.ExitError
 		stderr := ""
