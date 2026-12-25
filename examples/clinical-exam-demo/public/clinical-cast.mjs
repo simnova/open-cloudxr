@@ -7,6 +7,7 @@ import {fitWardrobe} from "./clinical-wardrobe.mjs";
 // skeleton. Reapplying them to the previous frame would accumulate rotation.
 import {poseBody, RECOMMENDED_WRAPPER_Y} from "./clinical-pose.mjs";
 import {buildAnimatedRest} from "./cast-perf.mjs";
+import {IDLE_CLIPS} from "./idle-clips.mjs";
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
@@ -79,6 +80,128 @@ const _examiner = new THREE.Vector3(0, 1.6, 0);
 const _target = new THREE.Vector3();
 const _q = new THREE.Quaternion();
 const _e = new THREE.Euler();
+const _idleAxis = new THREE.Vector3();
+const _idleQ = new THREE.Quaternion();
+const _idleRv = [0, 0, 0];
+
+const IDLE_CLIP_HOLD_S = 9.334;   // ~2 loops per idle clip before crossfading
+const IDLE_CLIP_FADE_S = 1.2;     // smooth cosine crossfade between clips
+const IDLE_AXES_NAMES = [
+  "spine01", "spine02", "spine03", "spine04",
+  "neck02", "neck03", "head", "eye.L", "eye.R",
+  "shoulder01.L", "shoulder01.R",
+  "upperarm01.L", "upperarm01.R",
+  "lowerarm01.L", "lowerarm01.R",
+  "wrist.L", "wrist.R",
+];
+
+// Deterministic multi-clip idle schedule: cycles through all Kimodo idle loops
+// for a role with raised-cosine crossfades. Pure function (unit-testable).
+export function idleClipSchedule(time, count, seed = 0) {
+  const n = Math.floor(Number(count) || 0);
+  if (n <= 0) return { idxA: -1, idxB: -1, blend: 0, localT: 0 };
+  if (n === 1) return { idxA: 0, idxB: 0, blend: 0, localT: Math.max(0, Number(time) || 0) };
+  const t = Math.max(0, (Number(time) || 0) + (Number(seed) || 0) * 3.7);
+  const slot = Math.floor(t / IDLE_CLIP_HOLD_S);
+  const inSlot = t - slot * IDLE_CLIP_HOLD_S;
+  const idxA = slot % n;
+  const idxB = (slot + 1) % n;
+  const fadeStart = IDLE_CLIP_HOLD_S - IDLE_CLIP_FADE_S;
+  let blend = 0;
+  if (inSlot > fadeStart) {
+    const u = clamp((inSlot - fadeStart) / IDLE_CLIP_FADE_S, 0, 1);
+    blend = 0.5 * (1 - Math.cos(Math.PI * u));
+  }
+  return { idxA, idxB, blend, localT: t };
+}
+
+function sampleTrack(arr, frames, duration, t, scale, out) {
+  if (!arr || frames < 2 || duration <= 0) { out[0] = 0; out[1] = 0; out[2] = 0; return; }
+  const phase = (((t % duration) + duration) % duration) / duration;
+  const f = phase * frames;
+  const i0 = Math.floor(f) % frames;
+  const i1 = (i0 + 1) % frames;
+  const a = f - Math.floor(f);
+  const b0 = i0 * 3;
+  const b1 = i1 * 3;
+  out[0] = (arr[b0] + (arr[b1] - arr[b0]) * a) * scale;
+  out[1] = (arr[b0 + 1] + (arr[b1 + 1] - arr[b0 + 1]) * a) * scale;
+  out[2] = (arr[b0 + 2] + (arr[b1 + 2] - arr[b0 + 2]) * a) * scale;
+}
+
+function applyClipSet(clips, boneList, w, time, seed, headGain, pointBlend) {
+  const sched = idleClipSchedule(time, clips.length, seed);
+  const clipA = clips[sched.idxA];
+  const clipB = sched.blend > 0.001 ? clips[sched.idxB] : null;
+  const wA = w * (1 - sched.blend);
+  const wB = w * sched.blend;
+
+  for (let bi = 0; bi < boneList.length; bi++) {
+    const entry = boneList[bi];
+    const name = entry.name;
+    let gain = 1;
+    if (headGain < 1 && (name === "head" || name === "neck02" || name === "neck03")) {
+      gain = headGain;
+    } else if (pointBlend > 0.001 && (name === "upperarm01.R" || name === "lowerarm01.R" || name === "wrist.R")) {
+      gain = 1 - pointBlend;
+    }
+    if (gain < 0.01) continue;
+
+    let rx = 0, ry = 0, rz = 0;
+    const tA = clipA.tracks[name];
+    if (tA && wA > 0.001) {
+      sampleTrack(tA, clipA.frames, clipA.duration, sched.localT, wA * gain, _idleRv);
+      rx += _idleRv[0]; ry += _idleRv[1]; rz += _idleRv[2];
+    }
+    if (clipB && wB > 0.001) {
+      const tB = clipB.tracks[name];
+      if (tB) {
+        sampleTrack(tB, clipB.frames, clipB.duration, sched.localT, wB * gain, _idleRv);
+        rx += _idleRv[0]; ry += _idleRv[1]; rz += _idleRv[2];
+      }
+    }
+    const theta = Math.hypot(rx, ry, rz);
+    if (theta < 1e-5) continue;
+    _idleAxis.set(rx / theta, ry / theta, rz / theta);
+    _idleQ.setFromAxisAngle(_idleAxis, theta);
+    entry.bone.quaternion.multiply(_idleQ.premultiply(entry.inv).multiply(entry.world));
+  }
+}
+
+function applyIdleLoops(actor, dt, time, idleTarget, gazeActive) {
+  const clips = actor.idleClips;
+  if (!clips || clips.length === 0) return;
+  actor.idleClipWeight = damp(actor.idleClipWeight, idleTarget, 3.0, dt);
+  if (actor.idleClipWeight < 0.002) return;
+  applyClipSet(clips, actor.idleBoneList, actor.idleClipWeight, time, actor.fidgetSeed, gazeActive ? 0.45 : 1, actor.pointBlend);
+}
+
+function applySpeakGestures(actor, dt, time, isSpeaker, amp) {
+  const clips = actor.speakClips;
+  if (!clips || clips.length === 0) return;
+  const target = isSpeaker ? (0.65 + 0.5 * amp) : 0;
+  actor.speakClipWeight = damp(actor.speakClipWeight, target, isSpeaker ? 5.5 : 4.0, dt);
+  // Asymmetric raised right-arm "presenting vitals" speaking pose for nurse.
+  // Clip deltas on that arm are heavily attenuated below so the raised
+  // hand stays put instead of being dragged back toward the belly.
+  actor.speakPoseBlend = damp(actor.speakPoseBlend || 0, isSpeaker ? 1 : 0, isSpeaker ? 4.2 : 3.2, dt);
+  if (actor.speakPoseBlend > 0.001 && actor.gesture.length > 0) {
+    const sp = actor.speakPoseBlend;
+    for (let gi = 0; gi < actor.gesture.length; gi++) {
+      const [joint, tgt] = actor.gesture[gi];
+      joint.quaternion.slerp(tgt, sp);
+    }
+    // Small 5-10 deg beat motion on right wrist/forearm synced to speech cadence.
+    const beat = sp * (0.06 + 0.07 * amp) * Math.sin(time * 4.2 + actor.fidgetSeed);
+    const rFore = actor.bones["lowerarm01.R"];
+    if (rFore) rFore.quaternion.multiply(deltaQuat(beat * 0.25, 0, beat * 0.12));
+    const rWrist = actor.bones["wrist.R"];
+    if (rWrist) rWrist.quaternion.multiply(deltaQuat(beat * 1.1, beat * 0.3, 0));
+  }
+  if (actor.speakClipWeight < 0.002) return;
+  // Attenuate right-arm Kimodo delta while raised in speakPose so it layers cleanly.
+  applyClipSet(clips, actor.speakBoneList, actor.speakClipWeight, time, actor.fidgetSeed + 1.3, 0.7, actor.speakPoseBlend * 0.96);
+}
 
 function deltaQuat(ex, ey = 0, ez = 0) {
   _e.set(ex, ey, ez, "YXZ");
@@ -186,20 +309,55 @@ async function loadActor(role, url, pos) {
     poseArms({role,bones,group}, "chest");
     gesture = ["upperarm01.R","lowerarm01.R","wrist.R"].map(n => [bones[n],bones[n].quaternion.clone().normalize()]);
     for (const [joint,q] of rest) joint.quaternion.copy(q);
+  } else {
+    poseArms({role,bones,group}, "speak");
+    gesture = ["upperarm01.R","lowerarm01.R","wrist.R"].map(n => [bones[n],bones[n].quaternion.clone().normalize()]);
+    for (const [joint,q] of rest) joint.quaternion.copy(q);
   }
   group.updateMatrixWorld(true);
   const axes = new Map();
-  for (const name of ["spine02","spine03","neck02","neck03","head","eye.L","eye.R"]) {
+  for (const name of IDLE_AXES_NAMES) {
     const joint = bones[name];
     if (!joint) continue;
     const world = joint.getWorldQuaternion(new THREE.Quaternion());
     axes.set(joint,[world.clone().invert(),world]);
   }
+  const buildBoneList = (clipList) => {
+    const set = new Set();
+    for (const clip of clipList) {
+      for (const bName of Object.keys(clip.tracks || {})) set.add(bName);
+    }
+    const list = [];
+    for (const bName of set) {
+      const joint = bones[bName];
+      const ax = joint && axes.get(joint);
+      if (joint && ax) list.push({ name: bName, bone: joint, inv: ax[0], world: ax[1] });
+    }
+    return list;
+  };
+  const idleClips = Array.isArray(IDLE_CLIPS?.[role]) ? IDLE_CLIPS[role] : [];
+  const idleBoneList = buildBoneList(idleClips);
+  const speakClips = role === "nurse" && Array.isArray(IDLE_CLIPS?.nurseSpeak) ? IDLE_CLIPS.nurseSpeak : [];
+  const speakBoneList = buildBoneList(speakClips);
   const fingers = rest.filter(([b]) => b.name.startsWith("finger"));
+  // Pre-parse finger index (1=thumb..5=pinky), segment (1..3), and side once
+  // at load time for zero-alloc coordinated finger animation per frame.
+  const fingerMeta = fingers.map(([b]) => {
+    const raw = b.userData?.name || b.name || "";
+    const m = /^finger([1-5])-([1-3])\.([LR])$/.exec(raw);
+    return {
+      bone: b,
+      fi: m ? Number(m[1]) : 3,
+      seg: m ? Number(m[2]) : 2,
+      sideSign: m && m[3] === "R" ? -1 : 1,
+    };
+  });
   // Reset only bones a per-frame path can mutate (see cast-perf.mjs).
   const animatedRest = buildAnimatedRest({bones, rest, fingers, gesture});
   return {
-    role, group, bones, bone, rest, animatedRest, gesture, axes, fingers, morphSets, isPatient,
+    role, group, bones, bone, rest, animatedRest, gesture, axes, fingers, fingerMeta, morphSets, isPatient,
+    idleClips, idleBoneList, idleClipWeight: 1,
+    speakClips, speakBoneList, speakClipWeight: 0, speakPoseBlend: 0,
     gazeYaw: 0, gazePitch: 0, bodyYaw: 0, eyeYaw: 0, eyePitch: 0,
     jaw: 0, blinkT: 1.2 + (isPatient ? 0 : 1.1), blinkDur: 0.13,
     nodBlend: 0, pointBlend: 0, painBlend: 0.3, breathPhase: isPatient ? 0 : 2.1,
@@ -384,9 +542,15 @@ function gestureStep(actor, dt, time, anim, isSpeaker) {
     const gL = B["shoulder01.L"] || B["clavicle.L"];
     if (gL) gL.quaternion.multiply(deltaQuat(pain * 0.008, 0, -pain * 0.005));
     actor.headBias = -.105 + .015 * Math.sin(time * 0.5 + actor.fidgetSeed * 2) - pain * 0.02;
-    const fidgetAmp = 0.015 * (1 + 0.5 * pain);
-    for (const [finger] of actor.fingers) {
-      finger.quaternion.multiply(deltaQuat(fidgetAmp * Math.sin(time * 2.3 + finger.id)));
+    // Coordinated resting-hand micro-curl: gentle breath + pain guard wave
+    // across index -> pinky (positive local X curls cleanly into the palm).
+    for (let i = 0; i < actor.fingerMeta.length; i++) {
+      const f = actor.fingerMeta[i];
+      const wave = Math.sin(time * 1.45 - f.fi * 0.45 + (f.sideSign > 0 ? 0 : 1.1));
+      const segGain = f.seg === 2 ? 1.0 : 0.75;
+      const curl = (0.045 * pain + 0.032 * wave) * segGain;
+      if (f.fi === 1) f.bone.quaternion.multiply(deltaQuat(0, 0, f.sideSign * curl * 0.6));
+      else f.bone.quaternion.multiply(deltaQuat(curl));
     }
   } else {
     // Bedside ease: two-sine weight shift (asymmetric, non-mechanical) on
@@ -414,8 +578,24 @@ function gestureStep(actor, dt, time, anim, isSpeaker) {
     post("lowerarm01.R", 0.02 * Math.sin(time * 0.9 + actor.fidgetSeed + 0.9) * speakW, 0, 0);
     post("wrist.L", 0.012 * Math.sin(time * 1.1 + actor.fidgetSeed * 2), 0, 0);
     post("wrist.R", 0.012 * Math.sin(time * 1.1 + actor.fidgetSeed * 2 + 1.1), 0, 0);
-    for (const [finger] of actor.fingers) {
-      finger.quaternion.multiply(deltaQuat(0.008 * speakW * Math.sin(time * 1.9 + finger.id + actor.fidgetSeed)));
+    // Coordinated bedside hand animation: gentle idle breathing curl when
+    // quiet; natural open-hand emphasis (slight finger extension) in cadence
+    // with speech when speaking. Only the raised right hand opens, and only
+    // enough to leave a relaxed residual curl — the left hand stays relaxed
+    // at her side and neither hand goes stiff-straight.
+    for (let i = 0; i < actor.fingerMeta.length; i++) {
+      const f = actor.fingerMeta[i];
+      const wave = Math.sin(time * (isSpeaker ? 2.4 : 1.1) - f.fi * 0.5 + (f.sideSign > 0 ? 0 : 0.9));
+      const segGain = f.seg === 2 ? 1.0 : 0.75;
+      const speakOpen = f.sideSign < 0 ? (actor.speakPoseBlend || actor.speakClipWeight || 0) : 0;
+      // Negative local X opens the raised-hand fingers only slightly
+      // past the resting curl into a relaxed grouped hand (never
+      // stiff-straight or tray-flat: the bind semi-curl remains
+      // underneath, so the tips keep a soft natural droop).
+      const openBias = speakOpen * (f.fi <= 3 ? -0.04 : -0.03);
+      const curl = (openBias + (isSpeaker ? 0.048 : 0.028) * wave) * segGain;
+      if (f.fi === 1) f.bone.quaternion.multiply(deltaQuat(0, 0, f.sideSign * curl * 0.55));
+      else f.bone.quaternion.multiply(deltaQuat(curl));
     }
     actor.headBias = 0.01 * Math.sin(time * 0.5 + actor.fidgetSeed) + (isSpeaker ? 0.008 * Math.sin(time * 1.7) : 0);
     if (!isSpeaker && actor.listeningNod > 0.01) {
@@ -515,6 +695,12 @@ export async function createActors(scene) {
       // rest is restored each frame so there is no cumulative drift.
       const wantAttend = !speaking && userLock !== "" && name === userLock && (userTurn || preparing);
       actor.attendBlend = damp(actor.attendBlend || 0, wantAttend ? 1 : 0, 6, dt);
+      // Kimodo pre-baked idle loops run at full weight when nothing is going
+      // on, and attenuate smoothly during active speech/listening/gestures.
+      const isQuietIdle = !isSpeaker && !wantAttend && myAnim === "idle";
+      const idleTarget = isQuietIdle ? 1.0 : (isSpeaker && !actor.isPatient ? 0.15 : 0.25);
+      applyIdleLoops(actor, dt, time, idleTarget, isSpeaker || isListener || attending || peerFocus);
+      applySpeakGestures(actor, dt, time, isSpeaker, amp);
       let hasT = false;
       if (isListener) {
         _target.copy(other.eyeMid);

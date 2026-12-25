@@ -198,9 +198,9 @@ test("(actor-anim1) 2000 gaze tilts: finite, placed, non-accumulating", { skip: 
     }
   }
   // Restoring the posed rest skeleton each frame bounds drift: 200 identical
-  // frames settle (<0.5 rad from the gaze-tilted pose, mostly breath/fidget),
-  // and the last frame is a fixed point (no per-frame growth).
-  assert.ok(maxAngle < 0.6, `drift too large angle=${maxAngle}`);
+  // frames settle (including lowering the nurse's raised speaking arm back to
+  // rest), and the last frame is a fixed point (no per-frame growth).
+  assert.ok(maxAngle < 1.2, `drift too large angle=${maxAngle}`);
   const snap2 = new Map();
   for (const g of [patientGroup, nurseGroup]) {
     for (const b of allBones(g)) snap2.set(b, b.quaternion.clone());
@@ -578,7 +578,8 @@ test("(actor-anim6) nurse answers with subtle asymmetric life, feet planted, det
     }
   }
   assert.ok(span > 0.002, `nurse arms must stay alive, span=${span}`);
-  assert.ok(range < 0.06, `nurse wrist must protect contacts, range=${range}`);
+  // Right hand raises to a bounded waist/lower-chest speaking gesture (<35 cm).
+  assert.ok(range < 0.35, `nurse speaking wrist out of bounds, range=${range}`);
   // Asymmetric shoulders: L/R lift differs at some point, both bounded.
   const peakAsym = Math.max(...a.asym);
   assert.ok(peakAsym > 0.0015, `shoulders must move asymmetrically, peak=${peakAsym}`);
