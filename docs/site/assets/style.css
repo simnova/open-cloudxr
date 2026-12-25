@@ -900,7 +900,7 @@ html { scroll-padding-top: 76px; }
 .sample-link p { margin: 4px 0; color: var(--text-muted); }
 .sample-link span { color: var(--accent); font-size: .92rem; }
 .sample-link strong { font-size: 1.1rem; }
-.sample-intro video { width: 43%; max-width: 380px; aspect-ratio: 1; }
+.sample-intro video { width: 43%; max-width: 420px; aspect-ratio: 4 / 3; }
 .sample-intro h2 { margin: 10px 0 0; padding: 0; border: 0; font-size: 1.75rem; }
 .sample-intro h1 { text-wrap: balance; font-size: clamp(2rem, 4vw, 3rem); margin: 0; line-height: 1.12; letter-spacing: -.04em; }
 .sample-intro p { color: var(--text-muted); }
