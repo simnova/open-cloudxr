@@ -1,5 +1,12 @@
 # opencloudxr
 
+[![CI](https://github.com/simnova/open-cloudxr/actions/workflows/ci.yml/badge.svg)](https://github.com/simnova/open-cloudxr/actions/workflows/ci.yml)
+[![Snyk Security](https://github.com/simnova/open-cloudxr/actions/workflows/snyk.yml/badge.svg)](https://github.com/simnova/open-cloudxr/actions/workflows/snyk.yml)
+[![SonarQube Cloud](https://github.com/simnova/open-cloudxr/actions/workflows/sonar.yml/badge.svg)](https://github.com/simnova/open-cloudxr/actions/workflows/sonar.yml)
+[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=simnova_open-cloudxr&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=simnova_open-cloudxr)
+[![Security Rating](https://sonarcloud.io/api/project_badges/measure?project=simnova_open-cloudxr&metric=security_rating)](https://sonarcloud.io/summary/new_code?id=simnova_open-cloudxr)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Open-source, single-executable, self-optimizing GPU → WebXR stereo streaming engine — starting on Apple Silicon macOS, designed for future Windows and Linux GPU backends.**
 
 Stream stereo 3D experiences from your desktop GPU directly to standalone VR headsets (Meta Quest 3 / 3S / Pro, Pico, Vision Pro, or any WebXR + WebCodecs browser) at **83–89 Hz (`1792 × 1792` per eye, `4× MSAA`)** — nearly **2× the frame rate and pixel throughput** of standalone Quest 3 (`~48 Hz`), with **zero sideloaded APKs** and **one self-contained native binary**.
