@@ -182,7 +182,7 @@ const VISEME_ALIASES = {
   r: "RR", rr: "RR", "ɹ": "RR", "ɾ": "RR",
   a: "aa", aa: "aa", "ɑ": "aa", "æ": "aa", "ʌ": "aa",
   e: "E", ee: "E", "ɛ": "E",
-  i: "ih", y: "ih", ih: "ih", "ɪ": "ih", "j": "CH",
+  i: "ih", y: "ih", ih: "ih", "ɪ": "ih",
   o: "oh", oh: "oh", "ɔ": "oh",
   u: "ou", w: "ou", ou: "ou", oo: "ou", uw: "ou", "ʊ": "ou",
 };

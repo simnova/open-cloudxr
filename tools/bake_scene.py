@@ -8,6 +8,7 @@ import json
 import math
 import os
 import struct
+from pathlib import Path
 import numpy as np
 from PIL import Image
 
@@ -23,14 +24,17 @@ TYPE_COUNT = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
 
 
 def _resolve_asset_path(base_dir, uri):
-    """Resolve a glTF external URI and reject paths escaping base_dir."""
-    if not isinstance(uri, str) or not uri:
+    """Resolve a relative glTF asset URI and reject paths escaping base_dir."""
+    if not isinstance(uri, str) or not uri or "\x00" in uri:
         raise ValueError(f"invalid glTF asset URI: {uri!r}")
-    base = os.path.realpath(base_dir)
-    resolved = os.path.realpath(os.path.join(base, uri))
-    if os.path.commonpath([base, resolved]) != base:
+    if Path(uri).is_absolute():
+        raise ValueError(f"glTF asset URI must be relative: {uri!r}")
+    base = Path(base_dir).resolve()
+    resolved = (base / uri).resolve()
+    base_prefix = str(base) + os.sep
+    if not resolved.is_relative_to(base) or not str(resolved).startswith(base_prefix):
         raise ValueError(f"glTF asset URI escapes base directory: {uri!r}")
-    return resolved
+    return str(resolved)
 
 
 def quat_to_mat4(q):
@@ -207,8 +211,14 @@ class SceneBaker:
         self.vert_count += n
         self.idx_count += int(idx.size)
 
-    def add_gltf(self, gltf_path, root_xform):
-        gltf_path = os.path.realpath(gltf_path)
+    def add_gltf(self, gltf_path, root_xform, base_dir=None):
+        if base_dir is None:
+            base_dir = Path(gltf_path).resolve().parent
+        base = Path(base_dir).resolve()
+        resolved_gltf = Path(gltf_path).resolve()
+        if not resolved_gltf.is_relative_to(base) or not str(resolved_gltf).startswith(str(base) + os.sep):
+            raise ValueError(f"glTF path escapes base directory: {gltf_path!r}")
+        gltf_path = str(resolved_gltf)
         with open(gltf_path, encoding="utf-8") as f:
             gltf = json.load(f)
         base_dir = os.path.dirname(gltf_path)
@@ -318,7 +328,9 @@ class SceneBaker:
             walk(r, root_xform)
 
     def write(self, out_path):
-        resolved_out = os.path.realpath(out_path)
+        resolved_out = str(Path(out_path).resolve())
+        if Path(resolved_out).is_dir():
+            raise ValueError(f"output path must be a file, got directory: {out_path!r}")
         all_v = np.ascontiguousarray(np.vstack(self.verts), dtype=np.float32)
         all_i = np.ascontiguousarray(np.concatenate(self.indices), dtype=np.uint32)
         with open(resolved_out, "wb") as f:
@@ -349,16 +361,22 @@ def main():
     ap.add_argument("--chess-copies", type=int, default=3)
     args = ap.parse_args()
 
+    assets_dir = Path(args.assets).resolve()
+    out_path = Path(args.out).resolve()
+    if out_path.is_dir():
+        raise ValueError(f"--out must be a file path, got directory: {args.out!r}")
+
     baker = SceneBaker(max_albedo=args.max_albedo, max_aux=args.max_aux)
 
     # 1. Khronos Sponza Atrium rotated 90 deg around Y so the grand 30m colonnade
     #    runs straight down -Z in front of the viewer at (0, 1.6, 0).
     sponza_xform = trans_scale(0.0, 0.0, -1.5, 1.0) @ rot_y(90.0)
-    baker.add_gltf(os.path.join(args.assets, "Sponza/glTF/Sponza.gltf"), sponza_xform)
+    sponza_path = _resolve_asset_path(assets_dir, "Sponza/glTF/Sponza.gltf")
+    baker.add_gltf(sponza_path, sponza_xform, base_dir=assets_dir)
 
     # 2. Sculpted museum-grade seamless veined dark Nero Marquina marble + brushed
     #    antique gold pedestals supporting 3 ornate ABeautifulGame chessboards (4.76M tris!).
-    chess_dir = os.path.join(args.assets, "ABeautifulGame/glTF")
+    chess_dir = "ABeautifulGame/glTF"
     # Generate seamless tileable 512x512 dark veined marble albedo + normal map
     N = 512
     yy, xx = np.mgrid[0:N, 0:N].astype(np.float32) * (2.0 * np.pi / N)
@@ -396,7 +414,7 @@ def main():
         (2.3, 0.90, -5.2, 1.50),
     ][:args.chess_copies]
 
-    chess_path = os.path.join(chess_dir, "ABeautifulGame.gltf")
+    chess_path = _resolve_asset_path(assets_dir, f"{chess_dir}/ABeautifulGame.gltf")
     for px, py, pz, sc in placements:
         hw = 0.42 * sc
         # 5-tier stepped museum plinth: wide floor base, gold trim, recessed veined
@@ -406,9 +424,9 @@ def main():
         baker.add_box(px, 0.470, pz, hw * 0.62, 0.330, hw * 0.62, ped_marble)
         baker.add_box(px, 0.815, pz, hw * 0.96, 0.018, hw * 0.96, ped_gold)
         baker.add_box(px, 0.866, pz, hw * 1.04, 0.034, hw * 1.04, ped_marble)
-        baker.add_gltf(chess_path, trans_scale(px, py, pz, sc))
+        baker.add_gltf(chess_path, trans_scale(px, py, pz, sc), base_dir=assets_dir)
 
-    baker.write(args.out)
+    baker.write(str(out_path))
 
 
 if __name__ == "__main__":

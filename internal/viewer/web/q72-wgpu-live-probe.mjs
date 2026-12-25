@@ -119,14 +119,12 @@ export class WgpuLiveProbe {
         device.popErrorScope().then((err) => { if (err) this.validationErrors++; }).catch(() => {});
       }
     } catch { /* diagnostic only */ }
-    try {
-      if (device.lost != null) {
-        Promise.resolve(device.lost).then(
-          (info) => { this.lostCount++; this.lostReason = String((info && info.reason) || 'lost'); },
-          () => { this.lostCount++; this.lostReason = 'lost-rejected'; },
-        ).catch(() => {});
-      }
-    } catch { /* diagnostic only */ }
+    if (device.lost != null) {
+      Promise.resolve(device.lost).then(
+        (info) => { this.lostCount++; this.lostReason = String((info && info.reason) || 'lost'); },
+        () => { this.lostCount++; this.lostReason = 'lost-rejected'; },
+      ).catch(() => {});
+    }
     try {
       const mod = device.createShaderModule({ code: WGPU_LIVE_WGSL_VERT + WGPU_LIVE_WGSL_FRAG });
       this.pipeline = device.createRenderPipeline({
@@ -239,14 +237,10 @@ export class WgpuLiveProbe {
     const q = this.device.queue;
     if (!q || typeof q.onSubmittedWorkDone !== 'function') return;
     this.healthPending = true;
-    try {
-      q.onSubmittedWorkDone().then(
-        () => { this.healthPending = false; this.healthN++; },
-        () => { this.healthPending = false; },
-      ).catch(() => { this.healthPending = false; });
-    } catch {
-      this.healthPending = false;
-    }
+    q.onSubmittedWorkDone().then(
+      () => { this.healthPending = false; this.healthN++; },
+      () => { this.healthPending = false; },
+    ).catch(() => { this.healthPending = false; });
   }
 
   // Owner-lifecycle teardown: destroy the device so later generations never

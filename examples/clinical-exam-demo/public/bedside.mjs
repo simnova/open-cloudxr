@@ -30,7 +30,7 @@ function sync() {
   const version = state.ttsVersion;
   // Joining a room must not replay a completed conversation.
   if (version > 0 && lastVersion !== undefined && version !== lastVersion) {
-    voice.play(version, state.activeActor, state.activeActor === "nurse" ? .32 : -.24);
+    voice.play(version, state.activeActor, state.activeActor === "nurse" ? .32 : -.24).catch(() => {});
   }
   lastVersion = version ?? 0;
   caption.textContent = state.activeLine || "";
@@ -52,7 +52,7 @@ async function connect() {
     setTimeout(connect, 2000);
   }
 }
-connect();
+connect().catch(() => {});
 
 function resize() {
   if (session) return;

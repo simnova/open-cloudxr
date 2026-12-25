@@ -1989,7 +1989,14 @@ export async function streamMicOnce(signal, hooks = {}) {
   let stalled = false;
   const offlineMs = offlineAfterMs();
   const stallMs = stallReconnectAfterMs();
-  const onAbort = () => { try { reader.cancel().catch(() => {}); } catch { /* closing */ } };
+  const cancelReader = () => {
+    let pendingCancel;
+    try {
+      pendingCancel = reader.cancel();
+    } catch { /* closing */ return; }
+    if (pendingCancel && typeof pendingCancel.catch === "function") pendingCancel.catch(() => {});
+  };
+  const onAbort = () => cancelReader();
   if (signal) {
     if (signal.aborted) {
       try { await reader.cancel(); } catch { /* closing */ }
@@ -2007,7 +2014,7 @@ export async function streamMicOnce(signal, hooks = {}) {
     }
     if (!stalled && bytes > 0 && idle >= stallMs) {
       stalled = true;
-      try { reader.cancel().catch(() => {}); } catch { /* closing */ }
+      cancelReader();
     }
   }, tickMs);
   if (watchdog.unref) watchdog.unref();
@@ -2103,7 +2110,11 @@ export async function streamMicOnce(signal, hooks = {}) {
       const turn = handleMicUtterance(utt, { onset: onsetForUtt, ...(metaForUtt || {}) }).catch(err => {
         logKv("utterance handling failed", { error: err?.message ?? err });
       });
-      inFlight = inFlight ? inFlight.then(() => turn) : turn;
+      if (inFlight === null) {
+        inFlight = turn;
+      } else {
+        inFlight = inFlight.then(() => turn);
+      }
     }
     }
   } finally {

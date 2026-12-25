@@ -1,5 +1,6 @@
 bin/
 build/
+js-coverage.lcov
 bench/quest-openxr-bench/build/
 *.apk
 *.cxrscene

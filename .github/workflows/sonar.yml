@@ -30,8 +30,15 @@ jobs:
         with:
           go-version: "1.26"
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Generate Go test coverage report
         run: CGO_ENABLED=0 go test -coverprofile=coverage.out ./...
+
+      - name: Generate JavaScript test coverage report
+        run: node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=js-coverage.lcov internal/viewer/test/*.test.mjs
 
       - name: SonarQube Cloud Scan
         uses: SonarSource/sonarqube-scan-action@fd88b7d7ccbaefd23d8f36f73b59db7a3d246602 # v6

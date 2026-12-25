@@ -225,9 +225,6 @@ func (tr *TraceRecorder) Status() TraceStatus {
 func (tr *TraceRecorder) SaveSnapshot(path string) (int, float64, error) {
 	meta, samples := tr.Snapshot()
 	dir := filepath.Dir(path)
-	if dir == "" {
-		dir = "."
-	}
 	if dir != "." {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return 0, 0, fmt.Errorf("trace: mkdir %s: %w", dir, err)

@@ -52,11 +52,7 @@
     }
     const ctx = origGetContext.call(this, type, nextAttrs);
     if (ctx && (type === 'webgl2' || type === 'webgl' || type === 'experimental-webgl')) {
-      if (typeof ctx.makeXRCompatible !== 'function') {
-        ctx.makeXRCompatible = () => Promise.resolve();
-      } else {
-        ctx.makeXRCompatible = () => Promise.resolve();
-      }
+      ctx.makeXRCompatible = () => Promise.resolve();
     }
     return ctx;
   };
@@ -1612,7 +1608,7 @@
     const entry = { bus: ctx.createGain(), node: null, sink: null, ready: false };
     entry.bus.gain.value = 1.0;
     tappedContexts.set(ctx, entry);
-    ensurePageAudioEncoder();
+    ensurePageAudioEncoder().catch(() => {});
     const sr = ctx.sampleRate || 48000;
     if (ctx.audioWorklet) {
       const url = URL.createObjectURL(new Blob([TAP_WORKLET_SRC], { type: 'application/javascript' }));

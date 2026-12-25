@@ -1468,11 +1468,13 @@ export function createRoom(scene) {
     S.strokeStyle = spo2 ? "#38bdf8" : "#1e4a5f";
     S.lineWidth = 5;
     S.beginPath();
-    for (let px = 200; spo2 && px <= 300; px += 3) {
-      const ph = (((px - 200) / 100) * 1.5 + time / (HR_BEAT_SEC * 2)) % 1;
-      const py = rowY + 120 - plethSample(ph) * 62;
-      if (px === 200) S.moveTo(px, py);
-      else S.lineTo(px, py);
+    if (spo2) {
+      for (let px = 200; px <= 300; px += 3) {
+        const ph = (((px - 200) / 100) * 1.5 + time / (HR_BEAT_SEC * 2)) % 1;
+        const py = rowY + 120 - plethSample(ph) * 62;
+        if (px === 200) S.moveTo(px, py);
+        else S.lineTo(px, py);
+      }
     }
     S.stroke();
     // NIBP

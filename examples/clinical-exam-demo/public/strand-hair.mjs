@@ -170,7 +170,7 @@ export function createFrameGate(scheduleReset) {
     ? scheduleReset
     : (cb) => {
         if (typeof queueMicrotask === "function") queueMicrotask(cb);
-        else Promise.resolve().then(cb);
+        else Promise.resolve().then(cb).catch(() => {});
       };
   let open = true;
   let scheduled = false;

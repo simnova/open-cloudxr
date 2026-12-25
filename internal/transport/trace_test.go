@@ -1,7 +1,12 @@
 package transport
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -62,4 +67,248 @@ func TestTraceRecorderRingSnapshotAndGzipStream(t *testing.T) {
 	if len(streamed) != 8 || streamed[0].Seq != 1 || streamed[7].Seq != 8 {
 		t.Fatalf("unexpected streamed trace: len=%d", len(streamed))
 	}
+}
+
+func TestSaveSnapshotOwnerOnlyFileAndDirMode(t *testing.T) {
+	tr, err := NewTraceRecorder(4, TraceMeta{Version: "test", Width: 1792, Height: 1792, Bitrate: 18}, "")
+	if err != nil {
+		t.Fatalf("NewTraceRecorder: %v", err)
+	}
+	tr.Record(TraceSample{
+		TMs: 0, Seq: 1, C2WL: IdentityMat4(), ProjL: IdentityMat4(),
+		C2WR: IdentityMat4(), ProjR: IdentityMat4(),
+	})
+	tr.Record(TraceSample{
+		TMs: 11, Seq: 2, C2WL: IdentityMat4(), ProjL: IdentityMat4(),
+		C2WR: IdentityMat4(), ProjR: IdentityMat4(),
+	})
+
+	outDir := filepath.Join(t.TempDir(), "nested", "traces")
+	outPath := filepath.Join(outDir, "snap.jsonl.gz")
+	n, dur, err := tr.SaveSnapshot(outPath)
+	if err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("snapshot samples = %d, want 2", n)
+	}
+	if dur <= 0 {
+		t.Fatalf("snapshot duration = %.4f, want > 0", dur)
+	}
+
+	fileInfo, err := os.Stat(outPath)
+	if err != nil {
+		t.Fatalf("stat snapshot: %v", err)
+	}
+	if got := fileInfo.Mode().Perm(); got != 0o600 {
+		t.Fatalf("snapshot mode = %#o, want 0600", got)
+	}
+	dirInfo, err := os.Stat(outDir)
+	if err != nil {
+		t.Fatalf("stat snapshot dir: %v", err)
+	}
+	if got := dirInfo.Mode().Perm(); got != 0o700 {
+		t.Fatalf("snapshot dir mode = %#o, want 0700", got)
+	}
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "snap.jsonl.gz" {
+		t.Fatalf("unexpected leftover temp files: %v", entries)
+	}
+}
+
+func newTraceTestServer(t *testing.T, snapshotDir string) (*Server, *TraceRecorder) {
+	t.Helper()
+	tr, err := NewTraceRecorder(4, TraceMeta{Version: "test", Width: 1792, Height: 1792, Bitrate: 18}, "")
+	if err != nil {
+		t.Fatalf("NewTraceRecorder: %v", err)
+	}
+	tr.Record(TraceSample{
+		TMs: 0, Seq: 1, C2WL: IdentityMat4(), ProjL: IdentityMat4(),
+		C2WR: IdentityMat4(), ProjR: IdentityMat4(),
+	})
+	return &Server{cfg: ServerConfig{TraceSnapshotDir: snapshotDir}, trace: tr}, tr
+}
+
+func TestHandleTraceSaveDefaultTempDir(t *testing.T) {
+	srv, _ := newTraceTestServer(t, "")
+	rr := httptest.NewRecorder()
+	srv.handleTraceSave(rr, httptest.NewRequest(http.MethodPost, "/api/trace/save", strings.NewReader("{}")))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		OK          bool    `json:"ok"`
+		Path        string  `json:"path"`
+		Samples     int     `json:"samples"`
+		DurationSec float64 `json:"durationSec"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !resp.OK || resp.Samples != 1 || resp.Path == "" {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+	dir := filepath.Dir(resp.Path)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if !strings.HasPrefix(filepath.Base(dir), "opencloudxr-traces-") {
+		t.Fatalf("default snapshot dir = %q, want opencloudxr-traces-* prefix", dir)
+	}
+	if !strings.HasPrefix(filepath.Base(resp.Path), "motion-trace-") || !strings.HasSuffix(resp.Path, ".jsonl.gz") {
+		t.Fatalf("unexpected snapshot filename: %q", resp.Path)
+	}
+	fileInfo, err := os.Stat(resp.Path)
+	if err != nil {
+		t.Fatalf("stat snapshot: %v", err)
+	}
+	if got := fileInfo.Mode().Perm(); got != 0o600 {
+		t.Fatalf("snapshot mode = %#o, want 0600", got)
+	}
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat snapshot dir: %v", err)
+	}
+	if got := dirInfo.Mode().Perm(); got != 0o700 {
+		t.Fatalf("snapshot dir mode = %#o, want 0700", got)
+	}
+	_, samples, err := LoadTrace(resp.Path)
+	if err != nil {
+		t.Fatalf("LoadTrace: %v", err)
+	}
+	if len(samples) != 1 || samples[0].Seq != 1 {
+		t.Fatalf("unexpected saved samples: %+v", samples)
+	}
+}
+
+func TestHandleTraceSaveConfiguredDirAndExplicitPath(t *testing.T) {
+	base := t.TempDir()
+	cfgDir := filepath.Join(base, "configured", "nested")
+	srv, _ := newTraceTestServer(t, cfgDir)
+
+	rr := httptest.NewRecorder()
+	srv.handleTraceSave(rr, httptest.NewRequest(http.MethodPost, "/api/trace/save", strings.NewReader("{}")))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		OK      bool   `json:"ok"`
+		Path    string `json:"path"`
+		Samples int    `json:"samples"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !resp.OK || resp.Samples != 1 || filepath.Dir(resp.Path) != cfgDir {
+		t.Fatalf("unexpected response: %+v (want dir %s)", resp, cfgDir)
+	}
+	dirInfo, err := os.Stat(cfgDir)
+	if err != nil {
+		t.Fatalf("stat configured dir: %v", err)
+	}
+	if got := dirInfo.Mode().Perm(); got != 0o700 {
+		t.Fatalf("configured dir mode = %#o, want 0700", got)
+	}
+
+	explicit := filepath.Join(base, "explicit", "custom.jsonl.gz")
+	body := strings.NewReader(`{"path":` + string(mustJSONString(t, explicit)) + `}`)
+	rr2 := httptest.NewRecorder()
+	srv.handleTraceSave(rr2, httptest.NewRequest(http.MethodPost, "/api/trace/save", body))
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("explicit status = %d, body = %s", rr2.Code, rr2.Body.String())
+	}
+	var resp2 struct {
+		OK   bool   `json:"ok"`
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(rr2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("decode explicit response: %v", err)
+	}
+	if !resp2.OK || resp2.Path != explicit {
+		t.Fatalf("unexpected explicit response: %+v", resp2)
+	}
+	if _, err := os.Stat(explicit); err != nil {
+		t.Fatalf("explicit snapshot missing: %v", err)
+	}
+
+	rr3 := httptest.NewRecorder()
+	srv.handleTraceSave(rr3, httptest.NewRequest(http.MethodGet, "/api/trace/save", nil))
+	if rr3.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET status = %d, want 405", rr3.Code)
+	}
+}
+
+func TestSaveSnapshotAndHandleTraceSaveErrors(t *testing.T) {
+	base := t.TempDir()
+	blocker := filepath.Join(base, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	tr, err := NewTraceRecorder(2, TraceMeta{Version: "test"}, "")
+	if err != nil {
+		t.Fatalf("NewTraceRecorder: %v", err)
+	}
+	if _, _, err := tr.SaveSnapshot(filepath.Join(blocker, "snap.jsonl.gz")); err == nil {
+		t.Fatal("SaveSnapshot under a file path succeeded, want mkdir error")
+	}
+
+	// Rename onto an existing directory fails after the temp file is written.
+	targetDir := filepath.Join(base, "target-dir")
+	if err := os.Mkdir(targetDir, 0o700); err != nil {
+		t.Fatalf("Mkdir targetDir: %v", err)
+	}
+	if _, _, err := tr.SaveSnapshot(targetDir); err == nil {
+		t.Fatal("SaveSnapshot over an existing directory succeeded, want rename error")
+	}
+
+	// Creating the temp file in a read-only directory fails (skip as root).
+	if os.Geteuid() != 0 {
+		roDir := filepath.Join(base, "readonly")
+		if err := os.Mkdir(roDir, 0o500); err != nil {
+			t.Fatalf("Mkdir readonly: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
+		if _, _, err := tr.SaveSnapshot(filepath.Join(roDir, "snap.jsonl.gz")); err == nil {
+			t.Fatal("SaveSnapshot in a read-only directory succeeded, want create-temp error")
+		}
+	}
+
+	// Configured snapshot dir under a regular file -> MkdirAll fails -> 500.
+	srv := &Server{
+		cfg:   ServerConfig{TraceSnapshotDir: filepath.Join(blocker, "configured")},
+		trace: tr,
+	}
+	rr := httptest.NewRecorder()
+	srv.handleTraceSave(rr, httptest.NewRequest(http.MethodPost, "/api/trace/save", strings.NewReader("{}")))
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("configured invalid dir status = %d, want 500", rr.Code)
+	}
+
+	// Explicit path under a regular file -> SaveSnapshot fails -> 500.
+	body := strings.NewReader(`{"path":` + string(mustJSONString(t, filepath.Join(blocker, "explicit.jsonl.gz"))) + `}`)
+	rr2 := httptest.NewRecorder()
+	srv.handleTraceSave(rr2, httptest.NewRequest(http.MethodPost, "/api/trace/save", body))
+	if rr2.Code != http.StatusInternalServerError {
+		t.Fatalf("explicit invalid path status = %d, want 500", rr2.Code)
+	}
+
+	// Default temp dir creation fails when TMPDIR points under a regular file.
+	t.Setenv("TMPDIR", blocker)
+	srv2 := &Server{cfg: ServerConfig{}, trace: tr}
+	rr3 := httptest.NewRecorder()
+	srv2.handleTraceSave(rr3, httptest.NewRequest(http.MethodPost, "/api/trace/save", strings.NewReader("{}")))
+	if rr3.Code != http.StatusInternalServerError {
+		t.Fatalf("default temp dir failure status = %d, want 500", rr3.Code)
+	}
+}
+
+func mustJSONString(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	return b
 }

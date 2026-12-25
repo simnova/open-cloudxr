@@ -839,7 +839,7 @@ func (s *Server) SetMicMuted(muted bool) { s.audioMicMuted.Store(muted) }
 // SetMicRMS publishes the smoothed microphone RMS level, clamped to 0..1.
 // Stores math.Float32bits in one atomic word so readers never tear.
 func (s *Server) SetMicRMS(rms float32) {
-	if rms < 0 || rms != rms { // NaN or negative
+	if rms < 0 || math.IsNaN(float64(rms)) { // NaN or negative
 		rms = 0
 	} else if rms > 1 {
 		rms = 1

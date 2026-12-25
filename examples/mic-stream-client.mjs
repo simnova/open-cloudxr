@@ -59,6 +59,26 @@ if (!Number.isFinite(durationSec) || durationSec < 0) {
 }
 baseUrl = baseUrl.replace(/\/+$/, "");
 
+// The mic stream carries live clinical audio, so only loopback and private LAN
+// hosts are allowed; the final URL is rebuilt from the validated origin plus a
+// fixed pathname so user input can never select an arbitrary remote target.
+function isLoopbackOrPrivateHost(hostname) {
+  const host = String(hostname || "").toLowerCase();
+  if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") {
+    return true;
+  }
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match) return false;
+  const octets = match.slice(1).map((part) => Number(part));
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = octets;
+  if (a === 127) return true;
+  if (a === 10) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  return false;
+}
+
 const token = process.env.OPENCLOUDXR_TOKEN ?? "";
 const headers = { Accept: "audio/L16" };
 if (token) {
@@ -80,14 +100,19 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
 }
 
 async function main() {
-  const url = `${baseUrl}/api/mic/stream?rate=${rate}`;
-  const parsed = new URL(url);
+  const parsed = new URL(baseUrl);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`--url must use http: or https:, got ${parsed.protocol}`);
   }
   if (!parsed.hostname) {
     throw new Error("--url must include a non-empty hostname");
   }
+  if (!isLoopbackOrPrivateHost(parsed.hostname)) {
+    throw new Error(
+      `--url host must be loopback or a private LAN address, got ${parsed.hostname}`,
+    );
+  }
+  const url = `${parsed.origin}/api/mic/stream?rate=${rate}`;
   const resp = await fetch(url, { headers, signal: controller.signal });
   if (!resp.ok || !resp.body) {
     // The server returns a bodyless 401 for bad/missing credentials, so
