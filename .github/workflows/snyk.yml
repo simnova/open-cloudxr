@@ -1,0 +1,62 @@
+name: Snyk Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  snyk:
+    name: Snyk SCA & Code SAST
+    runs-on: ubuntu-latest
+    # Fork PRs do not receive repository secrets such as SNYK_TOKEN.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+      SNYK_ORG: "1bba1810-90d1-4e80-9b9b-d92f47a79060"
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.26"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Install Snyk CLI
+        uses: snyk/actions/setup@11b673cfb4b0dc0d860a1323caa199d54950dcce
+
+      - name: Verify SNYK_TOKEN is configured
+        run: |
+          if [ -z "${SNYK_TOKEN}" ]; then
+            echo "::error::SNYK_TOKEN repository secret is not set. Add it in GitHub Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Snyk Open Source (Go module)
+        run: snyk test --org="${SNYK_ORG}" --severity-threshold=high
+
+      - name: Snyk Code SAST (cmd & internal)
+        run: |
+          snyk code test --org="${SNYK_ORG}" --severity-threshold=high cmd
+          snyk code test --org="${SNYK_ORG}" --severity-threshold=high internal
+
+      - name: Snyk Open Source (clinical-exam-demo, advisory)
+        continue-on-error: true
+        run: snyk test --org="${SNYK_ORG}" --file=examples/clinical-exam-demo/package-lock.json --severity-threshold=high
