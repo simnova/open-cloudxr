@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/simnova/open-cloudxr/actions/workflows/ci.yml/badge.svg)](https://github.com/simnova/open-cloudxr/actions/workflows/ci.yml)
 [![Snyk Security](https://github.com/simnova/open-cloudxr/actions/workflows/snyk.yml/badge.svg)](https://github.com/simnova/open-cloudxr/actions/workflows/snyk.yml)
+[![Known Vulnerabilities](https://snyk.io/test/github/simnova/open-cloudxr/badge.svg)](https://app.snyk.io/org/simnova-6wCzKNVfj9q7qGJxaoqubs/projects)
 [![SonarQube Cloud](https://github.com/simnova/open-cloudxr/actions/workflows/sonar.yml/badge.svg)](https://github.com/simnova/open-cloudxr/actions/workflows/sonar.yml)
 [![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=simnova_open-cloudxr&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=simnova_open-cloudxr)
 [![Security Rating](https://sonarcloud.io/api/project_badges/measure?project=simnova_open-cloudxr&metric=security_rating)](https://sonarcloud.io/summary/new_code?id=simnova_open-cloudxr)

@@ -52,6 +52,11 @@ jobs:
       - name: Snyk Open Source (Go module)
         run: snyk test --org="${SNYK_ORG}" --severity-threshold=high
 
+      - name: Snyk Monitor snapshot (main push)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        run: snyk monitor --org="${SNYK_ORG}" --project-name="simnova/open-cloudxr"
+
       - name: Snyk Code SAST (cmd & internal)
         run: |
           snyk code test --org="${SNYK_ORG}" --severity-threshold=high cmd
