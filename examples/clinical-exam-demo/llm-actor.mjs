@@ -191,6 +191,7 @@ export const SYSTEM_PROMPTS = {
 const TOPIC_SCOPES = [
   { re: /(smok\w*|tobacco|cigarette|vape|nausea|vomit\w*|dizz\w*|faint\w*|syncope|diabete\w*|family history|surger\w*|procedure|aspirin|nitro\w*|ibuprofen|tylenol|alcohol|caffeine)/i, scope: "The examinee asks about history you do not have. Do NOT invent yes or no and do NOT repeat the symptom as your own claim. Use the exact deferral: patient says I do not have that information; nurse says I do not have that information, he can describe it best. Do not add other facts." },
   { re: /(how long|since when|when did|started|onset|yesterday|duration|how old|\bage\b)/i, scope: "The examinee is asking about onset/timing (and possibly age). State only when it started (yesterday afternoon) and the patient's age/sex (58-year-old male) if asked. If the question also suggests improvement or a wrong start time, start with No and say it is still here, unchanged. Never use better, worse, gone, improved, or all day. Do not volunteer radiation, sweating, severity numbers, triggers, breathing, medications, allergies, vitals, or test results." },
+  { re: /\b(?:raise|lift|shrug|lean\s+forward|turn\s+your\s+head|wave)\b/i, scope: "The examinee is asking you to perform a brief physical exam movement. Comply politely in one short first-person sentence (for example, Okay, I'll lift it up now.). Do not volunteer symptoms, radiation, vitals, or test results." },
   { re: /(radiat\w*|spread\w*|jaw|neck|\barm\b|shoulder)/i, scope: "The examinee is asking about radiation/spread of the discomfort. Answer only about where it goes (left jaw) if directly asked. Do not volunteer sweating, severity numbers, medications, allergies, vitals, or test results." },
   { re: /(sweat\w*|diaphoresis|clammy|perspir\w*)/i, scope: "The examinee is asking about sweating. Confirm it briefly in lay words. Do not volunteer other symptoms, medications, allergies, vitals, or test results." },
   { re: /(how (bad|much|severe)|scale|out of (ten|10)|severity|rate .* pain|6\s*(of|out of|\/)\s*10)/i, scope: "The examinee is asking about severity. State only the severity (6 out of 10). Do not volunteer other symptoms, medications, allergies, vitals, or test results." },
@@ -554,6 +555,7 @@ const FAST_TOPIC_SCOPES = [
   { re: /(allerg\w*|penicillin|hives|reaction)/i, scope: "Allergy only in first person: penicillin gives me a rash. Mention nothing else." },
   { re: /(meds|medications?|medicine|pills?|tablets?|prescription|drugs?|take any|taking|lisinopril)/i, scope: "Meds only in first person: I take lisinopril for blood pressure. Mention nothing else." },
   { re: /(how long|since when|when did|started|onset|yesterday|duration)/i, scope: "Onset only in first person: I've had this pressure since yesterday afternoon. Mention nothing else." },
+  { re: /\b(?:raise|lift|shrug|lean\s+forward|turn\s+your\s+head|wave)\b/i, scope: "Comply briefly in first person: Sure, I'll raise it up now. Mention no symptoms, radiation, timing, or triggers." },
   { re: /(radiat\w*|spread\w*|jaw|neck|\barm\b|shoulder)/i, scope: "Radiation only in first person: it goes to my left jaw. Mention nothing else." },
   { re: /(sweat\w*|diaphoresis|clammy|perspir\w*)/i, scope: "Confirm sweating in first person: I've been sweating with it. Mention nothing else." },
   { re: /(how (bad|much|severe)|scale|out of (ten|10)|severity|rate .* pain|6\s*(of|out of|\/)\s*10)/i, scope: "Severity only in first person: I'd say it's about six out of ten. Mention nothing else." },
@@ -1170,7 +1172,7 @@ export function validateActorOutput(routed, text, questionText = "", history = [
     // Radiation/spread ask must name the left jaw: a chief-complaint-only
     // repeat ("still pressure since yesterday") omits the asked fact.
     // Bare "spread anywhere" counts as radiation (fixed TOPIC regex).
-    if (/(radiat\w*|spread\w*|jaw|neck|\barm\b|shoulder)/i.test(q)) {
+    if (/(radiat\w*|spread\w*|jaw|neck|\barm\b|shoulder)/i.test(q) && !/\b(?:raise|lift|shrug|wave)\b/i.test(q)) {
       if (!/\bjaw\b/i.test(t)) return { ok: false, reason: "patient-radiation-omission" };
     }
     // Allergy ask must state the charted penicillin rash: "no allergies"

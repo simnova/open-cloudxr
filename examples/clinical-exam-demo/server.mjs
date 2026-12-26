@@ -110,6 +110,8 @@ export class ExamState extends Schema {
     this.voiceActor = "";
     this.voiceEngine = "";
     this.replySource = "";
+    this.motionVersion = 0;
+    this.motionActor = "";
   }
 }
 type("string")(ExamState.prototype, "examPhase");
@@ -138,6 +140,9 @@ type("string")(ExamState.prototype, "voiceStage");
 type("string")(ExamState.prototype, "voiceActor");
 type("string")(ExamState.prototype, "voiceEngine");
 type("string")(ExamState.prototype, "replySource");
+// Live Kimodo-MLX on-demand motion clip mirror (GET /motion/current.json).
+type("number")(ExamState.prototype, "motionVersion");
+type("string")(ExamState.prototype, "motionActor");
 
 // ---------------------------------------------------------------- WAV utils
 
@@ -259,6 +264,8 @@ export function createExamHolder() {
     // Per-client gaze reports keyed by Colyseus sessionId:
     // Map<sessionId, { gaze: ''|'patient'|'nurse', immersive: bool, t: ms }>.
     gazeClients: new Map(),
+    // Latest live Kimodo-MLX motion clip: { motionVersion, actor, prompt, duration, frames, tracks }.
+    motionClip: null,
   };
 }
 
@@ -591,6 +598,83 @@ async function generateReply(holder, text, opts) {
 // messages pass updateLiveGaze: false so stale per-message targets can
 // never overwrite the immersive-preferring live gaze tracked via the
 // 'gaze' channel (see setClientGaze/recomputeGaze).
+const MOTION_PATTERNS = [
+  { re: /\b(?:raise|lift)\b.*\bboth\s+arms?\b/i, patient: "A seated person raises both arms slowly to shoulder height and lowers them back to their lap.", nurse: "A standing person raises both arms to shoulder height and lowers them gently." },
+  { re: /\b(?:raise|lift)\b.*\bright\s+(?:arm|hand)\b/i, patient: "A seated person raises their right arm slowly to shoulder height, holds briefly, and lowers it back to their lap.", nurse: "A standing person raises their right arm smoothly and lowers it back down." },
+  { re: /\b(?:raise|lift)\b.*\bleft\s+(?:arm|hand)\b/i, patient: "A seated person raises their left arm slowly to shoulder height, holds briefly, and lowers it back to their lap.", nurse: "A standing person raises their left arm smoothly and lowers it back down." },
+  { re: /\b(?:shrug)\b/i, patient: "A seated person shrugs both shoulders upward gently and relaxes them.", nurse: "A standing person shrugs their shoulders lightly and relaxes." },
+  { re: /\b(?:lean\s+forward|sit\s+forward|bend\s+forward)\b/i, patient: "A seated person leans forward carefully from the waist, pauses, and eases back upright.", nurse: "A standing person leans forward attentively and returns upright." },
+  { re: /\b(?:deep\s+breath|breathe\s+deeply|inhale\s+deeply)\b/i, patient: "A seated person takes a slow deep breath lifting their chest and shoulders, then exhales slowly.", nurse: "A standing person takes a calm deep breath and relaxes their shoulders." },
+  { re: /\b(?:turn\s+your\s+head|look\s+left\s+and\s+right|look\s+side\s+to\s+side)\b/i, patient: "A seated person turns their head slowly to the left, then to the right, and returns to center.", nurse: "A standing person turns their head smoothly left, then right, and back to center." },
+  { re: /\b(?:wave|say\s+hello)\b/i, patient: "A seated person raises their right hand in a small polite wave and lowers it back.", nurse: "A standing person gives a warm small bedside wave with their right hand." },
+  { re: /\b(?:point|show\s+me)\b.*\b(?:monitor|chart|screen)\b/i, patient: "A seated person gestures slightly toward the bedside monitor.", nurse: "A standing nurse gestures with their right hand toward the bedside monitor while explaining." },
+];
+
+export function extractMotionPrompt(actor, text) {
+  const s = String(text ?? "").trim();
+  if (!s) return "";
+  const role = actor === "nurse" ? "nurse" : "patient";
+  for (const pat of MOTION_PATTERNS) {
+    if (pat.re.test(s)) return pat[role];
+  }
+  return "";
+}
+
+export function applyMotion(holder, payload = {}) {
+  const { state } = holder;
+  const actor = payload?.actor === "nurse" || payload?.role === "nurse" ? "nurse" : "patient";
+  const tracks = payload?.tracks && typeof payload.tracks === "object" ? payload.tracks : null;
+  const frames = Number(payload?.frames);
+  const duration = Number(payload?.duration);
+  if (!tracks || !Number.isInteger(frames) || frames < 2 || !Number.isFinite(duration) || duration <= 0) {
+    throw new Error("valid tracks, frames (>=2), and duration (>0) are required");
+  }
+  state.motionVersion = (state.motionVersion || 0) + 1;
+  state.motionActor = actor;
+  holder.motionClip = {
+    motionVersion: state.motionVersion,
+    actor,
+    prompt: String(payload?.prompt ?? "").slice(0, 240),
+    duration,
+    frames,
+    elapsedMs: Number.isFinite(Number(payload?.elapsedMs)) ? Number(payload.elapsedMs) : 0,
+    cached: Boolean(payload?.cached),
+    tracks,
+  };
+  return {
+    motionVersion: state.motionVersion,
+    actor,
+    duration,
+    frames,
+    bones: Object.keys(tracks).length,
+  };
+}
+
+export async function triggerLiveMotion(holder, actor, prompt, opts = {}) {
+  const baseUrl = String(opts.motionUrl ?? process.env.MOTION_LOCAL_URL ?? "").trim().replace(/\/+$/, "");
+  if (!baseUrl || !prompt) return null;
+  const url = `${baseUrl}/generate`;
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompt,
+        role: actor === "nurse" ? "nurse" : "patient",
+        duration: opts.duration ?? 3.2,
+        steps: opts.steps ?? 15,
+      }),
+      signal: AbortSignal.timeout(opts.timeoutMs ?? 8000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data?.ok || !data?.tracks) return null;
+    return applyMotion(holder, { ...data, actor });
+  } catch {
+    return null;
+  }
+}
+
 export async function applyUtterance(holder, role, text, opts = {}) {
   return runTurn(holder, async () => {
     const cleanText = String(text ?? "").slice(0, 2000);
@@ -605,6 +689,11 @@ export async function applyUtterance(holder, role, text, opts = {}) {
     const storedRole = role === "examinee" ? "examinee" : "clinician";
     appendTranscript(holder, storedRole, cleanText);
     const reply = await generateReply(holder, cleanText, opts);
+    // Fire optional resident kimodo-mlx motion generation in parallel with TTS.
+    const motionPrompt = extractMotionPrompt(reply.actor, cleanText);
+    if (motionPrompt && (opts?.motionUrl || process.env.MOTION_LOCAL_URL)) {
+      void triggerLiveMotion(holder, reply.actor, motionPrompt, opts);
+    }
     if (opts?.source !== "voice-bridge") {
       holder.pendingTts = holder.pendingTts || [];
       holder.pendingTts.push({
@@ -984,6 +1073,37 @@ export function createRequestHandler(holder) {
           durationSec: holder.visemeTrack.durationSec,
           visemes: holder.visemeTrack.visemes,
         });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/motion/current.json") {
+        if (!holder.motionClip) {
+          sendJson(res, 404, { ok: false, error: "no live motion clip stored yet" });
+          return;
+        }
+        sendJson(res, 200, holder.motionClip);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/hook/motion") {
+        const body = await readJsonBody(req);
+        if (body?.tracks) {
+          const saved = applyMotion(holder, body);
+          sendJson(res, 200, { ok: true, ...saved });
+          return;
+        }
+        const actor = body?.actor === "nurse" || body?.role === "nurse" ? "nurse" : "patient";
+        const prompt = String(body?.prompt ?? "").trim();
+        if (!prompt) throw new Error("tracks or prompt is required");
+        const saved = await triggerLiveMotion(holder, actor, prompt, {
+          duration: body?.duration,
+          steps: body?.steps,
+        });
+        if (!saved) {
+          sendJson(res, 503, { ok: false, error: "MOTION_LOCAL_URL unavailable or generation failed" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, ...saved });
         return;
       }
 

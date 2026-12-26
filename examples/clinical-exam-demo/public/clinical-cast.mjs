@@ -176,6 +176,55 @@ function applyIdleLoops(actor, dt, time, idleTarget, gazeActive) {
   applyClipSet(clips, actor.idleBoneList, actor.idleClipWeight, time, actor.fidgetSeed, gazeActive ? 0.45 : 1, actor.pointBlend);
 }
 
+// Smooth raised-cosine fade-in / hold / fade-out envelope for one-shot
+// live Kimodo-MLX action clips. Pure function, NaN-safe, unit-testable.
+export function liveMotionEnvelope(elapsed, duration, fadeIn = 0.35, fadeOut = 0.55) {
+  const e = Number(elapsed), d = Number(duration);
+  if (!Number.isFinite(e) || !Number.isFinite(d) || d <= 0 || e <= 0 || e >= d) return 0;
+  const fi = Math.min(fadeIn, d * 0.4);
+  const fo = Math.min(fadeOut, d * 0.4);
+  if (fi > 0 && e < fi) return 0.5 * (1 - Math.cos(Math.PI * (e / fi)));
+  if (fo > 0 && e > d - fo) return 0.5 * (1 - Math.cos(Math.PI * ((d - e) / fo)));
+  return 1;
+}
+
+function sampleOneShotTrack(arr, frames, duration, elapsed, scale, out) {
+  if (!arr || frames < 2 || duration <= 0) { out[0] = 0; out[1] = 0; out[2] = 0; return; }
+  const u = clamp(elapsed / duration, 0, 1);
+  const f = u * (frames - 1);
+  const i0 = Math.min(frames - 1, Math.floor(f));
+  const i1 = Math.min(frames - 1, i0 + 1);
+  const a = f - i0;
+  const b0 = i0 * 3;
+  const b1 = i1 * 3;
+  out[0] = (arr[b0] + (arr[b1] - arr[b0]) * a) * scale;
+  out[1] = (arr[b0 + 1] + (arr[b1 + 1] - arr[b0 + 1]) * a) * scale;
+  out[2] = (arr[b0 + 2] + (arr[b1 + 2] - arr[b0 + 2]) * a) * scale;
+}
+
+function applyLiveMotion(actor, time, liveMotion) {
+  if (!liveMotion || liveMotion.actor !== actor.role || !liveMotion.tracks) return 0;
+  const elapsed = time - (Number(liveMotion.startedAt) || 0);
+  const env = liveMotionEnvelope(elapsed, liveMotion.duration);
+  if (env < 0.002) return 0;
+  const frames = Number(liveMotion.frames) || 0;
+  const dur = Number(liveMotion.duration) || 0;
+  const tracks = liveMotion.tracks;
+  const bones = actor.allAxisBones;
+  for (let bi = 0; bi < bones.length; bi++) {
+    const entry = bones[bi];
+    const arr = tracks[entry.name];
+    if (!arr) continue;
+    sampleOneShotTrack(arr, frames, dur, elapsed, env, _idleRv);
+    const theta = Math.hypot(_idleRv[0], _idleRv[1], _idleRv[2]);
+    if (theta < 1e-5) continue;
+    _idleAxis.set(_idleRv[0] / theta, _idleRv[1] / theta, _idleRv[2] / theta);
+    _idleQ.setFromAxisAngle(_idleAxis, theta);
+    entry.bone.quaternion.multiply(_idleQ.premultiply(entry.inv).multiply(entry.world));
+  }
+  return env;
+}
+
 function applySpeakGestures(actor, dt, time, isSpeaker, amp) {
   const clips = actor.speakClips;
   if (!clips || clips.length === 0) return;
@@ -339,6 +388,14 @@ async function loadActor(role, url, pos) {
   const idleBoneList = buildBoneList(idleClips);
   const speakClips = role === "nurse" && Array.isArray(IDLE_CLIPS?.nurseSpeak) ? IDLE_CLIPS.nurseSpeak : [];
   const speakBoneList = buildBoneList(speakClips);
+  // Pre-indexed world-axis table for all dynamic bones so live Kimodo-MLX
+  // one-shot clips apply with zero per-frame allocation.
+  const allAxisBones = [];
+  for (const bName of IDLE_AXES_NAMES) {
+    const joint = bones[bName];
+    const ax = joint && axes.get(joint);
+    if (joint && ax) allAxisBones.push({ name: bName, bone: joint, inv: ax[0], world: ax[1] });
+  }
   const fingers = rest.filter(([b]) => b.name.startsWith("finger"));
   // Pre-parse finger index (1=thumb..5=pinky), segment (1..3), and side once
   // at load time for zero-alloc coordinated finger animation per frame.
@@ -357,7 +414,7 @@ async function loadActor(role, url, pos) {
   return {
     role, group, bones, bone, rest, animatedRest, gesture, axes, fingers, fingerMeta, morphSets, isPatient,
     idleClips, idleBoneList, idleClipWeight: 1,
-    speakClips, speakBoneList, speakClipWeight: 0, speakPoseBlend: 0,
+    speakClips, speakBoneList, speakClipWeight: 0, speakPoseBlend: 0, allAxisBones,
     gazeYaw: 0, gazePitch: 0, bodyYaw: 0, eyeYaw: 0, eyePitch: 0,
     jaw: 0, blinkT: 1.2 + (isPatient ? 0 : 1.1), blinkDur: 0.13,
     nodBlend: 0, pointBlend: 0, painBlend: 0.3, breathPhase: isPatient ? 0 : 2.1,
@@ -696,11 +753,17 @@ export async function createActors(scene) {
       const wantAttend = !speaking && userLock !== "" && name === userLock && (userTurn || preparing);
       actor.attendBlend = damp(actor.attendBlend || 0, wantAttend ? 1 : 0, 6, dt);
       // Kimodo pre-baked idle loops run at full weight when nothing is going
-      // on, and attenuate smoothly during active speech/listening/gestures.
-      const isQuietIdle = !isSpeaker && !wantAttend && myAnim === "idle";
-      const idleTarget = isQuietIdle ? 1.0 : (isSpeaker && !actor.isPatient ? 0.15 : 0.25);
+      // on, and attenuate smoothly during active speech/listening/gestures or
+      // when a live Kimodo-MLX one-shot exam action is playing.
+      const liveMotion = params.liveMotion || null;
+      const liveEnv = liveMotion && liveMotion.actor === name
+        ? liveMotionEnvelope(time - (Number(liveMotion.startedAt) || 0), liveMotion.duration)
+        : 0;
+      const isQuietIdle = !isSpeaker && !wantAttend && myAnim === "idle" && liveEnv < 0.05;
+      const idleTarget = isQuietIdle ? 1.0 : (liveEnv > 0.05 ? 0.12 : (isSpeaker && !actor.isPatient ? 0.15 : 0.25));
       applyIdleLoops(actor, dt, time, idleTarget, isSpeaker || isListener || attending || peerFocus);
-      applySpeakGestures(actor, dt, time, isSpeaker, amp);
+      applySpeakGestures(actor, dt, time, isSpeaker && liveEnv < 0.35, amp);
+      if (liveEnv > 0.002) applyLiveMotion(actor, time, liveMotion);
       let hasT = false;
       if (isListener) {
         _target.copy(other.eyeMid);

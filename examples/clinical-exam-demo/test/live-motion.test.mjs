@@ -1,0 +1,78 @@
+// Tests for near-realtime Kimodo-MLX live motion sidecar integration:
+// prompt extraction, server.mjs endpoints (/hook/motion, /motion/current.json),
+// and clinical-cast.mjs liveMotionEnvelope playback.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createExamHolder, createExamServer, extractMotionPrompt, applyMotion } from "../server.mjs";
+import { liveMotionEnvelope } from "../public/clinical-cast.mjs";
+
+test("(live-motion1) extractMotionPrompt maps exam action cues and ignores normal dialogue", () => {
+  assert.match(extractMotionPrompt("patient", "Can you raise your right arm for me?"), /seated person raises their right arm/i);
+  assert.match(extractMotionPrompt("patient", "Please take a deep breath."), /deep breath/i);
+  assert.match(extractMotionPrompt("patient", "Can you lean forward a little?"), /leans forward/i);
+  assert.match(extractMotionPrompt("nurse", "Can you point to the monitor?"), /monitor/i);
+  assert.equal(extractMotionPrompt("patient", "Where does it hurt and how bad is it?"), "");
+  assert.equal(extractMotionPrompt("nurse", "What are his latest vital signs?"), "");
+});
+
+test("(live-motion2) liveMotionEnvelope has smooth fade-in, hold, fade-out, and NaN safety", () => {
+  assert.equal(liveMotionEnvelope(-0.5, 3.0), 0);
+  assert.equal(liveMotionEnvelope(0, 3.0), 0);
+  assert.equal(liveMotionEnvelope(3.0, 3.0), 0);
+  assert.equal(liveMotionEnvelope(3.5, 3.0), 0);
+  assert.equal(liveMotionEnvelope(NaN, 3.0), 0);
+  const midFadeIn = liveMotionEnvelope(0.175, 3.0, 0.35, 0.55);
+  assert.ok(midFadeIn > 0.45 && midFadeIn < 0.55, `mid fade-in ${midFadeIn}`);
+  assert.equal(liveMotionEnvelope(1.5, 3.0, 0.35, 0.55), 1);
+  const midFadeOut = liveMotionEnvelope(3.0 - 0.275, 3.0, 0.35, 0.55);
+  assert.ok(midFadeOut > 0.45 && midFadeOut < 0.55, `mid fade-out ${midFadeOut}`);
+});
+
+test("(live-motion3) /hook/motion and /motion/current.json store clip and bump motionVersion", async () => {
+  const holder = createExamHolder();
+  const { httpServer } = createExamServer({ holder });
+  await new Promise((res) => httpServer.listen(0, "127.0.0.1", res));
+  const { port } = httpServer.address();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const r404 = await fetch(`${base}/motion/current.json`);
+    assert.equal(r404.status, 404);
+
+    const clip = {
+      actor: "patient",
+      prompt: "A seated person raises their right arm slowly.",
+      duration: 3.0,
+      frames: 4,
+      elapsedMs: 1012,
+      tracks: {
+        "upperarm01.R": [0, 0, 0, -0.5, 0, 0, -0.8, 0, 0, 0, 0, 0],
+        "lowerarm01.R": [0, 0, 0, -0.3, 0, 0, -0.4, 0, 0, 0, 0, 0],
+      },
+    };
+    const rPost = await fetch(`${base}/hook/motion`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(clip),
+    });
+    assert.equal(rPost.status, 200);
+    const postJson = await rPost.json();
+    assert.equal(postJson.ok, true);
+    assert.equal(postJson.motionVersion, 1);
+    assert.equal(postJson.actor, "patient");
+    assert.equal(postJson.bones, 2);
+    assert.equal(holder.state.motionVersion, 1);
+    assert.equal(holder.state.motionActor, "patient");
+
+    const rGet = await fetch(`${base}/motion/current.json`);
+    assert.equal(rGet.status, 200);
+    const got = await rGet.json();
+    assert.equal(got.motionVersion, 1);
+    assert.equal(got.frames, 4);
+    assert.deepEqual(got.tracks["upperarm01.R"], clip.tracks["upperarm01.R"]);
+
+    // Direct applyMotion validation rejects invalid payloads
+    assert.throws(() => applyMotion(holder, { actor: "patient", frames: 1, duration: 3, tracks: {} }));
+  } finally {
+    await new Promise((res) => httpServer.close(res));
+  }
+});

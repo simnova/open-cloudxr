@@ -19,9 +19,9 @@ const clinic = await createClinic(scene, renderer, {
   shadows: new URLSearchParams(location.search).get("quality") !== "light",
 });
 const voice = new ActorVoice();
-let session, space, target, link, state, lastVersion, lastSent, lastReport = 0;
+let session, space, target, link, state, lastVersion, lastMotionVersion, activeLiveMotion = null, lastSent, lastReport = 0;
 let yaw = 0, pitch = -.11;
-const frame = {time:0, dt:0, head, gazeActor:"", speaking:false, state:null};
+const frame = {time:0, dt:0, head, gazeActor:"", speaking:false, state:null, liveMotion:null};
 const host = !!window.__opencloudxrShimInstalled;
 const status = el('status'), caption = el('caption');
 
@@ -33,13 +33,26 @@ function sync() {
     voice.play(version, state.activeActor, state.activeActor === "nurse" ? .32 : -.24).catch(() => {});
   }
   lastVersion = version ?? 0;
+  const mVer = state.motionVersion ?? 0;
+  if (mVer > 0 && lastMotionVersion !== undefined && mVer !== lastMotionVersion) {
+    fetch(`/motion/current.json?v=${mVer}`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((clip) => {
+        if (clip && clip.tracks && clip.motionVersion === mVer) {
+          activeLiveMotion = { ...clip, startedAt: frame.time };
+        }
+      })
+      .catch(() => {});
+  }
+  lastMotionVersion = mVer;
   caption.textContent = state.activeLine || "";
 }
 async function connect() {
   try {
     const client = new Colyseus.Client((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
     link = await client.joinOrCreate("exam");
-    lastVersion = lastSent = undefined;
+    lastVersion = lastMotionVersion = lastSent = undefined;
+    activeLiveMotion = null;
     link.onStateChange(sync);
     link.onLeave(() => {
       state = link = null;
@@ -98,6 +111,10 @@ function update(now) {
   }
   voice.sample(state, frame, clinic.heads, forward);
   frame.anim = state?.[frame.activeActor + 'Anim'] || "idle";
+  if (activeLiveMotion && frame.time > activeLiveMotion.startedAt + activeLiveMotion.duration + 0.5) {
+    activeLiveMotion = null;
+  }
+  frame.liveMotion = activeLiveMotion;
   clinic.update(frame);
   const label = voice.error || (!state ? "Connecting…" :
     [frame.gazeActor || "Look at a speaker", state.voiceStage || "offline"].join(" · "));
