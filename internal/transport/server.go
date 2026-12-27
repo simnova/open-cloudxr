@@ -245,14 +245,24 @@ type Server struct {
 	audioMicBytesWritten  atomic.Uint64
 	hapticsSent           atomic.Uint64
 	targetBitrateBps      atomic.Uint32
-	renderScalePct        atomic.Uint32
-	autoDRS               atomic.Uint32 // 0 off, 1 on, 2 paused
-	hostFPSX10            atomic.Uint32
-	hostP50X10            atomic.Uint32
-	hostP90X10            atomic.Uint32
-	autoDRSHold           time.Time // ignore stale 0x07 mode echo until this
-	scaleHold             time.Time
-	scaleWant             uint16
+	// bitrateCeilBps is the operator-configured per-eye ceiling and
+	// bitrateGen increments on every override. Both are guarded by mu so
+	// the AIMD loop can never publish a value computed against a stale
+	// ceiling after POST /api/bitrate has applied a new one.
+	bitrateCeilBps uint32
+	bitrateGen     uint64
+	// bitrateNotifyMu serializes OnBitrateUpdate delivery between the
+	// operator override path and the AIMD tick so a stale tick value can
+	// never be delivered after the override that superseded it.
+	bitrateNotifyMu sync.Mutex
+	renderScalePct  atomic.Uint32
+	autoDRS         atomic.Uint32 // 0 off, 1 on, 2 paused
+	hostFPSX10      atomic.Uint32
+	hostP50X10      atomic.Uint32
+	hostP90X10      atomic.Uint32
+	autoDRSHold     time.Time // ignore stale 0x07 mode echo until this
+	scaleHold       time.Time
+	scaleWant       uint16
 	// Phase 8 clinician controls: mute latch + smoothed 0..1 RMS meter level
 	// (math.Float32bits). Both are atomics so the Q72M path never locks and the
 	// 90 Hz video hot path is untouched.
@@ -378,24 +388,25 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	srv := &Server{
-		cfg:           cfg,
-		log:           cfg.Logger,
-		cert:          cert,
-		ctrl:          ctrl,
-		fovPol:        fovPol,
-		trace:         traceRec,
-		start:         time.Now(),
-		lastCtrlState: ctrl.State().String(),
-		lastFovTier:   initFovTier,
-		initFovK:      initFovK,
-		lastFovK:      initFovK,
-		bridgeToken:   cfg.BridgeToken,
-		authLimiter:   newAuthFailureLimiter(),
-		sessions:      newSessionStore(),
-		pairCodes:     newPairingCodeStore(),
-		pairLimiter:   newPairingFailureLimiter(),
-		micStreamHub:  newMicStreamHub(),
-		wifiHealth:    newWiFiHealthTracker(),
+		cfg:            cfg,
+		log:            cfg.Logger,
+		cert:           cert,
+		ctrl:           ctrl,
+		fovPol:         fovPol,
+		trace:          traceRec,
+		start:          time.Now(),
+		lastCtrlState:  ctrl.State().String(),
+		lastFovTier:    initFovTier,
+		initFovK:       initFovK,
+		lastFovK:       initFovK,
+		bridgeToken:    cfg.BridgeToken,
+		authLimiter:    newAuthFailureLimiter(),
+		sessions:       newSessionStore(),
+		pairCodes:      newPairingCodeStore(),
+		pairLimiter:    newPairingFailureLimiter(),
+		micStreamHub:   newMicStreamHub(),
+		wifiHealth:     newWiFiHealthTracker(),
+		bitrateCeilBps: uint32(cfg.BitrateMbpsPerEye) * 1_000_000,
 		sendCh: [2]chan encoder.EncodedFrame{
 			make(chan encoder.EncodedFrame, 16),
 			make(chan encoder.EncodedFrame, 16),

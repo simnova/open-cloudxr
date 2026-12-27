@@ -544,13 +544,7 @@ func (s *Server) handleBitrate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bps := uint32(req.Mbps) * 1_000_000
-	s.mu.Lock()
-	s.ctrl.SetTargetBitrate(float64(bps))
-	s.mu.Unlock()
-	s.targetBitrateBps.Store(bps)
-	if s.cfg.OnBitrateUpdate != nil {
-		s.cfg.OnBitrateUpdate(bps)
-	}
+	s.applyOperatorBitrate(bps)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "bitrateBps": bps})
 }

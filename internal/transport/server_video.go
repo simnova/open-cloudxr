@@ -11,18 +11,104 @@ import (
 	"github.com/simnova/open-cloudxr/internal/encoder"
 )
 
+// operatorCeilingLocked returns the active operator per-eye ceiling.
+// Callers must hold s.mu (read or write). The fallbacks keep zero-value
+// servers (tests that never went through NewServer) usable.
+func (s *Server) operatorCeilingLocked() uint32 {
+	if s.bitrateCeilBps != 0 {
+		return s.bitrateCeilBps
+	}
+	if v := s.targetBitrateBps.Load(); v != 0 {
+		return v
+	}
+	return uint32(s.cfg.BitrateMbpsPerEye) * 1_000_000
+}
+
+// applyOperatorBitrateLocked installs bps as the operator ceiling and the
+// current target in one critical section. Callers must hold s.mu. The
+// generation bump lets an in-flight AIMD tick detect that its computed
+// value was superseded before it notifies the encoder.
+func (s *Server) applyOperatorBitrateLocked(bps uint32) {
+	s.bitrateCeilBps = bps
+	s.bitrateGen++
+	if s.ctrl != nil {
+		s.ctrl.SetTargetBitrate(float64(bps))
+	}
+	s.targetBitrateBps.Store(bps)
+}
+
+// applyOperatorBitrate is the operator override entry point (POST
+// /api/bitrate): ceiling, controller target, and the published current
+// bitrate all move immediately, then the encoder is notified. The
+// notify lock is taken BEFORE the state update under s.mu and held
+// through the callback — the same lock order aimdTick uses for its
+// notify section (bitrateNotifyMu before mu) — so concurrent overrides
+// are serialized as whole update+callback units: a second POST cannot
+// update state and deliver its callback in the window between a first
+// POST's update and its own (now stale) callback.
+func (s *Server) applyOperatorBitrate(bps uint32) {
+	s.bitrateNotifyMu.Lock()
+	defer s.bitrateNotifyMu.Unlock()
+	s.mu.Lock()
+	s.applyOperatorBitrateLocked(bps)
+	s.mu.Unlock()
+	if s.cfg.OnBitrateUpdate != nil {
+		s.cfg.OnBitrateUpdate(bps)
+	}
+}
+
+// aimdLossFloorBps is the no-feedback loss floor for an active ceiling:
+// the historic max(12 Mbps, ceiling/2) glide floor, capped at the ceiling
+// itself so a 4/6/8 Mbps operator ceiling can never be raised by loss.
+func aimdLossFloorBps(ceilBps uint32) uint32 {
+	if ceilBps == 0 {
+		return 0
+	}
+	floor := max(uint32(12_000_000), ceilBps/2)
+	if floor > ceilBps {
+		floor = ceilBps
+	}
+	return floor
+}
+
+// aimdState is the persistent 10 Hz AIMD loop state. It is owned by the
+// single goroutine calling aimdTick (the production aimdLoop, or a test's
+// tick goroutine); all Server fields it touches go through s.mu/atomics.
+type aimdState struct {
+	curBps        uint32 // no-feedback current bitrate per eye
+	lastSentBps   uint32 // last value delivered to OnBitrateUpdate
+	synced        bool   // syncedGen/syncedCeilBps describe curBps's origin
+	syncedGen     uint64
+	syncedCeilBps uint32
+	prevDrops     uint64
+	cleanTicks    int
+	minRttMs      float64
+	lastSessGen   uint64
+}
+
+// newAimdState snapshots the server's current operator ceiling as the
+// state's synced baseline.
+func newAimdState(s *Server) *aimdState {
+	initBps := uint32(s.cfg.BitrateMbpsPerEye) * 1_000_000
+	if initBps == 0 {
+		initBps = s.targetBitrateBps.Load()
+	}
+	st := &aimdState{curBps: initBps, lastSentBps: initBps, synced: true, syncedCeilBps: initBps}
+	s.mu.RLock()
+	if ceil := s.operatorCeilingLocked(); ceil > 0 {
+		st.curBps = ceil
+		st.lastSentBps = ceil
+		st.syncedCeilBps = ceil
+		st.syncedGen = s.bitrateGen
+	}
+	s.mu.RUnlock()
+	return st
+}
+
 func (s *Server) aimdLoop() {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
-	initBps := uint32(s.cfg.BitrateMbpsPerEye) * 1_000_000
-	curBps := initBps
-	lastSentBps := initBps
-	floorBps := max(uint32(12_000_000), initBps/2)
-	var prevDrops uint64
-	var cleanTicks int
-	var minRttMs float64
-	var lastSessGen uint64
-	gHat := math.Max(200e6, float64(s.cfg.BitrateMbpsPerEye)*3.5e6)
+	st := newAimdState(s)
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -30,94 +116,167 @@ func (s *Server) aimdLoop() {
 		case <-ticker.C:
 		}
 		nowMs := float64(time.Since(s.start).Microseconds()) / 1000.0
-		curDrops := s.netDrops[0].Load() + s.netDrops[1].Load()
-		netDrop := curDrops > prevDrops
-		prevDrops = curDrops
-		if netDrop {
-			cleanTicks = 0
-		} else {
-			cleanTicks++
-		}
+		s.aimdTick(st, nowMs)
+	}
+}
 
-		aimdBackoff := false
-		s.mu.Lock()
-		connected := s.sess != nil
-		if s.sessGen != lastSessGen {
-			// New headset session: the previous client's Wi-Fi RTT floor
-			// must not pin this session's congestion baseline.
-			minRttMs = 0
-			lastSessGen = s.sessGen
-		}
-		hasFeedback := s.hasLastFb
-		fb := s.lastFb
-		var nextBps uint32
-		if connected {
-			if hasFeedback {
-				// Separate baseline Wi-Fi RTT from real queuing inflation (Copa/BBR style):
-				// track session minRttMs so healthy 40-75 ms Wi-Fi never pins AIMD at 8 Mbps,
-				// and only glide bitrate down on actual loss or severe >65 ms queuing inflation.
-				rttMs := fb.RttMs()
-				if rttMs <= 0 {
-					rttMs = 10.0
-				}
-				if minRttMs <= 0 || rttMs < minRttMs {
-					minRttMs = rttMs
-				} else {
-					minRttMs += 0.005 // gentle 0.05 ms/s upward relaxation
-				}
-				congestionAgeMs := 0.0
-				if cleanTicks < 30 {
-					// Only apply delay-based glide when drops also occurred recently (<3 s).
-					congestionAgeMs = math.Max(0, (rttMs-minRttMs)-55.0)
-				} else if rttMs-minRttMs > 95.0 {
-					congestionAgeMs = (rttMs - minRttMs) - 75.0
-				}
-				loss := fb.LossFlags&(controller.LossDecoderError|controller.LossIncompleteAU) != 0 ||
-					netDrop
-				// Mirror the controller's own backoff predicate (loss or
-				// queuing age > 16 ms) for the read-only Wi-Fi badge.
-				aimdBackoff = loss || congestionAgeMs > 16
-				s.ctrl.Tick10Hz(nowMs, gHat, congestionAgeMs, 0, loss)
-				s.lastCtrlState = s.ctrl.State().String()
-				nextBps = uint32(s.ctrl.BEye())
-			} else {
-				// Without 48B feedback datagrams, pace cleanly from live QUIC stream drops:
-				// multiplicative 0.85x backoff on loss, gentle +5%/s recovery after 2s drop-free.
-				if netDrop {
-					aimdBackoff = true
-					curBps = max(floorBps, uint32(float64(curBps)*0.85))
-					s.lastCtrlState = "RECOVERY"
-				} else {
-					if cleanTicks >= 20 && curBps < initBps {
-						curBps = min(initBps, uint32(float64(curBps)*1.005))
-					}
-					s.lastCtrlState = "TRACK"
-				}
-				nextBps = curBps
-			}
-		} else {
-			minRttMs = 0
-		}
+// aimdTick runs one deterministic 10 Hz AIMD step: it folds live QUIC
+// drop counters, syncs the no-feedback current to the active operator
+// ceiling when an override landed, ticks the feedback controller (or the
+// no-feedback 0.85x/backoff + 1.005x recovery law), caps the result at
+// the active ceiling, and publishes under s.mu so a concurrent POST
+// either lands entirely before the tick computes or entirely after the
+// tick stores — never in between. It returns the published bitrate, the
+// backoff predicate, and whether a connected tick published at all.
+func (s *Server) aimdTick(st *aimdState, nowMs float64) (uint32, bool, bool) {
+	if s == nil || st == nil {
+		return 0, false, false
+	}
+	curDrops := s.netDrops[0].Load() + s.netDrops[1].Load()
+	netDrop := curDrops > st.prevDrops
+	st.prevDrops = curDrops
+	if netDrop {
+		st.cleanTicks = 0
+	} else {
+		st.cleanTicks++
+	}
+
+	aimdBackoff := false
+	s.mu.Lock()
+	if s.sess == nil {
+		st.minRttMs = 0
 		s.mu.Unlock()
-		if !connected || nextBps == 0 {
-			continue
+		return 0, false, false
+	}
+	if s.sessGen != st.lastSessGen {
+		// New headset session: the previous client's Wi-Fi RTT floor
+		// must not pin this session's congestion baseline.
+		st.minRttMs = 0
+		st.lastSessGen = s.sessGen
+	}
+	ceilBps := s.operatorCeilingLocked()
+	gen := s.bitrateGen
+	if !st.synced || st.syncedGen != gen || st.syncedCeilBps != ceilBps {
+		// An operator override landed since the last tick (or this state
+		// was never synced): snap the no-feedback current to the new
+		// ceiling. POST already published/notified this exact value, so
+		// lastSentBps moves with it and no stale value is re-sent.
+		st.synced = true
+		st.syncedGen = gen
+		st.syncedCeilBps = ceilBps
+		if ceilBps > 0 {
+			st.curBps = ceilBps
+			st.lastSentBps = ceilBps
 		}
-		s.targetBitrateBps.Store(nextBps)
+	}
+	if ceilBps > 0 && st.curBps > ceilBps {
+		st.curBps = ceilBps
+	}
+
+	var nextBps uint32
+	if s.hasLastFb && s.ctrl != nil {
+		fb := s.lastFb
+		// Separate baseline Wi-Fi RTT from real queuing inflation (Copa/BBR style):
+		// track session minRttMs so healthy 40-75 ms Wi-Fi never pins AIMD at 8 Mbps,
+		// and only glide bitrate down on actual loss or severe >65 ms queuing inflation.
+		rttMs := fb.RttMs()
+		if rttMs <= 0 {
+			rttMs = 10.0
+		}
+		if st.minRttMs <= 0 || rttMs < st.minRttMs {
+			st.minRttMs = rttMs
+		} else {
+			st.minRttMs += 0.005 // gentle 0.05 ms/s upward relaxation
+		}
+		congestionAgeMs := 0.0
+		if st.cleanTicks < 30 {
+			// Only apply delay-based glide when drops also occurred recently (<3 s).
+			congestionAgeMs = math.Max(0, (rttMs-st.minRttMs)-55.0)
+		} else if rttMs-st.minRttMs > 95.0 {
+			congestionAgeMs = (rttMs - st.minRttMs) - 75.0
+		}
+		loss := fb.LossFlags&(controller.LossDecoderError|controller.LossIncompleteAU) != 0 ||
+			netDrop
+		// Mirror the controller's own backoff predicate (loss or
+		// queuing age > 16 ms) for the read-only Wi-Fi badge.
+		aimdBackoff = loss || congestionAgeMs > 16
+		gHat := math.Max(200e6, float64(s.cfg.BitrateMbpsPerEye)*3.5e6)
+		s.ctrl.Tick10Hz(nowMs, gHat, congestionAgeMs, 0, loss)
+		s.lastCtrlState = s.ctrl.State().String()
+		nextBps = uint32(s.ctrl.BEye())
+		if ceilBps > 0 && nextBps > ceilBps {
+			// The controller's own ceiling only grows (SetTargetBitrate
+			// never lowers BCeilMax), so pull its current back down to
+			// the operator ceiling and publish the capped value.
+			s.ctrl.SetTargetBitrate(float64(ceilBps))
+			nextBps = ceilBps
+		}
+	} else {
+		// Without 48B feedback datagrams, pace cleanly from live QUIC stream drops:
+		// multiplicative 0.85x backoff on loss, gentle +5%/s recovery after 2s drop-free.
+		// Recovery caps at the ACTIVE ceiling (not the startup bitrate),
+		// and the loss floor is capped at that ceiling, so loss can never
+		// raise a low operator-configured bitrate.
+		if netDrop {
+			aimdBackoff = true
+			floorBps := aimdLossFloorBps(ceilBps)
+			backed := uint32(float64(st.curBps) * 0.85)
+			if backed < floorBps && st.curBps >= floorBps {
+				backed = floorBps // floor stops a descent; it never lifts
+			}
+			if backed > st.curBps {
+				backed = st.curBps
+			}
+			st.curBps = backed
+			s.lastCtrlState = "RECOVERY"
+		} else {
+			if st.cleanTicks >= 20 && ceilBps > 0 && st.curBps < ceilBps {
+				st.curBps = min(ceilBps, uint32(float64(st.curBps)*1.005))
+			}
+			s.lastCtrlState = "TRACK"
+		}
+		nextBps = st.curBps
+	}
+	if nextBps == 0 {
+		s.mu.Unlock()
+		return 0, aimdBackoff, false
+	}
+	if ceilBps > 0 && nextBps > ceilBps {
+		nextBps = ceilBps
+	}
+	// Publish while still holding s.mu: POST /api/bitrate needs the same
+	// lock to bump the ceiling generation, so this store can never land
+	// after (and overwrite) a newer operator override.
+	s.targetBitrateBps.Store(nextBps)
+	s.mu.Unlock()
+
+	// Notify serialized against applyOperatorBitrate: if an override
+	// landed after our store, skip the now-stale Wi-Fi/callback delivery
+	// entirely (the override already published and notified its value).
+	s.bitrateNotifyMu.Lock()
+	s.mu.RLock()
+	stale := s.bitrateGen != gen
+	s.mu.RUnlock()
+	if !stale {
 		// Read-only clinical Wi-Fi badge: hysteresis over the same 10 Hz AIMD
 		// signal. Runs on the rate-control goroutine, never the 90 Hz path.
-		s.wifiHealth.observe(time.Now(), nextBps, aimdBackoff)
+		if s.wifiHealth != nil {
+			s.wifiHealth.observe(time.Now(), nextBps, aimdBackoff)
+		}
 		if s.cfg.OnBitrateUpdate != nil {
-			diff := int64(nextBps) - int64(lastSentBps)
+			diff := int64(nextBps) - int64(st.lastSentBps)
 			if diff < 0 {
 				diff = -diff
 			}
-			thresh := max(int64(500_000), int64(lastSentBps)/25) // >= 4% or 500 kbps
+			thresh := max(int64(500_000), int64(st.lastSentBps)/25) // >= 4% or 500 kbps
 			if diff >= thresh {
-				lastSentBps = nextBps
+				st.lastSentBps = nextBps
 				s.cfg.OnBitrateUpdate(nextBps)
 			}
 		}
 	}
+	s.bitrateNotifyMu.Unlock()
+	return nextBps, aimdBackoff, true
 }
 
 func (s *Server) drainSendChLocked(eye int) {

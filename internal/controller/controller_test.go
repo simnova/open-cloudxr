@@ -1287,6 +1287,266 @@ func TestBInitHoldAndNoteAlive(t *testing.T) {
 	}
 }
 
+func TestSetTargetBitrateLowerSticks(t *testing.T) {
+	cases := []struct {
+		name   string
+		target float64
+	}{
+		{"10e6", 10e6},
+		{"4e6_below_bfloor", 4e6},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewController(probeCap(), CtrlConfig{BInit: 24e6, BCeilMax: 24e6})
+			c.ProbeComplete(0)
+			if got := c.BEye(); got != 24e6 {
+				t.Fatalf("after ProbeComplete BEye = %g, want 24e6", got)
+			}
+			c.SetTargetBitrate(tc.target)
+			now := 3000.0
+			for i := 0; i < 600; i++ {
+				c.Tick10Hz(now, 200e6, 7, 0, false)
+				now += 100
+				if got := c.BEye(); got > tc.target+1e-9 {
+					t.Fatalf("tick %d: B = %g exceeds lowered ceiling %g", i, got, tc.target)
+				}
+			}
+			if got := c.BEye(); math.Abs(got-tc.target) > 1e-6 {
+				t.Errorf("after 600 clean ticks B = %g, want %g", got, tc.target)
+			}
+			if got := c.BCeil(); math.Abs(got-tc.target) > 1e-6 {
+				t.Errorf("BCeil = %g, want %g", got, tc.target)
+			}
+			if c.RunFailed() {
+				t.Error("clean run at lowered ceiling marked failed")
+			}
+		})
+	}
+}
+
+func TestSetTargetBitrateLowerCongestionRecovers(t *testing.T) {
+	c := NewController(probeCap(), CtrlConfig{BInit: 24e6, BCeilMax: 24e6})
+	c.ProbeComplete(0)
+	c.SetTargetBitrate(12e6)
+	now := 3000.0
+	// Congest until B is clearly below the lowered 12e6 ceiling.
+	for i := 0; i < 600 && c.BEye() >= 6e6; i++ {
+		c.Tick10Hz(now, 200e6, 18, 0, true)
+		now += 100
+		if got := c.BEye(); got < BFloorCongested-1e-9 {
+			t.Fatalf("congestion tick %d: B = %g below congested floor %g", i, got, BFloorCongested)
+		}
+		if got := c.BEye(); got > 12e6+1e-9 {
+			t.Fatalf("congestion tick %d: B = %g exceeds lowered ceiling 12e6", i, got)
+		}
+	}
+	if got := c.BEye(); got >= 12e6 {
+		t.Fatalf("congestion did not back off below 12e6: B = %g", got)
+	}
+	// Clean ticks must recover to, but never above, the lowered ceiling.
+	for i := 0; i < 800; i++ {
+		c.Tick10Hz(now, 200e6, 7, 0, false)
+		now += 100
+		if got := c.BEye(); got > 12e6+1e-9 {
+			t.Fatalf("recovery tick %d: B = %g exceeds lowered ceiling 12e6", i, got)
+		}
+	}
+	if got := c.BEye(); math.Abs(got-12e6) > 1e-6 {
+		t.Errorf("after recovery B = %g, want 12e6", got)
+	}
+	if got := c.BCeil(); math.Abs(got-12e6) > 1e-6 {
+		t.Errorf("BCeil = %g, want 12e6", got)
+	}
+	up, down, _ := c.SlopeAudit()
+	if up > MaxIncreasePerSec+1e-9 {
+		t.Errorf("increase slope %g/s exceeds 5%%/s", up)
+	}
+	if down > MaxDecreasePerSec+1e-9 {
+		t.Errorf("decrease slope %g/s exceeds 15%%/s", down)
+	}
+}
+
+func TestSetTargetBitrateRaise(t *testing.T) {
+	c := NewController(probeCap(), CtrlConfig{BInit: 10e6, BCeilMax: 10e6})
+	c.ProbeComplete(0)
+	c.SetTargetBitrate(30e6)
+	if got := c.BCeil(); math.Abs(got-30e6) > 1e-9 {
+		t.Fatalf("after raise BCeil = %g, want 30e6", got)
+	}
+	now := 3000.0
+	// Back off under congestion below the old 10e6 ceiling.
+	for i := 0; i < 600 && c.BEye() >= 10e6; i++ {
+		c.Tick10Hz(now, 200e6, 18, 0, true)
+		now += 100
+		if got := c.BEye(); got < BFloorCongested-1e-9 {
+			t.Fatalf("congestion tick %d: B = %g below congested floor %g", i, got, BFloorCongested)
+		}
+		if got := c.BEye(); got > 30e6+1e-9 {
+			t.Fatalf("congestion tick %d: B = %g exceeds raised ceiling 30e6", i, got)
+		}
+	}
+	if got := c.BEye(); got >= 10e6 {
+		t.Fatalf("congestion did not back off below old ceiling 10e6: B = %g", got)
+	}
+	// Clean ticks ramp above the old ceiling and up to exactly 30e6.
+	sawAboveOld := false
+	for i := 0; i < 1000; i++ {
+		c.Tick10Hz(now, 200e6, 7, 0, false)
+		now += 100
+		got := c.BEye()
+		if got > 30e6+1e-9 {
+			t.Fatalf("recovery tick %d: B = %g exceeds raised ceiling 30e6", i, got)
+		}
+		if got > 10e6 {
+			sawAboveOld = true
+		}
+	}
+	if !sawAboveOld {
+		t.Error("clean ticks never ramped above the old 10e6 ceiling")
+	}
+	if got := c.BEye(); math.Abs(got-30e6) > 1e-6 {
+		t.Errorf("after recovery B = %g, want 30e6", got)
+	}
+	if got := c.BCeil(); math.Abs(got-30e6) > 1e-6 {
+		t.Errorf("BCeil = %g, want 30e6", got)
+	}
+}
+
+func TestSetTargetBitrateClamps(t *testing.T) {
+	cases := []struct {
+		name string
+		in   float64
+		want float64
+	}{
+		{"zero", 0, 4e6},
+		{"negative", -5e6, 4e6},
+		{"nan", math.NaN(), 4e6},
+		{"below_floor", 1e6, 4e6},
+		{"pos_inf", math.Inf(1), 80e6},
+		{"above_max", 200e6, 80e6},
+		{"at_floor", 4e6, 4e6},
+		{"at_max", 80e6, 80e6},
+		{"mid", 15e6, 15e6},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewController(probeCap(), CtrlConfig{BInit: 15e6, BCeilMax: 25e6, GhatInit: 1e9})
+			c.ProbeComplete(0)
+			c.SetTargetBitrate(tc.in)
+			if got := c.BEye(); got != tc.want {
+				t.Errorf("SetTargetBitrate(%g): BEye = %g, want %g", tc.in, got, tc.want)
+			}
+			if got := c.BCeil(); got != tc.want {
+				t.Errorf("SetTargetBitrate(%g): BCeil = %g, want %g", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSetTargetBitrateLowerSurvivesRewarm(t *testing.T) {
+	c := NewController(probeCap(), CtrlConfig{BInit: 24e6, BCeilMax: 24e6})
+	c.ProbeComplete(0)
+	c.SetTargetBitrate(10e6)
+	now := 3000.0
+	for i := 0; i < 10; i++ {
+		c.OnFeedback(Feedback{Seq: uint32(i), Version: 1, PoseToSubmitMsX10: 590}, now)
+		now += 1000.0 / 90
+	}
+	if got := c.BEye(); got != 10e6 {
+		t.Fatalf("before link down BEye = %g, want 10e6", got)
+	}
+	// Silence > 200 ms trips LINK_DOWN on the next tick.
+	c.Tick10Hz(now+250, 200e6, 7, 0, false)
+	if c.State() != StateLinkDown {
+		t.Fatalf("state = %s, want LINK_DOWN", c.State())
+	}
+	for i := 0; i < 20; i++ { // B frozen while down
+		c.Tick10Hz(now+350+float64(i)*100, 200e6, 7, 0, false)
+		if got := c.BEye(); got != 10e6 {
+			t.Fatalf("down tick %d: B = %g, want frozen 10e6", i, got)
+		}
+	}
+	// Fresh feedback re-warms at the lowered target and never exceeds it.
+	resumeMs := now + 2500
+	c.OnFeedback(Feedback{Seq: 99, Version: 1, PoseToSubmitMsX10: 590}, resumeMs)
+	if c.State() != StateWarmup {
+		t.Fatalf("state = %s, want WARMUP after resume", c.State())
+	}
+	if got := c.BEye(); got != 10e6 {
+		t.Fatalf("rewarm BEye = %g, want 10e6", got)
+	}
+	for i := 1; i <= 600; i++ {
+		tickAt := resumeMs + float64(i)*100
+		c.NoteAlive(tickAt)
+		c.Tick10Hz(tickAt, 200e6, 7, 0, false)
+		if got := c.BEye(); got > 10e6+1e-9 {
+			t.Fatalf("rewarm tick %d: B = %g exceeds lowered ceiling 10e6", i, got)
+		}
+	}
+	if got := c.BEye(); math.Abs(got-10e6) > 1e-6 {
+		t.Errorf("after rewarm ticks B = %g, want 10e6", got)
+	}
+	if got := c.BCeil(); math.Abs(got-10e6) > 1e-6 {
+		t.Errorf("BCeil = %g, want 10e6", got)
+	}
+}
+
+func TestSetTargetBitrateLowerDuringThermal(t *testing.T) {
+	c := NewController(probeCap(), CtrlConfig{})
+	c.ProbeComplete(0)
+	now := 3000.0
+	// Serious sustained for 5 s enters THERMAL (see TestThermalLadder).
+	for now <= 8100 {
+		c.ObserveThermal(ThermalSerious, now)
+		c.Tick10Hz(now, 200e6, 7, 0, false)
+		now += 100
+	}
+	if c.State() != StateThermal {
+		t.Fatalf("state = %s at +5 s serious, want THERMAL", c.State())
+	}
+	// Operator lowers the ceiling below BFloor and ThermalBFloor mid-THERMAL.
+	c.SetTargetBitrate(4e6)
+	if got := c.BEye(); got != 4e6 {
+		t.Fatalf("after lowering in THERMAL BEye = %g, want 4e6", got)
+	}
+	// Critical ticks past step 3 (entry + 10 s) and past the 10 s
+	// below-floor budget: step 3 clamps to min(6e6, ceiling) = 4e6, so
+	// B stays at the ceiling and the run must not fail.
+	for now <= 31000 {
+		c.ObserveThermal(ThermalCritical, now)
+		c.Tick10Hz(now, 200e6, 7, 0, false)
+		if got := c.BEye(); got > 4e6+1e-9 {
+			t.Fatalf("thermal tick at %g ms: B = %g exceeds lowered ceiling 4e6", now, got)
+		}
+		now += 100
+	}
+	if got := c.BEye(); math.Abs(got-4e6) > 1e-6 {
+		t.Errorf("after thermal step 3 B = %g, want 4e6", got)
+	}
+	if c.RunFailed() {
+		t.Error("run failed while B held at the operator ceiling 4e6 in THERMAL")
+	}
+	// 30+ s nominal undoes the ladder to TRACK with B <= 4e6.
+	nominalStart := now
+	for now <= nominalStart+32000 {
+		c.ObserveThermal(ThermalNominal, now)
+		c.Tick10Hz(now, 200e6, 7, 0, false)
+		if got := c.BEye(); got > 4e6+1e-9 {
+			t.Fatalf("nominal tick at %g ms: B = %g exceeds lowered ceiling 4e6", now, got)
+		}
+		now += 100
+	}
+	if c.State() != StateTrack {
+		t.Errorf("state = %s, want TRACK after 30 s nominal", c.State())
+	}
+	if got := c.BEye(); math.Abs(got-4e6) > 1e-6 {
+		t.Errorf("after nominal undo B = %g, want 4e6", got)
+	}
+	if c.RunFailed() {
+		t.Error("run failed after nominal undo at the operator ceiling")
+	}
+}
+
 // ------------------------------------------------- 7. result emission ---
 
 func TestFinalEmitResult(t *testing.T) {

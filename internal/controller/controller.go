@@ -153,6 +153,7 @@ const (
 	BFloorCongested   = 4e6  // B_eye floor bit/s/eye while congestion is actively firing
 	BCeilDefault      = 25e6 // B_eye ceiling bit/s/eye (shared link)
 	BCeilDedicated    = 35e6 // B_eye ceiling bit/s/eye (dedicated link)
+	BCeilOperatorMax  = 80e6 // operator ceiling cap bit/s/eye (POST /api/bitrate max)
 	BCeilGoodputRatio = 0.33 // B_ceil <= 0.33 * G_hat
 	BetaBackoff       = 0.85 // multiplicative backoff factor
 
@@ -581,17 +582,20 @@ func (c *Controller) NoteAlive(nowMs float64) {
 }
 
 // SetTargetBitrate updates the operator-configured per-eye bitrate ceiling and active target.
-// The lower bound is the congested floor so an operator can select 4 Mbps/eye
-// on a congested hospital Wi-Fi link (POST /api/bitrate min).
+// bps is sanitized to [BFloorCongested, BCeilOperatorMax]: zero, negative and
+// NaN become BFloorCongested, +Inf becomes BCeilOperatorMax. The sanitized
+// value sets BCeilMax, BInit and the live B_eye whether raising or lowering,
+// so a lowered ceiling sticks (the lower bound is the congested floor so an
+// operator can select 4 Mbps/eye on a congested hospital Wi-Fi link).
 func (c *Controller) SetTargetBitrate(bps float64) {
-	if bps < BFloorCongested {
+	if math.IsNaN(bps) || bps < BFloorCongested {
 		bps = BFloorCongested
+	} else if bps > BCeilOperatorMax {
+		bps = BCeilOperatorMax
 	}
-	if bps > c.cfg.BCeilMax {
-		c.cfg.BCeilMax = bps
-	}
+	c.cfg.BCeilMax = bps
 	c.cfg.BInit = bps
-	c.bEye = clamp(bps, math.Min(c.cfg.BFloor, BFloorCongested), c.cfg.BCeilMax)
+	c.bEye = bps
 }
 
 func (c *Controller) enterState(s CtrlState, nowMs float64) {
@@ -1012,8 +1016,8 @@ func (c *Controller) Tick10Hz(nowMs, gHat, ageP95Ms, gapMs float64, lossEvent bo
 		if sb := c.bEye * math.Pow(ThermalBStep, dt); sb < newB {
 			newB = sb
 		}
-		if newB < ThermalBFloor {
-			newB = ThermalBFloor
+		if thermalFloor := math.Min(ThermalBFloor, c.cfg.BCeilMax); newB < thermalFloor {
+			newB = thermalFloor
 		}
 	}
 
@@ -1037,6 +1041,7 @@ func (c *Controller) Tick10Hz(nowMs, gHat, ageP95Ms, gapMs float64, lossEvent bo
 	if c.state != StateThermal {
 		acctFloor = math.Min(acctFloor, BFloorCongested)
 	}
+	acctFloor = math.Min(acctFloor, c.cfg.BCeilMax)
 	if c.bEye < acctFloor-1e-9 {
 		if c.belowFloorSince < 0 {
 			c.belowFloorSince = nowMs
@@ -1121,7 +1126,7 @@ func (c *Controller) ObserveThermal(ts ThermalState, nowMs float64) {
 		if c.state == StateThermal && nowMs-c.nominalSince >= ThermalUndoMs {
 			c.shadowStride = 1
 			c.msaa = 4
-			c.bEye = math.Max(c.savedB, c.cfg.BFloor)
+			c.bEye = math.Min(math.Max(c.savedB, c.cfg.BFloor), c.cfg.BCeilMax)
 			c.belowFloorSince = -1
 			c.nominalSince = -1
 			c.enterState(StateTrack, nowMs)
