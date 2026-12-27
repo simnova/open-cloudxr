@@ -4,7 +4,7 @@
   "repo_slug": "simnova/open-cloudxr",
   "workflow_mode": "pr_gated",
   "test": {
-    "command": "make test-go && make test-js",
+    "command": "make test-go && make test-js && node --test examples/clinical-exam-demo/test/clinical-prompts-invariants.test.mjs",
     "environment_tier": "offline_ci",
     "min_test_count": 250
   },
@@ -43,7 +43,7 @@
         "internal/viewer/web/q72-viewer.mjs"
       ],
       "parity_test_paths": [
-        "internal/viewer/test/q72_wire.test.mjs"
+        "internal/viewer/test/q72_wire_ltr.test.mjs"
       ],
       "rationale": "Go WebTransport/video wire framing must match JS viewer wire parser."
     }

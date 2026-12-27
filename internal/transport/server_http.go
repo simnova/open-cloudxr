@@ -439,11 +439,13 @@ func healthTierMetricCode(t HealthTier) int {
 // never includes tokens, URLs, IPs, or session IDs.
 func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	st := s.Status()
-	health := ComputeHealthSummaryFromStatus(st, LTRCounters{
-		Recovery: s.ltrRecovery.Load(),
-		Ack:      s.ltrAck.Load(),
-		Fallback: s.ltrFallback.Load(),
-	})
+	// Tier/drop-rate come from the snapshot's own (current-session) summary
+	// so this scrape agrees with /api/status; the _total counters below use
+	// the lifetime atomics, which stay monotonic across sessions.
+	health := st.HealthSummary
+	ltrRecoveryTotal := s.ltrRecovery.Load()
+	ltrAckTotal := s.ltrAck.Load()
+	ltrFallbackTotal := s.ltrFallback.Load()
 	tierCode := healthTierMetricCode(health.Tier)
 	conn := 0
 	if st.Connected {
@@ -491,7 +493,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		st.FramesSent[0], st.FramesSent[1], st.FramesDropped[0], st.FramesDropped[1],
 		st.AudioDownPackets, st.AudioMicPackets, st.HapticsSent,
 		st.TargetBitrateBps, st.RenderScalePct, st.HostFPS, st.FoveationK,
-		health.LTRRecovery, health.LTRAck, health.LTRFallback,
+		ltrRecoveryTotal, ltrAckTotal, ltrFallbackTotal,
 		health.FrameDropRate, tierCode,
 	)
 }

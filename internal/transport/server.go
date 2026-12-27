@@ -119,6 +119,11 @@ type StatusSnapshot struct {
 	ControllerState       string  `json:"controllerState"`
 	FoveationTier         uint8   `json:"foveationTier"`
 	FoveationK            float64 `json:"foveationK"`
+	// LTREnabled reports whether single-eye LTR recovery is configured
+	// (opt-in hooks installed); false renders as "Off", never Unknown.
+	LTREnabled bool `json:"ltrEnabled"`
+	// LTRUsable reports whether the controller's LTR arm is viable.
+	LTRUsable bool `json:"ltrUsable"`
 	// HealthSummary is the aggregated transport health tier computed in
 	// Status() from this snapshot's live WiFiHealth, FramesSent,
 	// FramesDropped, and LTR counters via ComputeHealthSummary.
@@ -199,33 +204,37 @@ type Server struct {
 	// unilaterally stalled eye on the single-eye hook path (OnEyeIDR != nil,
 	// see markEyeNeedsIDRMode). soloIDRTotal is the
 	// lightweight evidence counter incremented on every solo re-request.
-	lastSoloIDR      [2]time.Time
-	soloCount        [2]uint8
-	soloIDRTotal     [2]atomic.Uint64
-	sendCh           [2]chan encoder.EncodedFrame
-	poseNotify       chan struct{}
-	lastCtrlState    string
-	lastFovTier      uint8
-	initFovK         float64
-	lastFovK         float64
-	lastFb           controller.Feedback
-	hasLastFb        bool
-	posesReceived    atomic.Uint64
-	inputsReceived   atomic.Uint64
-	feedbackPackets  atomic.Uint64
-	framesSent       [2]atomic.Uint64
-	framesDropped    [2]atomic.Uint64
-	ltrRecovery      atomic.Uint64    // accepted single-eye LTR refreshes
-	ltrAck           atomic.Uint64    // current-session Q72L acknowledgements
-	ltrFallback      atomic.Uint64    // declined LTR attempts falling back to IDR
-	dropsQueue       [2]atomic.Uint64 // sendCh / severe-backlog pressure
-	dropsAwaitKey    [2]atomic.Uint64 // P-frame discarded while eye waits for IDR
-	dropsAdmission   [2]atomic.Uint64 // stale seq / lapped pairMeta rejection
-	dropsBadHeader   [2]atomic.Uint64 // FrameHeader.Encode validation failure
-	dropsNet         [2]atomic.Uint64 // QUIC stream open / magic / write failure
-	netDrops         [2]atomic.Uint64 // actual QUIC open/write/close drops (excludes IDR-wait P discards)
-	audioDownPackets atomic.Uint64
-	audioMicPackets  atomic.Uint64
+	lastSoloIDR        [2]time.Time
+	soloCount          [2]uint8
+	soloIDRTotal       [2]atomic.Uint64
+	sendCh             [2]chan encoder.EncodedFrame
+	poseNotify         chan struct{}
+	lastCtrlState      string
+	lastFovTier        uint8
+	initFovK           float64
+	lastFovK           float64
+	lastFb             controller.Feedback
+	hasLastFb          bool
+	posesReceived      atomic.Uint64
+	inputsReceived     atomic.Uint64
+	feedbackPackets    atomic.Uint64
+	framesSent         [2]atomic.Uint64
+	framesDropped      [2]atomic.Uint64
+	ltrRecovery        atomic.Uint64    // lifetime accepted single-eye LTR refreshes (Prometheus _total)
+	ltrAck             atomic.Uint64    // lifetime Q72L acknowledgements (Prometheus _total)
+	ltrFallback        atomic.Uint64    // lifetime declined LTR attempts falling back to IDR (Prometheus _total)
+	ltrSessionRecovery atomic.Uint64    // current-session LTR recoveries (reset on sessGen++)
+	ltrSessionAck      atomic.Uint64    // current-session Q72L acknowledgements (reset on sessGen++)
+	ltrSessionFallback atomic.Uint64    // current-session LTR fallbacks (reset on sessGen++)
+	ltrSessionGen      atomic.Uint64    // sessGen the per-session counters were last reset for
+	dropsQueue         [2]atomic.Uint64 // sendCh / severe-backlog pressure
+	dropsAwaitKey      [2]atomic.Uint64 // P-frame discarded while eye waits for IDR
+	dropsAdmission     [2]atomic.Uint64 // stale seq / lapped pairMeta rejection
+	dropsBadHeader     [2]atomic.Uint64 // FrameHeader.Encode validation failure
+	dropsNet           [2]atomic.Uint64 // QUIC stream open / magic / write failure
+	netDrops           [2]atomic.Uint64 // actual QUIC open/write/close drops (excludes IDR-wait P discards)
+	audioDownPackets   atomic.Uint64
+	audioMicPackets    atomic.Uint64
 	// Mic uplink telemetry (cheap atomics on the datagram receive path).
 	audioMicLastCodec     atomic.Uint32
 	audioMicVoicedPackets atomic.Uint64
@@ -310,6 +319,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		DualEngineParallel: true,
 		BaseFrameQP:        true,
 		StillMaxQP:         true,
+		// Seed the controller LTR arm from the configured opt-in hooks so
+		// Controller.LTRUsable() reflects this server's LTR configuration.
+		LTR: cfg.OnEyeLTRRecovery != nil || cfg.OnLTRAck != nil,
 	}, ctrlCfg)
 	ctrl.ProbeComplete(0)
 
@@ -403,6 +415,55 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 // BridgeToken returns the random loopback-only nonce required by
 // /api/url-bridge. It is intentionally independent from the session Token.
 func (s *Server) BridgeToken() string { return s.bridgeToken }
+
+// ltrEnabled reports whether LTR recovery/ack hooks are configured. The
+// --ltr-recovery opt-in in cmd_serve installs both hooks; either hook alone
+// (tests, embeddings) also counts as configured.
+func (s *Server) ltrEnabled() bool {
+	return s.cfg.OnEyeLTRRecovery != nil || s.cfg.OnLTRAck != nil
+}
+
+// ltrUsable reports whether the controller's LTR arm is still viable.
+// NewServer seeds the controller capability from the configured hooks, so
+// a configured opt-in is usable at startup and any later controller
+// revocation is reflected here.
+func (s *Server) ltrUsable() bool {
+	return s.ctrl != nil && s.ctrl.LTRUsable()
+}
+
+// incLTRRecovery records one LTR recovery episode in both the lifetime
+// (Prometheus) and current-session (HealthSummary) counters.
+func (s *Server) incLTRRecovery() {
+	s.ltrRecovery.Add(1)
+	s.ltrSessionRecovery.Add(1)
+}
+
+// incLTRAck records one Q72L acknowledgement in both counter pairs.
+func (s *Server) incLTRAck() {
+	s.ltrAck.Add(1)
+	s.ltrSessionAck.Add(1)
+}
+
+// incLTRFallback records one LTR-to-IDR fallback in both counter pairs.
+func (s *Server) incLTRFallback() {
+	s.ltrFallback.Add(1)
+	s.ltrSessionFallback.Add(1)
+}
+
+// resetSessionLTRCounters zeroes the per-session counters at a sessGen++
+// boundary. Callers hold s.mu (the sessGen++ sites in server_wt.go do), so
+// reading s.sessGen here is synchronized. The lifetime counters behind
+// Prometheus _total are untouched and stay monotonic.
+func (s *Server) resetSessionLTRCounters() {
+	s.resetSessionLTRCountersForGen(s.sessGen)
+}
+
+func (s *Server) resetSessionLTRCountersForGen(gen uint64) {
+	s.ltrSessionRecovery.Store(0)
+	s.ltrSessionAck.Store(0)
+	s.ltrSessionFallback.Store(0)
+	s.ltrSessionGen.Store(gen)
+}
 
 // currentSessGen snapshots the active session generation under the lock.
 func (s *Server) currentSessGen() uint64 {
@@ -615,7 +676,14 @@ func (s *Server) Status() StatusSnapshot {
 	fovTier := s.lastFovTier
 	fovK := s.lastFovK
 	waitingKey := s.eyeNeedsIDR
+	sessGen := s.sessGen
 	s.mu.RUnlock()
+
+	// Align per-session LTR counters with the captured generation. The
+	// sessGen++ sites reset them explicitly; this guards any other bump.
+	if sessGen != s.ltrSessionGen.Load() {
+		s.resetSessionLTRCountersForGen(sessGen)
+	}
 
 	// Uptime is derived read-only from the connect timestamp; a disconnected
 	// server always reports 0 (the timestamp is cleared on kick/takeover/exit).
@@ -666,9 +734,13 @@ func (s *Server) Status() StatusSnapshot {
 		WiFiHealth:    wifiHealth,
 		FramesSent:    saturatingAdd(framesSent[0], framesSent[1]),
 		FramesDropped: saturatingAdd(framesDropped[0], framesDropped[1]),
-		LTRRecovery:   s.ltrRecovery.Load(),
-		LTRAck:        s.ltrAck.Load(),
-		LTRFallback:   s.ltrFallback.Load(),
+		// HealthSummary is current-session: the per-session counters are
+		// reset on every sessGen++ so unacknowledged-recovery and
+		// fallback-rate signals describe this session, not process
+		// lifetime. Prometheus _total uses the lifetime counters instead.
+		LTRRecovery: s.ltrSessionRecovery.Load(),
+		LTRAck:      s.ltrSessionAck.Load(),
+		LTRFallback: s.ltrSessionFallback.Load(),
 	})
 
 	return StatusSnapshot{
@@ -716,6 +788,8 @@ func (s *Server) Status() StatusSnapshot {
 		ControllerState:        ctrlState,
 		FoveationTier:          fovTier,
 		FoveationK:             fovK,
+		LTREnabled:             s.ltrEnabled(),
+		LTRUsable:              s.ltrUsable(),
 		HealthSummary:          healthSummary,
 	}
 }

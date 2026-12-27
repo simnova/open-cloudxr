@@ -62,6 +62,9 @@ func setMetricsHealthSummaryState(t *testing.T, srv *Server, sent, dropped [2]ui
 	srv.ltrRecovery.Store(recovery)
 	srv.ltrAck.Store(ack)
 	srv.ltrFallback.Store(fallback)
+	srv.ltrSessionRecovery.Store(recovery)
+	srv.ltrSessionAck.Store(ack)
+	srv.ltrSessionFallback.Store(fallback)
 	if congested {
 		srv.wifiHealth.observe(time.Now(), 1_000_000, true)
 		if got := srv.wifiHealth.get(); got != wifiHealthCongested {

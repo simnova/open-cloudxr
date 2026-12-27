@@ -54,6 +54,14 @@ function healthCounter(value) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
+// Prototype-safe own-property check. The ES2022 hasOwn static throws on
+// Safari <15.4, which would land in poll()'s catch-all and freeze the
+// dashboard; this equivalent works everywhere and, unlike `in`, does
+// not consult the prototype chain ('constructor', '__proto__', ...).
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
 // Clinician-friendly labels for the fixed Go HealthReason* codes
 // (internal/transport/health_summary.go). Codes not in this map -- which
 // only a hand-built or hostile summary could carry -- are never echoed
@@ -78,6 +86,11 @@ const HEALTH_UNKNOWN_REASON_LABEL = 'Transport warning';
 // reasons are clinician labels (see HEALTH_REASON_LABELS) in server
 // order, de-duplicated; unknown codes collapse to one generic
 // 'Transport warning' so arbitrary untrusted strings are never echoed.
+// A disconnected status (connected === false) gates the pill to the
+// muted 'Health: Offline' state, mirroring streamHealthBadge: Go
+// computes a 'healthy' tier from zero lifetime counters even with no
+// headset, and that must never render green next to 'Stream: Down'.
+// Reason labels (if any) are still surfaced in the summary text.
 export function formatHealthTierBadge(status) {
   const s = badgeStatus(status);
   const summary = healthSummaryOf(s);
@@ -99,11 +112,21 @@ export function formatHealthTierBadge(status) {
       if (typeof reason !== 'string') continue;
       const code = reason.trim().toLowerCase();
       if (!code) continue;
-      const text = Object.hasOwn(HEALTH_REASON_LABELS, code)
+      const text = hasOwn(HEALTH_REASON_LABELS, code)
         ? HEALTH_REASON_LABELS[code]
         : HEALTH_UNKNOWN_REASON_LABEL;
       if (!reasons.includes(text)) reasons.push(text);
     }
+  }
+  if (s.connected === false) {
+    const offlineDetail = reasons.length ? reasons.join('; ') : 'no headset connected';
+    return {
+      tier: 'unknown',
+      label: 'Health: Offline',
+      tone: 'muted',
+      reasons,
+      summaryText: `Health: Offline — ${offlineDetail}`,
+    };
   }
   const detail = reasons.length
     ? reasons.join('; ')
@@ -130,15 +153,21 @@ function healthReasonSet(summary) {
   return reasons;
 }
 
-// ltrBadge maps LTR health to badge text + tone ('good' | 'warn' | 'bad').
-// Primary input is the server-computed ltrHealth string (mirroring
-// wifiHealth). When that is absent/unrecognized, the nested Go
-// healthSummary (Cycle 2B) is consulted next -- its LTR reason codes and
-// counters are live evidence, richer than the ltrEnabled/ltrUsable
-// boolean fallback, which itself falls back to amber 'Unknown'. Unlike
-// wifiBadge -- whose server always emits a hysteresis-backed healthy
-// default -- there is no healthy default to assume for opt-in LTR, so
-// unknown/missing health is amber 'Unknown', never a false green.
+// ltrBadge maps LTR health to badge text + tone
+// ('good' | 'warn' | 'bad' | 'muted'). Primary input is the
+// server-computed ltrHealth string (mirroring wifiHealth). When that is
+// absent/unrecognized, the real ltrEnabled/ltrUsable booleans emitted in
+// StatusSnapshot decide the disabled state first -- an explicit false
+// (opt-in disabled, or capability no longer usable) renders muted
+// 'LTR: Off' ahead of the nested Go healthSummary (Cycle 2B), whose
+// lifetime counters may be stale from before LTR was turned off. The
+// healthSummary reason codes and counters are consulted next -- its LTR
+// reason codes and counters are live evidence, richer than the
+// ltrEnabled/ltrUsable boolean fallback, which itself falls back to
+// amber 'Unknown'. Unlike wifiBadge -- whose server always emits a
+// hysteresis-backed healthy default -- there is no healthy default to
+// assume for opt-in LTR, so unknown/missing health is amber 'Unknown',
+// never a false green.
 export function ltrBadge(status) {
   const s = badgeStatus(status);
   const health = normalizeHealth(s.ltrHealth);
@@ -149,13 +178,20 @@ export function ltrBadge(status) {
     return { text: 'LTR: Degraded', level: 'warn' };
   }
   if (['disabled', 'off', 'none'].includes(health)) {
-    return { text: 'LTR: Off', level: 'warn' };
+    return { text: 'LTR: Off', level: 'muted' };
   }
   if (['unavailable', 'unsupported'].includes(health)) {
     return { text: 'LTR: Unavailable', level: 'bad' };
   }
   if (['failed', 'failure', 'error', 'down', 'broken', 'lost', 'critical'].includes(health)) {
     return { text: 'LTR: Failed', level: 'bad' };
+  }
+  // Real StatusSnapshot booleans: disabled/not-usable is a deliberate
+  // operator state, not a fault -- muted 'Off', never amber 'Unknown',
+  // and it outranks stale lifetime healthSummary counters above.
+  const explicitlyOff = s.ltrEnabled === false || s.ltrUsable === false;
+  if (explicitlyOff) {
+    return { text: 'LTR: Off', level: 'muted' };
   }
   // Nested healthSummary: reason codes first (Go already vetted the
   // rates), then acknowledged activity. Zero counters return nothing
@@ -172,23 +208,20 @@ export function ltrBadge(status) {
     }
     const recovery = healthCounter(summary.ltrRecovery);
     const ack = healthCounter(summary.ltrAck);
-    const fallback = healthCounter(summary.ltrFallback);
-    // Acknowledged LTR activity with no LTR reason codes is healthy:
-    // this covers recovery>0 && ack>0 && fallback===0 as well as Go's
-    // below-threshold fallback shapes (e.g. 19/19/6 at a 24% rate,
-    // which Go reports healthy with no LTR reasons).
-    if (ack > 0 && (recovery > 0 || fallback === 0)) {
+    // Active recovery is green only with both halves of the evidence:
+    // a recovery was actually requested (recovery > 0) and the viewer
+    // acknowledged it (ack > 0). Ack-only traffic (recovery === 0,
+    // ack > 0) must never false-green. Go's below-threshold fallback
+    // shapes (e.g. 19/19/6 at a 24% rate, healthy with no LTR reasons)
+    // still satisfy this and stay green.
+    if (recovery > 0 && ack > 0) {
       return { text: 'LTR: Healthy', level: 'good' };
     }
   }
-  // Healthy requires an uncontradicted true: an explicit false on either
-  // boolean (disabled opt-in, or capability no longer usable) wins.
-  const explicitlyOff = s.ltrEnabled === false || s.ltrUsable === false;
-  if ((s.ltrEnabled === true || s.ltrUsable === true) && !explicitlyOff) {
+  // Enabled/usable readiness with no contradicting summary verdict is
+  // healthy (idle but capable); explicitlyOff was handled above.
+  if (s.ltrEnabled === true || s.ltrUsable === true) {
     return { text: 'LTR: Healthy', level: 'good' };
-  }
-  if (explicitlyOff) {
-    return { text: 'LTR: Off', level: 'warn' };
   }
   return { text: 'LTR: Unknown', level: 'warn' };
 }

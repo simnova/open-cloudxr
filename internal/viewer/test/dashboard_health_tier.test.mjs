@@ -300,6 +300,49 @@ test('existing dashboard helpers stay backwards-compatible', () => {
   assert.deepEqual(streamHealthBadge({ streamHealth: 'down' }), { text: 'Stream: Down', level: 'bad' });
 });
 
+test('formatHealthTierBadge gates to muted Offline when disconnected, mirroring streamHealthBadge', () => {
+  // Go computes 'healthy' from zero lifetime counters with no headset;
+  // that must never render green next to Stream: Down.
+  const offline = formatHealthTierBadge({
+    connected: false,
+    healthSummary: { tier: 'healthy', framesSent: 0, framesDropped: 0, ltrRecovery: 0, ltrAck: 0, ltrFallback: 0 },
+  });
+  assert.deepEqual(offline, {
+    tier: 'unknown',
+    label: 'Health: Offline',
+    tone: 'muted',
+    reasons: [],
+    summaryText: 'Health: Offline — no headset connected',
+  });
+  assertBadgeShape(offline);
+  assert.equal(streamHealthBadge({ connected: false, healthSummary: { tier: 'healthy' } }).text, 'Stream: Down');
+  // Degraded/critical tiers are also gated while disconnected, but their
+  // clinician reason labels still reach the summary text.
+  const gated = formatHealthTierBadge({
+    connected: false,
+    healthSummary: { tier: 'degraded', reasons: ['wifi_congested', 'frame_drop_degraded'] },
+  });
+  assert.equal(gated.label, 'Health: Offline');
+  assert.equal(gated.tone, 'muted');
+  assert.deepEqual(gated.reasons, ['Wi-Fi congested', 'Frame drops degraded']);
+  assert.equal(gated.summaryText, 'Health: Offline — Wi-Fi congested; Frame drops degraded');
+  assertBadgeShape(gated);
+  // Connected (or connected absent, e.g. older payloads) keeps tier behavior.
+  assert.equal(formatHealthTierBadge({ connected: true, healthSummary: { tier: 'healthy' } }).label, 'Health: Healthy');
+  assert.equal(formatHealthTierBadge({ healthSummary: { tier: 'healthy' } }).label, 'Health: Healthy');
+});
+
+test('dashboard-helpers.mjs avoids Object.hasOwn (Safari <15.4 hazard) via a prototype-safe helper', () => {
+  const src = readFileSync(new URL('../web/dashboard-helpers.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /Object\.hasOwn/);
+  assert.match(src, /Object\.prototype\.hasOwnProperty\.call/);
+  // Prototype-chain keys still collapse to the generic safe label.
+  const badge = formatHealthTierBadge({
+    healthSummary: { tier: 'degraded', reasons: ['__proto__', 'constructor', 'toString'] },
+  });
+  assert.deepEqual(badge.reasons, [GENERIC_LABEL]);
+});
+
 test('dashboard.html imports and wires formatHealthTierBadge via textContent only', () => {
   const html = readFileSync(new URL('../web/dashboard.html', import.meta.url), 'utf8');
   // Imported from dashboard-helpers.mjs alongside the existing helpers.

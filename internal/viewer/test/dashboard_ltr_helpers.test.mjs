@@ -1,13 +1,13 @@
 // dashboard_ltr_helpers.test.mjs -- LTR and stream-health dashboard badges:
-// pure, DOM-free { text, level: 'good' | 'warn' | 'bad' } mappings in the
-// wifiBadge style, including junk-input handling (never throws, never a
-// false green) and explicit-field precedence over fallback signals.
+// pure, DOM-free { text, level: 'good' | 'warn' | 'bad' | 'muted' } mappings
+// in the wifiBadge style, including junk-input handling (never throws,
+// never a false green) and explicit-field precedence over fallback signals.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { ltrBadge, streamHealthBadge } from '../web/dashboard-helpers.mjs';
 
-const LEVELS = new Set(['good', 'warn', 'bad']);
+const LEVELS = new Set(['good', 'warn', 'bad', 'muted']);
 
 function assertBadgeShape(badge) {
   assert.deepEqual(Object.keys(badge).sort(), ['level', 'text']);
@@ -30,8 +30,8 @@ test('ltrBadge maps degraded ltrHealth values to amber', () => {
   }
 });
 
-test('ltrBadge maps disabled/off ltrHealth values to amber Off', () => {
-  const off = { text: 'LTR: Off', level: 'warn' };
+test('ltrBadge maps disabled/off ltrHealth values to muted Off', () => {
+  const off = { text: 'LTR: Off', level: 'muted' };
   for (const v of ['disabled', 'off', 'none']) {
     assert.deepEqual(ltrBadge({ ltrHealth: v }), off, v);
   }
@@ -48,7 +48,7 @@ test('ltrBadge maps unavailable/unsupported to red Unavailable and failures to r
 
 test('ltrBadge falls back to ltrEnabled/ltrUsable booleans', () => {
   const good = { text: 'LTR: Healthy', level: 'good' };
-  const off = { text: 'LTR: Off', level: 'warn' };
+  const off = { text: 'LTR: Off', level: 'muted' };
   assert.deepEqual(ltrBadge({ ltrEnabled: true }), good);
   assert.deepEqual(ltrBadge({ ltrUsable: true }), good);
   assert.deepEqual(ltrBadge({ ltrEnabled: false }), off);
@@ -70,10 +70,10 @@ test('ltrBadge lets a recognized ltrHealth win over contradictory booleans', () 
   assert.deepEqual(ltrBadge({ ltrHealth: 'critical', ltrEnabled: true, ltrUsable: true }), { text: 'LTR: Failed', level: 'bad' });
   assert.deepEqual(ltrBadge({ ltrHealth: 'CRITICAL', ltrEnabled: true }), { text: 'LTR: Failed', level: 'bad' });
   assert.deepEqual(ltrBadge({ ltrHealth: 'healthy', ltrEnabled: false }), { text: 'LTR: Healthy', level: 'good' });
-  assert.deepEqual(ltrBadge({ ltrHealth: 'disabled', ltrUsable: true }), { text: 'LTR: Off', level: 'warn' });
+  assert.deepEqual(ltrBadge({ ltrHealth: 'disabled', ltrUsable: true }), { text: 'LTR: Off', level: 'muted' });
   // An unrecognized ltrHealth falls through to the boolean signals.
   assert.deepEqual(ltrBadge({ ltrHealth: 'mystery', ltrEnabled: true }), { text: 'LTR: Healthy', level: 'good' });
-  assert.deepEqual(ltrBadge({ ltrHealth: 'mystery', ltrEnabled: false }), { text: 'LTR: Off', level: 'warn' });
+  assert.deepEqual(ltrBadge({ ltrHealth: 'mystery', ltrEnabled: false }), { text: 'LTR: Off', level: 'muted' });
 });
 
 test('ltrBadge normalizes case, whitespace, and separators in ltrHealth', () => {
@@ -81,7 +81,7 @@ test('ltrBadge normalizes case, whitespace, and separators in ltrHealth', () => 
   assert.deepEqual(ltrBadge({ ltrHealth: ' Healthy ' }), good);
   assert.deepEqual(ltrBadge({ ltrHealth: 'HEALTHY' }), good);
   assert.deepEqual(ltrBadge({ ltrHealth: 'degraded' }), { text: 'LTR: Degraded', level: 'warn' });
-  assert.deepEqual(ltrBadge({ ltrHealth: 'DISABLED' }), { text: 'LTR: Off', level: 'warn' });
+  assert.deepEqual(ltrBadge({ ltrHealth: 'DISABLED' }), { text: 'LTR: Off', level: 'muted' });
 });
 
 test('ltrBadge never throws and never false-greens on unknown/missing/junk input', () => {
@@ -404,7 +404,43 @@ test('healthSummary idle zero counters stay LTR Unknown and fall through to the 
   assert.deepEqual(ltrBadge(idle), { text: 'LTR: Unknown', level: 'warn' });
   // Positive boolean evidence still decides when the summary is idle.
   assert.deepEqual(ltrBadge({ ...idle, ltrEnabled: true }), { text: 'LTR: Healthy', level: 'good' });
-  assert.deepEqual(ltrBadge({ ...idle, ltrEnabled: false }), { text: 'LTR: Off', level: 'warn' });
+  assert.deepEqual(ltrBadge({ ...idle, ltrEnabled: false }), { text: 'LTR: Off', level: 'muted' });
+});
+
+test('healthSummary ack-only traffic (recovery 0) never false-greens LTR', () => {
+  // Audit probe: acks with no preceding recovery must not render green.
+  const ackOnly = goStatus(goHealthSummary({ framesSent: 1000, ltrRecovery: 0, ltrAck: 5, ltrFallback: 0 }));
+  assert.deepEqual(ltrBadge(ackOnly), { text: 'LTR: Unknown', level: 'warn' });
+  // Recovery without any ack is not green either (no acknowledge evidence).
+  const unackedCounters = goStatus(goHealthSummary({ framesSent: 1000, ltrRecovery: 3, ltrAck: 0 }));
+  assert.deepEqual(ltrBadge(unackedCounters), { text: 'LTR: Unknown', level: 'warn' });
+  // Both halves present stays green.
+  const both = goStatus(goHealthSummary({ framesSent: 1000, ltrRecovery: 1, ltrAck: 1 }));
+  assert.deepEqual(ltrBadge(both), { text: 'LTR: Healthy', level: 'good' });
+});
+
+test('real ltrEnabled/ltrUsable false renders muted Off ahead of stale lifetime counters', () => {
+  // Lane 1 emits ltrEnabled/ltrUsable in StatusSnapshot. Disabled is a
+  // deliberate operator state: muted Off, not amber Unknown, and stale
+  // lifetime healthSummary counters from before disabling must not green it.
+  const staleActive = goHealthSummary({ framesSent: 10000, ltrRecovery: 4, ltrAck: 4 });
+  assert.deepEqual(
+    ltrBadge(goStatus(staleActive, { ltrEnabled: false, ltrUsable: false })),
+    { text: 'LTR: Off', level: 'muted' },
+  );
+  assert.deepEqual(
+    ltrBadge(goStatus(goHealthSummary(), { ltrEnabled: false })),
+    { text: 'LTR: Off', level: 'muted' },
+  );
+  assert.deepEqual(
+    ltrBadge(goStatus(goHealthSummary(), { ltrEnabled: true, ltrUsable: false })),
+    { text: 'LTR: Off', level: 'muted' },
+  );
+  // Enabled + usable idle readiness stays green.
+  assert.deepEqual(
+    ltrBadge(goStatus(goHealthSummary(), { ltrEnabled: true, ltrUsable: true })),
+    { text: 'LTR: Healthy', level: 'good' },
+  );
 });
 
 test('healthSummary verdicts win over contradictory booleans but not over a recognized ltrHealth/streamHealth', () => {

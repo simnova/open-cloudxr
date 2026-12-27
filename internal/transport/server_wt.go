@@ -101,6 +101,7 @@ func (s *Server) KickSession() (uint64, bool) {
 	s.sessGen++
 	gen := s.sessGen
 	s.sessStartedAt.Store(0)
+	s.resetSessionLTRCounters()
 	s.mu.Unlock()
 
 	_ = sess.CloseWithError(1, "kicked by clinician")
@@ -147,6 +148,7 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	s.sessGen++
 	sessGen := s.sessGen
 	s.sessStartedAt.Store(time.Now().UnixMilli())
+	s.resetSessionLTRCounters()
 	s.sessFirstPose = false
 	s.hasPose = false
 	s.hasInput = false
@@ -279,7 +281,7 @@ func (s *Server) onDatagram(sess *webtransport.Session, sessGen uint64, dg []byt
 		if !current {
 			return
 		}
-		s.ltrAck.Add(1)
+		s.incLTRAck()
 		if s.cfg.OnLTRAck != nil {
 			s.cfg.OnLTRAck(int(ltr.Eye), ltr.Token)
 		}

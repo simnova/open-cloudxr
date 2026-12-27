@@ -627,6 +627,9 @@ func TestServerStatusPopulatesHealthSummary(t *testing.T) {
 			srv.ltrRecovery.Store(tc.ltrRecovery)
 			srv.ltrAck.Store(tc.ltrAck)
 			srv.ltrFallback.Store(tc.ltrFallback)
+			srv.ltrSessionRecovery.Store(tc.ltrRecovery)
+			srv.ltrSessionAck.Store(tc.ltrAck)
+			srv.ltrSessionFallback.Store(tc.ltrFallback)
 			if tc.congestedWiFi {
 				srv.wifiHealth.observe(time.Now(), 1_000_000, true)
 				if got := srv.wifiHealth.get(); got != "congested" {
