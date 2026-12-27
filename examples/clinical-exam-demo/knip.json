@@ -1,0 +1,13 @@
+{
+  "$schema": "https://unpkg.com/knip@5/schema.json",
+  "entry": [
+    "demo-*.mjs",
+    "prepare-*.mjs",
+    "public/bedside.mjs",
+    "public/clinical-scene.mjs",
+    "public/mac-highend.mjs",
+    "test/*.{mjs,js}"
+  ],
+  "project": ["*.mjs", "public/*.mjs", "test/*.{mjs,js}"],
+  "ignoreDependencies": ["iwer"]
+}

@@ -57,18 +57,29 @@ jobs:
         with:
           go-version: "1.26"
 
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "11.18.0"
+
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-          cache: "npm"
-          cache-dependency-path: examples/clinical-exam-demo/package-lock.json
+          cache: "pnpm"
+          cache-dependency-path: examples/clinical-exam-demo/pnpm-lock.yaml
 
-      - name: Install clinical-exam-demo dependencies
+      - name: Install clinical-exam-demo dependencies (pnpm locked)
         working-directory: examples/clinical-exam-demo
         run: |
-          npm ci
+          pnpm install --frozen-lockfile
           node vendor.mjs
           python3 -m pip install --quiet numpy
+
+      - name: Audit JS dependencies (pnpm audit, Knip, e18e)
+        working-directory: examples/clinical-exam-demo
+        run: |
+          pnpm audit --audit-level=high
+          pnpm dlx knip --include files,dependencies,unlisted --no-progress
+          pnpm dlx @e18e/cli analyze
 
       - name: Run clinical-exam-demo Node and Python offline tests
         run: make test-demo

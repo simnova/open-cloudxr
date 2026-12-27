@@ -37,7 +37,7 @@ jobs:
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "22"
+          node-version: "24"
 
       - name: Install Snyk CLI
         uses: snyk/actions/setup@11b673cfb4b0dc0d860a1323caa199d54950dcce
@@ -64,4 +64,4 @@ jobs:
 
       - name: Snyk Open Source (clinical-exam-demo, advisory)
         continue-on-error: true
-        run: snyk test --org="${SNYK_ORG}" --file=examples/clinical-exam-demo/package-lock.json --severity-threshold=high
+        run: snyk test --org="${SNYK_ORG}" --file=examples/clinical-exam-demo/pnpm-lock.yaml --severity-threshold=high

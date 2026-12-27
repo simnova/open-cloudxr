@@ -18,7 +18,7 @@ test: test-go test-js
 	@echo "ALL opencloudxr TESTS PASSED"
 
 test-demo:
-	cd examples/clinical-exam-demo && npm test
+	cd examples/clinical-exam-demo && pnpm test
 	python3 -m unittest discover -s examples/clinical-exam-demo/test -p 'test_*.py'
 	@echo "ALL clinical-exam-demo TESTS PASSED"
 
