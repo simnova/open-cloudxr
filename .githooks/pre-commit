@@ -1,0 +1,65 @@
+#!/bin/sh
+# Pre-commit quality gates (modeled on simnova/intent-means).
+# Fast-fail in order; scopes checks to staged paths so commits stay brisk.
+# Install: make hooks  (or: git config core.hooksPath .githooks)
+
+set -u
+
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 1
+cd "$ROOT" || exit 1
+
+AGENT_RUN="node $ROOT/scripts/agent-run.mjs"
+STAGED=$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null || true)
+[ -z "$STAGED" ] && exit 0
+
+has_staged() {
+  printf '%s\n' "$STAGED" | grep -Eq "$1"
+}
+
+total_start=$(date +%s)
+
+run_step() {
+  name="$1"
+  shift
+  echo "==> $name"
+  step_start=$(date +%s)
+  if "$@"; then
+    step_end=$(date +%s)
+    echo "    ok ($((step_end - step_start))s)"
+  else
+    rc=$?
+    step_end=$(date +%s)
+    echo "    FAILED (exit $rc) in $((step_end - step_start))s" >&2
+    exit "$rc"
+  fi
+}
+
+if has_staged '\.(go|m|h|metal)$|^go\.(mod|sum)$'; then
+  run_step "go vet" go vet ./...
+  if command -v golangci-lint >/dev/null 2>&1; then
+    run_step "golangci-lint" golangci-lint run
+  fi
+  run_step "go test" $AGENT_RUN go-test -- go test ./...
+fi
+
+if has_staged '\.(mjs|js|json)$'; then
+  if command -v biome >/dev/null 2>&1; then
+    run_step "biome lint" $AGENT_RUN biome -- biome lint .
+  fi
+fi
+
+if has_staged '^internal/viewer/'; then
+  run_step "viewer tests" $AGENT_RUN node-test -- node --test internal/viewer/test/*.test.mjs
+fi
+
+if has_staged '^examples/clinical-exam-demo/'; then
+  if command -v pnpm >/dev/null 2>&1; then
+    if has_staged '^examples/clinical-exam-demo/(package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml)$'; then
+      run_step "pnpm audit" sh -c "cd examples/clinical-exam-demo && $AGENT_RUN audit -- pnpm audit --audit-level=high"
+    fi
+    run_step "demo tests" sh -c "cd examples/clinical-exam-demo && $AGENT_RUN node-test -- node --test test/*.test.mjs"
+  fi
+fi
+
+total_end=$(date +%s)
+echo "All pre-commit gates passed in $((total_end - total_start))s."

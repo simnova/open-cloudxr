@@ -5,7 +5,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
 NODE ?= node
 STRICT_LINT ?= 0
 
-.PHONY: all build test test-go test-js test-demo test-all lint lint-go lint-metal lint-js bench-go docs probe encode-check serve bench clean clinic-gate cross-build
+.PHONY: all build test test-go test-js test-demo test-all hooks lint lint-go lint-metal lint-js bench-go docs probe encode-check serve bench clean clinic-gate cross-build
 
 all: build test
 
@@ -43,8 +43,12 @@ test-go:
 	go vet ./...
 	go test -race -count=1 ./...
 
+hooks:
+	git config core.hooksPath .githooks
+	@echo "Installed .githooks/pre-commit"
+
 test-js:
-	$(NODE) --test internal/viewer/test/*.test.mjs
+	$(NODE) scripts/agent-run.mjs node-test -- $(NODE) --test internal/viewer/test/*.test.mjs
 	$(NODE) --check internal/viewer/web/q72-viewer.mjs
 	$(NODE) --check internal/viewer/web/dashboard-helpers.mjs
 	$(NODE) --check internal/viewer/web/q72-reproject.mjs

@@ -76,14 +76,12 @@ jobs:
 
       - name: Audit JS dependencies (pnpm audit & Knip)
         working-directory: examples/clinical-exam-demo
-        run: |
-          pnpm audit --audit-level=high
-          pnpm dlx knip --include files,dependencies,unlisted --no-progress
+        run: pnpm run hygiene
 
       - name: Ecosystem dependency hygiene (e18e, advisory)
         working-directory: examples/clinical-exam-demo
         continue-on-error: true
-        run: pnpm dlx @e18e/cli analyze
+        run: pnpm run e18e
 
       - name: Run clinical-exam-demo Node and Python offline tests
         run: make test-demo
