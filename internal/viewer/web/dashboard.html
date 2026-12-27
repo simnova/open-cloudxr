@@ -68,6 +68,8 @@
     <span id="uptimePill" class="pill" title="Session uptime since the headset connected">Offline</span>
     <span id="authPill" class="pill" title="TLS trust + credential source (read-only)">Self-signed + open</span>
     <span id="wifiPill" class="pill good" title="Wi-Fi health from AIMD bitrate state (read-only)">Wi-Fi: Healthy</span>
+    <span id="ltrPill" class="pill warn" title="LTR health (read-only)">LTR: Unknown</span>
+    <span id="streamPill" class="pill warn" title="Transport stream health (read-only)">Stream: Unknown</span>
   </h1>
   <div class="row">
     <button id="kickBtn" type="button" disabled title="Disconnect the active headset (2 s undo)">Disconnect Headset</button>
@@ -183,7 +185,7 @@
 
 <script type="module">
 import { renderQRSVG } from './qr-svg.mjs';
-import { authBadgeText, formatUptime, wifiBadge } from './dashboard-helpers.mjs';
+import { authBadgeText, formatUptime, ltrBadge, streamHealthBadge, wifiBadge } from './dashboard-helpers.mjs';
 const $ = (id) => document.getElementById(id);
 const authToken = new URLSearchParams(location.search).get('token') || '';
 const authHeaders = (extra = {}) => (authToken ? { ...extra, 'X-OpenCloudXR-Token': authToken } : extra);
@@ -338,6 +340,13 @@ async function poll() {
     const wifi = wifiBadge(s);
     $('wifiPill').textContent = wifi.text;
     $('wifiPill').className = 'pill ' + wifi.level;
+    // Helpers degrade missing fields (older servers) to amber Unknown.
+    const ltr = ltrBadge(s);
+    $('ltrPill').textContent = ltr.text;
+    $('ltrPill').className = 'pill ' + ltr.level;
+    const transport = streamHealthBadge(s);
+    $('streamPill').textContent = transport.text;
+    $('streamPill').className = 'pill ' + transport.level;
     reconcileKickButton(s.connected === true);
 
     $('fpsVal').textContent = fps.toFixed(1) + ' FPS';

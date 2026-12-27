@@ -279,6 +279,7 @@ func (s *Server) onDatagram(sess *webtransport.Session, sessGen uint64, dg []byt
 		if !current {
 			return
 		}
+		s.ltrAck.Add(1)
 		if s.cfg.OnLTRAck != nil {
 			s.cfg.OnLTRAck(int(ltr.Eye), ltr.Token)
 		}

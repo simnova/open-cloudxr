@@ -119,6 +119,10 @@ type StatusSnapshot struct {
 	ControllerState       string  `json:"controllerState"`
 	FoveationTier         uint8   `json:"foveationTier"`
 	FoveationK            float64 `json:"foveationK"`
+	// HealthSummary is the aggregated transport health tier computed in
+	// Status() from this snapshot's live WiFiHealth, FramesSent,
+	// FramesDropped, and LTR counters via ComputeHealthSummary.
+	HealthSummary HealthSummary `json:"healthSummary"`
 }
 
 type pairSnapshot struct {
@@ -211,6 +215,9 @@ type Server struct {
 	feedbackPackets  atomic.Uint64
 	framesSent       [2]atomic.Uint64
 	framesDropped    [2]atomic.Uint64
+	ltrRecovery      atomic.Uint64    // accepted single-eye LTR refreshes
+	ltrAck           atomic.Uint64    // current-session Q72L acknowledgements
+	ltrFallback      atomic.Uint64    // declined LTR attempts falling back to IDR
 	dropsQueue       [2]atomic.Uint64 // sendCh / severe-backlog pressure
 	dropsAwaitKey    [2]atomic.Uint64 // P-frame discarded while eye waits for IDR
 	dropsAdmission   [2]atomic.Uint64 // stale seq / lapped pairMeta rejection
@@ -648,6 +655,22 @@ func (s *Server) Status() StatusSnapshot {
 	if s.cert.CATrusted {
 		certMode = "ca"
 	}
+
+	// Snapshot the health inputs once so the nested HealthSummary always
+	// agrees with the top-level WiFiHealth/FramesSent/FramesDropped fields
+	// in this same snapshot, even if the live counters move right after.
+	wifiHealth := s.wifiHealth.get()
+	framesSent := [2]uint64{s.framesSent[0].Load(), s.framesSent[1].Load()}
+	framesDropped := [2]uint64{s.framesDropped[0].Load(), s.framesDropped[1].Load()}
+	healthSummary := ComputeHealthSummary(HealthSummaryInput{
+		WiFiHealth:    wifiHealth,
+		FramesSent:    saturatingAdd(framesSent[0], framesSent[1]),
+		FramesDropped: saturatingAdd(framesDropped[0], framesDropped[1]),
+		LTRRecovery:   s.ltrRecovery.Load(),
+		LTRAck:        s.ltrAck.Load(),
+		LTRFallback:   s.ltrFallback.Load(),
+	})
+
 	return StatusSnapshot{
 		Version:                "0.1.0",
 		CertHash:               s.cert.FingerprintHex,
@@ -665,12 +688,12 @@ func (s *Server) Status() StatusSnapshot {
 		Connected:              connected,
 		SessionUptimeSec:       uptimeSec,
 		AuthMode:               s.cfg.AuthSource,
-		WiFiHealth:             s.wifiHealth.get(),
+		WiFiHealth:             wifiHealth,
 		PosesReceived:          s.posesReceived.Load(),
 		InputsReceived:         s.inputsReceived.Load(),
 		FeedbackPackets:        s.feedbackPackets.Load(),
-		FramesSent:             [2]uint64{s.framesSent[0].Load(), s.framesSent[1].Load()},
-		FramesDropped:          [2]uint64{s.framesDropped[0].Load(), s.framesDropped[1].Load()},
+		FramesSent:             framesSent,
+		FramesDropped:          framesDropped,
 		SendQueueDepth:         [2]int{len(s.sendCh[0]), len(s.sendCh[1])},
 		EyeWaitingKey:          waitingKey,
 		FramesDroppedQueue:     [2]uint64{s.dropsQueue[0].Load(), s.dropsQueue[1].Load()},
@@ -693,6 +716,7 @@ func (s *Server) Status() StatusSnapshot {
 		ControllerState:        ctrlState,
 		FoveationTier:          fovTier,
 		FoveationK:             fovK,
+		HealthSummary:          healthSummary,
 	}
 }
 

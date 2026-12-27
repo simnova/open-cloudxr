@@ -3,6 +3,7 @@
 // wifiBadge style, including junk-input handling (never throws, never a
 // false green) and explicit-field precedence over fallback signals.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { ltrBadge, streamHealthBadge } from '../web/dashboard-helpers.mjs';
 
@@ -213,4 +214,27 @@ test('both badges always return a valid { text, level } shape', () => {
     assertBadgeShape(ltrBadge(s));
     assertBadgeShape(streamHealthBadge(s));
   }
+});
+
+test('dashboard.html wires LTR/transport badges into the live UI cleanly', () => {
+  const html = readFileSync(new URL('../web/dashboard.html', import.meta.url), 'utf8');
+  // Imported alongside the existing helpers from dashboard-helpers.mjs...
+  assert.match(html, /import\s*\{[^}]*\bltrBadge\b[^}]*\} from '\.\/dashboard-helpers\.mjs'/);
+  assert.match(html, /import\s*\{[^}]*\bstreamHealthBadge\b[^}]*\} from '\.\/dashboard-helpers\.mjs'/);
+  // ...with read-only pill elements next to wifiPill, initially showing the
+  // helpers' missing-field (older server) state rather than a false green.
+  const wifiAt = html.indexOf('id="wifiPill"');
+  const ltrAt = html.indexOf('id="ltrPill"');
+  const streamAt = html.indexOf('id="streamPill"');
+  assert.ok(wifiAt >= 0 && ltrAt > wifiAt && streamAt > ltrAt, 'pills render after wifiPill');
+  assert.match(html, /<span id="ltrPill" class="pill warn"[^>]*>LTR: Unknown<\/span>/);
+  assert.match(html, /<span id="streamPill" class="pill warn"[^>]*>Stream: Unknown<\/span>/);
+  assert.equal(ltrBadge({}).text, 'LTR: Unknown');
+  assert.equal(streamHealthBadge({}).text, 'Stream: Unknown');
+  // Updated in the poll loop via safe textContent/className only.
+  assert.match(html, /\$\('ltrPill'\)\.textContent = ltr\.text/);
+  assert.match(html, /\$\('ltrPill'\)\.className = 'pill ' \+ ltr\.level/);
+  assert.match(html, /\$\('streamPill'\)\.textContent = transport\.text/);
+  assert.match(html, /\$\('streamPill'\)\.className = 'pill ' \+ transport\.level/);
+  assert.doesNotMatch(html, /\$\('(?:ltrPill|streamPill)'\)\.innerHTML/);
 });

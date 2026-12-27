@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestComputeHealthSummary(t *testing.T) {
@@ -551,4 +552,211 @@ func TestHealthSummaryConcurrentUse(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// TestServerStatusPopulatesHealthSummary verifies the live server snapshot
+// (Status()) folds its WiFiHealth, frame, and LTR counters into the nested
+// healthSummary via ComputeHealthSummary, and that the result marshals
+// cleanly to JSON alongside the pre-existing status fields.
+func TestServerStatusPopulatesHealthSummary(t *testing.T) {
+	tests := []struct {
+		name          string
+		congestedWiFi bool
+		framesSent    [2]uint64
+		framesDropped [2]uint64
+		ltrRecovery   uint64
+		ltrAck        uint64
+		ltrFallback   uint64
+		wantTier      HealthTier
+		wantWiFi      string
+		wantDropRate  float64
+		wantFallback  float64
+		wantReasons   []string
+	}{
+		{
+			name:          "healthy clean stream with acknowledged LTR",
+			framesSent:    [2]uint64{600, 400},
+			framesDropped: [2]uint64{0, 0},
+			ltrRecovery:   2,
+			ltrAck:        2,
+			wantTier:      HealthTierHealthy,
+			wantWiFi:      "healthy",
+		},
+		{
+			name:          "degraded congested wifi, frame drops and LTR fallback",
+			congestedWiFi: true,
+			framesSent:    [2]uint64{50, 49}, // 99 sent
+			framesDropped: [2]uint64{1, 0},   // 1/100 = 0.01
+			ltrRecovery:   3,
+			ltrAck:        3,
+			ltrFallback:   1, // 1/4 = 0.25
+			wantTier:      HealthTierDegraded,
+			wantWiFi:      "congested",
+			wantDropRate:  0.01,
+			wantFallback:  0.25,
+			wantReasons:   []string{HealthReasonWiFiCongested, HealthReasonFrameDropDegraded, HealthReasonLTRFallbackDegraded},
+		},
+		{
+			name:          "critical frame drops and LTR fallback",
+			framesSent:    [2]uint64{60, 35}, // 95 sent
+			framesDropped: [2]uint64{3, 2},   // 5/100 = 0.05
+			ltrRecovery:   1,
+			ltrAck:        1,
+			ltrFallback:   1, // 1/2 = 0.5
+			wantTier:      HealthTierCritical,
+			wantWiFi:      "healthy",
+			wantDropRate:  0.05,
+			wantFallback:  0.5,
+			wantReasons:   []string{HealthReasonFrameDropCritical, HealthReasonLTRFallbackCritical},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, err := NewServer(ServerConfig{
+				HTTPAddr: "127.0.0.1:0",
+				WTAddr:   "127.0.0.1:0",
+			})
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+			for eye := 0; eye < 2; eye++ {
+				srv.framesSent[eye].Store(tc.framesSent[eye])
+				srv.framesDropped[eye].Store(tc.framesDropped[eye])
+			}
+			srv.ltrRecovery.Store(tc.ltrRecovery)
+			srv.ltrAck.Store(tc.ltrAck)
+			srv.ltrFallback.Store(tc.ltrFallback)
+			if tc.congestedWiFi {
+				srv.wifiHealth.observe(time.Now(), 1_000_000, true)
+				if got := srv.wifiHealth.get(); got != "congested" {
+					t.Fatalf("precondition: WiFiHealth = %q, want congested", got)
+				}
+			}
+
+			st := srv.Status()
+			hs := st.HealthSummary
+
+			wantSent := saturatingAdd(tc.framesSent[0], tc.framesSent[1])
+			wantDropped := saturatingAdd(tc.framesDropped[0], tc.framesDropped[1])
+			want := ComputeHealthSummary(HealthSummaryInput{
+				WiFiHealth:    tc.wantWiFi,
+				FramesSent:    wantSent,
+				FramesDropped: wantDropped,
+				LTRRecovery:   tc.ltrRecovery,
+				LTRAck:        tc.ltrAck,
+				LTRFallback:   tc.ltrFallback,
+			})
+			if !reflect.DeepEqual(hs, want) {
+				t.Errorf("Status().HealthSummary = %+v, want ComputeHealthSummary(...) = %+v", hs, want)
+			}
+			if hs.Tier != tc.wantTier {
+				t.Errorf("HealthSummary.Tier = %q, want %q", hs.Tier, tc.wantTier)
+			}
+			if hs.WiFiHealth != tc.wantWiFi {
+				t.Errorf("HealthSummary.WiFiHealth = %q, want %q", hs.WiFiHealth, tc.wantWiFi)
+			}
+			if !approxRate(hs.FrameDropRate, tc.wantDropRate) {
+				t.Errorf("HealthSummary.FrameDropRate = %v, want %v", hs.FrameDropRate, tc.wantDropRate)
+			}
+			if !approxRate(hs.LTRFallbackRate, tc.wantFallback) {
+				t.Errorf("HealthSummary.LTRFallbackRate = %v, want %v", hs.LTRFallbackRate, tc.wantFallback)
+			}
+			if hs.FramesSent != wantSent || hs.FramesDropped != wantDropped ||
+				hs.LTRRecovery != tc.ltrRecovery || hs.LTRAck != tc.ltrAck || hs.LTRFallback != tc.ltrFallback {
+				t.Errorf("HealthSummary counters = sent %d dropped %d ltr %d/%d/%d, want %d/%d %d/%d/%d",
+					hs.FramesSent, hs.FramesDropped, hs.LTRRecovery, hs.LTRAck, hs.LTRFallback,
+					wantSent, wantDropped, tc.ltrRecovery, tc.ltrAck, tc.ltrFallback)
+			}
+			if !slices.Equal(hs.Reasons, tc.wantReasons) {
+				t.Errorf("HealthSummary.Reasons = %v, want %v", hs.Reasons, tc.wantReasons)
+			}
+
+			// The nested summary must agree with the snapshot's own
+			// top-level fields (single snapshot, no torn reads).
+			if st.WiFiHealth != hs.WiFiHealth {
+				t.Errorf("Status().WiFiHealth = %q, HealthSummary.WiFiHealth = %q, want equal", st.WiFiHealth, hs.WiFiHealth)
+			}
+			if st.FramesSent != tc.framesSent || st.FramesDropped != tc.framesDropped {
+				t.Errorf("Status() frames = sent %v dropped %v, want %v/%v (existing fields preserved)",
+					st.FramesSent, st.FramesDropped, tc.framesSent, tc.framesDropped)
+			}
+
+			// JSON: healthSummary is present, pre-existing fields survive,
+			// and the document round-trips back to the same summary.
+			raw, err := json.Marshal(st)
+			if err != nil {
+				t.Fatalf("Marshal Status: %v", err)
+			}
+			for _, wantSub := range []string{
+				`"healthSummary":{`,
+				`"tier":"` + string(tc.wantTier) + `"`,
+				`"wifiHealth":"` + tc.wantWiFi + `"`,
+				`"framesSent":[`,
+				`"framesDropped":[`,
+			} {
+				if !strings.Contains(string(raw), wantSub) {
+					t.Errorf("Status JSON %s missing %s", raw, wantSub)
+				}
+			}
+			var decoded StatusSnapshot
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("Unmarshal Status JSON: %v (%s)", err, raw)
+			}
+			if !reflect.DeepEqual(decoded.HealthSummary, hs) {
+				t.Errorf("JSON round-trip HealthSummary = %+v, want %+v", decoded.HealthSummary, hs)
+			}
+			if decoded.WiFiHealth != st.WiFiHealth || decoded.FramesSent != st.FramesSent || decoded.FramesDropped != st.FramesDropped {
+				t.Errorf("JSON round-trip lost existing fields: %+v", decoded)
+			}
+		})
+	}
+}
+
+// TestServerStatusHealthSummaryTracksLiveLTRCounters verifies the LTR
+// counters feeding Status().HealthSummary are incremented by the real
+// recovery/ack/fallback paths, not just populated in Status().
+func TestServerStatusHealthSummaryTracksLiveLTRCounters(t *testing.T) {
+	srv, err := NewServer(ServerConfig{
+		HTTPAddr:         "127.0.0.1:0",
+		WTAddr:           "127.0.0.1:0",
+		OnEyeLTRRecovery: func(eye int) bool { return eye == 0 },
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// Eye 0 accepts LTR recovery; eye 1 declines and falls back to IDR.
+	srv.markEyeNeedsIDRMode(0, true)
+	srv.markEyeNeedsIDRMode(1, true)
+
+	// A current-session Q72L acknowledgement increments the ack counter.
+	dg, err := EncodeQ72L(LTRDatagram{Eye: 0, Flags: LTRFlagAck, Token: 7})
+	if err != nil {
+		t.Fatalf("EncodeQ72L: %v", err)
+	}
+	srv.onDatagram(nil, srv.currentSessGen(), dg[:])
+
+	hs := srv.Status().HealthSummary
+	if hs.LTRRecovery != 1 || hs.LTRAck != 1 || hs.LTRFallback != 1 {
+		t.Errorf("HealthSummary LTR counters = recovery %d ack %d fallback %d, want 1/1/1",
+			hs.LTRRecovery, hs.LTRAck, hs.LTRFallback)
+	}
+	// Fallback rate 1/(1+1) = 0.5 is critical even on an otherwise clean,
+	// idle stream (no frames sent yet).
+	if !approxRate(hs.LTRFallbackRate, 0.5) {
+		t.Errorf("HealthSummary.LTRFallbackRate = %v, want 0.5", hs.LTRFallbackRate)
+	}
+	if hs.Tier != HealthTierCritical {
+		t.Errorf("HealthSummary.Tier = %q, want %q", hs.Tier, HealthTierCritical)
+	}
+	if !slices.Equal(hs.Reasons, []string{HealthReasonLTRFallbackCritical}) {
+		t.Errorf("HealthSummary.Reasons = %v, want [%s]", hs.Reasons, HealthReasonLTRFallbackCritical)
+	}
+
+	// A stale-session ack must not move the live counter.
+	srv.onDatagram(nil, srv.currentSessGen()+99, dg[:])
+	if got := srv.Status().HealthSummary.LTRAck; got != 1 {
+		t.Errorf("after stale ack HealthSummary.LTRAck = %d, want 1", got)
+	}
 }

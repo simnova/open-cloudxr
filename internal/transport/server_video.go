@@ -180,14 +180,20 @@ func (s *Server) markEyeNeedsIDR(eye int) {
 func (s *Server) markEyeNeedsIDRMode(eye int, realLoss bool) {
 	// Opt-in LTR recovery: single-eye refresh, no epoch bump, no IDR hook.
 	// Falls through to the exact existing IDR path when nil or false.
-	if s.cfg.OnEyeLTRRecovery != nil && s.cfg.OnEyeLTRRecovery(eye) {
-		s.mu.Lock()
-		s.eyeNeedsIDR[eye] = true
-		if realLoss {
-			s.lossGen[eye]++
+	if s.cfg.OnEyeLTRRecovery != nil {
+		if s.cfg.OnEyeLTRRecovery(eye) {
+			s.ltrRecovery.Add(1)
+			s.mu.Lock()
+			s.eyeNeedsIDR[eye] = true
+			if realLoss {
+				s.lossGen[eye]++
+			}
+			s.mu.Unlock()
+			return
 		}
-		s.mu.Unlock()
-		return
+		// An LTR attempt that declined is a fallback to the full IDR path
+		// below; a nil hook is not an attempt and never counts here.
+		s.ltrFallback.Add(1)
 	}
 
 	now := time.Now()

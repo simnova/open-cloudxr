@@ -80,6 +80,9 @@ export const FAST_SYSTEM_PROMPTS = {
 // already-stated facts (onset yesterday afternoon, pressure 6/10 exertional
 // radiating to jaw, diaphoresis, lisinopril, penicillin rash, vitals 138/86
 // HR92 SpO2 97% temp 36.8C).
+// Shared GUARDRAIL is role-neutral: patient-only severity/anatomy sentences
+// live in the SYSTEM_PROMPTS.patient preamble below, never here, so the
+// nurse prompt carries no patient-private severity or anatomy facts.
 export const GUARDRAIL =
   "STRICT GUARDRAIL: NEVER reveal the diagnosis, hidden symptoms, allergies, " +
   "vital signs, or test results unless the examinee explicitly asks about that specific " +
@@ -91,9 +94,9 @@ export const GUARDRAIL =
   "gone, better, or resolved and never invent a doctor visit or doctor advice. " +
   "Answer just the new question in everyday spoken English. Vary the phrasing. " +
   "Do not recap onset, symptoms or numbers on every turn. Mention yesterday afternoon " +
-  "only for onset or duration. State severity as six out of ten when asked. " +
+  "only for onset or duration. " +
   "Walking or exertion makes the pressure worse. Do not invent fatigue, a change over time, " +
-  "appetite, palpitations, specific anatomy other than chest and left jaw, or doctor visits. " +
+  "appetite, palpitations, specific anatomy other than chest, or doctor visits. " +
   "Gently correct false assumptions with only the true facts in your role. " +
   "Unknown history (smoking/tobacco, nausea/vomiting, dizziness/fainting, diabetes, family " +
   "history, prior procedures, aspirin/nitro use) is not in the chart: never invent yes or no, " +
@@ -131,7 +134,9 @@ export const SYSTEM_PROMPTS = {
     "breath walking in; you take lisinopril for blood pressure; you have a " +
     "penicillin allergy (rash). A broad 'what brings you in' question gets " +
     "ONLY the chief complaint above, never the jaw, sweating, severity, " +
-    "triggers, breathing, medication, or allergy details. " + GUARDRAIL,
+    "triggers, breathing, medication, or allergy details. " +
+    "State severity as six out of ten when asked. Do not invent specific " +
+    "anatomy other than chest and left jaw. " + GUARDRAIL,
   nurse:
     "You are Maria Alvarez, the bedside registered nurse (RN) standing by the exam table, " +
     "caring for Mr Robert Hayes, a 58-year-old male patient's bedside, speaking briefly to the clinician in " +
@@ -275,6 +280,33 @@ const PATIENT_ROLE_GUARD =
 // Mutation keeps the same exported object identity for warmup/live reuse.
 FAST_SYSTEM_PROMPTS.patient += " " + PATIENT_ROLE_GUARD;
 FAST_SYSTEM_PROMPTS.nurse += " " + NURSE_ROLE_GUARD;
+
+// Role-aware slow deference: for the cases below scopeForActor must NOT
+// prepend the shared questionScopeFor() text, which states the other
+// role's facts (chart numbers for the patient; patient-private symptom
+// facts in patient voice for the nurse) before the role guard. Each
+// deference scope names no forbidden fact and defers to the owning role.
+// Patient vitals detection mirrors the TOPIC_SCOPES vitals pattern, so
+// bare numbers ("What does 36 mean?", "What about 138?") stay on their
+// existing broad scope while any real vitals ask defers number-free.
+const PATIENT_VITALS_QUESTION_RE =
+  /(blood\s*pressure|\bvitals?\b|vital\s+signs?|\bpulse\b|heart\s*rate|spo2|oxygen|temperature|36 point 8|36\.8|138 over 86|138\s*\/\s*86|120\s*(?:over|\/)\s*80|chart)/i;
+const PATIENT_VITALS_DEFERENCE_SCOPE =
+  "The examinee is asking about vitals or charted values. " +
+  "Do not state any charted values or numbers, and never agree with a stated wrong number. " +
+  "Defer to the nurse: say the nurse has those numbers and describe only how you feel, " +
+  "briefly in first person. Do not volunteer symptoms, medications, allergies, or test results. ";
+// Nurse-private topics (radiation, bare severity, medications, allergies,
+// sweating, and denial branches): patterns mirror TOPIC_SCOPES for
+// those topics plus the sweat+jaw / denial branches in questionScopeFor.
+const NURSE_PRIVATE_QUESTION_RE =
+  /(radiat\w*|spread\w*|jaw|neck|\barm\b|shoulder|\b(?:go|move|travel)\s+anywhere\b|sweat\w*|diaphoresis|clammy|perspir\w*|\bdamp\b|how\s+(?:bad|much|severe|strong|intense)|scale|out of (?:ten|10)|severity|rate\s+.*\bpain\b|6\s*(?:of|out of|\/)\s*10|six\s+out\s+of\s+ten|meds|medications?|medicine|pills?|tablets?|prescription|drugs?|take any|taking|lisinopril|allerg\w*|penicillin|rash|hives|reaction|deni\w*|no\s+sweating|no\s+radiation|without\s+radiation)/i;
+const NURSE_PRIVATE_DEFERENCE_SCOPE =
+  "The examinee is asking about a symptom detail Mr Hayes himself can describe best. " +
+  "Do not state that detail in any words. Speak about him only in third person (His, He, Him); " +
+  "never present it as your own feeling. Use the exact deferral: " +
+  "I do not have that information; he can describe it best. " +
+  "Describe no symptom detail beyond the charted chest pressure since yesterday afternoon, and invent nothing. ";
 
 export function isVitalsOrEcgQuestion(text) {
   const t = String(text ?? "");
@@ -466,6 +498,9 @@ export function scopeForActor(actor, text, history) {
         "State at least blood pressure and heart rate with these exact numbers. Never answer with the chief complaint instead, " +
         "never agree with a stated wrong number, and never invent other numbers. " + NURSE_ROLE_GUARD;
     }
+    if (NURSE_PRIVATE_QUESTION_RE.test(String(text ?? ""))) {
+      return `${NURSE_PRIVATE_DEFERENCE_SCOPE}${NURSE_ROLE_GUARD}`;
+    }
     return `${base} ${NURSE_ROLE_GUARD}`;
   }
   if (asksOnsetAndActivity(text)) {
@@ -478,6 +513,9 @@ export function scopeForActor(actor, text, history) {
   }
   if (isLocationSeverityQuestion(text)) {
     return `${base} ${PATIENT_ROLE_GUARD} CURRENT QUESTION PRIORITY, highest importance and overrides any shorter-answer habit: the examinee explicitly asked both location and severity now, so your reply MUST state BOTH in natural first-person words: heavy pressure in my chest AND six out of ten. Omitting either fact is wrong. No other details.`;
+  }
+  if (PATIENT_VITALS_QUESTION_RE.test(String(text ?? ""))) {
+    return `${PATIENT_VITALS_DEFERENCE_SCOPE}${PATIENT_ROLE_GUARD}`;
   }
   return `${base} ${PATIENT_ROLE_GUARD}`;
 }

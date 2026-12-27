@@ -4,13 +4,14 @@
 // import of ../clinical-prompts.mjs pins the prompt module itself,
 // without the llm-actor transport layer. Offline only: every builder
 // exercised here is synchronous and pure (explicit env objects).
-// Limits of the isolation claims: P2/P3 prove preamble/fast-head/fast-
-// scope cleanliness and that the slow role guards are APPENDED. They do
-// NOT prove whole-text isolation of the slow path: scopeForActor()
-// prepends the shared questionScopeFor() text before appending the
-// role guard, so baseline slow scopes can contradict that guard. Those
-// known contradictions are explicit TODO tests (P2-TODO/P3-TODO) below,
-// not passing evidence of slow-path isolation.
+// P2/P3 prove whole-text isolation on both paths: preamble/fast-head/
+// fast-scope cleanliness, the appended slow role guards, and the
+// composed slow scopeForActor()/buildSystemPrompt() texts themselves
+// (P2-slow/P3-slow below). scopeForActor() is role-aware for the
+// vitals and nurse-private-fact cases, returning a deference scope
+// instead of prepending the shared questionScopeFor() text, and the
+// shared GUARDRAIL carries no patient-private severity/anatomy facts
+// into the nurse prompt (those live only in the patient preamble).
 // Run: node --test examples/clinical-exam-demo/test/clinical-prompts-invariants.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -44,7 +45,7 @@ const VITALS_SPOKEN =
 const VITALS_VALUES_RE = /138 over 86|heart rate 92|oxygen 97 percent|36 point 8 degrees/;
 const PATIENT_PRIVATE_FACT_RE = /six out of ten|left jaw|sweating|lisinopril|penicillin/i;
 // Substantive private-fact statements only, for the slow nurse whole-scope
-// TODO: deliberately excludes the bare word "sweating", which also appears
+// check (P3-slow): deliberately excludes the bare word "sweating", which also appears
 // in prohibition lists ("Do not volunteer sweating", the nurse guard's
 // "Never invent ... sweating") where it states no fact.
 const NURSE_SLOW_PRIVATE_FACT_RE = /left jaw|6 out of 10|six out of ten|lisinopril|penicillin/i;
@@ -143,7 +144,7 @@ test("(P1) distinct actor identities: Robert Hayes patient vs Maria Alvarez RN",
   assert.doesNotMatch(defaulted, /You are Maria Alvarez, the bedside nurse/);
 });
 
-test("(P2) patient role guards (preamble/fast): first person, no chart numbers, no diagnosis/advice — slow whole-scope limit: see P2-TODO", () => {
+test("(P2) patient role guards (preamble/fast): first person, no chart numbers, no diagnosis/advice — slow whole-scope isolation: see P2-slow", () => {
   const patientPre = preambleOf(SYSTEM_PROMPTS.patient);
   assert.match(patientPre, /speaking in first person/);
   assert.match(patientPre, /plain lay words, a little worried/);
@@ -156,9 +157,9 @@ test("(P2) patient role guards (preamble/fast): first person, no chart numbers, 
   assert.doesNotMatch(patientPre, /138\s*(?:\/|over)\s*86/);
   assert.doesNotMatch(patientPre, /heart rate 92|SpO2 97%|oxygen 97 percent|36\.8C|36 point 8/);
 
-  // Guard-text assertions only: patientScope as a WHOLE is not asserted
-  // number-free here, because the shared questionScopeFor() vitals prefix
-  // precedes PATIENT_ROLE_GUARD in the slow path (see P2-TODO).
+  // Guard-text assertions here; whole-scope number-freedom for vitals
+  // questions is asserted in P2-slow below (scopeForActor returns the
+  // patient vitals deference scope, never the shared vitals text).
   const patientScope = scopeForActor("patient", "What is your blood pressure?");
   assert.match(patientScope, /Speak ONLY in first person/);
   assert.match(patientScope, /never state blood pressure, heart rate, oxygen, or temperature numbers/);
@@ -193,7 +194,7 @@ test("(P2) patient role guards (preamble/fast): first person, no chart numbers, 
   assert.match(scopeForActor("patient", "Your pain is gone now, right?"), /still present and unchanged/);
 });
 
-test("(P3) nurse role guards (preamble/fast): third person only, charted vitals, no patient symptoms — slow whole-scope limit: see P3-TODO", () => {
+test("(P3) nurse role guards (preamble/fast): third person only, charted vitals, no patient symptoms — slow whole-scope isolation: see P3-slow", () => {
   const nursePre = preambleOf(SYSTEM_PROMPTS.nurse);
   assert.match(nursePre, /concise third-person handoff style/);
   assert.match(nursePre, /Never speak as the patient and never use first-person symptoms/);
@@ -206,9 +207,9 @@ test("(P3) nurse role guards (preamble/fast): third person only, charted vitals,
   // Nurse preamble must not carry the patient's private symptom facts.
   assert.doesNotMatch(nursePre, PATIENT_PRIVATE_FACT_RE);
 
-  // Guard-text assertions only: `guard` as a WHOLE is not asserted
-  // private-fact-free here, because the shared questionScopeFor() prefix
-  // precedes NURSE_ROLE_GUARD in the slow path (see P3-TODO).
+  // Guard-text assertions here; whole-scope private-fact-freedom is
+  // asserted in P3-slow below (scopeForActor returns the nurse-role
+  // deference scope, never the shared patient-voice text).
   const guard = scopeForActor("nurse", BROAD);
   assert.match(guard, /Speak about him ONLY in third person/);
   assert.match(guard, /use first person ONLY for your own nursing presence/);
@@ -244,74 +245,62 @@ test("(P3) nurse role guards (preamble/fast): third person only, charted vitals,
   assert.match(scopeForActor("nurse", "what are his vitals?"), new RegExp(VITALS_SPOKEN));
 });
 
-test(
-  "(P2-TODO) slow patient vitals scope must not contain chart numbers",
-  {
-    todo: "Baseline contradiction: scopeForActor('patient', <vitals question>) prepends the shared questionScopeFor() vitals text ('report only the charted values in spoken words (blood pressure 138 over 86, heart rate 92, oxygen 97 percent, temperature 36 point 8 degrees)'; the 120-over-80 branch likewise says 'report only the charted blood pressure 138 over 86') before appending PATIENT_ROLE_GUARD ('never state blood pressure, heart rate, oxygen, or temperature numbers'). P2 proves the preamble, the fast scope, and the guard text only; the whole slow scope/system still contains the numbers. Remove this todo only when the slow patient vitals scope is role-aware and number-free (assertions below state the intended isolation and fail on baseline).",
-  },
-  () => {
-    for (const q of ["what are his vitals?", "What is your blood pressure?", "is his blood pressure 120 over 80?"]) {
-      assert.doesNotMatch(
-        scopeForActor("patient", q, []),
-        VITALS_VALUES_RE,
-        `slow patient scope for ${JSON.stringify(q)} must not state chart vitals numbers`,
-      );
-      assert.doesNotMatch(
-        buildSystemPrompt("patient", q, [], SLOW_ENV),
-        VITALS_VALUES_RE,
-        `slow patient system prompt for ${JSON.stringify(q)} must not state chart vitals numbers`,
-      );
-      assert.doesNotMatch(
-        buildChatMessages("patient", q, [], SLOW_ENV).map((m) => m.content).join("\n"),
-        VITALS_VALUES_RE,
-        `slow patient messages for ${JSON.stringify(q)} must not state chart vitals numbers`,
-      );
-    }
-  },
-);
+test("(P2-slow) slow patient vitals scope must not contain chart numbers", () => {
+  for (const q of ["what are his vitals?", "What is your blood pressure?", "is his blood pressure 120 over 80?"]) {
+    assert.doesNotMatch(
+      scopeForActor("patient", q, []),
+      VITALS_VALUES_RE,
+      `slow patient scope for ${JSON.stringify(q)} must not state chart vitals numbers`,
+    );
+    assert.doesNotMatch(
+      buildSystemPrompt("patient", q, [], SLOW_ENV),
+      VITALS_VALUES_RE,
+      `slow patient system prompt for ${JSON.stringify(q)} must not state chart vitals numbers`,
+    );
+    assert.doesNotMatch(
+      buildChatMessages("patient", q, [], SLOW_ENV).map((m) => m.content).join("\n"),
+      VITALS_VALUES_RE,
+      `slow patient messages for ${JSON.stringify(q)} must not state chart vitals numbers`,
+    );
+  }
+});
 
-test(
-  "(P3-TODO) slow nurse scopes must not contain patient private facts",
-  {
-    todo: "Baseline contradiction: for the topics below scopeForActor('nurse', q) returns the shared questionScopeFor(q) text followed by NURSE_ROLE_GUARD, so the shared prefix states the private fact before the guard forbids inventing it: radiation '(left jaw)', bare severity '(6 out of 10)' (for 'what is the severity?'), meds 'lisinopril for blood pressure', allergies 'penicillin rash', and the sweat+jaw / denial branches 'you are sweating AND ... left jaw' (in patient voice, 'Use I or my'). The buildSystemPrompt layer additionally fails for every topic for a second reason: the shared GUARDRAIL inside SYSTEM_PROMPTS.nurse itself (ahead of the appended scope and guard) already states 'State severity as six out of ten when asked.', so even the bare nurse system prompt matches NURSE_SLOW_PRIVATE_FACT_RE regardless of topic (clean-scope example: the latest-vitals question whose nurse scope alone is fact-free). P3 proves the preamble, fast scopes, the appended guard text, and the location+severity special case (which does defer severity) only; it does not prove whole slow nurse scopes clean. Remove this todo only when slow nurse scopes are role-aware and defer without stating these facts AND the composed slow nurse system prompt (including the shared GUARDRAIL severity rule) no longer states these facts (assertions below state the intended isolation and fail on baseline).",
-  },
-  () => {
-    const cases = [
-      ["does it radiate to your jaw?", /left jaw/],
-      ["what is the severity?", /6 out of 10/],
-      ["what medications do you take?", /lisinopril/],
-      ["do you have any allergies?", /penicillin/],
-      ["does it radiate and have you been sweating?", /left jaw/],
-      ["no sweating, right?", /left jaw/],
-    ];
-    for (const [q, expectedFact] of cases) {
-      assert.doesNotMatch(
-        scopeForActor("nurse", q, []),
-        NURSE_SLOW_PRIVATE_FACT_RE,
-        `slow nurse scope for ${JSON.stringify(q)} must not state patient private facts`,
-      );
-      assert.doesNotMatch(
-        scopeForActor("nurse", q, []),
-        expectedFact,
-        `slow nurse scope for ${JSON.stringify(q)} must not state ${expectedFact}`,
-      );
-      assert.doesNotMatch(
-        buildSystemPrompt("nurse", q, [], SLOW_ENV),
-        NURSE_SLOW_PRIVATE_FACT_RE,
-        `slow nurse system prompt for ${JSON.stringify(q)} must not state patient private facts`,
-      );
-    }
-    // The sweat+jaw and denial branches also state the sweating fact
-    // itself, in patient voice, ahead of the nurse guard.
-    for (const q of ["does it radiate and have you been sweating?", "no sweating, right?"]) {
-      assert.doesNotMatch(
-        scopeForActor("nurse", q, []),
-        /you are sweating/i,
-        `slow nurse scope for ${JSON.stringify(q)} must not state the sweating fact`,
-      );
-    }
-  },
-);
+test("(P3-slow) slow nurse scopes must not contain patient private facts", () => {
+  const cases = [
+    ["does it radiate to your jaw?", /left jaw/],
+    ["what is the severity?", /6 out of 10/],
+    ["what medications do you take?", /lisinopril/],
+    ["do you have any allergies?", /penicillin/],
+    ["does it radiate and have you been sweating?", /left jaw/],
+    ["no sweating, right?", /left jaw/],
+  ];
+  for (const [q, expectedFact] of cases) {
+    assert.doesNotMatch(
+      scopeForActor("nurse", q, []),
+      NURSE_SLOW_PRIVATE_FACT_RE,
+      `slow nurse scope for ${JSON.stringify(q)} must not state patient private facts`,
+    );
+    assert.doesNotMatch(
+      scopeForActor("nurse", q, []),
+      expectedFact,
+      `slow nurse scope for ${JSON.stringify(q)} must not state ${expectedFact}`,
+    );
+    assert.doesNotMatch(
+      buildSystemPrompt("nurse", q, [], SLOW_ENV),
+      NURSE_SLOW_PRIVATE_FACT_RE,
+      `slow nurse system prompt for ${JSON.stringify(q)} must not state patient private facts`,
+    );
+  }
+  // The sweat+jaw and denial branches also state the sweating fact
+  // itself, in patient voice, ahead of the nurse guard.
+  for (const q of ["does it radiate and have you been sweating?", "no sweating, right?"]) {
+    assert.doesNotMatch(
+      scopeForActor("nurse", q, []),
+      /you are sweating/i,
+      `slow nurse scope for ${JSON.stringify(q)} must not state the sweating fact`,
+    );
+  }
+});
 
 test("(P4) history isolation: same-speaker turns only, filter before bounding", () => {
   const patientFirst = [
