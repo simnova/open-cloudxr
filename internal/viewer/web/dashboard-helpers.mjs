@@ -279,7 +279,8 @@ export function streamHealthBadge(status) {
 // Absent/zero subscribers (older servers, or no STT client attached) is
 // the idle muted state; one subscriber is a singular STT client, more
 // are plural -- both green 'ok' while streaming. Positive dropped-chunk
-// counts append ' (N drops)' and warn regardless of subscriber count:
+// counts append ' (1 drop)' / ' (N drops)' and warn regardless of
+// subscriber count:
 // slow STT consumers shedding chunks is a live-streaming problem worth
 // surfacing even if the client has since disconnected. Junk
 // (non-numeric, negative, NaN/Infinity) degrades to idle via
@@ -301,7 +302,7 @@ export function formatMicStreamStatus(status) {
     level = 'ok';
   }
   if (drops > 0) {
-    text = `${text} (${drops} drops)`;
+    text = drops === 1 ? `${text} (1 drop)` : `${text} (${drops} drops)`;
     level = 'warn';
   }
   return { text, level };

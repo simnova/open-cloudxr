@@ -852,3 +852,111 @@ func TestInitClinicRejectsInvalidAdvertiseIPWithoutWritingFiles(t *testing.T) {
 		})
 	}
 }
+
+// Regression: an explicitly supplied --advertise-ip (flag, or the
+// OPENCLOUDXR_ADVERTISE_IP env var the flag defaults from) must appear
+// as --advertise-ip <ip> in BOTH printed summary commands, so the
+// copy-pasted doctor/serve invocations grade and advertise the exact
+// address the leaf was minted to cover. With no advertise IP the
+// printed commands must not mention the flag at all.
+func TestInitClinicSummaryIncludesAdvertiseIPInDoctorAndServeCommands(t *testing.T) {
+	assertCommands := func(t *testing.T, stdout, dir, ip string) {
+		t.Helper()
+		certPath := filepath.Join(dir, "server.crt")
+		keyPath := filepath.Join(dir, "server.key")
+		sessionPath := filepath.Join(dir, "session.token")
+		doctorCmd := "opencloudxr doctor --cert " + certPath + " --key " + keyPath + " --token-file " + sessionPath + " --advertise-ip " + ip
+		if !strings.Contains(stdout, doctorCmd) {
+			t.Fatalf("summary missing doctor command %q:\n%s", doctorCmd, stdout)
+		}
+		serveCmd := "opencloudxr serve --cert " + certPath + " --key " + keyPath + " --token-file " + sessionPath + " --no-trace --advertise-ip " + ip
+		if !strings.Contains(stdout, serveCmd) {
+			t.Fatalf("summary missing serve command %q:\n%s", serveCmd, stdout)
+		}
+	}
+
+	t.Run("explicit flag in both commands", func(t *testing.T) {
+		t.Setenv(transport.AdvertiseIPEnv, "")
+		dir := clinicDir(t)
+		stdout, stderr, err := runInitClinicCapture("--dir", dir, "--advertise-ip", "192.168.99.10")
+		if err != nil {
+			t.Fatalf("init-clinic --advertise-ip: %v (stderr: %s)", err, stderr)
+		}
+		assertCommands(t, stdout, dir, "192.168.99.10")
+	})
+
+	t.Run("env default in both commands", func(t *testing.T) {
+		t.Setenv(transport.AdvertiseIPEnv, "192.168.99.9")
+		dir := clinicDir(t)
+		stdout, stderr, err := runInitClinicCapture("--dir", dir)
+		if err != nil {
+			t.Fatalf("init-clinic with env advertise IP: %v (stderr: %s)", err, stderr)
+		}
+		assertCommands(t, stdout, dir, "192.168.99.9")
+	})
+
+	t.Run("bracketed ipv6 flag in both commands", func(t *testing.T) {
+		t.Setenv(transport.AdvertiseIPEnv, "")
+		dir := clinicDir(t)
+		stdout, stderr, err := runInitClinicCapture("--dir", dir, "--advertise-ip", "[fd00::99]")
+		if err != nil {
+			t.Fatalf("init-clinic --advertise-ip [fd00::99]: %v (stderr: %s)", err, stderr)
+		}
+		assertCommands(t, stdout, dir, "fd00::99")
+	})
+
+	t.Run("no advertise ip omits flag", func(t *testing.T) {
+		t.Setenv(transport.AdvertiseIPEnv, "")
+		dir := clinicDir(t)
+		stdout, stderr, err := runInitClinicCapture("--dir", dir)
+		if err != nil {
+			t.Fatalf("init-clinic without advertise IP: %v (stderr: %s)", err, stderr)
+		}
+		if strings.Contains(stdout, "--advertise-ip") {
+			t.Fatalf("summary must not print --advertise-ip when none was supplied:\n%s", stdout)
+		}
+	})
+}
+
+// Regression: a public IP rejected by init-clinic must tell the operator
+// to issue/renew a CA-signed leaf cert covering that IP, instead of
+// leaving them with a dead-end "publicly routable" refusal (init-clinic
+// itself only ever mints private-LAN leaves).
+func TestInitClinicPublicIPRejectionAdvisesCASignedLeaf(t *testing.T) {
+	for _, ip := range []string{"8.8.8.8", "2606:4700:4700::1111"} {
+		vErr := validateClinicIP(net.ParseIP(ip))
+		if vErr == nil {
+			t.Fatalf("validateClinicIP(%s) = nil, want rejection", ip)
+		}
+		if err := vErr; !strings.Contains(err.Error(), "CA-signed leaf cert covering "+ip) || !strings.Contains(err.Error(), "issuing/renewing") {
+			t.Fatalf("validateClinicIP(%s) err = %v, want issuing/renewing a CA-signed leaf cert covering %s advice", ip, err, ip)
+		}
+		for _, tc := range []struct {
+			name string
+			flag string
+		}{
+			{"--ip", "--ip"},
+			{"--advertise-ip", "--advertise-ip"},
+		} {
+			t.Run(ip+" via "+tc.name, func(t *testing.T) {
+				t.Setenv(transport.AdvertiseIPEnv, "")
+				dir := clinicDir(t)
+				stdout, _, err := runInitClinicCapture("--dir", dir, tc.flag, ip)
+				if err == nil {
+					t.Fatalf("%s %s must be rejected", tc.flag, ip)
+				}
+				for _, want := range []string{"publicly routable", "CA-signed leaf cert covering " + ip, "issuing/renewing", "CA-signed leaf"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("%s %s error = %v, want substring %q", tc.flag, ip, err, want)
+					}
+				}
+				if stdout != "" {
+					t.Fatalf("rejected run printed summary to stdout: %q", stdout)
+				}
+				if _, serr := os.Stat(dir); !os.IsNotExist(serr) {
+					t.Fatalf("rejection created %s (stat err=%v); no files may be written", dir, serr)
+				}
+			})
+		}
+	}
+}

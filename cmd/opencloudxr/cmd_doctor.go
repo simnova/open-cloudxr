@@ -330,22 +330,41 @@ func checkTLS(opts doctorOptions) doctorCheck {
 	// (see certAdvertiseCoverage).
 	effectiveIP, explicit := effectiveAdvertiseIPForCert(opts.AdvertiseIP)
 	explicitCovered := explicit && effectiveIP != nil && certHasIP(leaf.IPAddresses, effectiveIP)
-	if effectiveIP != nil {
-		if coverage, applies := certAdvertiseCoverage(leaf, effectiveIP, explicit); applies {
-			return coverage
+	// Accumulate warnings instead of returning on the first one: a cert
+	// that is both missing a needed IP SAN and expiring within 7 days
+	// must surface both problems (the expires-within-7-days warning used
+	// to be suppressed by the SAN coverage early return). Status keeps
+	// the worst severity seen (FAIL for an explicit missing SAN).
+	var warnings []string
+	status := doctorPass
+	addWarning := func(warnStatus, detail string) {
+		warnings = append(warnings, detail)
+		if warnStatus == doctorFail {
+			status = doctorFail
+		} else if warnStatus == doctorWarn && status != doctorFail {
+			status = doctorWarn
 		}
 	}
-	if len(leaf.DNSNames) == 0 && len(leaf.IPAddresses) == 0 {
-		return doctorCheck{ID: id, Name: name, Status: doctorWarn,
-			Detail: "certificate has no SAN entries (browsers reject CN-only certificates); add a DNS or IP SAN"}
+	coverageApplied := false
+	if effectiveIP != nil {
+		if coverage, applies := certAdvertiseCoverage(leaf, effectiveIP, explicit); applies {
+			coverageApplied = true
+			addWarning(coverage.Status, coverage.Detail)
+		}
 	}
-	if len(leaf.DNSNames) == 0 && !explicitCovered && !matchesLANIP(leaf.IPAddresses) {
-		return doctorCheck{ID: id, Name: name, Status: doctorWarn,
-			Detail: fmt.Sprintf("no DNS SAN and no IP SAN matches this host's LAN addresses (%s); Quest 3 will reject https://<mac-ip>", sans)}
+	if !coverageApplied {
+		if len(leaf.DNSNames) == 0 && len(leaf.IPAddresses) == 0 {
+			addWarning(doctorWarn, "certificate has no SAN entries (browsers reject CN-only certificates); add a DNS or IP SAN")
+		} else if len(leaf.DNSNames) == 0 && !explicitCovered && !matchesLANIP(leaf.IPAddresses) {
+			addWarning(doctorWarn, fmt.Sprintf("no DNS SAN and no IP SAN matches this host's LAN addresses (%s); Quest 3 will reject https://<mac-ip>", sans))
+		}
 	}
 	if remaining := time.Until(leaf.NotAfter); remaining < 7*24*time.Hour {
-		return doctorCheck{ID: id, Name: name, Status: doctorWarn,
-			Detail: fmt.Sprintf("certificate expires in %s (renew within 7 days); %s", remaining.Round(time.Hour), sans)}
+		addWarning(doctorWarn, fmt.Sprintf("certificate expires in %s (renew within 7 days); %s", remaining.Round(time.Hour), sans))
+	}
+	if len(warnings) > 0 {
+		return doctorCheck{ID: id, Name: name, Status: status,
+			Detail: strings.Join(warnings, "; ")}
 	}
 	return doctorCheck{ID: id, Name: name, Status: doctorPass,
 		Detail: fmt.Sprintf("CA-signed certificate valid until %s (%s)", leaf.NotAfter.Format(time.RFC3339), sans)}
@@ -452,19 +471,59 @@ func certHasIP(sanIPs []net.IP, want net.IP) bool {
 //
 // Covered (or ungradeable: nil leaf/IP) returns (zero, false) so
 // checkTLS continues with its existing SAN/expiry grading.
+//
+// Remediation branches on whether init-clinic can cover the address at
+// all: a private LAN IP gets a --force init-clinic hint (rotation
+// regenerates the CA/tokens, so headsets need new ca.crt installed),
+// while a public IP -- which init-clinic rejects outright -- instead
+// needs a CA-signed leaf cert issued/renewed to cover it.
 func certAdvertiseCoverage(leaf *x509.Certificate, ip net.IP, explicit bool) (doctorCheck, bool) {
 	if leaf == nil || ip == nil || certHasIP(leaf.IPAddresses, ip) {
 		return doctorCheck{}, false
 	}
 	sans := formatCertSANs(leaf)
+	host := httpsHostLiteral(ip)
+	remediation := clinicRemediationForMissingSAN(ip)
 	if explicit {
 		return doctorCheck{ID: "tls", Name: "TLS certificate", Status: doctorFail,
-			Detail: fmt.Sprintf("certificate IP SANs do not cover explicit --advertise-ip %s (%s); Quest 3 will reject https://%s — re-run init-clinic with --advertise-ip %s or --ip %s",
-				ip, sans, ip, ip, ip)}, true
+			Detail: fmt.Sprintf("certificate IP SANs do not cover explicit --advertise-ip %s (%s); Quest 3 will reject https://%s — %s",
+				ip, sans, host, remediation)}, true
 	}
 	return doctorCheck{ID: "tls", Name: "TLS certificate", Status: doctorWarn,
-		Detail: fmt.Sprintf("auto-discovered LAN IP %s is not in certificate IP SANs (%s); Quest 3 pairing via https://%s will fail certificate verification — re-run init-clinic with --advertise-ip %s or --ip %s",
-			ip, sans, ip, ip, ip)}, true
+		Detail: fmt.Sprintf("auto-discovered LAN IP %s is not in certificate IP SANs (%s); Quest 3 pairing via https://%s will fail certificate verification — %s",
+			ip, sans, host, remediation)}, true
+}
+
+// httpsHostLiteral renders an IP as a URL host literal, bracketing IPv6
+// addresses (https://[fd00::1]) so the URL parses; IPv4 stays bare.
+func httpsHostLiteral(ip net.IP) string {
+	if ip != nil && ip.To4() == nil {
+		return "[" + ip.String() + "]"
+	}
+	return ip.String()
+}
+
+// isPublicRoutableIP reports whether ip is publicly routable (and thus
+// rejected by init-clinic's private-LAN allowlist). It reuses
+// validateClinicIP's classification so doctor and init-clinic agree.
+func isPublicRoutableIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	err := validateClinicIP(ip)
+	return err != nil && strings.Contains(err.Error(), "publicly routable")
+}
+
+// clinicRemediationForMissingSAN is the fix hint for a leaf missing the
+// advertised IP SAN. Private LAN IPs: re-run init-clinic --force (the
+// rotation regenerates the CA/tokens, so headsets need new ca.crt
+// installed). Public IPs: init-clinic rejects them, so issuing/renewing
+// a CA-signed leaf cert covering that IP is required instead.
+func clinicRemediationForMissingSAN(ip net.IP) string {
+	if isPublicRoutableIP(ip) {
+		return fmt.Sprintf("init-clinic rejects public IPs; instead issuing/renewing a CA-signed leaf cert covering %s is required (issue or renew a CA-signed leaf certificate covering %s)", ip, ip)
+	}
+	return fmt.Sprintf("re-run init-clinic --force with --advertise-ip %s or --ip %s to add the missing IP SAN (rotation regenerates the CA/tokens and headsets need new ca.crt installed)", ip, ip)
 }
 
 // matchesLANIP reports whether any certificate IP SAN equals a discovered

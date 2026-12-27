@@ -160,7 +160,7 @@ func initClinic(opts initClinicOptions, stdout, _ io.Writer) error {
 		return err
 	}
 
-	writeInitClinicSummary(stdout, dir, dnsNames, sanIPs)
+	writeInitClinicSummary(stdout, dir, dnsNames, sanIPs, advertiseIP)
 	return nil
 }
 
@@ -249,12 +249,12 @@ func validateClinicIP(ip net.IP) error {
 		if v4.IsPrivate() || initClinicCGNAT.Contains(v4) {
 			return nil
 		}
-		return fmt.Errorf("init-clinic: IP %s is publicly routable; --ip only accepts loopback, RFC1918 (10/8, 172.16/12, 192.168/16), CGNAT 100.64/10, IPv6 link-local, or ULA fc00::/7", ip)
+		return fmt.Errorf("init-clinic: IP %s is publicly routable; --ip only accepts loopback, RFC1918 (10/8, 172.16/12, 192.168/16), CGNAT 100.64/10, IPv6 link-local, or ULA fc00::/7; instead issuing/renewing a CA-signed leaf cert covering %s is required for a public address", ip, ip)
 	}
 	if ip.IsLinkLocalUnicast() || initClinicULA.Contains(ip) {
 		return nil
 	}
-	return fmt.Errorf("init-clinic: IP %s is publicly routable; --ip only accepts loopback, RFC1918 (10/8, 172.16/12, 192.168/16), CGNAT 100.64/10, IPv6 link-local, or ULA fc00::/7", ip)
+	return fmt.Errorf("init-clinic: IP %s is publicly routable; --ip only accepts loopback, RFC1918 (10/8, 172.16/12, 192.168/16), CGNAT 100.64/10, IPv6 link-local, or ULA fc00::/7; instead issuing/renewing a CA-signed leaf cert covering %s is required for a public address", ip, ip)
 }
 
 func initClinicDNSNames(extra []string) []string {
@@ -520,7 +520,7 @@ func writeClinicFileReplace(path string, data []byte, mode os.FileMode) error {
 	return nil
 }
 
-func writeInitClinicSummary(w io.Writer, dir string, dns []string, ips []net.IP) {
+func writeInitClinicSummary(w io.Writer, dir string, dns []string, ips []net.IP, advertiseIP net.IP) {
 	certPath := filepath.Join(dir, "server.crt")
 	keyPath := filepath.Join(dir, "server.key")
 	sessionPath := filepath.Join(dir, "session.token")
@@ -551,12 +551,20 @@ func writeInitClinicSummary(w io.Writer, dir string, dns []string, ips []net.IP)
 	_, _ = fmt.Fprintf(w, "  Quest Browser/WebView trust user-installed CAs for HTTPS; apps that pin\n")
 	_, _ = fmt.Fprintf(w, "  certificates may still reject this CA. Never copy ca.key or either token to the headset.\n")
 
+	// An explicitly supplied --advertise-ip (flag, or the
+	// OPENCLOUDXR_ADVERTISE_IP env var the flag defaults from) must be
+	// carried into both printed commands so doctor/serve grade and
+	// advertise exactly the address this leaf was minted to cover.
+	advertiseArg := ""
+	if advertiseIP != nil {
+		advertiseArg = " --advertise-ip " + advertiseIP.String()
+	}
 	_, _ = fmt.Fprintf(w, "\nPreflight:\n")
-	_, _ = fmt.Fprintf(w, "  opencloudxr doctor --cert %s --key %s --token-file %s\n",
-		shellQuotePath(certPath), shellQuotePath(keyPath), shellQuotePath(sessionPath))
+	_, _ = fmt.Fprintf(w, "  opencloudxr doctor --cert %s --key %s --token-file %s%s\n",
+		shellQuotePath(certPath), shellQuotePath(keyPath), shellQuotePath(sessionPath), advertiseArg)
 	_, _ = fmt.Fprintf(w, "\nServe:\n")
-	_, _ = fmt.Fprintf(w, "  OPENCLOUDXR_METRICS_TOKEN=\"$(cat %s)\" opencloudxr serve --cert %s --key %s --token-file %s --no-trace\n",
-		shellQuotePath(metricsPath), shellQuotePath(certPath), shellQuotePath(keyPath), shellQuotePath(sessionPath))
+	_, _ = fmt.Fprintf(w, "  OPENCLOUDXR_METRICS_TOKEN=\"$(cat %s)\" opencloudxr serve --cert %s --key %s --token-file %s --no-trace%s\n",
+		shellQuotePath(metricsPath), shellQuotePath(certPath), shellQuotePath(keyPath), shellQuotePath(sessionPath), advertiseArg)
 }
 
 func splitCSV(s string) []string {

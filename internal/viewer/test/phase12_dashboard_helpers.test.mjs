@@ -49,7 +49,7 @@ test('formatMicStreamStatus maps subscribers and drops to a compact pill', () =>
   );
   assert.deepEqual(
     formatMicStreamStatus({ micStreamSubscribers: 2, micStreamDroppedChunks: 1 }),
-    { text: '2 STT clients (1 drops)', level: 'warn' },
+    { text: '2 STT clients (1 drop)', level: 'warn' },
   );
   assert.deepEqual(
     formatMicStreamStatus({ micStreamSubscribers: 2, micStreamDroppedChunks: 3 }),
@@ -67,6 +67,40 @@ test('formatMicStreamStatus maps subscribers and drops to a compact pill', () =>
   assert.deepEqual(
     formatMicStreamStatus({ micStreamSubscribers: -1, micStreamDroppedChunks: NaN }),
     { text: 'Idle', level: 'muted' },
+  );
+});
+
+// Regression: exactly one dropped chunk reads '1 drop' (singular);
+// zero/multiple read plural 'drops', across idle and subscribed states.
+test('formatMicStreamStatus uses 1 drop vs N drops', () => {
+  assert.deepEqual(
+    formatMicStreamStatus({ micStreamSubscribers: 1, micStreamDroppedChunks: 1 }),
+    { text: '1 STT client (1 drop)', level: 'warn' },
+  );
+  assert.deepEqual(
+    formatMicStreamStatus({ micStreamSubscribers: 1, micStreamDroppedChunks: 2 }),
+    { text: '1 STT client (2 drops)', level: 'warn' },
+  );
+  assert.deepEqual(
+    formatMicStreamStatus({ micStreamSubscribers: 2, micStreamDroppedChunks: 1 }),
+    { text: '2 STT clients (1 drop)', level: 'warn' },
+  );
+  assert.deepEqual(
+    formatMicStreamStatus({ micStreamSubscribers: 2, micStreamDroppedChunks: 2 }),
+    { text: '2 STT clients (2 drops)', level: 'warn' },
+  );
+  assert.deepEqual(
+    formatMicStreamStatus({ micStreamSubscribers: 0, micStreamDroppedChunks: 1 }),
+    { text: 'Idle (1 drop)', level: 'warn' },
+  );
+  assert.deepEqual(
+    formatMicStreamStatus({ micStreamSubscribers: 0, micStreamDroppedChunks: 2 }),
+    { text: 'Idle (2 drops)', level: 'warn' },
+  );
+  // No drops: no parenthetical at all, singular/plural clients unchanged.
+  assert.deepEqual(
+    formatMicStreamStatus({ micStreamSubscribers: 1, micStreamDroppedChunks: 0 }),
+    { text: '1 STT client', level: 'ok' },
   );
 });
 

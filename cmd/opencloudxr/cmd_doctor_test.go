@@ -730,3 +730,174 @@ func TestCheckTLSAdvertiseSANCoverage(t *testing.T) {
 		t.Fatalf("invalid explicit advertise IP = %s (%s), want PASS (LAN check WARNs separately)", c.Status, c.Detail)
 	}
 }
+
+// Regression: the missing-SAN remediation must carry --force plus the
+// rotation explanation (rotation regenerates CA/tokens and headsets
+// need new ca.crt) for private IPs init-clinic can cover, bracket IPv6
+// in https:// literals, and -- for public IPs init-clinic rejects --
+// instead advise issuing/renewing a CA-signed leaf cert covering the IP
+// rather than a futile init-clinic re-run.
+func TestCertAdvertiseCoverageRemediationForcePublicLeafAndIPv6Brackets(t *testing.T) {
+	leaf := func() *x509.Certificate {
+		return &x509.Certificate{DNSNames: []string{"localhost"}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}}
+	}
+
+	// Private explicit: --force rotation hint, bare IPv4 https literal.
+	check, applies := certAdvertiseCoverage(leaf(), net.ParseIP("192.168.99.10"), true)
+	if !applies || check.Status != doctorFail {
+		t.Fatalf("private explicit = (%+v, %v), want FAIL applies", check, applies)
+	}
+	for _, want := range []string{
+		"https://192.168.99.10", "--force", "--advertise-ip 192.168.99.10",
+		"rotation regenerates the CA/tokens", "headsets need new ca.crt",
+	} {
+		if !strings.Contains(check.Detail, want) {
+			t.Fatalf("private explicit detail %q missing %q", check.Detail, want)
+		}
+	}
+
+	// Private auto: same remediation, WARN severity.
+	check, applies = certAdvertiseCoverage(leaf(), net.ParseIP("192.168.99.10"), false)
+	if !applies || check.Status != doctorWarn {
+		t.Fatalf("private auto = (%+v, %v), want WARN applies", check, applies)
+	}
+	for _, want := range []string{"auto-discovered LAN IP 192.168.99.10", "--force", "headsets need new ca.crt"} {
+		if !strings.Contains(check.Detail, want) {
+			t.Fatalf("private auto detail %q missing %q", check.Detail, want)
+		}
+	}
+
+	// IPv6 ULA: https literal must be bracketed.
+	check, applies = certAdvertiseCoverage(leaf(), net.ParseIP("fd00::99"), true)
+	if !applies {
+		t.Fatal("ipv6 explicit must apply")
+	}
+	if !strings.Contains(check.Detail, "https://[fd00::99]") {
+		t.Fatalf("ipv6 detail %q missing bracketed https://[fd00::99]", check.Detail)
+	}
+	if strings.Contains(check.Detail, "https://fd00::99") {
+		t.Fatalf("ipv6 detail %q contains unbracketed https literal", check.Detail)
+	}
+	if !strings.Contains(check.Detail, "--force") {
+		t.Fatalf("ipv6 private detail %q missing --force hint", check.Detail)
+	}
+
+	// Public IPv4/IPv6: no init-clinic re-run hint; issuing/renewing a
+	// CA-signed leaf cert covering the IP instead.
+	for _, pub := range []string{"8.8.8.8", "2606:4700:4700::1111"} {
+		for _, explicit := range []bool{true, false} {
+			check, applies = certAdvertiseCoverage(leaf(), net.ParseIP(pub), explicit)
+			if !applies {
+				t.Fatalf("public %s explicit=%v must apply", pub, explicit)
+			}
+			for _, want := range []string{"CA-signed leaf cert covering " + pub, "issuing/renewing", "CA-signed leaf"} {
+				if !strings.Contains(check.Detail, want) {
+					t.Fatalf("public %s explicit=%v detail %q missing %q", pub, explicit, check.Detail, want)
+				}
+			}
+			if strings.Contains(check.Detail, "re-run init-clinic") {
+				t.Fatalf("public %s detail %q must not advise re-running init-clinic (it rejects public IPs)", pub, check.Detail)
+			}
+			if strings.Contains(check.Detail, "--force") {
+				t.Fatalf("public %s detail %q must not advise init-clinic --force (init-clinic rejects public IPs)", pub, check.Detail)
+			}
+			if net.ParseIP(pub).To4() == nil && !strings.Contains(check.Detail, "https://["+pub+"]") {
+				t.Fatalf("public ipv6 detail %q missing bracketed https literal", check.Detail)
+			}
+		}
+	}
+
+	// Direct httpsHostLiteral bracketing.
+	if got := httpsHostLiteral(net.ParseIP("fd00::1")); got != "[fd00::1]" {
+		t.Fatalf("httpsHostLiteral(ipv6) = %q, want [fd00::1]", got)
+	}
+	if got := httpsHostLiteral(net.ParseIP("192.168.1.10")); got != "192.168.1.10" {
+		t.Fatalf("httpsHostLiteral(ipv4) = %q, want bare IPv4", got)
+	}
+}
+
+// Regression: a cert that is BOTH missing the advertised IP SAN and
+// expiring within 7 days must keep the expires-within-7-days warning
+// alongside the SAN warning -- the SAN coverage early return used to
+// suppress it. Severity stays the worst of the two (FAIL explicit).
+func TestCheckTLSMissingSANAndExpiringSoonKeepsBothWarnings(t *testing.T) {
+	notBefore := time.Now().Add(-time.Hour)
+	expiringSoon := time.Now().Add(3 * 24 * time.Hour)
+	longLived := time.Now().Add(90 * 24 * time.Hour)
+
+	// Explicit missing SAN + expiring soon: FAIL carrying both texts.
+	cert, key := writeDoctorTestCert(t, notBefore, expiringSoon,
+		[]string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	c := checkTLS(doctorOptions{CertFile: cert, KeyFile: key, AdvertiseIP: "192.168.99.10"})
+	if c.Status != doctorFail {
+		t.Fatalf("explicit missing + expiring = %s (%s), want FAIL", c.Status, c.Detail)
+	}
+	for _, want := range []string{"do not cover explicit --advertise-ip 192.168.99.10", "IP SAN", "expires in", "renew within 7 days", "7 days", "--force", "headsets need new ca.crt"} {
+		if !strings.Contains(c.Detail, want) {
+			t.Fatalf("explicit missing + expiring detail %q missing %q", c.Detail, want)
+		}
+	}
+
+	// Explicit missing SAN + long-lived: FAIL with SAN text only, no
+	// expiry warning (guards against always appending expiry).
+	cert, key = writeDoctorTestCert(t, notBefore, longLived,
+		[]string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	c = checkTLS(doctorOptions{CertFile: cert, KeyFile: key, AdvertiseIP: "192.168.99.10"})
+	if c.Status != doctorFail {
+		t.Fatalf("explicit missing + long-lived = %s (%s), want FAIL", c.Status, c.Detail)
+	}
+	if strings.Contains(c.Detail, "expires in") || strings.Contains(c.Detail, "renew within 7 days") {
+		t.Fatalf("long-lived detail %q must not carry an expiry warning", c.Detail)
+	}
+
+	// Covered + expiring soon: WARN with expiry only (no SAN complaint).
+	cert, key = writeDoctorTestCert(t, notBefore, expiringSoon,
+		[]string{"localhost"}, []net.IP{net.ParseIP("192.168.99.10")})
+	c = checkTLS(doctorOptions{CertFile: cert, KeyFile: key, AdvertiseIP: "192.168.99.10"})
+	if c.Status != doctorWarn {
+		t.Fatalf("covered + expiring = %s (%s), want WARN", c.Status, c.Detail)
+	}
+	if !strings.Contains(c.Detail, "expires in") || !strings.Contains(c.Detail, "renew within 7 days") {
+		t.Fatalf("covered + expiring detail %q missing expiry warning", c.Detail)
+	}
+	if strings.Contains(c.Detail, "do not cover") {
+		t.Fatalf("covered + expiring detail %q must not claim missing SAN coverage", c.Detail)
+	}
+
+	// Auto missing SAN + expiring soon (when a LAN IP is discovered):
+	// WARN carrying both the auto SAN text and the expiry warning.
+	cert, key = writeDoctorTestCert(t, notBefore, expiringSoon,
+		[]string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	c = checkTLS(doctorOptions{CertFile: cert, KeyFile: key})
+	if autoIP, _ := effectiveAdvertiseIPForCert(""); autoIP != nil && !autoIP.Equal(net.ParseIP("127.0.0.1")) {
+		if c.Status != doctorWarn {
+			t.Fatalf("auto missing + expiring = %s (%s), want WARN", c.Status, c.Detail)
+		}
+		for _, want := range []string{"auto-discovered LAN IP " + autoIP.String(), "expires in", "renew within 7 days"} {
+			if !strings.Contains(c.Detail, want) {
+				t.Fatalf("auto missing + expiring detail %q missing %q", c.Detail, want)
+			}
+		}
+	} else if c.Status != doctorWarn || !strings.Contains(c.Detail, "expires in") {
+		// No (uncovered) auto LAN IP on this host: the expiry warning
+		// alone must still surface.
+		t.Fatalf("auto expiring with no uncovered LAN IP = %s (%s), want WARN expiry", c.Status, c.Detail)
+	}
+
+	// IPv6 explicit missing + expiring: bracketed https literal and
+	// both warnings together.
+	cert, key = writeDoctorTestCert(t, notBefore, expiringSoon,
+		[]string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	c = checkTLS(doctorOptions{CertFile: cert, KeyFile: key, AdvertiseIP: "fd00::99"})
+	if c.Status != doctorFail {
+		t.Fatalf("ipv6 explicit missing + expiring = %s (%s), want FAIL", c.Status, c.Detail)
+	}
+	for _, want := range []string{"https://[fd00::99]", "expires in", "renew within 7 days"} {
+		if !strings.Contains(c.Detail, want) {
+			t.Fatalf("ipv6 missing + expiring detail %q missing %q", c.Detail, want)
+		}
+	}
+	if strings.Contains(c.Detail, "https://fd00::99") {
+		t.Fatalf("ipv6 detail %q contains unbracketed https literal", c.Detail)
+	}
+}
