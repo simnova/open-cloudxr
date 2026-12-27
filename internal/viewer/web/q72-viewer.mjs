@@ -2541,11 +2541,19 @@ export class Q72Viewer {
     } catch {
       this.xrRefSpace = await session.requestReferenceSpace("viewer");
     }
+    // The locomotor is built once and outlives XR sessions; a new session gets
+    // a new reference space, so a stale absorbMat from a prior session must
+    // never leak into this one.
+    if (this.locomotor) this.locomotor.absorbMat = null;
     // Recover seamlessly when Quest OS shifts the reference space (sitting <-> standing,
     // Guardian floor recalibration, or Meta-button recenter) or returns from system overlay.
-    // Never absorb Y or pitch/roll from ev.transform: local-floor y=0 and +Y gravity must
-    // always remain 100% locked to Quest OS's calibrated physical room floor.
-    const onSpaceReset = (reason) => {
+    // On "reset" with an event transform, absorb only its planar yaw+XZ part so the
+    // world pose stays continuous across the recenter, while Y and pitch/roll are
+    // dropped: local-floor y=0 and +Y gravity must always remain 100% locked to
+    // Quest OS's calibrated physical room floor. Without a usable transform the
+    // new origin is unknown, so fall back to clearing absorbMat. A
+    // "visibilitychange" wake must not touch absorbMat at all: no space moved.
+    const onSpaceReset = (reason, ev) => {
       if (!this.running || gen !== this.gen) return;
       // Sleep/wake recovery: a resumed session must not inherit a stale
       // ingress clock (that would fire an instant false freeze). If the
@@ -2556,7 +2564,18 @@ export class Q72Viewer {
       if ((!this.transport || this._transportClosed) && !this._replacedFatal) {
         this._scheduleTransportReconnect("xr wake");
       }
-      if (this.locomotor) this.locomotor.absorbMat = null;
+      if (reason === "reset") {
+        let absorbed = false;
+        try {
+          const matrix = ev?.transform?.matrix;
+          if (this.locomotor && matrix != null) {
+            absorbed = this.locomotor.absorbPlanarResetTransform(matrix);
+          }
+        } catch {
+          absorbed = false;
+        }
+        if (!absorbed && this.locomotor) this.locomotor.absorbMat = null;
+      }
       const needDecoderKey = !this.configured[0] || !this.configured[1];
       this.log(
         `XR space/visibility reset (${reason}); synced to local-floor${needDecoderKey ? " & requesting IDR" : " (stream healthy)"}`,
@@ -2580,7 +2599,7 @@ export class Q72Viewer {
       }
     };
     try {
-      this.xrRefSpace.addEventListener("reset", () => onSpaceReset("refSpace.reset"));
+      this.xrRefSpace.addEventListener("reset", (ev) => onSpaceReset("reset", ev));
     } catch {
       /* noop */
     }
@@ -3795,7 +3814,7 @@ export class Q72Viewer {
             z: Number(this.locomotor.rigZ.toFixed(2)),
             yawDeg: Math.round((this.locomotor.rigYaw * 180) / Math.PI),
             turnMode: this.locomotor.turnMode,
-            floorLocked: !this.locomotor.absorbMat,
+            floorLocked: this.locomotor.floorLocked,
           }
         : null,
       audio: this.audio ? this.audio.summary() : null,

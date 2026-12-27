@@ -31,6 +31,65 @@ function questProj() {
   ]);
 }
 
+// YXZ rotation (R = Ry * Rx * Rz) in column-major order, as in cert_regressions.
+function rotYXZMat4(yaw, pitch, roll, tx = 0, ty = 0, tz = 0) {
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  const cx = Math.cos(pitch), sx = Math.sin(pitch);
+  const cz = Math.cos(roll), sz = Math.sin(roll);
+  return new Float32Array([
+    cy * cz + sy * sx * sz, cx * sz, -sy * cz + cy * sx * sz, 0,
+    -cy * sz + sy * sx * cz, cx * cz, sy * sz + cy * sx * cz, 0,
+    sy * cx, -sx, cy * cx, 0,
+    tx, ty, tz, 1,
+  ]);
+}
+
+// Pure planar yaw+XZ matrix, built independently from known yaw/tx/tz.
+function planarMat4(yaw, tx, tz) {
+  const c = Math.cos(yaw), s = Math.sin(yaw);
+  return new Float32Array([
+    c, 0, -s, 0,
+    0, 1, 0, 0,
+    s, 0, c, 0,
+    tx, 0, tz, 1,
+  ]);
+}
+
+function mulMat4(a, b) {
+  const out = new Float32Array(16);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      out[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+    }
+  }
+  return out;
+}
+
+// Inverse of a rigid transform (orthonormal rotation + translation).
+function invertRigidMat4(m) {
+  const out = new Float32Array(16);
+  out[0] = m[0]; out[1] = m[4]; out[2] = m[8];
+  out[4] = m[1]; out[5] = m[5]; out[6] = m[9];
+  out[8] = m[2]; out[9] = m[6]; out[10] = m[10];
+  const tx = m[12], ty = m[13], tz = m[14];
+  out[12] = -(out[0] * tx + out[4] * ty + out[8] * tz);
+  out[13] = -(out[1] * tx + out[5] * ty + out[9] * tz);
+  out[14] = -(out[2] * tx + out[6] * ty + out[10] * tz);
+  out[15] = 1;
+  return out;
+}
+
+function matYaw(m) {
+  return Math.atan2(m[8], m[10]);
+}
+
+function angleDiff(a, b) {
+  let d = a - b;
+  while (d > Math.PI) d -= 2 * Math.PI;
+  while (d < -Math.PI) d += 2 * Math.PI;
+  return d;
+}
+
 describe('IWSDKInputLocomotor & Q72I wire encoding', () => {
   it('encodes a 252-byte Q72I datagram with exact little-endian offsets', () => {
     const dg = encodeInputDatagram({
@@ -313,5 +372,132 @@ describe('IWSDKInputLocomotor & Q72I wire encoding', () => {
     for (let i = 0; i < 16; i++) {
       assert.ok(Math.abs(worldAfter2[i] - worldBefore[i]) < 1e-4, `reset2 mismatch idx=${i}: ${worldAfter2[i]} vs ${worldBefore[i]}`);
     }
+  });
+
+  it('absorbPlanarResetTransform absorbs yaw+XZ only: two tilted/Y-shifted resets stay world-continuous and floor-locked', () => {
+    const loc = new IWSDKInputLocomotor();
+    loc.rigX = 1.25;
+    loc.rigZ = -0.8;
+    loc.rigYaw = 0.65;
+
+    // Head pose with zero roll, so the world right vector must keep rightY === 0.
+    let localCur = rotYXZMat4(0.35, -0.18, 0.0, 0.22, 1.58, -0.31);
+    const worldBefore = loc.worldMatrix(localCur);
+    const yawBefore = matYaw(worldBefore);
+    assert.equal(loc.floorLocked, true);
+
+    // Controller poses in the pre-reset local space.
+    let gripCur = rotYXZMat4(0.5, -0.3, 0.1, 0.32, 1.22, -0.55);
+    let aimCur = rotYXZMat4(0.45, -0.55, -0.05, 0.3, 1.28, -0.5);
+    const controllerFrame = (gripMat, aimMat) => ({
+      session: {
+        inputSources: [{
+          handedness: 'right',
+          targetRaySpace: { id: 'ray' },
+          gripSpace: { id: 'grip' },
+          gamepad: {
+            axes: [0, 0, 0, 0],
+            buttons: Array.from({ length: 8 }, () => ({ value: 0, pressed: false, touched: false })),
+          },
+        }],
+      },
+      getPose(space) {
+        const m = space.id === 'grip' ? gripMat : aimMat;
+        return { transform: { matrix: m, position: { x: m[12], y: m[13], z: m[14] } } };
+      },
+    });
+    const sampleController = (gripMat, aimMat, headLocal, nowMs) => {
+      loc.updateFromXRFrame(controllerFrame(gripMat, aimMat), {}, headLocal, nowMs);
+      assert.equal(loc.hands[1].mode, 1);
+      return { grip: [...loc.hands[1].grip], aim: [...loc.hands[1].aim] };
+    };
+    const ctrlBefore = sampleController(gripCur, aimCur, localCur, 1000);
+
+    // Distinct yaw/XZ per reset so a wrong composition order cannot pass.
+    // Local-floor spaces are gravity-aligned: after a reset the head pose is
+    // inverse(planar part of T) * local_old. The Y shift and pitch/roll in
+    // the event matrix are contamination and must be ignored.
+    const resets = [
+      { yaw: 1.9, pitch: 0.14, roll: -0.09, tx: 0.5, ty: -0.45, tz: 0.8 },
+      { yaw: -1.15, pitch: -0.11, roll: 0.07, tx: -0.9, ty: 0.22, tz: 0.4 },
+    ];
+    let expectedAbsorb = id4();
+    resets.forEach((r, idx) => {
+      const T = rotYXZMat4(r.yaw, r.pitch, r.roll, r.tx, r.ty, r.tz);
+      const planar = planarMat4(r.yaw, r.tx, r.tz);
+      const invPlanar = invertRigidMat4(planar);
+      const localNext = mulMat4(invPlanar, localCur);
+      const gripNext = mulMat4(invPlanar, gripCur);
+      const aimNext = mulMat4(invPlanar, aimCur);
+
+      assert.equal(loc.absorbPlanarResetTransform(T), true, `reset ${idx + 1} must absorb`);
+      // absorb_new = absorb_old * planar (independently built expectation).
+      expectedAbsorb = mulMat4(expectedAbsorb, planar);
+      for (let i = 0; i < 16; i++) {
+        assert.ok(Math.abs(loc.absorbMat[i] - expectedAbsorb[i]) < 1e-5, `reset ${idx + 1} absorb mismatch idx=${i}: ${loc.absorbMat[i]} vs ${expectedAbsorb[i]}`);
+      }
+
+      const worldAfter = loc.worldMatrix(localNext);
+      assert.ok(Math.abs(angleDiff(matYaw(worldAfter), yawBefore)) < 1e-4, `reset ${idx + 1} world yaw jumped: ${matYaw(worldAfter)} vs ${yawBefore}`);
+      assert.ok(Math.abs(worldAfter[12] - worldBefore[12]) < 1e-4, `reset ${idx + 1} world X jumped: ${worldAfter[12]} vs ${worldBefore[12]}`);
+      assert.ok(Math.abs(worldAfter[14] - worldBefore[14]) < 1e-4, `reset ${idx + 1} world Z jumped: ${worldAfter[14]} vs ${worldBefore[14]}`);
+      assert.ok(Math.abs(worldAfter[13] - localNext[13]) < 1e-6, `reset ${idx + 1} world Y must equal local Y: ${worldAfter[13]} vs ${localNext[13]}`);
+      assert.ok(Math.abs(worldAfter[1]) < 1e-6, `reset ${idx + 1} horizon tilted (rightY=${worldAfter[1]})`);
+      assert.equal(loc.floorLocked, true, `reset ${idx + 1} must keep floorLocked`);
+
+      const ctrlAfter = sampleController(gripNext, aimNext, localNext, 1016 + idx * 16);
+      for (let i = 0; i < 3; i++) {
+        assert.ok(Math.abs(ctrlAfter.grip[i] - ctrlBefore.grip[i]) < 1e-4, `reset ${idx + 1} grip[${i}] jumped: ${ctrlAfter.grip[i]} vs ${ctrlBefore.grip[i]}`);
+        assert.ok(Math.abs(ctrlAfter.aim[i] - ctrlBefore.aim[i]) < 1e-4, `reset ${idx + 1} aim[${i}] jumped: ${ctrlAfter.aim[i]} vs ${ctrlBefore.aim[i]}`);
+      }
+
+      localCur = localNext;
+      gripCur = gripNext;
+      aimCur = aimNext;
+    });
+  });
+
+  it('absorbPlanarResetTransform rejects invalid input unchanged and floorLocked reports full absorbs', () => {
+    const loc = new IWSDKInputLocomotor();
+    assert.equal(loc.floorLocked, true);
+    assert.equal(loc.absorbPlanarResetTransform(planarMat4(0.4, 0.3, -0.2)), true);
+    assert.equal(loc.floorLocked, true);
+    const refBefore = loc.absorbMat;
+    const snapBefore = [...loc.absorbMat];
+
+    const nanMat = planarMat4(0.4, 0.3, -0.2);
+    nanMat[8] = NaN;
+    const infMat = planarMat4(0.4, 0.3, -0.2);
+    infMat[12] = Infinity;
+    for (const bad of [null, undefined, new Float32Array(15), nanMat, infMat]) {
+      assert.equal(loc.absorbPlanarResetTransform(bad), false);
+      assert.equal(loc.absorbMat, refBefore, 'invalid input must leave absorbMat untouched');
+      assert.deepEqual([...loc.absorbMat], snapBefore);
+    }
+
+    const fresh = new IWSDKInputLocomotor();
+    assert.equal(fresh.absorbPlanarResetTransform(null), false);
+    assert.equal(fresh.absorbMat, null);
+
+    // The full (non-planar) absorb path can break the floor lock...
+    const locY = new IWSDKInputLocomotor();
+    assert.equal(locY.absorbResetTransform(rotYXZMat4(0.3, 0, 0, 0.2, 0.45, -0.1)), true);
+    assert.equal(locY.floorLocked, false, 'Y shift in absorbMat must unlock the floor');
+
+    const locTilt = new IWSDKInputLocomotor();
+    assert.equal(locTilt.absorbResetTransform(rotYXZMat4(0.3, 0.25, 0.1, 0, 0, 0)), true);
+    assert.equal(locTilt.floorLocked, false, 'tilt in absorbMat must unlock the floor');
+  });
+
+  it('absorbPlanarResetTransform falls back to the +X basis when the +Z basis degenerates', () => {
+    const loc = new IWSDKInputLocomotor();
+    // Pitch of +90deg zeroes T[8]/T[10] (hypot < 1e-6); yaw must come from T[0]/T[2].
+    const T = rotYXZMat4(0.7, Math.PI / 2, 0, 0.45, 0.3, -0.6);
+    assert.equal(loc.absorbPlanarResetTransform(T), true);
+    const expected = planarMat4(0.7, 0.45, -0.6);
+    for (let i = 0; i < 16; i++) {
+      assert.ok(Math.abs(loc.absorbMat[i] - expected[i]) < 1e-5, `fallback mismatch idx=${i}: ${loc.absorbMat[i]} vs ${expected[i]}`);
+    }
+    assert.equal(loc.floorLocked, true);
   });
 });

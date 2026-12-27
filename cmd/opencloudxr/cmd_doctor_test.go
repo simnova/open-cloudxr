@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/simnova/open-cloudxr/internal/transport"
 )
 
 // writeDoctorTestCert mints a self-signed PEM cert/key pair with explicit
@@ -139,6 +141,130 @@ func TestCheckLANNoPanic(t *testing.T) {
 	c := checkLAN()
 	if c.Status != doctorPass && c.Status != doctorWarn {
 		t.Fatalf("checkLAN status = %q", c.Status)
+	}
+}
+
+func doctorEP(iface, ip string) transport.LANEndpoint {
+	return transport.LANEndpoint{Interface: iface, IP: net.ParseIP(ip)}
+}
+
+func TestCheckLANEndpointsSingleNonvirtualPasses(t *testing.T) {
+	c := checkLANEndpoints([]transport.LANEndpoint{doctorEP("en0", "192.168.1.10")}, nil)
+	if c.Status != doctorPass {
+		t.Fatalf("single en0 = %s (%s), want PASS", c.Status, c.Detail)
+	}
+	for _, want := range []string{"primary:", "192.168.1.10 (en0)", "reachable via"} {
+		if !strings.Contains(c.Detail, want) {
+			t.Fatalf("single en0 detail %q missing %q", c.Detail, want)
+		}
+	}
+	if strings.Contains(c.Detail, "--advertise-ip 192.") {
+		t.Fatalf("single en0 detail must not demand a pin: %s", c.Detail)
+	}
+}
+
+func TestCheckLANEndpointsMultipleAndVirtualWarnWithSuggestion(t *testing.T) {
+	// Input deliberately unranked (virtual first): the check ranks, so the
+	// physical en0 endpoint becomes primary and utun the alternate.
+	c := checkLANEndpoints([]transport.LANEndpoint{
+		doctorEP("utun0", "192.168.44.2"),
+		doctorEP("en0", "192.168.1.10"),
+	}, nil)
+	if c.Status != doctorWarn {
+		t.Fatalf("multiple endpoints = %s (%s), want WARN", c.Status, c.Detail)
+	}
+	for _, want := range []string{
+		"primary:", "192.168.1.10 (en0)", "alternates:", "192.168.44.2 (utun0)",
+		"multiple LAN endpoints", "--advertise-ip 192.168.1.10",
+	} {
+		if !strings.Contains(c.Detail, want) {
+			t.Fatalf("multiple detail %q missing %q", c.Detail, want)
+		}
+	}
+
+	// A lone tunnel endpoint is a virtual primary: still WARN + suggestion.
+	c = checkLANEndpoints([]transport.LANEndpoint{doctorEP("utun0", "10.8.0.2")}, nil)
+	if c.Status != doctorWarn {
+		t.Fatalf("lone virtual = %s (%s), want WARN", c.Status, c.Detail)
+	}
+	for _, want := range []string{"primary:", "alternates: none", "virtual primary", "--advertise-ip 10.8.0.2"} {
+		if !strings.Contains(c.Detail, want) {
+			t.Fatalf("virtual-primary detail %q missing %q", c.Detail, want)
+		}
+	}
+}
+
+func TestCheckLANEndpointsPinnedSinglePhysicalPasses(t *testing.T) {
+	c := checkLANEndpoints([]transport.LANEndpoint{
+		doctorEP("en0", "192.168.1.10"),
+	}, net.ParseIP("192.168.1.10"))
+	if c.Status != doctorPass {
+		t.Fatalf("pinned single physical = %s (%s), want PASS", c.Status, c.Detail)
+	}
+	for _, want := range []string{"primary:", "192.168.1.10 (en0)", "alternates: none", "pinned"} {
+		if !strings.Contains(c.Detail, want) {
+			t.Fatalf("pinned single physical detail %q missing %q", c.Detail, want)
+		}
+	}
+}
+
+func TestCheckLANEndpointsPinnedMultipleOrVirtualWarns(t *testing.T) {
+	// Multiple endpoints WARN even when the primary is pinned (pinned
+	// detail retained, --advertise-ip suggestion still shown).
+	c := checkLANEndpoints([]transport.LANEndpoint{
+		doctorEP("utun0", "192.168.44.2"),
+		doctorEP("en0", "192.168.1.10"),
+	}, net.ParseIP("192.168.1.10"))
+	if c.Status != doctorWarn {
+		t.Fatalf("pinned multiple = %s (%s), want WARN", c.Status, c.Detail)
+	}
+	for _, want := range []string{
+		"primary:", "192.168.1.10 (en0)", "pinned via --advertise-ip",
+		"alternates:", "192.168.44.2 (utun0)", "multiple LAN endpoints",
+		"--advertise-ip 192.168.1.10",
+	} {
+		if !strings.Contains(c.Detail, want) {
+			t.Fatalf("pinned multiple detail %q missing %q", c.Detail, want)
+		}
+	}
+
+	// A lone pinned virtual primary also WARNs.
+	c = checkLANEndpoints([]transport.LANEndpoint{
+		doctorEP("utun0", "10.8.0.2"),
+	}, net.ParseIP("10.8.0.2"))
+	if c.Status != doctorWarn {
+		t.Fatalf("pinned lone virtual = %s (%s), want WARN", c.Status, c.Detail)
+	}
+	for _, want := range []string{
+		"primary:", "10.8.0.2 (utun0)", "pinned via --advertise-ip",
+		"alternates: none", "virtual primary", "--advertise-ip 10.8.0.2",
+	} {
+		if !strings.Contains(c.Detail, want) {
+			t.Fatalf("pinned lone virtual detail %q missing %q", c.Detail, want)
+		}
+	}
+
+	// A pinned virtual primary among multiple endpoints WARNs on both counts.
+	c = checkLANEndpoints([]transport.LANEndpoint{
+		doctorEP("en0", "192.168.1.10"),
+		doctorEP("utun0", "192.168.44.2"),
+	}, net.ParseIP("192.168.44.2"))
+	if c.Status != doctorWarn {
+		t.Fatalf("pinned virtual multiple = %s (%s), want WARN", c.Status, c.Detail)
+	}
+	for _, want := range []string{
+		"primary:", "192.168.44.2 (utun0)", "pinned via --advertise-ip",
+		"alternates:", "192.168.1.10 (en0)", "multiple LAN endpoints",
+		"virtual primary", "--advertise-ip 192.168.44.2",
+	} {
+		if !strings.Contains(c.Detail, want) {
+			t.Fatalf("pinned virtual multiple detail %q missing %q", c.Detail, want)
+		}
+	}
+
+	c = checkLANEndpoints(nil, nil)
+	if c.Status != doctorWarn || c.ID != "lan" {
+		t.Fatalf("no endpoints = %s (%s), want WARN lan", c.Status, c.Detail)
 	}
 }
 

@@ -277,6 +277,45 @@ export class IWSDKInputLocomotor {
     return true;
   }
 
+  // Absorb only the planar (yaw + XZ) part of a reset transform. Local-floor
+  // spaces are gravity-aligned, so the event's Y shift and pitch/roll are
+  // contamination: absorbing them would break the v9 floor-lock invariant
+  // (exact local-floor Y and zero horizon tilt). Drop Y/pitch/roll entirely.
+  absorbPlanarResetTransform(T) {
+    if (!T || T.length !== 16) return false;
+    // Every element consulted below (either yaw path, plus XZ translation).
+    for (const i of [0, 2, 8, 10, 12, 14]) {
+      if (!Number.isFinite(T[i])) return false;
+    }
+    let yaw = Math.atan2(T[8], T[10]);
+    if (Math.hypot(T[8], T[10]) < 1e-6) yaw = Math.atan2(-T[2], T[0]);
+    const c = Math.cos(yaw);
+    const s = Math.sin(yaw);
+    const planar = new Float32Array([
+      c, 0, -s, 0,
+      0, 1, 0, 0,
+      s, 0, c, 0,
+      T[12], 0, T[14], 1,
+    ]);
+    return this.absorbResetTransform(planar);
+  }
+
+  // True when no absorb is in effect, or the absorb leaves Y and tilt alone
+  // (pure planar yaw+XZ: Y row/column untouched), keeping the floor locked.
+  get floorLocked() {
+    const a = this.absorbMat;
+    if (!a) return true;
+    const eps = 1e-6;
+    return (
+      Math.abs(a[1]) <= eps &&
+      Math.abs(a[9]) <= eps &&
+      Math.abs(a[13]) <= eps &&
+      Math.abs(a[4]) <= eps &&
+      Math.abs(a[6]) <= eps &&
+      Math.abs(a[5] - 1) <= eps
+    );
+  }
+
   _absorbMat4(localMat) {
     const a = this.absorbMat;
     if (!a || !localMat) return localMat;

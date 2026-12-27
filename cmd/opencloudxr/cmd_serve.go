@@ -8,9 +8,12 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -28,10 +31,100 @@ func resolveBitrateMbpsPerEye(targetURL string, bitrate int, bitrateSet bool) in
 	return bitrate
 }
 
+// envAdvertiseIP is the environment variable supplying the default
+// --advertise-ip value (see transport.AdvertiseIPEnv).
+const envAdvertiseIP = transport.AdvertiseIPEnv
+
+// resolveAdvertiseIP validates a --advertise-ip value (flag defaulting to
+// OPENCLOUDXR_ADVERTISE_IP). Empty means auto-discovery; anything else must
+// be a plain unicast IPv4 or IPv6 literal.
+func resolveAdvertiseIP(raw string) (net.IP, error) {
+	ip, err := transport.ParseAdvertiseIP(raw)
+	if err != nil {
+		return nil, fmt.Errorf("--advertise-ip: %w", err)
+	}
+	return ip, nil
+}
+
+// setAdvertiseIPEnv exports the validated advertise IP through
+// OPENCLOUDXR_ADVERTISE_IP for the lifetime of runServe. That is the
+// channel transport.DiscoverLANEndpoints consults — the same discovery the
+// transport Server uses for its pairing URLs (hence the dashboard QR,
+// which encodes PairingURLs[0]) and its advertised WebTransportURL — so a
+// pinned IP wins there too, not just in the stdout banner. The returned
+// restore func reinstates the previous environment.
+func setAdvertiseIPEnv(ip net.IP) func() {
+	prev, hadPrev := os.LookupEnv(envAdvertiseIP)
+	if ip == nil {
+		_ = os.Unsetenv(envAdvertiseIP)
+	} else {
+		_ = os.Setenv(envAdvertiseIP, ip.String())
+	}
+	return func() {
+		if hadPrev {
+			_ = os.Setenv(envAdvertiseIP, prev)
+		} else {
+			_ = os.Unsetenv(envAdvertiseIP)
+		}
+	}
+}
+
+// resolvePreferredMicCodec picks the advertised Q72M microphone codec.
+// Both the native host and the Chromium --url bridge advertise "mulaw":
+// the native path decodes u-law with zero CGO, and URL mode no longer
+// advertises "opus" (the shim consumes the mulaw uplink directly).
+func resolvePreferredMicCodec(urlMode bool) string {
+	_ = urlMode
+	return "mulaw"
+}
+
+// prioritizedPairingURLs returns urls with the pairing URL for advertiseIP
+// moved to the front (the QR/banner primary). Discovery already pins it
+// first; this keeps the serve banner correct regardless of discovery
+// order. A nil IP or an IP with no matching URL leaves the order unchanged.
+// The input slice is not mutated.
+func prioritizedPairingURLs(urls []string, advertiseIP net.IP) []string {
+	out := slices.Clone(urls)
+	if advertiseIP == nil || len(out) == 0 {
+		return out
+	}
+	for i, raw := range out {
+		u, err := url.Parse(raw)
+		if err != nil {
+			continue
+		}
+		if ip := net.ParseIP(u.Hostname()); ip != nil && ip.Equal(advertiseIP) {
+			if i != 0 {
+				primary := out[i]
+				copy(out[1:i+1], out[0:i])
+				out[0] = primary
+			}
+			return out
+		}
+	}
+	return out
+}
+
+// advertisedWebTransportURL renders the WebTransport endpoint for a pinned
+// advertise IP and a listen address (default port 4433), bracketing IPv6.
+func advertisedWebTransportURL(ip net.IP, wtAddr string) string {
+	if ip == nil {
+		return ""
+	}
+	port := 4433
+	if _, p, err := net.SplitHostPort(wtAddr); err == nil {
+		if n, convErr := strconv.Atoi(p); convErr == nil && n > 0 {
+			port = n
+		}
+	}
+	return transport.WebTransportURL(ip.String(), port)
+}
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	httpAddr := fs.String("http", ":8080", "TCP address for embedded WebXR viewer and /api/status")
 	wtAddr := fs.String("wt", ":4433", "UDP address for HTTP/3 WebTransport /q72b endpoint")
+	advertiseIPFlag := fs.String("advertise-ip", os.Getenv(envAdvertiseIP), "IP advertised in the pairing WebTransport URL/QR (IPv4 or IPv6; default: "+envAdvertiseIP+" env or auto-discovered LAN IP)")
 	bitrate := fs.Int("bitrate", 15, "Target HEVC bitrate in Mbps per eye (8..60)")
 	rasterFlag := fs.Int("raster", 2048, "Per-eye encode raster size: 1680, 1792, 2048, or 2176")
 	foveation := fs.String("foveation", "auto", "Foveation policy: auto, fixed, eye, off")
@@ -60,6 +153,15 @@ func runServe(args []string) error {
 	if (*certFile != "") != (*keyFile != "") {
 		return fmt.Errorf("--cert and --key must be set together")
 	}
+	// Validate the pinned advertise IP before anything binds or renders,
+	// and export it so transport discovery (pairing URLs, QR primary,
+	// advertised WebTransportURL, cert SANs) prioritizes it.
+	advertiseIP, err := resolveAdvertiseIP(*advertiseIPFlag)
+	if err != nil {
+		return err
+	}
+	restoreAdvertiseIPEnv := setAdvertiseIPEnv(advertiseIP)
+	defer restoreAdvertiseIPEnv()
 	// Secret input precedence: --token-file > --token > OPENCLOUDXR_TOKEN.
 	// The resolved value is only ever handed to the transport server; it is
 	// never echoed. authSource records where it came from so the pairing
@@ -269,13 +371,9 @@ func runServe(args []string) error {
 		}
 	}
 
-	// Native Go host (spatial audio / loopback / --mic-out capture) decodes
-	// u-law with zero CGO; only the Chromium --url bridge consumes Opus
-	// end-to-end, so it keeps advertising 'opus'.
-	preferredMicCodec := "opus"
-	if bridge == nil {
-		preferredMicCodec = "mulaw"
-	}
+	// Both modes advertise 'mulaw' now: the native Go host decodes u-law
+	// with zero CGO, and --url mode no longer advertises 'opus'.
+	preferredMicCodec := resolvePreferredMicCodec(bridge != nil)
 
 	srv, err = transport.NewServer(transport.ServerConfig{
 		HTTPAddr:            *httpAddr,
@@ -462,6 +560,10 @@ func runServe(args []string) error {
 	fmt.Printf("  Viewer HTTP:       %s://%s\n", viewerScheme, srv.HTTPAddr())
 	fmt.Printf("  Companion UI:      %s://%s/dashboard\n", viewerScheme, srv.HTTPAddr())
 	fmt.Printf("  WebTransport UDP:  https://%s/q72b\n", srv.WTAddr())
+	if advertiseIP != nil {
+		fmt.Printf("  Advertised IP:     %s (--advertise-ip)\n", advertiseIP.String())
+		fmt.Printf("  Advertised WT:     %s\n", advertisedWebTransportURL(advertiseIP, srv.WTAddr()))
+	}
 	if *certFile != "" {
 		fmt.Printf("  TLS:               CA-signed certificate (--cert/--key, HTTPS + WebTransport, no pinning)\n")
 	} else {
@@ -519,7 +621,7 @@ func runServe(args []string) error {
 		fmt.Printf("  VideoToolbox:      live 6-DoF 3D Metal stereo demo %dx%d @ 90 Hz (%d Mbps/eye)\n", encW, encH, *bitrate)
 	}
 	fmt.Println("\nOpen on Meta Quest Browser (no ADB required):")
-	for _, u := range srv.PairingURLs() {
+	for _, u := range prioritizedPairingURLs(srv.PairingURLs(), advertiseIP) {
 		fmt.Printf("  %s\n", u)
 	}
 	if note := pairingAuthNote(sessionOrigin, *noTrace); note != "" && sessionToken != "" {

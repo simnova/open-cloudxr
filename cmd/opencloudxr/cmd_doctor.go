@@ -52,6 +52,7 @@ type doctorReport struct {
 type doctorOptions struct {
 	HTTPAddr           string
 	WTAddr             string
+	AdvertiseIP        string // pinned serve --advertise-ip (or env default); "" = auto-discovery
 	ChromeBin          string
 	CertFile           string
 	KeyFile            string
@@ -68,6 +69,7 @@ func runDoctor(args []string) error {
 	asJSON := fs.Bool("json", false, "Emit machine-readable JSON report")
 	httpAddr := fs.String("http", ":8080", "TCP address to probe for the embedded viewer")
 	wtAddr := fs.String("wt", ":4433", "UDP address to probe for WebTransport")
+	advertiseIP := fs.String("advertise-ip", os.Getenv(transport.AdvertiseIPEnv), "IP serve would advertise in the pairing URL/QR (default: "+transport.AdvertiseIPEnv+" env)")
 	chromeBin := fs.String("chrome-bin", "", "Explicit Chrome/Chromium binary for --url mode")
 	certFile := fs.String("cert", "", "CA-signed TLS certificate PEM to validate (requires --key)")
 	keyFile := fs.String("key", "", "CA-signed TLS private key PEM to validate (requires --cert)")
@@ -87,6 +89,7 @@ func runDoctor(args []string) error {
 	rep := collectDoctorReport(doctorOptions{
 		HTTPAddr:           *httpAddr,
 		WTAddr:             *wtAddr,
+		AdvertiseIP:        *advertiseIP,
 		ChromeBin:          *chromeBin,
 		CertFile:           *certFile,
 		KeyFile:            *keyFile,
@@ -131,7 +134,10 @@ func collectDoctorReport(opts doctorOptions) doctorReport {
 	var wg sync.WaitGroup
 	wg.Add(9)
 	go func() { defer wg.Done(); checks[0] = checkHardware(opts.ProbeTimeout) }()
-	go func() { defer wg.Done(); checks[1] = checkLAN() }()
+	go func() {
+		defer wg.Done()
+		checks[1] = checkLANEndpoints(transport.DiscoverLANEndpoints(), advertisedIPForDoctor(opts.AdvertiseIP))
+	}()
 	go func() { defer wg.Done(); checks[2] = checkPortBind("tcp", opts.HTTPAddr) }()
 	go func() { defer wg.Done(); checks[3] = checkPortBind("udp", opts.WTAddr) }()
 	go func() { defer wg.Done(); checks[4] = checkChrome(opts.ChromeBin) }()
@@ -197,17 +203,83 @@ func checkHardware(timeout time.Duration) doctorCheck {
 
 // checkLAN lists active non-loopback IPv4 interfaces.
 func checkLAN() doctorCheck {
-	eps := transport.DiscoverLANEndpoints()
-	if len(eps) == 0 {
+	advertised, _ := transport.AdvertisedIPFromEnv()
+	return checkLANEndpoints(transport.DiscoverLANEndpoints(), advertised)
+}
+
+// advertisedIPForDoctor resolves the effective pinned advertise IP for the
+// LAN check: an explicit doctor --advertise-ip wins, then
+// OPENCLOUDXR_ADVERTISE_IP. Invalid values are ignored (doctor stays
+// lenient; serve fails fast on them).
+func advertisedIPForDoctor(raw string) net.IP {
+	if ip, err := transport.ParseAdvertiseIP(raw); err == nil && ip != nil {
+		return ip
+	}
+	ip, _ := transport.AdvertisedIPFromEnv()
+	return ip
+}
+
+// checkLANEndpoints grades a discovered endpoint set. Endpoints are ranked
+// (transport.RankLANEndpoints, with advertised pinned first when set), then:
+//
+//   - no endpoints: WARN (Quest pairing needs Wi-Fi)
+//   - one non-virtual endpoint: PASS, listing the primary (with pinned
+//     detail when the primary is pinned)
+//   - multiple endpoints and/or a virtual primary: WARN even when pinned
+//     (pinned detail is retained), listing primary/alternates and
+//     suggesting --advertise-ip <primaryIP> so the operator pins the
+//     address the Quest must reach (and the QR encodes)
+func checkLANEndpoints(eps []transport.LANEndpoint, advertised net.IP) doctorCheck {
+	if len(eps) == 0 && advertised == nil {
 		return doctorCheck{ID: "lan", Name: "LAN discovery",
 			Status: doctorWarn, Detail: "no non-loopback IPv4 interface found (Quest 3 pairing needs Wi-Fi)"}
 	}
-	ips := make([]string, 0, len(eps))
-	for _, ep := range eps {
-		ips = append(ips, ep.IP.String()+" ("+ep.Interface+")")
+	ranked := transport.PrioritizeAdvertisedEndpoint(eps, advertised)
+	if len(ranked) == 0 {
+		return doctorCheck{ID: "lan", Name: "LAN discovery",
+			Status: doctorWarn, Detail: "no non-loopback IPv4 interface found (Quest 3 pairing needs Wi-Fi)"}
 	}
-	return doctorCheck{ID: "lan", Name: "LAN discovery",
-		Status: doctorPass, Detail: "reachable via " + strings.Join(ips, ", ")}
+	formatEP := func(ep transport.LANEndpoint) string {
+		if ep.Interface != "" {
+			return ep.IP.String() + " (" + ep.Interface + ")"
+		}
+		return ep.IP.String()
+	}
+	primary := ranked[0]
+	altStr := "none"
+	if len(ranked) > 1 {
+		alts := make([]string, 0, len(ranked)-1)
+		for _, ep := range ranked[1:] {
+			alts = append(alts, formatEP(ep))
+		}
+		altStr = strings.Join(alts, ", ")
+	}
+	pinned := advertised != nil && primary.IP.Equal(advertised)
+	virtualPrimary := transport.IsLikelyVirtualInterface(primary.Interface)
+
+	if pinned && len(ranked) == 1 && !virtualPrimary {
+		return doctorCheck{ID: "lan", Name: "LAN discovery", Status: doctorPass,
+			Detail: fmt.Sprintf("primary: %s; pinned via --advertise-ip/%s; alternates: %s",
+				formatEP(primary), transport.AdvertiseIPEnv, altStr)}
+	}
+	if len(ranked) == 1 && !virtualPrimary {
+		return doctorCheck{ID: "lan", Name: "LAN discovery", Status: doctorPass,
+			Detail: fmt.Sprintf("primary: %s; reachable via %s", formatEP(primary), formatEP(primary))}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "primary: %s; ", formatEP(primary))
+	if pinned {
+		fmt.Fprintf(&b, "pinned via --advertise-ip/%s; ", transport.AdvertiseIPEnv)
+	}
+	fmt.Fprintf(&b, "alternates: %s; ", altStr)
+	if len(ranked) > 1 {
+		b.WriteString("multiple LAN endpoints; ")
+	}
+	if virtualPrimary {
+		b.WriteString("virtual primary interface may be unreachable from the Quest; ")
+	}
+	fmt.Fprintf(&b, "pin the LAN address with --advertise-ip %s", primary.IP.String())
+	return doctorCheck{ID: "lan", Name: "LAN discovery", Status: doctorWarn, Detail: b.String()}
 }
 
 // checkTLS validates the production TLS mode: CA-signed --cert/--key when
