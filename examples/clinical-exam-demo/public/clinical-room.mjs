@@ -590,8 +590,8 @@ function ecgSample(p) {
 
 function plethSample(p) {
   // Dicrotic pulse-oximeter waveform.
-  const rise = Math.exp(-Math.pow((p - 0.14) / 0.09, 2));
-  const notch = 0.35 * Math.exp(-Math.pow((p - 0.34) / 0.05, 2));
+  const rise = Math.exp(-(((p - 0.14) / 0.09) ** 2));
+  const notch = 0.35 * Math.exp(-(((p - 0.34) / 0.05) ** 2));
   return Math.max(0, rise + notch - 0.08);
 }
 
@@ -1004,7 +1004,7 @@ export function createRoom(scene) {
     // ExtrudeGeometry (rounded cushions) is non-indexed while Box/Cylinder/
     // Plane/Torus are indexed — normalize so the merge never fails.
     const flat = list.map((g) => (g.index ? g.toNonIndexed() : g));
-    let geo = mergeGeometries(flat, false);
+    const geo = mergeGeometries(flat, false);
     if (ao) bakeGroundAO(geo);
     const mesh = new THREE.Mesh(geo, mat);
     scene.add(mesh);
@@ -1327,7 +1327,7 @@ export function createRoom(scene) {
   // Only nurse/patient speech reaches the glass; raw prompts, interim
   // transcripts and engine tags stay off screen. Bracket tags are stripped.
   function cleanDialogueText(text) {
-    let t = String(text ?? "").replace(/\[[^\]]*\]/g, " ").replace(/\s+/g, " ").trim();
+    const t = String(text ?? "").replace(/\[[^\]]*\]/g, " ").replace(/\s+/g, " ").trim();
     if (!t) return "";
     const low = t.toLowerCase();
     const looksEngine = /(transcrib|hearing you|prep voice|responding|processing|listening|captur|synthes|voice engine|reply source|raw prompt|\bstt\b|\btts\b)/.test(low);

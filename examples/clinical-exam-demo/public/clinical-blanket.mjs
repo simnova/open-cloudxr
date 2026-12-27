@@ -153,7 +153,7 @@ function sheetPoint(u, v, out) {
 
   let x = PX + s2 * hw - Math.sign(s2) * wrap * 0.5 * edge;
   let y = cy - wrap * edge - valley * Math.exp(-((s2 / 0.24) ** 2)) + fold * amp;
-  let z = cz + Math.cos(s2 * FOLD_K + foldPhase(v)) * amp * 0.9 * hanging;
+  const z = cz + Math.cos(s2 * FOLD_K + foldPhase(v)) * amp * 0.9 * hanging;
 
   // Gentle hem scallop + a whisper of asymmetry so it reads handmade.
   if (v > 0.9) y += ((v - 0.9) / 0.1) * 0.007 * Math.sin(s2 * Math.PI * 1.5 + 0.4);

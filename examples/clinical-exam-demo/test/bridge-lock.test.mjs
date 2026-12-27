@@ -51,7 +51,7 @@ const minUtt = (extraSilence = 0) => concatSamples(loudSamples(4800), new Int16A
 function startFakeExam(opts = {}) {
   const recorded = { voiceStatus: [], speaks: [], utterances: [], healthCalls: 0, pendingCalls: 0 };
   const gaze = opts.gaze || "";
-  let pendingDelayMs = opts.pendingDelayMs || 0;
+  const pendingDelayMs = opts.pendingDelayMs || 0;
   let spoken = false;
   const job = opts.pendingJob || null;
   const server = createHttpServer(async (req, res) => {

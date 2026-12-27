@@ -52,6 +52,7 @@ const MAX_TOTAL_WAV_BYTES = 32 * 1024 * 1024;
 const TOP_LEVEL_FIELDS = new Set(["title", "turns"]);
 const TURN_FIELDS = new Set(["name", "target", "text", "wav", "expect", "pauseMs"]);
 const NAME_RE = /^[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$/;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejects ASCII control characters
 const CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
 const RESERVED_NAMES = new Set([
   "abstract", "await", "boolean", "break", "byte", "case", "catch", "char",
@@ -74,7 +75,7 @@ function isRecord(value) {
 }
 
 function hasOwn(record, key) {
-  return Object.prototype.hasOwnProperty.call(record, key);
+  return  Object.hasOwn(record, key);
 }
 
 function assertAllowedKeys(record, allowed, label) {

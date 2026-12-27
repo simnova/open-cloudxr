@@ -345,7 +345,7 @@ export async function runDoctor(opts = {}) {
     `${s(nodeVersion) || "unknown"}${Number.isFinite(nodeMajor) ? ` (major ${nodeMajor})` : ""}`,
     "Install Node.js 22 or newer (e.g. via nvm or Homebrew), then re-run: node demo-doctor.mjs --offline");
 
-  let chipLabel = s(chip) || detectChip(cpusFn);
+  const chipLabel = s(chip) || detectChip(cpusFn);
   let ramValue = null;
   let ramError = "";
   try {

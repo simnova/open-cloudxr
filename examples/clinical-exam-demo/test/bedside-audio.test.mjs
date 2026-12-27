@@ -24,7 +24,7 @@ function installMocks({ xrHost, constant = true }) {
     async resume() { this.state = "running"; }
   }
   if (constant) {
-    FakeContext.prototype.createConstantSource = function () {
+    FakeContext.prototype.createConstantSource = () => {
       const pan = panner;
       const src = {
         offset: { value: 1 },

@@ -45,7 +45,7 @@ function chunkBytes(buf, size) {
 
 function startFakeExam(opts = {}) {
   const recorded = { voiceStatus: [], voiceStatusCalls: 0, speaks: [], utterances: [], healthCalls: 0 };
-  let gazeSeq = opts.gazeSeq || [opts.gaze || ""];
+  const gazeSeq = opts.gazeSeq || [opts.gaze || ""];
   let statusFail = opts.statusFail || 0;
   const server = createHttpServer(async (req, res) => {
     let body = "";

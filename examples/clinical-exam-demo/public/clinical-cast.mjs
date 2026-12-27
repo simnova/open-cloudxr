@@ -575,7 +575,7 @@ function gestureStep(actor, dt, time, anim, isSpeaker) {
   }
   if (anim === "cough" && isSpeaker) {
     const ph = (time * 1.6) % 1;
-    actor.coughPulse = Math.pow(Math.max(0, Math.sin(ph * Math.PI * 2)), 3);
+    actor.coughPulse = Math.max(0, Math.sin(ph * Math.PI * 2)) ** 3;
     post("spine04", actor.coughPulse * 0.26);
     post("spine03", actor.coughPulse * 0.14);
   }
@@ -591,7 +591,7 @@ function gestureStep(actor, dt, time, anim, isSpeaker) {
     actor.group.rotation.y = 0.02 * Math.sin(time * 0.45 + actor.fidgetSeed * 3);
     post("upperleg01.L", fid * 0.3);
     post("upperleg01.R", -fid * 0.3);
-    const bounce = Math.pow(Math.max(0, Math.sin(time * 2.2 + actor.fidgetSeed * 5)), 3) * 0.05;
+    const bounce = Math.max(0, Math.sin(time * 2.2 + actor.fidgetSeed * 5)) ** 3 * 0.05;
     post("lowerleg01.L", bounce * 0.4);
     // Guarded shoulder guard: slight asymmetric lift with pain, hands stay.
     const gR = B["shoulder01.R"] || B["clavicle.R"];

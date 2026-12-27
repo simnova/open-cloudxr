@@ -728,9 +728,9 @@ export function buildSystemPrompt(actor, questionText, history, env) {
 // DISCUSSION of the other role, not an address, and falls through to the
 // clinical-topic / gaze / lastActor chain below.
 const VOCATIVE_NURSE_RE =
-  /^\s*(hey\s+|ok\s+|okay\s+|so\s+|now\s+|excuse me\s+)?nurse\s*[,:\-]/i;
+  /^\s*(hey\s+|ok\s+|okay\s+|so\s+|now\s+|excuse me\s+)?nurse\s*[,:-]/i;
 const VOCATIVE_PATIENT_RE =
-  /^\s*(hey\s+|ok\s+|okay\s+|so\s+|now\s+|excuse me\s+)?patient\s*[,:\-]/i;
+  /^\s*(hey\s+|ok\s+|okay\s+|so\s+|now\s+|excuse me\s+)?patient\s*[,:-]/i;
 const DIRECTIVE_RE =
   /\b(ask|tell|question for|directed to|address)\b[^.?!]{0,40}\b(the\s+)?(nurse|patient)\b/i;
 

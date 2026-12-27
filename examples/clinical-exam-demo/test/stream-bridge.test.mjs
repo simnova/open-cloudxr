@@ -60,9 +60,9 @@ function startFakeExam(opts = {}) {
   let gazeSeq = opts.gazeSeq || [opts.gaze || ""];
   let healthFail = opts.healthFail || 0;
   let utteranceFail = opts.utteranceFail || 0;
-  let utteranceNull = Boolean(opts.utteranceNull);
+  const utteranceNull = Boolean(opts.utteranceNull);
   let statusFail = opts.statusFail || 0;
-  let statusDelayMs = opts.statusDelayMs || 0;
+  const statusDelayMs = opts.statusDelayMs || 0;
   const statusDelayStages = opts.statusDelayStages || null;
   const server = createHttpServer(async (req, res) => {
     let body = "";

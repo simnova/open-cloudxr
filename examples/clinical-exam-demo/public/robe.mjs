@@ -388,8 +388,8 @@ export function dress(input = {}) {
         const c = Math.cos(t), s = Math.sin(t);
         // rounded (superellipse-ish) section: fullness 0.92 softens flat panels
         const sh = 0.92;
-        const ex = Math.sign(c) * Math.pow(Math.abs(c), sh);
-        const ez = Math.sign(s) * Math.pow(Math.abs(s), sh);
+        const ex = Math.sign(c) * Math.abs(c) ** sh;
+        const ez = Math.sign(s) * Math.abs(s) ** sh;
         const front = Math.max(0, s);
         let x = rx * ex;
         let z = cz + (s >= 0 ? rzFr : rzBk) * ez;
