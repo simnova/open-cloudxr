@@ -607,6 +607,15 @@ class TestMainIntegration(unittest.TestCase):
         self.assertTrue(mod.STATE.ready)
         self.assertEqual(len(fake_model.calls), 1)  # warmup did one transcription
 
+    def test_single_threaded_http_server_for_mlx_stream_affinity(self):
+        # Regression guardrail: MLX binds CPU/GPU streams per-thread and raises
+        # under ThreadingHTTPServer worker threads.
+        import http.server
+
+        mod = _load_stt_parakeet()
+        self.assertIs(mod.HTTPServer, http.server.HTTPServer)
+        self.assertFalse(issubclass(mod.HTTPServer, http.server.ThreadingHTTPServer))
+
 
 if __name__ == "__main__":
     unittest.main()

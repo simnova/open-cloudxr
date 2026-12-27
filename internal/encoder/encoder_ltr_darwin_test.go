@@ -132,9 +132,15 @@ func TestLTRRecovery(t *testing.T) {
 	)
 	for _, f := range got {
 		if f.Status != 0 {
+			if f.PairID < 24 {
+				t.Fatalf("unexpected pre-IDR status error: eye=%d pair=%d status=%d (LTR recovery must not bump epoch or drop in-flight pairs)", f.Eye, f.PairID, f.Status)
+			}
 			t.Logf("status error: eye=%d pair=%d status=%d isKey=%v isLTRRefresh=%v", f.Eye, f.PairID, f.Status, f.IsKey, f.IsLTRRefresh)
 			statusErrors++
 			continue
+		}
+		if f.PairID < 24 && f.CodecEpoch != 1 {
+			t.Fatalf("LTR recovery bumped CodecEpoch to %d on pair %d (want 1)", f.CodecEpoch, f.PairID)
 		}
 		if f.HasLTRToken {
 			tokenCount++

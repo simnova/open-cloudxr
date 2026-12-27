@@ -3,7 +3,8 @@
 // and clinical-cast.mjs liveMotionEnvelope playback.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createExamHolder, createExamServer, extractMotionPrompt, applyMotion } from "../server.mjs";
+import { createServer } from "node:http";
+import { createExamHolder, createExamServer, extractMotionPrompt, applyMotion, triggerLiveMotion } from "../server.mjs";
 import { liveMotionEnvelope } from "../public/clinical-cast.mjs";
 
 test("(live-motion1) extractMotionPrompt maps exam action cues and ignores normal dialogue", () => {
@@ -74,5 +75,28 @@ test("(live-motion3) /hook/motion and /motion/current.json store clip and bump m
     assert.throws(() => applyMotion(holder, { actor: "patient", frames: 1, duration: 3, tracks: {} }));
   } finally {
     await new Promise((res) => httpServer.close(res));
+  }
+});
+
+test("(live-motion4) triggerLiveMotion defaults to 8 fast steps", async () => {
+  const holder = createExamHolder();
+  let seen = null;
+  const mockMotion = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => { raw += c; });
+    req.on("end", () => {
+      seen = JSON.parse(raw);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, frames: 2, duration: 1.0, tracks: { "upperarm01.L": [0, 0, 0, 0, 0, 0] } }));
+    });
+  });
+  await new Promise((res) => mockMotion.listen(0, "127.0.0.1", res));
+  try {
+    const { port } = mockMotion.address();
+    const saved = await triggerLiveMotion(holder, "patient", "Raise left arm.", { motionUrl: `http://127.0.0.1:${port}` });
+    assert.ok(saved);
+    assert.equal(seen.steps, 8);
+  } finally {
+    await new Promise((res) => mockMotion.close(res));
   }
 });

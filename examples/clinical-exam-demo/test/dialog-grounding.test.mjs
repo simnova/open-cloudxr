@@ -200,6 +200,10 @@ test("(G6) responder: sweat grounded, heart-rate only vitals, no nurse echo", ()
   assert.match(n.text, /Maria Alvarez/);
   assert.match(n.text, /he can describe/i);
   assert.ok(!/charting his vitals/i.test(n.text));
+  // ECG / troponin status questions must answer honestly instead of falling back to intro.
+  const ecg = scriptedReply("Maria, is an ECG or troponin available yet?", "history", "nurse");
+  assert.equal(ecg.text, "No E C G result is available yet. No lab results are available yet.");
+  assert.equal(validateActorOutput("nurse", ecg.text, "Maria, is an ECG or troponin available yet?").ok, true);
 });
 
 test("(G7) history is speaker-first: nurse run cannot wipe patient context", () => {

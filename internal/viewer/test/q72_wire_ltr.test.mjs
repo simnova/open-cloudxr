@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { DecodeWorkerEngine } from "../web/q72-decode-worker.mjs";
 import {
   decodeFrameHeader,
   decodeLtrAck,
@@ -138,4 +139,29 @@ test("Q72F strict validation for LTR flag/token encoding", () => {
   // Sanity: token-bearing header keeps reserved2 value as token.
   const dec = decodeFrameHeader(raw);
   assert.equal(dec.ltrToken, 77);
+});
+
+test("DecodeWorkerEngine emits ltrAck only on _onDecoded (post-DPB), never on submit", () => {
+  const events = [];
+  const eng = new DecodeWorkerEngine((msg) => events.push(msg), { nowFn: () => 100 });
+  const h = {
+    eye: 0,
+    poseSeq: 42,
+    epoch: 1,
+    sampleMs: 90,
+    _recvMs: 95,
+    auLen: 512,
+    isKey: false,
+    hasLtrToken: true,
+    ltrToken: 99,
+    c2w: identMat4(),
+    proj: identMat4(),
+  };
+  eng.pendingDecode[0].set(42, h);
+  assert.equal(events.filter((e) => e.type === "ltrAck").length, 0);
+  eng._onDecoded(0, { timestamp: 42, close() {} });
+  const acks = events.filter((e) => e.type === "ltrAck");
+  assert.equal(acks.length, 1);
+  assert.equal(acks[0].eye, 0);
+  assert.equal(acks[0].token, 99);
 });
