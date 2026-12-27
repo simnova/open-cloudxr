@@ -20,21 +20,22 @@ func TestMicSinkWAVHeaderAndClosePatch(t *testing.T) {
 	}
 
 	samples := []int16{0, 1, -1, 1234, -1234, 32767, -32768}
-	if n, err := sink.WritePCM16(samples); err != nil || n != len(samples) {
+	n, err := sink.WritePCM16(samples)
+	if err != nil || n != len(samples) {
 		t.Fatalf("WritePCM16 = (%d, %v), want (%d, nil)", n, err, len(samples))
 	}
 	wantData := len(samples) * 2
 	if got := sink.BytesWritten(); got != int64(wantData) {
 		t.Fatalf("BytesWritten = %d, want %d", got, wantData)
 	}
-	if err := sink.Close(); err != nil {
+	if err = sink.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	// Idempotent close, and writes after close fail cleanly.
-	if err := sink.Close(); err != nil {
+	if err = sink.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
 	}
-	if _, err := sink.WritePCM16(samples); err == nil {
+	if _, err = sink.WritePCM16(samples); err == nil {
 		t.Fatal("expected write after Close to fail")
 	}
 
@@ -90,10 +91,10 @@ func TestMicSinkRawPCM16LE(t *testing.T) {
 		t.Fatal("expected non-.wav path to stream raw PCM16LE")
 	}
 	samples := []int16{100, -100, 32000, -32000}
-	if _, err := sink.WritePCM16(samples); err != nil {
+	if _, err = sink.WritePCM16(samples); err != nil {
 		t.Fatalf("WritePCM16: %v", err)
 	}
-	if err := sink.Close(); err != nil {
+	if err = sink.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	raw, err := os.ReadFile(path)
@@ -128,8 +129,8 @@ func TestMicSinkConcurrentWrites(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < perWriter; i++ {
-				if _, err := sink.WritePCM16(block); err != nil {
-					t.Errorf("concurrent WritePCM16: %v", err)
+				if _, werr := sink.WritePCM16(block); werr != nil {
+					t.Errorf("concurrent WritePCM16: %v", werr)
 					return
 				}
 			}
@@ -140,7 +141,7 @@ func TestMicSinkConcurrentWrites(t *testing.T) {
 	if got := sink.BytesWritten(); got != wantData {
 		t.Fatalf("BytesWritten = %d, want %d", got, wantData)
 	}
-	if err := sink.Close(); err != nil {
+	if err = sink.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	st, err := os.Stat(path)

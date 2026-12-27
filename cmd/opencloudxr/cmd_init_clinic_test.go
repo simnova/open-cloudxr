@@ -246,7 +246,7 @@ func TestInitClinicGeneratesValidChainFilesAndSummary(t *testing.T) {
 	}
 
 	// Chain: leaf signed by CA, verifies for ServerAuth by DNS and IP.
-	if err := leaf.CheckSignatureFrom(ca); err != nil {
+	if err = leaf.CheckSignatureFrom(ca); err != nil {
 		t.Fatalf("leaf.CheckSignatureFrom(CA): %v", err)
 	}
 	verifyClinicLeaf(t, ca, leaf, "localhost")

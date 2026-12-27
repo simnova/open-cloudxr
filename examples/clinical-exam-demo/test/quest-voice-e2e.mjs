@@ -1164,7 +1164,7 @@ async function main() {
     }
 
     if (cli.scenario) {
-      const { Client } = await import('colyseus.js');
+      const { Client } = await import('@colyseus/sdk');
       observer = await new Client(EXAM_BASE.replace(/^http/, 'ws')).joinOrCreate('exam');
     }
     if (mac) {

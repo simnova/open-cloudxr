@@ -460,11 +460,12 @@ func runServe(args []string) error {
 		fmt.Printf("  Metrics Auth:      separate read-only token required for /api/metrics\n")
 	}
 	fmt.Printf("  Foveation mode:    %s\n", fovMode)
-	if *noTrace {
+	switch {
+	case *noTrace:
 		fmt.Printf("  Motion Trace:      disabled (--no-trace; no flight recorder, no pose logging)\n")
-	} else if *recordTrace != "" {
+	case *recordTrace != "":
 		fmt.Printf("  Motion Trace:      recording 90 Hz 6-DoF poses -> %s\n", *recordTrace)
-	} else {
+	default:
 		fmt.Printf("  Motion Trace:      3-min rolling flight recorder active (POST /api/trace/save)\n")
 	}
 	if *enableAudio {

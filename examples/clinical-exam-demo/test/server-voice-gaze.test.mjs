@@ -24,7 +24,7 @@ import {
   GAZE_TTL_MS,
   VOICE_STAGES,
 } from "../server.mjs";
-import { Client } from "colyseus.js";
+import { Client } from "@colyseus/sdk";
 
 function makeTestWavBase64(seconds = 0.5, sampleRate = 22050, freq = 330) {
   const n = Math.round(seconds * sampleRate);

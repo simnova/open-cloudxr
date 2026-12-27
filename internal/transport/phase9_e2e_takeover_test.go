@@ -180,7 +180,7 @@ func TestPhase9_E2E_TwoClientTakeoverAndAuth(t *testing.T) {
 	phase9WaitSessGen(t, srv, 1)
 	gen1 := srv.currentSessGen()
 
-	if err := client1.SendDatagram(phase9PoseDatagram(1, 100)); err != nil {
+	if err = client1.SendDatagram(phase9PoseDatagram(1, 100)); err != nil {
 		t.Fatalf("client 1 SendDatagram: %v", err)
 	}
 	phase9WaitPoses(t, srv, 1)
@@ -217,11 +217,11 @@ func TestPhase9_E2E_TwoClientTakeoverAndAuth(t *testing.T) {
 	if !srv.Connected() {
 		t.Fatal("client 1 was disconnected by a rejected handshake")
 	}
-	if err := client1.Context().Err(); err != nil {
+	if err = client1.Context().Err(); err != nil {
 		t.Fatalf("client 1 session closed by a rejected handshake: %v", err)
 	}
 	// Prove the live session still accepts datagrams.
-	if err := client1.SendDatagram(phase9PoseDatagram(2, 200)); err != nil {
+	if err = client1.SendDatagram(phase9PoseDatagram(2, 200)); err != nil {
 		t.Fatalf("client 1 SendDatagram after rejected handshakes: %v", err)
 	}
 	phase9WaitPoses(t, srv, 2)

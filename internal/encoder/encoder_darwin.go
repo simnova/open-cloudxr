@@ -85,7 +85,7 @@ func Open(cfg Config, onFrame FrameHandler) (*Session, error) {
 		return nil, fmt.Errorf("encoder: create shader dir: %w", err)
 	}
 	shaderPath := filepath.Join(tmpDir, "metal_bgra_nv12_72b.metal")
-	if err := os.WriteFile(shaderPath, shaders.BGRANV12, 0o600); err != nil {
+	if err = os.WriteFile(shaderPath, shaders.BGRANV12, 0o600); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return nil, fmt.Errorf("encoder: write shader: %w", err)
 	}

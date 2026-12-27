@@ -56,7 +56,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { Client } from "colyseus.js";
+import { Client } from "@colyseus/sdk";
 import { createExamServer } from "../server.mjs";
 import { OVR_VISEMES } from "../visemes.mjs";
 

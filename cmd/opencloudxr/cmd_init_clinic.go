@@ -402,7 +402,7 @@ func ensureClinicDir(dir string) error {
 		}
 		// An explicit clinic dir holds private keys/tokens: tighten a
 		// pre-existing directory to 0700 as well (never group/world access).
-		if err := os.Chmod(dir, initClinicDirMode); err != nil {
+		if err = os.Chmod(dir, initClinicDirMode); err != nil {
 			return fmt.Errorf("init-clinic: chmod directory %s: %w", dir, err)
 		}
 		return nil
@@ -494,33 +494,33 @@ func writeInitClinicSummary(w io.Writer, dir string, dns []string, ips []net.IP)
 	caCertPath := filepath.Join(dir, "ca.crt")
 	caKeyPath := filepath.Join(dir, "ca.key")
 
-	fmt.Fprintf(w, "opencloudxr init-clinic: clinic TLS material ready in %s\n\n", dir)
-	fmt.Fprintf(w, "Generated files:\n")
-	fmt.Fprintf(w, "  %s %04o  %s\n", caCertPath, initClinicCertMode, "clinic CA certificate (copy ONLY this file to Quest 3)")
-	fmt.Fprintf(w, "  %s %04o  %s\n", caKeyPath, initClinicSecretMode, "clinic CA private key (stays on this Mac host; NEVER copy to Quest 3; ca.key never leaves this host)")
-	fmt.Fprintf(w, "  %s %04o  %s\n", certPath, initClinicCertMode, "server leaf certificate (signed by ca.crt)")
-	fmt.Fprintf(w, "  %s %04o  %s\n", keyPath, initClinicSecretMode, "server leaf private key")
-	fmt.Fprintf(w, "  %s %04o  %s\n", sessionPath, initClinicSecretMode, "session auth token (64 hex chars)")
-	fmt.Fprintf(w, "  %s %04o  %s\n", metricsPath, initClinicSecretMode, "read-only metrics token (64 hex chars)")
+	_, _ = fmt.Fprintf(w, "opencloudxr init-clinic: clinic TLS material ready in %s\n\n", dir)
+	_, _ = fmt.Fprintf(w, "Generated files:\n")
+	_, _ = fmt.Fprintf(w, "  %s %04o  %s\n", caCertPath, initClinicCertMode, "clinic CA certificate (copy ONLY this file to Quest 3)")
+	_, _ = fmt.Fprintf(w, "  %s %04o  %s\n", caKeyPath, initClinicSecretMode, "clinic CA private key (stays on this Mac host; NEVER copy to Quest 3; ca.key never leaves this host)")
+	_, _ = fmt.Fprintf(w, "  %s %04o  %s\n", certPath, initClinicCertMode, "server leaf certificate (signed by ca.crt)")
+	_, _ = fmt.Fprintf(w, "  %s %04o  %s\n", keyPath, initClinicSecretMode, "server leaf private key")
+	_, _ = fmt.Fprintf(w, "  %s %04o  %s\n", sessionPath, initClinicSecretMode, "session auth token (64 hex chars)")
+	_, _ = fmt.Fprintf(w, "  %s %04o  %s\n", metricsPath, initClinicSecretMode, "read-only metrics token (64 hex chars)")
 
 	ipStrs := make([]string, len(ips))
 	for i, ip := range ips {
 		ipStrs[i] = ip.String()
 	}
-	fmt.Fprintf(w, "\nSANs: DNS %s; IP %s\n", strings.Join(dns, ", "), strings.Join(ipStrs, ", "))
+	_, _ = fmt.Fprintf(w, "\nSANs: DNS %s; IP %s\n", strings.Join(dns, ", "), strings.Join(ipStrs, ", "))
 
-	fmt.Fprintf(w, "\nQuest 3 CA install (once per headset):\n")
-	fmt.Fprintf(w, "  1. Copy ONLY ca.crt to the headset (USB/adb push or a local file share).\n")
-	fmt.Fprintf(w, "  2. Settings -> Security -> Encryption & credentials -> Install a certificate -> CA certificate.\n")
-	fmt.Fprintf(w, "  3. Pick ca.crt and confirm.\n")
-	fmt.Fprintf(w, "  Quest Browser/WebView trust user-installed CAs for HTTPS; apps that pin\n")
-	fmt.Fprintf(w, "  certificates may still reject this CA. Never copy ca.key or either token to the headset.\n")
+	_, _ = fmt.Fprintf(w, "\nQuest 3 CA install (once per headset):\n")
+	_, _ = fmt.Fprintf(w, "  1. Copy ONLY ca.crt to the headset (USB/adb push or a local file share).\n")
+	_, _ = fmt.Fprintf(w, "  2. Settings -> Security -> Encryption & credentials -> Install a certificate -> CA certificate.\n")
+	_, _ = fmt.Fprintf(w, "  3. Pick ca.crt and confirm.\n")
+	_, _ = fmt.Fprintf(w, "  Quest Browser/WebView trust user-installed CAs for HTTPS; apps that pin\n")
+	_, _ = fmt.Fprintf(w, "  certificates may still reject this CA. Never copy ca.key or either token to the headset.\n")
 
-	fmt.Fprintf(w, "\nPreflight:\n")
-	fmt.Fprintf(w, "  opencloudxr doctor --cert %s --key %s --token-file %s\n",
+	_, _ = fmt.Fprintf(w, "\nPreflight:\n")
+	_, _ = fmt.Fprintf(w, "  opencloudxr doctor --cert %s --key %s --token-file %s\n",
 		shellQuotePath(certPath), shellQuotePath(keyPath), shellQuotePath(sessionPath))
-	fmt.Fprintf(w, "\nServe:\n")
-	fmt.Fprintf(w, "  OPENCLOUDXR_METRICS_TOKEN=\"$(cat %s)\" opencloudxr serve --cert %s --key %s --token-file %s --no-trace\n",
+	_, _ = fmt.Fprintf(w, "\nServe:\n")
+	_, _ = fmt.Fprintf(w, "  OPENCLOUDXR_METRICS_TOKEN=\"$(cat %s)\" opencloudxr serve --cert %s --key %s --token-file %s --no-trace\n",
 		shellQuotePath(metricsPath), shellQuotePath(certPath), shellQuotePath(keyPath), shellQuotePath(sessionPath))
 }
 

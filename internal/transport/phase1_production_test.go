@@ -110,7 +110,7 @@ func TestPhase1_TokenAuthAndTakeoverGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServer token mode: %v", err)
 	}
-	if err := srv.Start(context.Background()); err != nil {
+	if err = srv.Start(context.Background()); err != nil {
 		t.Fatalf("srv.Start CA mode: %v", err)
 	}
 	defer func() {

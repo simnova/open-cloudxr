@@ -1,13 +1,13 @@
 // Clinical exam demo server: Colyseus (ws) + plain HTTP hooks + static
 // hosting for public/, all on one port (default 2567).
 //
-// Colyseus 0.16 notes (verified against the installed packages):
+// Colyseus 0.18 notes (verified against the installed packages):
 //   - Server/Room come from @colyseus/core, transport from
-//     @colyseus/ws-transport, schema types from @colyseus/schema 3.x.
+//     @colyseus/ws-transport, schema types from @colyseus/schema 5.x.
 //   - Passing an existing http.Server to WebSocketTransport and then
 //     new Server({ transport }) preserves our request listeners for
 //     non-matchmaking routes (attachMatchMakingRoutes chains them).
-//   - @colyseus/schema 3.x type() decorators are applied manually here
+//   - @colyseus/schema 5.x type() decorators are applied manually here
 //     because this is plain ESM Node with no TypeScript/decorator syntax.
 //
 // Run: npm start            (PORT env overrides the default 2567)
@@ -1126,10 +1126,35 @@ export function createRequestHandler(holder) {
 // ----------------------------------------------------------------- factory
 
 export function createExamServer({ holder = createExamHolder(), greet = false } = {}) {
-  const httpServer = createServer(createRequestHandler(holder));
+  const appHandler = createRequestHandler(holder);
+  const httpServer = createServer();
   const transport = new WebSocketTransport({ server: httpServer });
   const server = new Server({ transport, greet, gracefullyShutdown: false });
   server.define("exam", createExamRoomClass(holder));
+
+  // Colyseus 0.18 attaches @colyseus/better-call directly onto httpServer's
+  // "request" event. Route /matchmake/* exclusively to Colyseus and all other
+  // HTTP routes to appHandler so neither sends duplicate headers/404s.
+  let colyseusListeners = [];
+  const installRouter = () => {
+    const extra = httpServer.listeners("request").filter((fn) => fn !== router);
+    if (extra.length > 0) {
+      colyseusListeners = colyseusListeners.concat(extra);
+      for (const fn of extra) httpServer.removeListener("request", fn);
+    }
+    if (!httpServer.listeners("request").includes(router)) {
+      httpServer.on("request", router);
+    }
+  };
+  function router(req, res) {
+    const u = req.url || "";
+    if (u.startsWith("/matchmake") && colyseusListeners.length > 0) {
+      for (const fn of colyseusListeners) fn.call(httpServer, req, res);
+      return;
+    }
+    return appHandler(req, res);
+  }
+  installRouter();
 
   let port = null;
   return {
@@ -1143,6 +1168,7 @@ export function createExamServer({ holder = createExamHolder(), greet = false } 
     },
     async listen(p = 2567, host = "127.0.0.1") {
       await server.listen(p, host);
+      installRouter();
       const addr = httpServer.address();
       port = addr && typeof addr === "object" ? addr.port : p;
       return port;

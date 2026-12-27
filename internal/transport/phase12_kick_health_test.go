@@ -83,7 +83,7 @@ func TestPhase12E2EKickDisconnectsAndNextClientConnects(t *testing.T) {
 	}
 	phase9WaitSessGen(t, srv, 1)
 	gen1 := srv.currentSessGen()
-	if err := client1.SendDatagram(phase9PoseDatagram(1, 100)); err != nil {
+	if err = client1.SendDatagram(phase9PoseDatagram(1, 100)); err != nil {
 		t.Fatalf("client 1 SendDatagram: %v", err)
 	}
 	phase9WaitPoses(t, srv, 1)
@@ -97,7 +97,7 @@ func TestPhase12E2EKickDisconnectsAndNextClientConnects(t *testing.T) {
 		Kicked  bool   `json:"kicked"`
 		SessGen uint64 `json:"sessGen"`
 	}
-	if err := json.Unmarshal([]byte(body), &ack); err != nil {
+	if err = json.Unmarshal([]byte(body), &ack); err != nil {
 		t.Fatalf("kick response %q: %v", body, err)
 	}
 	if !ack.Kicked || ack.SessGen != gen1+1 {
@@ -168,7 +168,7 @@ func TestPhase12E2EDoubleKickConflict(t *testing.T) {
 	defer func() { _ = client.CloseWithError(0, "done") }()
 	phase9WaitSessGen(t, srv, 1)
 
-	if resp, body := phase12Post(t, kickURL, phase9SessionToken, "", "{}"); resp.StatusCode != http.StatusOK {
+	if resp, body = phase12Post(t, kickURL, phase9SessionToken, "", "{}"); resp.StatusCode != http.StatusOK {
 		t.Fatalf("first kick = %d (%s), want 200", resp.StatusCode, body)
 	}
 	// The exported method is directly callable and reports nothing to kick.
