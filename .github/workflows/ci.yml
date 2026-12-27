@@ -67,6 +67,7 @@ jobs:
         working-directory: examples/clinical-exam-demo
         run: |
           npm ci
+          node vendor.mjs
           python3 -m pip install --quiet numpy
 
       - name: Run clinical-exam-demo Node and Python offline tests
