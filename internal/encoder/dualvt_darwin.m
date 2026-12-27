@@ -1107,9 +1107,8 @@ static int q72e_encode_eye(struct q72e *e, int eye, uint64_t pair, int64_t pts,
       ltrDoAck = 1;
       ltrAckToken = e->pendingAckToken[eye];
       e->pendingAckValid[eye] = 0;
-      e->ackedLtrValid[eye] = 1;
     }
-    if (!forceKey && e->pendingLtrRefresh[eye] && e->ackedLtrValid[eye]) {
+    if (!forceKey && e->pendingLtrRefresh[eye] && (e->ackedLtrValid[eye] || ltrDoAck)) {
       ltrDoRefresh = 1;
       e->pendingLtrRefresh[eye] = 0;
       e->slots[eye][slot].wantLtrRefresh = 1;
@@ -1134,7 +1133,7 @@ static int q72e_encode_eye(struct q72e *e, int eye, uint64_t pair, int64_t pts,
       if (forceKey) {
         CFDictionarySetValue(frameDict, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
       }
-      if (stillSetQp && stillUseBaseQp) {
+      if (stillSetQp && stillUseBaseQp && !ltrDoRefresh) {
         int bq = stillSetQp;
         CFNumberRef bqn = CFNumberCreate(NULL, kCFNumberIntType, &bq);
         if (bqn) {
@@ -1178,7 +1177,14 @@ static int q72e_encode_eye(struct q72e *e, int eye, uint64_t pair, int64_t pts,
       // double-free / alias a newer frame that reused the pool index, so this
       // path intentionally does NOT touch nv12busy. The slot is retired
       // (used=0, poolSlot=-1) so the async output path can never clear it.
-      s->used = 0; s->poolSlot = -1;
+      s->used = 0; s->poolSlot = -1; s->wantLtrRefresh = 0;
+      if (ltrDoAck && !e->pendingAckValid[eye]) {
+        e->pendingAckToken[eye] = ltrAckToken;
+        e->pendingAckValid[eye] = 1;
+      }
+      if (ltrDoRefresh) {
+        e->pendingLtrRefresh[eye] = 1;
+      }
       pthread_cond_broadcast(&e->readyCond);
       if (es == kVTVideoEncoderNotReadyErr) { e->droppedEye[eye]++; }
       else if (!e->bad) { q72e_fault_locked(e, "EncodeFrame rejected"); }
@@ -1191,6 +1197,7 @@ static int q72e_encode_eye(struct q72e *e, int eye, uint64_t pair, int64_t pts,
     return (es == kVTVideoEncoderNotReadyErr) ? 1 : -101;
   }
   pthread_mutex_lock(&e->lock);
+  if (ltrDoAck) e->ackedLtrValid[eye] = 1;
   e->admittedEye[eye]++;
   pthread_mutex_unlock(&e->lock);
   return 0;
