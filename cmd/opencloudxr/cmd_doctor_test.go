@@ -268,6 +268,77 @@ func TestCheckLANEndpointsPinnedMultipleOrVirtualWarns(t *testing.T) {
 	}
 }
 
+func TestAdvertisedIPForDoctorExplicitEmptyAndInvalid(t *testing.T) {
+	// A valid env pin is present throughout: neither an explicit empty
+	// flag nor an explicit invalid flag may fall through to it.
+	t.Setenv(transport.AdvertiseIPEnv, "192.0.2.123")
+
+	// Valid explicit pin wins.
+	ip, err := advertisedIPForDoctor("10.0.0.5")
+	if err != nil || ip == nil || ip.String() != "10.0.0.5" {
+		t.Fatalf("advertisedIPForDoctor(valid) = (%v, %v), want (10.0.0.5, nil)", ip, err)
+	}
+
+	// Explicit --advertise-ip="" is respected: no pin, despite the env var.
+	// (runDoctor seeds the flag default from the env, so an explicit ""
+	// overwriting that default must mean auto-discovery.)
+	ip, err = advertisedIPForDoctor("")
+	if err != nil || ip != nil {
+		t.Fatalf("advertisedIPForDoctor(\"\") = (%v, %v), want (nil, nil) with env set", ip, err)
+	}
+	// The resolved empty pin grades as unpinned auto-discovery.
+	c := checkLANEndpoints([]transport.LANEndpoint{doctorEP("en0", "192.168.1.10")}, ip)
+	if c.Status != doctorPass || strings.Contains(c.Detail, "pinned") {
+		t.Fatalf("explicit-empty LAN check = %s (%s), want PASS unpinned", c.Status, c.Detail)
+	}
+
+	// Explicit invalid value is an error (surfaced as WARN by the caller),
+	// never a silent fall-through to the valid env pin.
+	for _, raw := range []string{"bogus", "127.0.0.1"} {
+		ip, err = advertisedIPForDoctor(raw)
+		if err == nil || ip != nil {
+			t.Fatalf("advertisedIPForDoctor(%q) = (%v, %v), want (nil, error)", raw, ip, err)
+		}
+		if !strings.Contains(err.Error(), raw) {
+			t.Fatalf("advertisedIPForDoctor(%q) err = %v, want it to name the value", raw, err)
+		}
+	}
+}
+
+func TestCollectDoctorReportInvalidAdvertiseIPWarns(t *testing.T) {
+	// Even with a valid env pin set, an invalid explicit --advertise-ip
+	// must produce a WARN LAN diagnostic naming the bad value instead of
+	// silently grading against the env pin.
+	t.Setenv(transport.AdvertiseIPEnv, "192.0.2.123")
+	rep := collectDoctorReport(doctorOptions{
+		HTTPAddr:     "127.0.0.1:0",
+		WTAddr:       "127.0.0.1:0",
+		AdvertiseIP:  "bogus",
+		ProbeTimeout: 1200 * time.Millisecond,
+		ADBTimeout:   300 * time.Millisecond,
+	})
+	var lan *doctorCheck
+	for i := range rep.Checks {
+		if rep.Checks[i].ID == "lan" {
+			lan = &rep.Checks[i]
+		}
+	}
+	if lan == nil {
+		t.Fatal("report has no lan check")
+	}
+	if lan.Status != doctorWarn {
+		t.Fatalf("invalid --advertise-ip lan = %s (%s), want WARN", lan.Status, lan.Detail)
+	}
+	for _, want := range []string{"invalid --advertise-ip", "bogus"} {
+		if !strings.Contains(lan.Detail, want) {
+			t.Fatalf("invalid --advertise-ip lan detail %q missing %q", lan.Detail, want)
+		}
+	}
+	if strings.Contains(lan.Detail, "pinned via") {
+		t.Fatalf("invalid --advertise-ip must not fall through to env pin: %s", lan.Detail)
+	}
+}
+
 func TestCheckADBIsNeverFail(t *testing.T) {
 	c := checkADB(300 * time.Millisecond)
 	if c.Status == doctorFail {

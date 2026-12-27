@@ -202,10 +202,10 @@ func RankLANEndpoints(eps []LANEndpoint) []LANEndpoint {
 // ParseAdvertiseIP validates an operator-supplied advertise IP (the
 // --advertise-ip flag / OPENCLOUDXR_ADVERTISE_IP value). Empty input is
 // "no override" (nil, nil). Bracketed IPv6 ("[fd00::1]") is accepted.
-// Hostnames, host:port forms, zones, unspecified and multicast addresses
-// are rejected: the result must be a plain unicast IPv4 or IPv6 address
-// usable verbatim in a pairing URL. IPv4 results are normalized to the
-// 4-byte form.
+// Hostnames, host:port forms, zones, unspecified, multicast, loopback,
+// and link-local (unicast or multicast) addresses are rejected: the result
+// must be a plain unicast IPv4 or IPv6 address usable verbatim in a pairing
+// URL. IPv4 results are normalized to the 4-byte form.
 func ParseAdvertiseIP(raw string) (net.IP, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -220,6 +220,15 @@ func ParseAdvertiseIP(raw string) (net.IP, error) {
 	ip := net.ParseIP(s)
 	if ip == nil {
 		return nil, fmt.Errorf("invalid advertise IP %q: not an IPv4 or IPv6 address", raw)
+	}
+	if ip.IsLoopback() {
+		return nil, fmt.Errorf("invalid advertise IP %q: loopback addresses are not reachable from the Quest; use a LAN address", raw)
+	}
+	if ip.IsLinkLocalUnicast() {
+		return nil, fmt.Errorf("invalid advertise IP %q: link-local unicast addresses are not routable from the Quest; use a LAN address", raw)
+	}
+	if ip.IsLinkLocalMulticast() {
+		return nil, fmt.Errorf("invalid advertise IP %q: link-local multicast addresses are not unicast LAN addresses", raw)
 	}
 	if ip.IsUnspecified() || ip.IsMulticast() {
 		return nil, fmt.Errorf("invalid advertise IP %q: must be a unicast address", raw)

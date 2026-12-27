@@ -141,8 +141,6 @@ func TestParseAdvertiseIP(t *testing.T) {
 		{"fd00::42", "fd00::42"},
 		{"[fd00::42]", "fd00::42"},
 		{"2001:db8::1", "2001:db8::1"},
-		{"127.0.0.1", "127.0.0.1"},
-		{"::1", "::1"},
 	}
 	for _, tc := range valid {
 		ip, err := ParseAdvertiseIP(tc.in)
@@ -160,10 +158,26 @@ func TestParseAdvertiseIP(t *testing.T) {
 		"not-an-ip", "example.com", "localhost", "192.168.1.999",
 		"256.256.256.256", "192.168.1", "1.2.3.4:8080", "[fd00::1]:4433",
 		"0.0.0.0", "::", "224.0.0.1", "fd00::1%en0",
+		// Loopback and link-local addresses can never be reached by a
+		// Quest on the clinic LAN, so they are not valid pins.
+		"127.0.0.1", "::1", "169.254.1.1", "fe80::1", "ff02::1",
 	}
 	for _, in := range invalid {
 		if ip, err := ParseAdvertiseIP(in); err == nil {
 			t.Fatalf("ParseAdvertiseIP(%q) = %v, want error", in, ip)
+		}
+	}
+	// Rejection messages must say why loopback/link-local pins are invalid.
+	for in, want := range map[string]string{
+		"127.0.0.1":   "loopback",
+		"::1":         "loopback",
+		"169.254.1.1": "link-local unicast",
+		"fe80::1":     "link-local unicast",
+		"ff02::1":     "link-local multicast",
+		"224.0.0.1":   "link-local multicast",
+	} {
+		if _, err := ParseAdvertiseIP(in); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("ParseAdvertiseIP(%q) err = %v, want mention of %q", in, err, want)
 		}
 	}
 }

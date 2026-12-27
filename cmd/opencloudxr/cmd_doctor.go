@@ -52,7 +52,7 @@ type doctorReport struct {
 type doctorOptions struct {
 	HTTPAddr           string
 	WTAddr             string
-	AdvertiseIP        string // pinned serve --advertise-ip (or env default); "" = auto-discovery
+	AdvertiseIP        string // resolved --advertise-ip flag value (runDoctor defaults it from env); "" = auto-discovery, no env fallback
 	ChromeBin          string
 	CertFile           string
 	KeyFile            string
@@ -136,7 +136,13 @@ func collectDoctorReport(opts doctorOptions) doctorReport {
 	go func() { defer wg.Done(); checks[0] = checkHardware(opts.ProbeTimeout) }()
 	go func() {
 		defer wg.Done()
-		checks[1] = checkLANEndpoints(transport.DiscoverLANEndpoints(), advertisedIPForDoctor(opts.AdvertiseIP))
+		advertised, advErr := advertisedIPForDoctor(opts.AdvertiseIP)
+		if advErr != nil {
+			checks[1] = doctorCheck{ID: "lan", Name: "LAN discovery", Status: doctorWarn,
+				Detail: fmt.Sprintf("invalid --advertise-ip: %v (serve would fail fast on this value; fix it or clear --advertise-ip to auto-discover)", advErr)}
+			return
+		}
+		checks[1] = checkLANEndpoints(transport.DiscoverLANEndpoints(), advertised)
 	}()
 	go func() { defer wg.Done(); checks[2] = checkPortBind("tcp", opts.HTTPAddr) }()
 	go func() { defer wg.Done(); checks[3] = checkPortBind("udp", opts.WTAddr) }()
@@ -207,16 +213,16 @@ func checkLAN() doctorCheck {
 	return checkLANEndpoints(transport.DiscoverLANEndpoints(), advertised)
 }
 
-// advertisedIPForDoctor resolves the effective pinned advertise IP for the
-// LAN check: an explicit doctor --advertise-ip wins, then
-// OPENCLOUDXR_ADVERTISE_IP. Invalid values are ignored (doctor stays
-// lenient; serve fails fast on them).
-func advertisedIPForDoctor(raw string) net.IP {
-	if ip, err := transport.ParseAdvertiseIP(raw); err == nil && ip != nil {
-		return ip
-	}
-	ip, _ := transport.AdvertisedIPFromEnv()
-	return ip
+// advertisedIPForDoctor resolves the pinned advertise IP for the LAN
+// check from the already-resolved --advertise-ip flag value. runDoctor
+// seeds that flag's default from OPENCLOUDXR_ADVERTISE_IP, so a valid env
+// pin still arrives here as raw when the flag is not passed. An explicit
+// --advertise-ip="" arrives as "" and is respected (auto-discovery, no
+// env fallback), and an explicit invalid value is an error rather than a
+// silent fall-through to the env var: the caller surfaces it as a WARN
+// diagnostic (doctor stays lenient; serve fails fast on such values).
+func advertisedIPForDoctor(raw string) (net.IP, error) {
+	return transport.ParseAdvertiseIP(raw)
 }
 
 // checkLANEndpoints grades a discovered endpoint set. Endpoints are ranked

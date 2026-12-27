@@ -2544,6 +2544,7 @@ export class Q72Viewer {
     // The locomotor is built once and outlives XR sessions; a new session gets
     // a new reference space, so a stale absorbMat from a prior session must
     // never leak into this one.
+    if (gen !== this.gen) return;
     if (this.locomotor) this.locomotor.absorbMat = null;
     // Recover seamlessly when Quest OS shifts the reference space (sitting <-> standing,
     // Guardian floor recalibration, or Meta-button recenter) or returns from system overlay.

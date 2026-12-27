@@ -748,7 +748,7 @@ func (s *Server) Status() StatusSnapshot {
 		CertHash:               s.cert.FingerprintHex,
 		CertMode:               certMode,
 		CaTrusted:              s.cert.CATrusted,
-		WebTransportURL:        fmt.Sprintf("https://%s:%d/q72b", host, wtPort),
+		WebTransportURL:        WebTransportURL(host, wtPort),
 		PairingURLs:            urls,
 		ActiveURL:              activeURL,
 		CanSwitchURL:           s.cfg.OnSwitchURL != nil,
