@@ -50,7 +50,7 @@ import signal
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stt_service
@@ -131,18 +131,24 @@ def transcribe_audio(audio, language, model):
 
     The model is kept resident by the caller (STATE.model). The lock is
     held by the caller so only one transcription uses the model at a time.
+    Uses parakeet-mlx's in-memory ``get_logmel`` + ``model.generate(mel)``
+    path when available (zero temp files, no ffmpeg), falling back to
+    ``model.transcribe`` for alternate/mocked backends.
     """
-    # parakeet-mlx models accept a numpy float array; keep call minimal and
-    # robust across minor API shapes.
+    _ = language  # accepted by contract; parakeet v3 is multilingual
+    if hasattr(model, "generate") and hasattr(model, "preprocessor_config"):
+        import mlx.core as mx
+        from parakeet_mlx.audio import get_logmel
+
+        arr = mx.array(np.asarray(audio, dtype=np.float32))
+        mel = get_logmel(arr, model.preprocessor_config).astype(mx.bfloat16)
+        out = model.generate(mel)
+        result = out[0] if isinstance(out, (list, tuple)) and out else out
+        return _result_text(result)
     try:
         result = model.transcribe(audio)
     except TypeError:
-        # Some APIs accept keyword audio/input.
-        try:
-            result = model.transcribe(audio=audio)
-        except TypeError:
-            result = model.transcribe(input=audio)
-    _ = language  # accepted by contract; parakeet model is multilingual
+        result = model.transcribe(audio=audio)
     return _result_text(result)
 
 
@@ -300,8 +306,10 @@ def main(argv=None):
         print("failed to warm model: %s" % (exc,), file=sys.stderr)
         return 1
 
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    server.daemon_threads = True
+    # Use single-threaded HTTPServer so MLX runs on the same thread that loaded
+    # the model (MLX 0.33 binds CPU/GPU streams per-thread and raises if called
+    # from ThreadingHTTPServer worker threads; requests are serialized anyway).
+    server = HTTPServer((args.host, args.port), Handler)
     log(
         "ready on http://%s:%d (model=%s backend=parakeet-mlx max=%.0fMB/%.0fs)"
         % (args.host, args.port, STATE.model_id, args.max_mb, args.max_seconds)

@@ -540,14 +540,14 @@ class TestMainIntegration(unittest.TestCase):
         _install_fake(FakeParakeetModule(model=fake_model))
 
         captured = {}
-        real_http_server = mod.ThreadingHTTPServer
+        real_http_server = mod.HTTPServer
 
         class CapturingServer(real_http_server):
             def __init__(self, *a, **k):
                 super().__init__(*a, **k)
                 captured["server"] = self
 
-        mod.ThreadingHTTPServer = CapturingServer
+        mod.HTTPServer = CapturingServer
         result = {}
 
         def run():
