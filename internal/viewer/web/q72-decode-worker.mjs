@@ -19,14 +19,11 @@
 // This module is importable under Node (no worker wiring runs there) so the
 // pure helpers can be unit-tested; registration happens only when actually
 // running as a dedicated worker global.
-import {
-  FRAME_HDR_LEN, HVCC_CAP, AU_CAP,
-  decodeFrameHeader, StereoAssembler,
-} from './q72-wire.mjs';
+import { AU_CAP, decodeFrameHeader, FRAME_HDR_LEN, HVCC_CAP, StereoAssembler } from "./q72-wire.mjs";
 
 export const STREAM_READ_MS = 2000; // bounded single-stream read budget (mirrors viewer)
-export const FIN_WAIT_MS = 250;    // bounded wait for FIN after AU (mirrors viewer)
-export const PENDING_CAP = 32;     // bounded decode-flight / key-hvcC map per eye (mirrors viewer)
+export const FIN_WAIT_MS = 250; // bounded wait for FIN after AU (mirrors viewer)
+export const PENDING_CAP = 32; // bounded decode-flight / key-hvcC map per eye (mirrors viewer)
 
 // ---- Window-clock conversion: (workerNowMs + workerTimeOrigin - mainTimeOrigin) ----
 export function windowNowMs(workerNowMs, workerTimeOrigin, mainTimeOrigin) {
@@ -39,16 +36,18 @@ export function windowNowMs(workerNowMs, workerTimeOrigin, mainTimeOrigin) {
 // Exact mirror of q72-viewer.mjs deriveHevcCodec. Throws on malformed hvcC;
 // caller treats as needKey + drop (no orphan state).
 export function deriveHevcCodec(hvcc) {
-  if (!(hvcc instanceof Uint8Array) || hvcc.length < 13) throw new Error('hvcc too short');
-  if (hvcc[0] !== 1) throw new Error('hvcc version != 1');
-  const space = (hvcc[1] >> 6) & 3, tier = (hvcc[1] >> 5) & 1, profile = hvcc[1] & 0x1f;
+  if (!(hvcc instanceof Uint8Array) || hvcc.length < 13) throw new Error("hvcc too short");
+  if (hvcc[0] !== 1) throw new Error("hvcc version != 1");
+  const space = (hvcc[1] >> 6) & 3,
+    tier = (hvcc[1] >> 5) & 1,
+    profile = hvcc[1] & 0x1f;
   const compat = ((hvcc[2] << 24) | (hvcc[3] << 16) | (hvcc[4] << 8) | hvcc[5]) >>> 0;
   const level = hvcc[12];
   if (profile < 1 || profile > 3) throw new Error(`hvcc profile ${profile} unsupported (1-3)`);
-  if (level === 0) throw new Error('hvcc level 0 invalid');
-  const spaceStr = ['', 'A', 'B', 'C'][space];
+  if (level === 0) throw new Error("hvcc level 0 invalid");
+  const spaceStr = ["", "A", "B", "C"][space];
   const hex = compat.toString(16); // compat flags, minimal lowercase hex
-  return `hvc1.${spaceStr}${profile}.${hex}.L${level}.${tier ? 'H' : 'B'}0`;
+  return `hvc1.${spaceStr}${profile}.${hex}.L${level}.${tier ? "H" : "B"}0`;
 }
 
 // ---- Buffered chunk handling: retain remainder, never silently discard ----
@@ -56,21 +55,24 @@ export function deriveHevcCodec(hvcc) {
 // deadlines use the synced Window clock inside the worker.
 function streamToReader(stream) {
   // Browser WebTransportReceiveStream is itself a ReadableStream.
-  if (stream && typeof stream.getReader === 'function') return stream.getReader();
-  if (stream && stream.readable && typeof stream.readable.getReader === 'function') {
+  if (stream && typeof stream.getReader === "function") return stream.getReader();
+  if (stream && stream.readable && typeof stream.readable.getReader === "function") {
     return stream.readable.getReader(); // compat fallback only
   }
-  throw new Error('stream not readable');
+  throw new Error("stream not readable");
 }
 
 export class ChunkBuffer {
-  constructor(nowFn = () => performance.now()) { this.left = null; this._now = nowFn; }
+  constructor(nowFn = () => performance.now()) {
+    this.left = null;
+    this._now = nowFn;
+  }
   // Read n bytes into a fresh Uint8Array. When deadline is Infinity (waiting
   // between frames on a persistent Q72S stream), returns null cleanly on FIN
   // when 0 bytes of the next record were read.
   async readExactly(reader, n, cap, deadline, allowCleanFinAtStart = false) {
-    if (!Number.isInteger(n) || n < 1) throw new Error('read length invalid');
-    if (n > cap) throw new Error('read cap exceeded');
+    if (!Number.isInteger(n) || n < 1) throw new Error("read length invalid");
+    if (n > cap) throw new Error("read cap exceeded");
     const out = new Uint8Array(n);
     let off = 0;
     if (this.left && this.left.length) {
@@ -84,12 +86,14 @@ export class ChunkBuffer {
       let r;
       if (Number.isFinite(deadline)) {
         const ms = deadline - this._now();
-        if (!(ms > 0)) throw new Error('read-timeout (deadline)');
+        if (!(ms > 0)) throw new Error("read-timeout (deadline)");
         let tid;
         try {
           r = await Promise.race([
             reader.read(),
-            new Promise((_, rej) => { tid = setTimeout(() => rej(new Error('read-timeout')), ms); }),
+            new Promise((_, rej) => {
+              tid = setTimeout(() => rej(new Error("read-timeout")), ms);
+            }),
           ]);
         } finally {
           clearTimeout(tid);
@@ -104,8 +108,14 @@ export class ChunkBuffer {
       const v = r.value;
       if (!v || !v.length) continue;
       const need = n - off;
-      if (v.length <= need) { out.set(v, off); off += v.length; }
-      else { out.set(v.subarray(0, need), off); off = n; this.left = v.subarray(need); }
+      if (v.length <= need) {
+        out.set(v, off);
+        off += v.length;
+      } else {
+        out.set(v.subarray(0, need), off);
+        off = n;
+        this.left = v.subarray(need);
+      }
     }
     return out;
   }
@@ -129,8 +139,8 @@ export async function consumeEyeStream(stream, onFrame, opts = {}) {
       let count = 0;
       while (isRunning()) {
         const hdrBytes = await buf.readExactly(reader, FRAME_HDR_LEN, FRAME_HDR_LEN, Infinity, true);
-        if (!hdrBytes) return { mode: 'Q72S', count }; // clean EOF at record boundary
-        if (!isRunning()) return { mode: 'Q72S', count };
+        if (!hdrBytes) return { mode: "Q72S", count }; // clean EOF at record boundary
+        if (!isRunning()) return { mode: "Q72S", count };
         const h = decodeFrameHeader(hdrBytes);
         const deadline = nowFn() + budgetMs;
         let hvcc = null;
@@ -139,7 +149,7 @@ export async function consumeEyeStream(stream, onFrame, opts = {}) {
         onFrame(h, hvcc, au);
         count++;
       }
-      return { mode: 'Q72S', count };
+      return { mode: "Q72S", count };
     }
     const deadline = nowFn() + budgetMs;
     const restHdr = await buf.readExactly(reader, FRAME_HDR_LEN - 4, FRAME_HDR_LEN - 4, deadline);
@@ -150,25 +160,37 @@ export async function consumeEyeStream(stream, onFrame, opts = {}) {
     let hvcc = null;
     if (h.hvccLen > 0) hvcc = await buf.readExactly(reader, h.hvccLen, HVCC_CAP, deadline);
     const au = await buf.readExactly(reader, h.auLen, AU_CAP, deadline);
-    if (buf.left && buf.left.length) throw new Error('trailing bytes after AU');
+    if (buf.left && buf.left.length) throw new Error("trailing bytes after AU");
     const finMs = Math.min(FIN_WAIT_MS, Math.max(1, deadline - nowFn()));
     let tid;
     let tail;
     try {
       tail = await Promise.race([
         reader.read(),
-        new Promise((res) => { tid = setTimeout(() => res({ timeout: true }), finMs); }),
+        new Promise((res) => {
+          tid = setTimeout(() => res({ timeout: true }), finMs);
+        }),
       ]);
-    } finally { clearTimeout(tid); }
-    if (tail && tail.timeout) throw new Error('no FIN (timeout) after AU');
-    if (!tail.done || (tail.value && tail.value.length)) throw new Error('trailing bytes after AU');
+    } finally {
+      clearTimeout(tid);
+    }
+    if (tail && tail.timeout) throw new Error("no FIN (timeout) after AU");
+    if (!tail.done || (tail.value && tail.value.length)) throw new Error("trailing bytes after AU");
     onFrame(h, hvcc, au);
-    return { mode: 'Q72F', count: 1 };
+    return { mode: "Q72F", count: 1 };
   } catch (e) {
-    try { if (typeof reader.cancel === 'function') await reader.cancel(e.message); } catch { /* noop */ }
+    try {
+      if (typeof reader.cancel === "function") await reader.cancel(e.message);
+    } catch {
+      /* noop */
+    }
     throw e;
   } finally {
-    try { reader.releaseLock(); } catch { /* noop */ }
+    try {
+      reader.releaseLock();
+    } catch {
+      /* noop */
+    }
   }
 }
 
@@ -179,9 +201,9 @@ export class DecodeWorkerEngine {
   constructor(postFn) {
     this._postFn = postFn;
     this.mainTimeOrigin = 0;
-    this._holdMs = 140;       // mirrors Q72Viewer: new StereoAssembler({holdMs:140, encodeHoldMs:300})
+    this._holdMs = 140; // mirrors Q72Viewer: new StereoAssembler({holdMs:140, encodeHoldMs:300})
     this._encodeHoldMs = 300;
-    this.epoch = 0;           // viewer generation stamped on each transferred stream
+    this.epoch = 0; // viewer generation stamped on each transferred stream
     this.running = false;
     this._activeStreams = new Set();
     this._freshState();
@@ -193,7 +215,7 @@ export class DecodeWorkerEngine {
     this.configured = [false, false];
     this.configCodec = [null, null];
     this.pendingDecode = [new Map(), new Map()]; // ts(us poseSeq) -> header, bounded
-    this.keyHvcc = [new Map(), new Map()];       // poseSeq -> hvcc for paired-key config
+    this.keyHvcc = [new Map(), new Map()]; // poseSeq -> hvcc for paired-key config
     this.decodedCount = [0, 0];
     this.orphanOutputs = 0;
     this.reconfigs = 0;
@@ -206,7 +228,7 @@ export class DecodeWorkerEngine {
 
   // Window clock: performance.now() + (self.performance.timeOrigin - mainTimeOrigin)
   winNow() {
-    const perf = (typeof self !== 'undefined' && self.performance) ? self.performance : performance;
+    const perf = typeof self !== "undefined" && self.performance ? self.performance : performance;
     return windowNowMs(perf.now(), perf.timeOrigin, this.mainTimeOrigin);
   }
 
@@ -247,48 +269,59 @@ export class DecodeWorkerEngine {
   }
 
   _setNeedKey() {
-    try { this.asm._setNeedKey(this.winNow()); } catch { this.asm.needKey = true; }
+    try {
+      this.asm._setNeedKey(this.winNow());
+    } catch {
+      this.asm.needKey = true;
+    }
   }
 
   handleMessage(msg) {
-    if (!msg || typeof msg.type !== 'string') return;
+    if (!msg || typeof msg.type !== "string") return;
     switch (msg.type) {
-      case 'init': {
+      case "init": {
         this.mainTimeOrigin = Number.isFinite(msg.mainTimeOrigin)
           ? msg.mainTimeOrigin
-          : ((typeof self !== 'undefined' && self.performance?.timeOrigin) || 0);
+          : (typeof self !== "undefined" && self.performance?.timeOrigin) || 0;
         if (Number.isFinite(msg.holdMs) && msg.holdMs > 0) this._holdMs = msg.holdMs;
         if (Number.isFinite(msg.encodeHoldMs) && msg.encodeHoldMs > 0) this._encodeHoldMs = msg.encodeHoldMs;
         // Fresh assembler/decoder state under the synced clock.
-        for (const d of this.decoders) { try { d?.close(); } catch { /* noop */ } }
+        for (const d of this.decoders) {
+          try {
+            d?.close();
+          } catch {
+            /* noop */
+          }
+        }
         this._freshState();
         this.running = true;
-        this._postEvent('ready');
+        this._postEvent("ready");
         break;
       }
-      case 'stream': {
+      case "stream": {
         const readable = msg.readable;
         if (Number.isInteger(msg.epoch)) this.epoch = msg.epoch;
         if (!readable) {
           this._setNeedKey();
-          this._postEvent('stream-error', { message: 'stream message without readable' });
+          this._postEvent("stream-error", { message: "stream message without readable" });
           break;
         }
         void this._runStream(readable, this.epoch);
         break;
       }
-      case 'need-key': {
+      case "need-key": {
         // Forwarded from a main-thread XR space/visibility reset.
         this._setNeedKey();
-        this._postEvent('needkey');
+        this._postEvent("needkey");
         break;
       }
-      case 'reset':
-      case 'stop': {
+      case "reset":
+      case "stop": {
         this._reset();
         break;
       }
-      default: break;
+      default:
+        break;
     }
   }
 
@@ -296,34 +329,44 @@ export class DecodeWorkerEngine {
     this.epoch++; // invalidate in-flight stream loops (stale-epoch guard)
     this.running = false;
     for (const s of this._activeStreams) {
-      try { s.cancel?.('reset'); } catch { /* noop */ }
+      try {
+        s.cancel?.("reset");
+      } catch {
+        /* noop */
+      }
     }
     this._activeStreams.clear();
-    for (const d of this.decoders) { try { d?.close(); } catch { /* noop */ } }
+    for (const d of this.decoders) {
+      try {
+        d?.close();
+      } catch {
+        /* noop */
+      }
+    }
     this._freshState();
     // No statsDelta: the main thread terminates us right after reset on stop.
-    try { this._post({ type: 'reset-ok' }); } catch { /* noop */ }
+    try {
+      this._post({ type: "reset-ok" });
+    } catch {
+      /* noop */
+    }
   }
 
   async _runStream(readable, epochAtStart) {
     this._activeStreams.add(readable);
     try {
-      const res = await consumeEyeStream(
-        readable,
-        (h, hvcc, au) => this.onWireFrame(h, hvcc, au),
-        {
-          nowFn: () => this.winNow(),
-          isRunning: () => this.running && epochAtStart === this.epoch,
-        },
-      );
+      const res = await consumeEyeStream(readable, (h, hvcc, au) => this.onWireFrame(h, hvcc, au), {
+        nowFn: () => this.winNow(),
+        isRunning: () => this.running && epochAtStart === this.epoch,
+      });
       if (epochAtStart === this.epoch) {
-        this._postEvent('stream-end', { mode: res.mode, count: res.count });
+        this._postEvent("stream-end", { mode: res.mode, count: res.count });
       }
     } catch (e) {
       if (epochAtStart === this.epoch) {
         // Mirror the main-thread stream-reject path: demand a fresh paired key.
         this._setNeedKey();
-        this._postEvent('stream-error', { message: String((e && e.message) || e) });
+        this._postEvent("stream-error", { message: String((e && e.message) || e) });
       }
     } finally {
       this._activeStreams.delete(readable);
@@ -335,7 +378,7 @@ export class DecodeWorkerEngine {
     const now = this.winNow();
     if (this.lastReceiptMs && now - this.lastReceiptMs > 30) {
       this.ingressStalls++;
-      this._postEvent('stall');
+      this._postEvent("stall");
     }
     this.lastReceiptMs = now;
     h._recvMs = now; // complete AU on the synced Window clock
@@ -348,10 +391,17 @@ export class DecodeWorkerEngine {
       if (km.size >= PENDING_CAP) km.delete(km.keys().next().value);
       km.set(h.poseSeq, hvcc);
     }
+    // LTR refresh recovery: a configured decoder can apply an LTR P-frame
+    // without a keyframe/reset. Clear global needKey so admission doesn't
+    // reject it as "need-key" (per-eye decoder remains configured).
+    if (h.isLtrRefresh && this.configured[h.eye]) {
+      this.asm.needKey = false;
+      this.asm.needKeySince = 0;
+    }
     const adm = this.asm.admit(h, now);
     if (!adm.admit) {
-      if (adm.reason !== 'stale-epoch') {
-        this._postEvent('drop', {
+      if (adm.reason !== "stale-epoch") {
+        this._postEvent("drop", {
           eye: h.eye,
           poseSeq: h.poseSeq,
           reason: adm.reason,
@@ -360,7 +410,7 @@ export class DecodeWorkerEngine {
       } else {
         // Counters unchanged on the stale-epoch path; still flush telemetry so
         // the main-thread mirror never lags a beat after recovery churn.
-        this._postEvent('telemetry');
+        this._postEvent("telemetry");
       }
       return;
     }
@@ -382,17 +432,22 @@ export class DecodeWorkerEngine {
       // in the assembler. Configure ONLY by the real key.
       const hvcc = this.keyHvcc[h.eye].get(h.poseSeq);
       if (!hvcc) {
-        this._postEvent('drop', {
-          eye: h.eye, poseSeq: h.poseSeq, reason: 'missing-hvcc',
+        this._postEvent("drop", {
+          eye: h.eye,
+          poseSeq: h.poseSeq,
+          reason: "missing-hvcc",
           message: `drop key eye=${h.eye}: missing hvcC`,
         });
         return true;
       }
       let codec;
-      try { codec = deriveHevcCodec(hvcc); }
-      catch (e) {
-        this._postEvent('drop', {
-          eye: h.eye, poseSeq: h.poseSeq, reason: 'bad-hvcc',
+      try {
+        codec = deriveHevcCodec(hvcc);
+      } catch (e) {
+        this._postEvent("drop", {
+          eye: h.eye,
+          poseSeq: h.poseSeq,
+          reason: "bad-hvcc",
           message: `drop key: bad hvcC (${e.message})`,
         });
         return true;
@@ -400,44 +455,65 @@ export class DecodeWorkerEngine {
       let didReconfigure = false;
       try {
         const dec = this._ensureDecoder(h.eye);
-        if (!dec) throw new Error('VideoDecoder unavailable in worker');
+        if (!dec) throw new Error("VideoDecoder unavailable in worker");
         if (!this.configured[h.eye] || this.configCodec[h.eye] !== codec) {
-          dec.configure({ codec, description: hvcc, optimizeForLatency: true, latencyMode: 'realtime', hardwareAcceleration: 'prefer-hardware' });
-          this.configured[h.eye] = true; this.configCodec[h.eye] = codec;
+          dec.configure({
+            codec,
+            description: hvcc,
+            optimizeForLatency: true,
+            latencyMode: "realtime",
+            hardwareAcceleration: "prefer-hardware",
+          });
+          this.configured[h.eye] = true;
+          this.configCodec[h.eye] = codec;
           this.reconfigs++;
           didReconfigure = true;
         }
       } catch (e) {
         this.pendingDecode[h.eye].clear();
-        try { this.decoders[h.eye]?.reset(); } catch { try { this.makeDecoder(h.eye); } catch { /* noop */ } }
+        try {
+          this.decoders[h.eye]?.reset();
+        } catch {
+          try {
+            this.makeDecoder(h.eye);
+          } catch {
+            /* noop */
+          }
+        }
         this.configured[h.eye] = false;
-        this._postEvent('drop', {
-          eye: h.eye, poseSeq: h.poseSeq, reason: 'configure-failed',
+        this._postEvent("drop", {
+          eye: h.eye,
+          poseSeq: h.poseSeq,
+          reason: "configure-failed",
           message: `drop key eye=${h.eye}: configure failed (${(e && e.message) || e})`,
         });
         return true;
       }
       this.keyHvcc[h.eye].delete(h.poseSeq);
-      if (didReconfigure) this._postEvent('reconfigured', { eye: h.eye, codec });
+      if (didReconfigure) this._postEvent("reconfigured", { eye: h.eye, codec });
     }
     if (!this.configured[h.eye]) return true; // await paired key; counted via needKey
     const dec = this._ensureDecoder(h.eye);
     if (!dec) {
-      this._postEvent('drop', {
-        eye: h.eye, poseSeq: h.poseSeq, reason: 'no-decoder',
+      this._postEvent("drop", {
+        eye: h.eye,
+        poseSeq: h.poseSeq,
+        reason: "no-decoder",
         message: `drop poseSeq=${h.poseSeq} eye=${h.eye}: no decoder in worker`,
       });
       return true;
     }
-    if (typeof dec.decodeQueueSize === 'number' && dec.decodeQueueSize >= PENDING_CAP) {
+    if (typeof dec.decodeQueueSize === "number" && dec.decodeQueueSize >= PENDING_CAP) {
       this._setNeedKeyFrom(now);
-      this._postEvent('drop', {
-        eye: h.eye, poseSeq: h.poseSeq, reason: 'backpressure',
+      this._postEvent("drop", {
+        eye: h.eye,
+        poseSeq: h.poseSeq,
+        reason: "backpressure",
         message: `decoder${h.eye} queue backpressure (${dec.decodeQueueSize}); requesting IDR`,
       });
       return false;
     }
-    const chunkType = h.isKey ? 'key' : 'delta';
+    const chunkType = h.isKey ? "key" : "delta";
     const ts = h.poseSeq;
     const map = this.pendingDecode[h.eye];
     if (map.size >= PENDING_CAP) map.delete(map.keys().next().value);
@@ -446,8 +522,10 @@ export class DecodeWorkerEngine {
       dec.decode(new EncodedVideoChunk({ type: chunkType, timestamp: ts, duration: 11111, data: h._au }));
     } catch (e) {
       map.delete(ts);
-      this._postEvent('drop', {
-        eye: h.eye, poseSeq: h.poseSeq, reason: 'submit-failed',
+      this._postEvent("drop", {
+        eye: h.eye,
+        poseSeq: h.poseSeq,
+        reason: "submit-failed",
         message: `decode submit failed eye=${h.eye}: ${e.message}`,
       });
     }
@@ -455,13 +533,17 @@ export class DecodeWorkerEngine {
   }
 
   _setNeedKeyFrom(nowMs) {
-    try { this.asm._setNeedKey(nowMs); } catch { this.asm.needKey = true; }
+    try {
+      this.asm._setNeedKey(nowMs);
+    } catch {
+      this.asm.needKey = true;
+    }
   }
 
   makeDecoder(eye) {
     let dec = null;
     try {
-      if (typeof VideoDecoder === 'function') {
+      if (typeof VideoDecoder === "function") {
         dec = new VideoDecoder({
           // Key output.timestamp (µs integer poseSeq) -> header; bounded map, so
           // concurrent decodes never overwrite each other's identity.
@@ -469,7 +551,9 @@ export class DecodeWorkerEngine {
           error: (e) => this._onDecoderError(eye, e),
         });
       }
-    } catch { dec = null; }
+    } catch {
+      dec = null;
+    }
     this.decoders[eye] = dec;
     this.configured[eye] = false;
     return dec;
@@ -486,44 +570,61 @@ export class DecodeWorkerEngine {
     this.pendingDecode[eye].clear();
     this.configured[eye] = false;
     this._setNeedKey();
-    try { this.decoders[eye]?.reset(); } catch { /* recreate lazily on next key */ }
-    this._postEvent('decoder-error', {
+    try {
+      this.decoders[eye]?.reset();
+    } catch {
+      /* recreate lazily on next key */
+    }
+    this._postEvent("decoder-error", {
       eye,
-      message: `decoder${eye} error ${(e && e.message) ? e.message : e}; needKey (flight cleared)`,
+      message: `decoder${eye} error ${e && e.message ? e.message : e}; needKey (flight cleared)`,
     });
   }
 
   // ---- Mirror of Q72Viewer.onDecoded + the pairing half of retainPair ----
   _onDecoded(eye, frame) {
     const now = this.winNow();
-    const ts = (frame && typeof frame.timestamp === 'number') ? Math.round(frame.timestamp) : NaN;
+    const ts = frame && typeof frame.timestamp === "number" ? Math.round(frame.timestamp) : NaN;
     const map = this.pendingDecode[eye];
     const h = map.get(ts);
     if (!Number.isFinite(ts) || !h) {
       this.orphanOutputs++;
-      try { frame.close(); } catch { /* noop */ }
-      this._postEvent('orphan', { eye });
+      try {
+        frame.close();
+      } catch {
+        /* noop */
+      }
+      this._postEvent("orphan", { eye });
       return; // never backlog unknown output
     }
     map.delete(ts);
-    frame._poseSeq = h.poseSeq; frame._epoch = h.epoch; frame._recvMs = h._recvMs;
-    frame._sampleMs = h.sampleMs; frame._capC2W = h.c2w; frame._capProj = h.proj;
+    frame._poseSeq = h.poseSeq;
+    frame._epoch = h.epoch;
+    frame._recvMs = h._recvMs;
+    frame._sampleMs = h.sampleMs;
+    frame._capC2W = h.c2w;
+    frame._capProj = h.proj;
     frame._topDown = !!h.topDown;
     const dropped = this.asm.slots[eye].set(frame); // latest-frame-wins: closes superseded
     if (dropped) {
-      this._postEvent('drop', {
-        eye, poseSeq: h.poseSeq, reason: 'superseded',
+      this._postEvent("drop", {
+        eye,
+        poseSeq: h.poseSeq,
+        reason: "superseded",
         message: `eye${eye} superseded close poseSeq=${h.poseSeq}`,
       });
     }
     this.asm.decoded(h);
     this.decodedCount[eye]++;
+    if (h.hasLtrToken) {
+      this._postEvent("ltrAck", { eye, token: h.ltrToken });
+    }
     // Ring row [poseSeq,sampleMs,receiptMs,decodeMs,submitMs,byteLen,isKey,eye]
     // stamped with winNow() decodeMs; the main thread pushes it into its ring
     // (frameRings) so exported telemetry keeps the exact Window clock.
     const row = [h.poseSeq, h.sampleMs, h._recvMs, now, 0, h.auLen, h.isKey ? 1 : 0, eye];
     frame._ringRow = row;
-    this._postEvent('decoded', { eye, poseSeq: h.poseSeq, frameRing: row });
+    this._postEvent("decoded", { eye, poseSeq: h.poseSeq, frameRing: row });
     this._pairReady(now);
   }
 
@@ -531,25 +632,38 @@ export class DecodeWorkerEngine {
     const pair = this.asm.pairReady(now);
     if (!pair) return;
     const meta = {
-      poseSeq: pair.poseSeq, epoch: pair.epoch,
-      sampleMs: pair.L?._sampleMs || 0, recvMs: pair.L?._recvMs || 0,
-      decodeMsL: pair.L?._ringRow?.[3] || 0, decodeMsR: pair.R?._ringRow?.[3] || 0,
+      poseSeq: pair.poseSeq,
+      epoch: pair.epoch,
+      sampleMs: pair.L?._sampleMs || 0,
+      recvMs: pair.L?._recvMs || 0,
+      decodeMsL: pair.L?._ringRow?.[3] || 0,
+      decodeMsR: pair.R?._ringRow?.[3] || 0,
       capC2W_L: pair.L?._capC2W?.slice() ?? null,
       capProj_L: pair.L?._capProj?.slice() ?? null,
       capC2W_R: pair.R?._capC2W?.slice() ?? null,
       capProj_R: pair.R?._capProj?.slice() ?? null,
-      topDownL: !!pair.L?._topDown, topDownR: !!pair.R?._topDown,
+      topDownL: !!pair.L?._topDown,
+      topDownR: !!pair.R?._topDown,
     };
     const frameRings = { L: pair.L?._ringRow ?? null, R: pair.R?._ringRow ?? null };
     const statsDelta = this._statsDelta();
     try {
       // Ownership of both VideoFrames moves to the main thread (retainPair).
-      this._post({ type: 'pair', L: pair.L, R: pair.R, meta, frameRings, statsDelta }, [pair.L, pair.R]);
+      this._post({ type: "pair", L: pair.L, R: pair.R, meta, frameRings, statsDelta }, [pair.L, pair.R]);
     } catch (e) {
-      try { pair.L.close(); } catch { /* noop */ }
-      try { pair.R.close(); } catch { /* noop */ }
-      this._postEvent('drop', {
-        poseSeq: pair.poseSeq, reason: 'pair-post-failed',
+      try {
+        pair.L.close();
+      } catch {
+        /* noop */
+      }
+      try {
+        pair.R.close();
+      } catch {
+        /* noop */
+      }
+      this._postEvent("drop", {
+        poseSeq: pair.poseSeq,
+        reason: "pair-post-failed",
         message: `drop pair poseSeq=${pair.poseSeq}: worker post failed (${(e && e.message) || e})`,
       });
     }
@@ -557,14 +671,24 @@ export class DecodeWorkerEngine {
 }
 
 // ---- Worker wiring (only inside a dedicated worker global) ----
-if (typeof self !== 'undefined' && typeof self.addEventListener === 'function' && typeof self.postMessage === 'function') {
-  const engine = new DecodeWorkerEngine((msg, transfer) => { self.postMessage(msg, transfer); });
-  self.addEventListener('message', (ev) => {
+if (
+  typeof self !== "undefined" &&
+  typeof self.addEventListener === "function" &&
+  typeof self.postMessage === "function"
+) {
+  const engine = new DecodeWorkerEngine((msg, transfer) => {
+    self.postMessage(msg, transfer);
+  });
+  self.addEventListener("message", (ev) => {
     if (ev.origin && self.location?.origin && ev.origin !== self.location.origin) return;
     try {
       engine.handleMessage((ev && ev.data) || {});
     } catch (e) {
-      try { self.postMessage({ type: 'worker-error', message: String((e && e.message) || e) }); } catch { /* noop */ }
+      try {
+        self.postMessage({ type: "worker-error", message: String((e && e.message) || e) });
+      } catch {
+        /* noop */
+      }
     }
   });
 }

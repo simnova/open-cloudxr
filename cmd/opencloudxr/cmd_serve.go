@@ -53,6 +53,7 @@ func runServe(args []string) error {
 	tokenFile := fs.String("token-file", "", "Read the session auth token from <path> (must be chmod 600; overrides --token and OPENCLOUDXR_TOKEN)")
 	metricsTokenFlag := fs.String("metrics-token", "", "Optional read-only token that alone authorizes /api/metrics (overrides OPENCLOUDXR_METRICS_TOKEN)")
 	noTrace := fs.Bool("no-trace", false, "Clinical privacy: disable the 3-min flight recorder ring and /api/trace/save")
+	ltrRecoveryFlag := fs.Bool("ltr-recovery", os.Getenv("Q72E_LTR_RECOVERY") == "1", "Enable opt-in VideoToolbox HEVC LTR recovery (smaller loss-recovery frames than IDR)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -118,6 +119,21 @@ func runServe(args []string) error {
 	var srv *transport.Server
 	var enc *encoder.Session
 	var spatialAudio *audio.SpatialEngine
+	var onLTRAck func(int, uint64)
+	var onEyeLTRRecovery func(int) bool
+	if *ltrRecoveryFlag {
+		onLTRAck = func(eye int, token uint64) {
+			if enc != nil {
+				enc.AckLTRToken(eye, int64(token))
+			}
+		}
+		onEyeLTRRecovery = func(eye int) bool {
+			if enc == nil {
+				return false
+			}
+			return enc.RequestLTRRecovery(eye)
+		}
+	}
 	var sysAudioTap *audio.SystemTap
 	var urlAudioSeq atomic.Uint32
 	var lastNativeBps atomic.Uint32
@@ -311,6 +327,8 @@ func runServe(args []string) error {
 				}
 			}
 		},
+		OnLTRAck:         onLTRAck,
+		OnEyeLTRRecovery: onEyeLTRRecovery,
 		OnMicAudio: func(hdr transport.AudioHeader, payload []byte) {
 			// Decode once to mono int16 (zero-CGO): u-law via the transport
 			// tables, PCM16 straight from little-endian bytes. Opus passes
@@ -393,6 +411,7 @@ func runServe(args []string) error {
 		ecfg.Raster = encRaster
 		ecfg.FoveatedEncode = foveatedEncode
 		ecfg.BitrateMbpsPerEye = *bitrate
+		ecfg.EnableLTR = *ltrRecoveryFlag
 		enc, err = encoder.Open(ecfg, srv.SendEyeFrame)
 		if err != nil {
 			_ = srv.Shutdown(context.Background())

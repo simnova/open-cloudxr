@@ -72,6 +72,12 @@ type ServerConfig struct {
 	OnRenderScale    func(scalePct uint16, setScale bool, autoMode int) bool
 	ActiveURL        func() string // optional active external URL reporter for /api/status
 	URLBridgeHandler http.Handler  // optional /api/url-bridge WebSocket handler for --url mode
+	// OnLTRAck receives viewer-acknowledged VideoToolbox LTR tokens (Q72L).
+	OnLTRAck func(eye int, token uint64)
+	// OnEyeLTRRecovery attempts single-eye LTR recovery. Return true when an
+	// LTR refresh was requested (caller marks eyeNeedsIDR for that eye only,
+	// no epoch bump / no IDR request). Nil or false falls back to normal IDR.
+	OnEyeLTRRecovery func(eye int) bool
 }
 
 // StatusSnapshot is served at GET /api/status for the WebXR viewer and tooling.
@@ -1511,6 +1517,18 @@ func (s *Server) markEyeNeedsIDR(eye int) {
 }
 
 func (s *Server) markEyeNeedsIDRMode(eye int, realLoss bool) {
+	// Opt-in LTR recovery: single-eye refresh, no epoch bump, no IDR hook.
+	// Falls through to the exact existing IDR path when nil or false.
+	if s.cfg.OnEyeLTRRecovery != nil && s.cfg.OnEyeLTRRecovery(eye) {
+		s.mu.Lock()
+		s.eyeNeedsIDR[eye] = true
+		if realLoss {
+			s.lossGen[eye]++
+		}
+		s.mu.Unlock()
+		return
+	}
+
 	now := time.Now()
 	need := false
 	solo := false
@@ -1875,9 +1893,10 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 		genBefore := s.lossGen[f.Eye]
 		// Never transmit a P-frame after any drop on this eye: wait for a clean IDR
 		// so Quest 3's hardware HEVC decoder never reconstructs against a missing ref.
+		// An opt-in LTR refresh is allowed through like a keyframe (no HVCC/epoch bump).
 		// Use realLoss=false here so discarding expected pre-IDR P-frames never bumps
 		// lossGen while a recovery IDR is in flight.
-		if !f.IsKey && wasDirty {
+		if !f.IsKey && !f.IsLTRRefresh && wasDirty {
 			rejected = append(rejected, rejectedFrame{f: f, dirtyPre: true})
 			continue
 		}
@@ -1945,19 +1964,22 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 	kept := admitted[:0]
 	for _, a := range admitted {
 		hdr := FrameHeader{
-			PoseSeq:     a.poseSeq,
-			PrevEncoded: a.prev,
-			Eye:         uint8(a.f.Eye),
-			IsKey:       a.f.IsKey,
-			TopDown:     a.f.TopDown,
-			SampleMs:    a.sampleMs,
-			Width:       s.cfg.Width,
-			Height:      s.cfg.Height,
-			HVCCLen:     uint32(len(a.f.HVCC)),
-			AULen:       uint32(len(a.f.AU)),
-			Epoch:       max(a.f.CodecEpoch, 1),
-			CamToWorld:  a.c2w,
-			Proj:        a.proj,
+			PoseSeq:      a.poseSeq,
+			PrevEncoded:  a.prev,
+			Eye:          uint8(a.f.Eye),
+			IsKey:        a.f.IsKey,
+			TopDown:      a.f.TopDown,
+			IsLTRRefresh: a.f.IsLTRRefresh,
+			HasLTRToken:  a.f.HasLTRToken,
+			LTRToken:     uint32(a.f.LTRToken),
+			SampleMs:     a.sampleMs,
+			Width:        s.cfg.Width,
+			Height:       s.cfg.Height,
+			HVCCLen:      uint32(len(a.f.HVCC)),
+			AULen:        uint32(len(a.f.AU)),
+			Epoch:        max(a.f.CodecEpoch, 1),
+			CamToWorld:   a.c2w,
+			Proj:         a.proj,
 		}
 		rawHdr, err := hdr.Encode()
 		if err != nil {
@@ -2074,7 +2096,7 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 	if s.sess == sess && s.sessGen == capturedGen {
 		for _, a := range admitted {
 			s.prevSeq[a.f.Eye] = a.poseSeq
-			if a.f.IsKey && s.lossGen[a.f.Eye] == a.genBefore {
+			if (a.f.IsKey || a.f.IsLTRRefresh) && s.lossGen[a.f.Eye] == a.genBefore {
 				s.eyeNeedsIDR[a.f.Eye] = false
 				// Recovery episode over for this eye: restore its solo budget.
 				s.soloCount[a.f.Eye] = 0
@@ -2640,6 +2662,22 @@ func (s *Server) onDatagram(sess *webtransport.Session, sessGen uint64, dg []byt
 	// replaced this session can never clobber the new session's
 	// CaptureLaw, pose, input, or feedback state.
 	switch {
+	case IsLTRDatagram(dg):
+		ltr, err := DecodeQ72L(dg)
+		if err != nil {
+			return
+		}
+		s.mu.RLock()
+		current := sessGen == s.sessGen
+		s.mu.RUnlock()
+		if !current {
+			return
+		}
+		if s.cfg.OnLTRAck != nil {
+			s.cfg.OnLTRAck(int(ltr.Eye), ltr.Token)
+		}
+		return
+
 	case IsRTTPing(dg):
 		_ = sess.SendDatagram(dg)
 

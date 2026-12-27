@@ -13,6 +13,7 @@ const (
 	CombinedLen = 4 + PoseLen + InputLen // 536-byte atomic Q72X (pose + hands/controllers)
 	RTTLen      = 16
 	HapticLen   = 20
+	LTRLen      = 16
 	FrameHdrLen = 176
 	HVCCCap     = 16384
 	AUCap       = 2097152
@@ -24,6 +25,7 @@ var (
 	magicCombined = [4]byte{'Q', '7', '2', 'X'}
 	magicRTT      = [4]byte{'Q', '7', '2', 'T'}
 	magicHaptic   = [4]byte{'Q', '7', '2', 'H'}
+	magicLTR      = [4]byte{'Q', '7', '2', 'L'}
 	magicFrame    = [4]byte{'Q', '7', '2', 'F'}
 	fourccHVC1    = [4]byte{'h', 'v', 'c', '1'}
 )
@@ -199,22 +201,76 @@ func DecodeQ72H(b []byte) (HapticDatagram, error) {
 	}, nil
 }
 
+// LTRDatagram is a 16-byte viewer-to-host Q72L LTR ACK datagram.
+// Eye: 0=left, 1=right. Flags bit 0 (LTRFlagAck) acknowledges token.
+// Token is the VideoToolbox LTR acknowledgement token echoed back.
+type LTRDatagram struct {
+	Eye   uint8
+	Flags uint8
+	Token uint64
+}
+
+// LTRFlagAck marks a Q72L datagram as an LTR token acknowledgement.
+const LTRFlagAck uint8 = 1
+
+// IsLTRDatagram reports whether b is a valid-sized Q72L LTR datagram.
+func IsLTRDatagram(b []byte) bool {
+	return len(b) == LTRLen && [4]byte(b[0:4]) == magicLTR
+}
+
+// EncodeQ72L serializes a Q72L LTR ACK into a 16-byte little-endian buffer.
+// Layout: [0:4]='Q72L', [4]=Eye (0/1), [5]=Flags, [6:8]=0, [8:16]=uint64 Token (LE).
+func EncodeQ72L(l LTRDatagram) ([LTRLen]byte, error) {
+	var out [LTRLen]byte
+	if l.Eye > 1 {
+		return out, errors.New("wire: LTR eye must be 0 or 1")
+	}
+	copy(out[0:4], magicLTR[:])
+	out[4] = l.Eye
+	out[5] = l.Flags
+	// out[6:8] reserved = 0
+	binary.LittleEndian.PutUint64(out[8:16], l.Token)
+	return out, nil
+}
+
+// DecodeQ72L parses a 16-byte Q72L LTR ACK datagram with zero allocations.
+func DecodeQ72L(b []byte) (LTRDatagram, error) {
+	if !IsLTRDatagram(b) {
+		return LTRDatagram{}, errors.New("wire: invalid Q72L datagram")
+	}
+	if b[4] > 1 {
+		return LTRDatagram{}, errors.New("wire: invalid Q72L eye")
+	}
+	// reserved bytes [6:8] must be zero for forward-compat strictness
+	if b[6] != 0 || b[7] != 0 {
+		return LTRDatagram{}, errors.New("wire: Q72L reserved nonzero")
+	}
+	return LTRDatagram{
+		Eye:   b[4],
+		Flags: b[5],
+		Token: binary.LittleEndian.Uint64(b[8:16]),
+	}, nil
+}
+
 // FrameHeader is the 176-byte Q72F header prepended to each unidirectional
 // HEVC eye stream before optional hvcC bytes and the AVCC access unit.
 type FrameHeader struct {
-	PoseSeq     uint32
-	PrevEncoded uint32
-	Eye         uint8
-	IsKey       bool
-	TopDown     bool
-	SampleMs    float64
-	Width       uint16
-	Height      uint16
-	HVCCLen     uint32
-	AULen       uint32
-	Epoch       uint32
-	CamToWorld  [16]float32
-	Proj        [16]float32
+	PoseSeq      uint32
+	PrevEncoded  uint32
+	Eye          uint8
+	IsKey        bool
+	TopDown      bool
+	IsLTRRefresh bool
+	HasLTRToken  bool
+	LTRToken     uint32
+	SampleMs     float64
+	Width        uint16
+	Height       uint16
+	HVCCLen      uint32
+	AULen        uint32
+	Epoch        uint32
+	CamToWorld   [16]float32
+	Proj         [16]float32
 }
 
 // IdentityMat4 returns a 4x4 column-major identity matrix.
@@ -260,6 +316,12 @@ func (h FrameHeader) Encode() ([FrameHdrLen]byte, error) {
 	if h.TopDown {
 		flags |= 2
 	}
+	if h.IsLTRRefresh {
+		flags |= 4
+	}
+	if h.HasLTRToken {
+		flags |= 8
+	}
 	out[13] = flags
 	binary.LittleEndian.PutUint64(out[16:24], math.Float64bits(h.SampleMs))
 	binary.LittleEndian.PutUint16(out[24:26], h.Width)
@@ -268,6 +330,9 @@ func (h FrameHeader) Encode() ([FrameHdrLen]byte, error) {
 	binary.LittleEndian.PutUint32(out[32:36], h.AULen)
 	binary.LittleEndian.PutUint32(out[36:40], h.Epoch)
 	copy(out[40:44], fourccHVC1[:])
+	if h.HasLTRToken {
+		binary.LittleEndian.PutUint32(out[44:48], h.LTRToken)
+	}
 	for i := 0; i < 16; i++ {
 		binary.LittleEndian.PutUint32(out[48+i*4:52+i*4], math.Float32bits(h.CamToWorld[i]))
 		binary.LittleEndian.PutUint32(out[112+i*4:116+i*4], math.Float32bits(h.Proj[i]))

@@ -1,0 +1,141 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  decodeFrameHeader,
+  decodeLtrAck,
+  encodeFrameHeader,
+  encodeLtrAck,
+  LTR_FLAG_ACK,
+  LTR_LEN,
+} from "../web/q72-wire.mjs";
+
+function identMat4() {
+  const m = new Float32Array(16);
+  m[0] = m[5] = m[10] = m[15] = 1;
+  return m;
+}
+
+test("Q72L ACK roundtrip encodes eye/flags/token (uint64 LE)", () => {
+  const b = encodeLtrAck({ eye: 1, token: 0x11223344n, flags: LTR_FLAG_ACK });
+  assert.equal(b.length, LTR_LEN);
+  assert.equal(String.fromCharCode(...b.slice(0, 4)), "Q72L");
+  assert.equal(b[4], 1);
+  assert.equal(b[5], LTR_FLAG_ACK);
+  assert.equal(b[6], 0);
+  assert.equal(b[7], 0);
+
+  const d = decodeLtrAck(b);
+  assert.equal(d.eye, 1);
+  assert.equal(d.flags, LTR_FLAG_ACK);
+  assert.equal(d.token, 0x11223344n);
+
+  // Number token is also accepted by encoder.
+  const b2 = encodeLtrAck({ eye: 0, token: 42 });
+  const d2 = decodeLtrAck(b2);
+  assert.equal(d2.eye, 0);
+  assert.equal(d2.token, 42n);
+});
+
+test("Q72L ACK strict validation", () => {
+  const good = encodeLtrAck({ eye: 0, token: 7 });
+  assert.throws(() => decodeLtrAck(good.slice(0, 15)), /len/);
+  const badMagic = new Uint8Array(good);
+  badMagic[0] = 0x58;
+  assert.throws(() => decodeLtrAck(badMagic), /magic/);
+  const badEye = new Uint8Array(good);
+  badEye[4] = 2;
+  assert.throws(() => decodeLtrAck(badEye), /eye/);
+  const badReserved = new Uint8Array(good);
+  badReserved[6] = 1;
+  assert.throws(() => decodeLtrAck(badReserved), /reserved/);
+  assert.throws(() => encodeLtrAck({ eye: 3, token: 1 }), /eye/);
+});
+
+test("Q72F LTR flags + token roundtrip and default compatibility", () => {
+  const base = {
+    poseSeq: 9,
+    prevEncoded: 8,
+    eye: 1,
+    isKey: false,
+    topDown: false,
+    sampleMs: 10.5,
+    width: 1792,
+    height: 1792,
+    hvccLen: 0,
+    auLen: 4096,
+    epoch: 2,
+    camToWorld: identMat4(),
+    proj: identMat4(),
+  };
+
+  // Default compatibility: no LTR fields => flags bits 2/3 clear, token zero.
+  const decDefault = decodeFrameHeader(encodeFrameHeader(base));
+  assert.equal(decDefault.isLtrRefresh, false);
+  assert.equal(decDefault.hasLtrToken, false);
+  assert.equal(decDefault.ltrToken, 0);
+
+  // LTR refresh only (bit 2).
+  const decRefresh = decodeFrameHeader(encodeFrameHeader({ ...base, isLtrRefresh: true }));
+  assert.equal(decRefresh.isLtrRefresh, true);
+  assert.equal(decRefresh.hasLtrToken, false);
+  assert.equal(decRefresh.ltrToken, 0);
+
+  // Token only (bit 3) roundtrips uint32.
+  const decTok = decodeFrameHeader(encodeFrameHeader({ ...base, hasLtrToken: true, ltrToken: 0xdeadbeef }));
+  assert.equal(decTok.isLtrRefresh, false);
+  assert.equal(decTok.hasLtrToken, true);
+  assert.equal(decTok.ltrToken, 0xdeadbeef >>> 0);
+
+  // Both bits with key/topdown preserved.
+  const decAll = decodeFrameHeader(
+    encodeFrameHeader({
+      ...base,
+      isKey: true,
+      topDown: true,
+      isLtrRefresh: true,
+      hasLtrToken: true,
+      ltrToken: 123,
+      hvccLen: 64,
+      prevEncoded: 0,
+    }),
+  );
+  assert.equal(decAll.isKey, true);
+  assert.equal(decAll.topDown, true);
+  assert.equal(decAll.isLtrRefresh, true);
+  assert.equal(decAll.hasLtrToken, true);
+  assert.equal(decAll.ltrToken, 123);
+});
+
+test("Q72F strict validation for LTR flag/token encoding", () => {
+  const base = {
+    poseSeq: 1,
+    prevEncoded: 0,
+    eye: 0,
+    isKey: true,
+    topDown: false,
+    sampleMs: 1,
+    width: 1280,
+    height: 720,
+    hvccLen: 32,
+    auLen: 64,
+    epoch: 1,
+    camToWorld: identMat4(),
+    proj: identMat4(),
+  };
+  const raw = encodeFrameHeader({ ...base, hasLtrToken: true, ltrToken: 77 });
+
+  // Unknown flag bit (bit 4 / 0x10) rejected.
+  const badFlag = new Uint8Array(raw);
+  badFlag[13] |= 0x10;
+  assert.throws(() => decodeFrameHeader(badFlag), /unknown flag/);
+
+  // Reserved2 must be zero when hasLtrToken is not set.
+  const noTok = encodeFrameHeader(base);
+  const badReserved2 = new Uint8Array(noTok);
+  badReserved2[44] = 1;
+  assert.throws(() => decodeFrameHeader(badReserved2), /reserved2/);
+
+  // Sanity: token-bearing header keeps reserved2 value as token.
+  const dec = decodeFrameHeader(raw);
+  assert.equal(dec.ltrToken, 77);
+});

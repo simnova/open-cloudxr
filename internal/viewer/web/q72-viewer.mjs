@@ -3,35 +3,42 @@
 // SRGB8_ALPHA8 @90 with rotational reprojection, paced no-XR mode, ring export.
 // Browser-only (WebTransport / WebCodecs / WebXR / WebGL). Pure logic in
 // q72-wire.mjs + q72-reproject.mjs (unit-tested under node).
-import { DeliveryPhase } from './delivery-phase.mjs';
-import { canDrainStillBurst, poseStill } from './still-burst.mjs';
-import {
-  POSE_LEN, FRAME_HDR_LEN, HVCC_CAP, AU_CAP,
-  encodePose, encodeRtt, decodeRtt, decodeFrameHeader, ageMs, rttEchoValid,
-  FrameSlot, StereoAssembler, FixedRing, FixedSubmitRing, RING_CAP,
-} from './q72-wire.mjs';
-import { computeAdaptiveReprojectHomography, homographyCoversViewport } from './q72-reproject.mjs';
-import { WgpuLiveProbe } from './q72-wgpu-live-probe.mjs';
-import {
-  IWSDKInputLocomotor,
-  encodeCombinedDatagram,
-  COMBINED_LEN,
-  isQ72H,
-  decodeQ72H,
-} from './iwsdk-input-locomotion.mjs';
-import { Q72AudioEngine, isQ72A } from './q72-audio.mjs';
+import { DeliveryPhase } from "./delivery-phase.mjs";
 import {
   encodeFeedback,
   FEEDBACK_VERSION,
+  LOSS_BORDER_CLAMP,
   LOSS_DECODER_ERROR,
   LOSS_GAP50,
-  LOSS_BORDER_CLAMP,
-} from './feedback.mjs';
+} from "./feedback.mjs";
+import { encodeGazeTrailer, FOV_TIER_ADAPTIVE_FIXED, FOV_TIER_OFF } from "./feedback_gaze.mjs";
 import {
-  encodeGazeTrailer,
-  FOV_TIER_OFF,
-  FOV_TIER_ADAPTIVE_FIXED,
-} from './feedback_gaze.mjs';
+  COMBINED_LEN,
+  decodeQ72H,
+  encodeCombinedDatagram,
+  IWSDKInputLocomotor,
+  isQ72H,
+} from "./iwsdk-input-locomotion.mjs";
+import { isQ72A, Q72AudioEngine } from "./q72-audio.mjs";
+import { computeAdaptiveReprojectHomography, homographyCoversViewport } from "./q72-reproject.mjs";
+import { WgpuLiveProbe } from "./q72-wgpu-live-probe.mjs";
+import {
+  AU_CAP,
+  ageMs,
+  decodeFrameHeader,
+  decodeRtt,
+  encodeLtrAck,
+  encodePose,
+  encodeRtt,
+  FixedRing,
+  FixedSubmitRing,
+  FRAME_HDR_LEN,
+  HVCC_CAP,
+  RING_CAP,
+  rttEchoValid,
+  StereoAssembler,
+} from "./q72-wire.mjs";
+import { canDrainStillBurst, poseStill } from "./still-burst.mjs";
 
 // O(1) bounded timestamp ring buffer (eliminates 16k-element Array.splice per frame after ~3 min).
 class TimeRing {
@@ -56,8 +63,8 @@ class TimeRing {
 }
 
 export const POSE_HZ = 90;
-const IDR_HOLD_MS = 220;    // short 220 ms (~20 pkt) burst per IDR request to avoid epoch churn
-const HUD_DEPTH_M = 2.5;    // comfortable 2.5 m optical convergence for stereo HUD
+const IDR_HOLD_MS = 220; // short 220 ms (~20 pkt) burst per IDR request to avoid epoch churn
+const HUD_DEPTH_M = 2.5; // comfortable 2.5 m optical convergence for stereo HUD
 
 /**
  * Computes per-eye nasal horizontal NDC vertex shift so an in-headset stereo HUD
@@ -75,22 +82,22 @@ export function computeHudShiftX(eye, views, depthMeters = HUD_DEPTH_M) {
   }
   const p0 = views[eye].projectionMatrix[0];
   if (!Number.isFinite(p0) || !(depthMeters > 0.2)) return 0;
-  return (eye === 0 ? 1 : -1) * p0 * (ipd * 0.5) / depthMeters;
+  return ((eye === 0 ? 1 : -1) * p0 * (ipd * 0.5)) / depthMeters;
 }
 const STREAM_READ_MS = 2000; // bounded single-stream read budget
-const FIN_WAIT_MS = 250;    // bounded wait for FIN after AU
+const FIN_WAIT_MS = 250; // bounded wait for FIN after AU
 const RTT_READY_WAIT_MS = 100; // opt-in ping-only readiness bound
-const RTS_MS = 1000;         // RTT ping cadence
-const MAX_STREAMS = 32;      // bounded concurrent uni streams (absorbs Wi-Fi micro-bursts at 180 streams/s)
-const PENDING_CAP = 32;      // bounded decode-flight map per eye
+const RTS_MS = 1000; // RTT ping cadence
+const MAX_STREAMS = 32; // bounded concurrent uni streams (absorbs Wi-Fi micro-bursts at 180 streams/s)
+const PENDING_CAP = 32; // bounded decode-flight map per eye
 // A single active stereo pair and room for a brief burst. Only slots
 // actually used acquire full-sized GPU storage.
 const XR_TEXTURE_SLOT_COUNT = 7;
-const eyeSlots = init => Array.from({ length: XR_TEXTURE_SLOT_COUNT }, init);
-const PING_CAP = 64;         // bounded outstanding RTT pings
+const eyeSlots = (init) => Array.from({ length: XR_TEXTURE_SLOT_COUNT }, init);
+const PING_CAP = 64; // bounded outstanding RTT pings
 export const MIC_INFLIGHT_CAP = 10; // bounded pending mic datagrams (~10 x 10ms = 100ms voice)
-const VEC_CAP = 512;         // bounded telemetry vectors (rtts/gaps)
-const SUBMIT_CAP = 16384;    // bounded paired-submit ring (120 s @90 Hz = 10800)
+const VEC_CAP = 512; // bounded telemetry vectors (rtts/gaps)
+const SUBMIT_CAP = 16384; // bounded paired-submit ring (120 s @90 Hz = 10800)
 const IDENT_H = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 // Shared read-only fallback FOV for drawEye (never mutated there): avoids
 // allocating a fresh object per eye per XR frame when window.__q72Fov is unset.
@@ -105,12 +112,12 @@ function ignoreStreamOp(op) {
   } catch {
     return;
   }
-  if (result && typeof result.catch === 'function') result.catch(() => {});
+  if (result && typeof result.catch === "function") result.catch(() => {});
 }
 
 function hexToBytes(hex) {
-  const s = hex.replace(/[^0-9a-fA-F]/g, '');
-  if (s.length !== 64) throw new Error('cert hash must hold 32 SHA-256 bytes');
+  const s = hex.replace(/[^0-9a-fA-F]/g, "");
+  if (s.length !== 64) throw new Error("cert hash must hold 32 SHA-256 bytes");
   const b = new Uint8Array(s.length / 2);
   for (let i = 0; i < b.length; i++) b[i] = parseInt(s.slice(2 * i, 2 * i + 2), 16);
   return b;
@@ -123,18 +130,18 @@ function hexToBytes(hex) {
 // NEVER logged.
 export function tokenFromLocationSearch(search) {
   try {
-    return new URLSearchParams(search || '').get('token') || '';
+    return new URLSearchParams(search || "").get("token") || "";
   } catch {
-    return '';
+    return "";
   }
 }
 
 export function resolveAuthToken(opts = {}) {
-  if (typeof opts.token === 'string' && opts.token) return opts.token;
+  if (typeof opts.token === "string" && opts.token) return opts.token;
   try {
     return tokenFromLocationSearch(globalThis.location?.search);
   } catch {
-    return '';
+    return "";
   }
 }
 
@@ -142,21 +149,21 @@ export function resolveAuthToken(opts = {}) {
 // URL does not already carry one. Returns the URL unchanged otherwise.
 // The result contains the secret and must never be logged.
 export function appendTokenToUrl(url, token) {
-  if (!token || typeof url !== 'string' || !url) return url;
+  if (!token || typeof url !== "string" || !url) return url;
   try {
     const u = new URL(url);
-    if (u.searchParams.has('token')) return url;
-    u.searchParams.set('token', token);
+    if (u.searchParams.has("token")) return url;
+    u.searchParams.set("token", token);
     return u.toString();
   } catch {
     if (/[?&]token=/.test(url)) return url;
-    return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token);
+    return url + (url.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(token);
   }
 }
 
 // CA mode: a CA-signed --cert/--key server needs no SHA-256 pin at all.
 export function statusIsCaTrusted(j) {
-  return !!j && (j.certMode === 'ca' || j.caTrusted === true);
+  return !!j && (j.certMode === "ca" || j.caTrusted === true);
 }
 
 // Fetch the LIVE /api/status cert info from the same HTTP origin.
@@ -170,20 +177,31 @@ export function statusIsCaTrusted(j) {
 // caTrusted: false } and the caller keeps its manual hash untouched.
 export async function fetchLiveCertInfo(opts = {}) {
   const empty = { hashHex: null, caTrusted: false, certMode: null, micCodec: null };
-  const fetchFn = opts.fetchImpl ?? (typeof fetch === 'function' ? fetch : null);
+  const fetchFn = opts.fetchImpl ?? (typeof fetch === "function" ? fetch : null);
   if (!fetchFn) return empty;
-  const url = opts.url ?? '/api/status';
+  const url = opts.url ?? "/api/status";
   const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : 1500;
   const token = resolveAuthToken(opts);
   let ctrl = null;
-  try { ctrl = new AbortController(); } catch { ctrl = null; }
+  try {
+    ctrl = new AbortController();
+  } catch {
+    ctrl = null;
+  }
   let timer = null;
   const timeoutP = new Promise((resolve) => {
-    timer = setTimeout(() => { try { ctrl?.abort(); } catch { /* noop */ } resolve(null); }, timeoutMs);
+    timer = setTimeout(() => {
+      try {
+        ctrl?.abort();
+      } catch {
+        /* noop */
+      }
+      resolve(null);
+    }, timeoutMs);
   });
   const init = {};
   if (ctrl) init.signal = ctrl.signal;
-  if (token) init.headers = { 'X-OpenCloudXR-Token': token };
+  if (token) init.headers = { "X-OpenCloudXR-Token": token };
   let fetchP;
   try {
     fetchP = Promise.resolve(fetchFn(url, Object.keys(init).length ? init : undefined));
@@ -199,16 +217,16 @@ export async function fetchLiveCertInfo(opts = {}) {
     const caTrusted = statusIsCaTrusted(j);
     const raw = (j && (j.certHash ?? j.certHashHex ?? j.hash)) ?? null;
     let hashHex = null;
-    if (typeof raw === 'string') {
-      const clean = raw.replace(/[^0-9a-fA-F]/g, '').toLowerCase();
+    if (typeof raw === "string") {
+      const clean = raw.replace(/[^0-9a-fA-F]/g, "").toLowerCase();
       hashHex = clean.length === 64 ? clean : null;
     }
     const rawMicCodec = j?.micCodec;
-    const micCodec = rawMicCodec === 'mulaw' || rawMicCodec === 'opus' ? rawMicCodec : null;
+    const micCodec = rawMicCodec === "mulaw" || rawMicCodec === "opus" ? rawMicCodec : null;
     return {
       hashHex: caTrusted ? null : hashHex,
       caTrusted,
-      certMode: caTrusted ? 'ca' : (typeof j?.certMode === 'string' ? j.certMode : null),
+      certMode: caTrusted ? "ca" : typeof j?.certMode === "string" ? j.certMode : null,
       micCodec,
     };
   } catch {
@@ -236,7 +254,7 @@ export const FREEZE_THRESHOLD_MS = 2500;
 export function isReplacedClose(info) {
   if (!info) return false;
   if (info.closeCode === 1) return true;
-  return /replaced/i.test(String(info.reason || ''));
+  return /replaced/i.test(String(info.reason || ""));
 }
 
 // Exponential backoff: 250 -> 500 -> 1000 -> 2000 -> 5000 ms cap.
@@ -254,15 +272,21 @@ export function nextReconnectDelayMs(attempt) {
 // triggers a false reconnect.
 export function evalFreezeWatchdog(opts = {}) {
   const {
-    running, pairedCount, nowMs, lastReceiptMs,
-    hidden, xrVisible, strikes, thresholdMs = FREEZE_THRESHOLD_MS,
+    running,
+    pairedCount,
+    nowMs,
+    lastReceiptMs,
+    hidden,
+    xrVisible,
+    strikes,
+    thresholdMs = FREEZE_THRESHOLD_MS,
   } = opts;
-  if (!running) return 'none';
-  if (hidden || !xrVisible) return 'none';       // sleeping / not visible
-  if (!(pairedCount > 0)) return 'none';         // nothing has streamed yet
-  if (!(lastReceiptMs > 0)) return 'none';       // no receipt clock yet
-  if (!(nowMs - lastReceiptMs >= thresholdMs)) return 'none';
-  return (strikes > 0) ? 'reconnect' : 'probe_idr';
+  if (!running) return "none";
+  if (hidden || !xrVisible) return "none"; // sleeping / not visible
+  if (!(pairedCount > 0)) return "none"; // nothing has streamed yet
+  if (!(lastReceiptMs > 0)) return "none"; // no receipt clock yet
+  if (!(nowMs - lastReceiptMs >= thresholdMs)) return "none";
+  return strikes > 0 ? "reconnect" : "probe_idr";
 }
 
 // ---- Lean per-eye stall telemetry (pure, node-testable) ----
@@ -272,7 +296,7 @@ export function evalFreezeWatchdog(opts = {}) {
 export function eyeDecodedAgeMs(atMs, nowMs) {
   if (!(atMs > 0) || !Number.isFinite(nowMs)) return 0;
   const d = nowMs - atMs;
-  return d > 0 ? d : 0;
+  return Math.max(d, 0);
 }
 
 // ---- Bounded-FIFO keep rule for the 2-entry pre-upload queue ----
@@ -287,8 +311,12 @@ export function shouldKeepQueuedPair(front, next, now, slotCount = 3) {
   for (const pair of [front, next]) {
     const { preUploadedSlot: slot, queuedAtMs, sampleMs, poseSeq } = pair;
     if (!Number.isInteger(slot) || slot < 0 || slot >= slotCount || !Number.isInteger(poseSeq)) return false;
-    if (!Number.isFinite(queuedAtMs) || !Number.isFinite(sampleMs) ||
-        !(sampleMs > 0 && sampleMs <= queuedAtMs && queuedAtMs <= now)) return false;
+    if (
+      !Number.isFinite(queuedAtMs) ||
+      !Number.isFinite(sampleMs) ||
+      !(sampleMs > 0 && sampleMs <= queuedAtMs && queuedAtMs <= now)
+    )
+      return false;
   }
   // PrepareStereoPair increments poseSeq per render even when two
   // animation frames used the same most recent headset sample.
@@ -299,13 +327,19 @@ export function shouldKeepQueuedPair(front, next, now, slotCount = 3) {
   // 15 ms remains the general bound (with 250 ms / 24 ms limits). It widens
   // to 22 ms only for a fresh, tightly-sampled pair: both pose ages <=150 ms
   // and sample gap <=12 ms.
-  const withinQueuedAge = queuedAgeMs <= 15 ||
-    (queuedAgeMs <= 22 && frontPoseAgeMs <= 150 && nextPoseAgeMs <= 150 && gap <= 12);
-  return front.preUploadedSlot !== next.preUploadedSlot &&
-    Number.isInteger(front.epoch) && front.epoch === next.epoch &&
-    next.poseSeq > front.poseSeq && gap >= 0 && gap <= 24 &&
-    front.queuedAtMs <= next.queuedAtMs && withinQueuedAge &&
-    frontPoseAgeMs <= 250;
+  const withinQueuedAge =
+    queuedAgeMs <= 15 || (queuedAgeMs <= 22 && frontPoseAgeMs <= 150 && nextPoseAgeMs <= 150 && gap <= 12);
+  return (
+    front.preUploadedSlot !== next.preUploadedSlot &&
+    Number.isInteger(front.epoch) &&
+    front.epoch === next.epoch &&
+    next.poseSeq > front.poseSeq &&
+    gap >= 0 &&
+    gap <= 24 &&
+    front.queuedAtMs <= next.queuedAtMs &&
+    withinQueuedAge &&
+    frontPoseAgeMs <= 250
+  );
 }
 
 // ---- HEVC codec derivation from wire hvcC (ISO 14496-15) ----
@@ -314,36 +348,40 @@ export function shouldKeepQueuedPair(front, next, now, slotCount = 3) {
 // the decoder is configured ONLY by the real key (never a blind fixed guess).
 // Throws on malformed hvcC; caller treats as needKey + drop (no orphan state).
 export function deriveHevcCodec(hvcc) {
-  if (!(hvcc instanceof Uint8Array) || hvcc.length < 13) throw new Error('hvcc too short');
-  if (hvcc[0] !== 1) throw new Error('hvcc version != 1');
-  const space = (hvcc[1] >> 6) & 3, tier = (hvcc[1] >> 5) & 1, profile = hvcc[1] & 0x1f;
+  if (!(hvcc instanceof Uint8Array) || hvcc.length < 13) throw new Error("hvcc too short");
+  if (hvcc[0] !== 1) throw new Error("hvcc version != 1");
+  const space = (hvcc[1] >> 6) & 3,
+    tier = (hvcc[1] >> 5) & 1,
+    profile = hvcc[1] & 0x1f;
   const compat = ((hvcc[2] << 24) | (hvcc[3] << 16) | (hvcc[4] << 8) | hvcc[5]) >>> 0;
   const level = hvcc[12];
   if (profile < 1 || profile > 3) throw new Error(`hvcc profile ${profile} unsupported (1-3)`);
-  if (level === 0) throw new Error('hvcc level 0 invalid');
-  const spaceStr = ['', 'A', 'B', 'C'][space];
+  if (level === 0) throw new Error("hvcc level 0 invalid");
+  const spaceStr = ["", "A", "B", "C"][space];
   const hex = compat.toString(16); // compat flags, minimal lowercase hex
-  return `hvc1.${spaceStr}${profile}.${hex}.L${level}.${tier ? 'H' : 'B'}0`;
+  return `hvc1.${spaceStr}${profile}.${hex}.L${level}.${tier ? "H" : "B"}0`;
 }
 
 // ---- Buffered chunk handling: retain remainder, never silently discard ----
 function streamToReader(stream) {
   // Browser WebTransportReceiveStream is itself a ReadableStream.
-  if (stream && typeof stream.getReader === 'function') return stream.getReader();
-  if (stream && stream.readable && typeof stream.readable.getReader === 'function') {
+  if (stream && typeof stream.getReader === "function") return stream.getReader();
+  if (stream && stream.readable && typeof stream.readable.getReader === "function") {
     return stream.readable.getReader(); // compat fallback only
   }
-  throw new Error('stream not readable');
+  throw new Error("stream not readable");
 }
 
 class ChunkBuffer {
-  constructor() { this.left = null; }
+  constructor() {
+    this.left = null;
+  }
   // Read n bytes into a fresh Uint8Array. When deadline is Infinity (waiting
   // between frames on a persistent Q72S stream), returns null cleanly on FIN
   // when 0 bytes of the next record were read.
   async readExactly(reader, n, cap, deadline, allowCleanFinAtStart = false) {
-    if (!Number.isInteger(n) || n < 1) throw new Error('read length invalid');
-    if (n > cap) throw new Error('read cap exceeded');
+    if (!Number.isInteger(n) || n < 1) throw new Error("read length invalid");
+    if (n > cap) throw new Error("read cap exceeded");
     const out = new Uint8Array(n);
     let off = 0;
     if (this.left && this.left.length) {
@@ -357,12 +395,14 @@ class ChunkBuffer {
       let r;
       if (Number.isFinite(deadline)) {
         const ms = deadline - performance.now();
-        if (!(ms > 0)) throw new Error('read-timeout (deadline)');
+        if (!(ms > 0)) throw new Error("read-timeout (deadline)");
         let tid;
         try {
           r = await Promise.race([
             reader.read(),
-            new Promise((_, rej) => { tid = setTimeout(() => rej(new Error('read-timeout')), ms); }),
+            new Promise((_, rej) => {
+              tid = setTimeout(() => rej(new Error("read-timeout")), ms);
+            }),
           ]);
         } finally {
           clearTimeout(tid);
@@ -377,8 +417,14 @@ class ChunkBuffer {
       const v = r.value;
       if (!v || !v.length) continue;
       const need = n - off;
-      if (v.length <= need) { out.set(v, off); off += v.length; }
-      else { out.set(v.subarray(0, need), off); off = n; this.left = v.subarray(need); }
+      if (v.length <= need) {
+        out.set(v, off);
+        off += v.length;
+      } else {
+        out.set(v.subarray(0, need), off);
+        off = n;
+        this.left = v.subarray(need);
+      }
     }
     return out;
   }
@@ -390,15 +436,19 @@ class ChunkBuffer {
 // WebTransport server URL query; either satisfies the explicit harness gate.
 export function hasPairStreamFlag(pageSearch, serverUrl) {
   try {
-    const q = new URLSearchParams(pageSearch || '');
-    if (q.get('pairStream') === '1') return true;
-  } catch { /* no page query */ }
+    const q = new URLSearchParams(pageSearch || "");
+    if (q.get("pairStream") === "1") return true;
+  } catch {
+    /* no page query */
+  }
   try {
-    if (typeof serverUrl === 'string' && serverUrl.includes('pairStream=1')) {
-      const u = new URL(serverUrl, 'https://pair-stream.local/72b');
-      if (u.searchParams.get('pairStream') === '1') return true;
+    if (typeof serverUrl === "string" && serverUrl.includes("pairStream=1")) {
+      const u = new URL(serverUrl, "https://pair-stream.local/72b");
+      if (u.searchParams.get("pairStream") === "1") return true;
     }
-  } catch { /* bad server URL: no flag */ }
+  } catch {
+    /* bad server URL: no flag */
+  }
   return false;
 }
 
@@ -416,8 +466,8 @@ export async function consumeEyeStream(stream, onFrame, opts = {}) {
       let count = 0;
       while (isRunning()) {
         const hdrBytes = await buf.readExactly(reader, FRAME_HDR_LEN, FRAME_HDR_LEN, Infinity, true);
-        if (!hdrBytes) return { mode: 'Q72S', count }; // clean EOF at record boundary
-        if (!isRunning()) return { mode: 'Q72S', count };
+        if (!hdrBytes) return { mode: "Q72S", count }; // clean EOF at record boundary
+        if (!isRunning()) return { mode: "Q72S", count };
         const h = decodeFrameHeader(hdrBytes);
         const deadline = performance.now() + budgetMs;
         let hvcc = null;
@@ -426,7 +476,7 @@ export async function consumeEyeStream(stream, onFrame, opts = {}) {
         onFrame(h, hvcc, au);
         count++;
       }
-      return { mode: 'Q72S', count };
+      return { mode: "Q72S", count };
     }
     const deadline = performance.now() + budgetMs;
     const restHdr = await buf.readExactly(reader, FRAME_HDR_LEN - 4, FRAME_HDR_LEN - 4, deadline);
@@ -437,25 +487,37 @@ export async function consumeEyeStream(stream, onFrame, opts = {}) {
     let hvcc = null;
     if (h.hvccLen > 0) hvcc = await buf.readExactly(reader, h.hvccLen, HVCC_CAP, deadline);
     const au = await buf.readExactly(reader, h.auLen, AU_CAP, deadline);
-    if (buf.left && buf.left.length) throw new Error('trailing bytes after AU');
+    if (buf.left && buf.left.length) throw new Error("trailing bytes after AU");
     const finMs = Math.min(FIN_WAIT_MS, Math.max(1, deadline - performance.now()));
     let tid;
     let tail;
     try {
       tail = await Promise.race([
         reader.read(),
-        new Promise((res) => { tid = setTimeout(() => res({ timeout: true }), finMs); }),
+        new Promise((res) => {
+          tid = setTimeout(() => res({ timeout: true }), finMs);
+        }),
       ]);
-    } finally { clearTimeout(tid); }
-    if (tail && tail.timeout) throw new Error('no FIN (timeout) after AU');
-    if (!tail.done || (tail.value && tail.value.length)) throw new Error('trailing bytes after AU');
+    } finally {
+      clearTimeout(tid);
+    }
+    if (tail && tail.timeout) throw new Error("no FIN (timeout) after AU");
+    if (!tail.done || (tail.value && tail.value.length)) throw new Error("trailing bytes after AU");
     onFrame(h, hvcc, au);
-    return { mode: 'Q72F', count: 1 };
+    return { mode: "Q72F", count: 1 };
   } catch (e) {
-    try { if (typeof reader.cancel === 'function') await reader.cancel(e.message); } catch { /* noop */ }
+    try {
+      if (typeof reader.cancel === "function") await reader.cancel(e.message);
+    } catch {
+      /* noop */
+    }
     throw e;
   } finally {
-    try { reader.releaseLock(); } catch { /* noop */ }
+    try {
+      reader.releaseLock();
+    } catch {
+      /* noop */
+    }
   }
 }
 
@@ -473,7 +535,7 @@ export async function readFrameStream(stream, opts = {}) {
     let hvcc = null;
     if (h.hvccLen > 0) hvcc = await buf.readExactly(reader, h.hvccLen, HVCC_CAP, deadline);
     const au = await buf.readExactly(reader, h.auLen, AU_CAP, deadline);
-    if (buf.left && buf.left.length) throw new Error('trailing bytes after AU');
+    if (buf.left && buf.left.length) throw new Error("trailing bytes after AU");
     const finMs = Math.min(FIN_WAIT_MS, Math.max(1, deadline - performance.now()));
     let tail;
     try {
@@ -481,17 +543,27 @@ export async function readFrameStream(stream, opts = {}) {
         reader.read(),
         new Promise((res) => setTimeout(() => res({ timeout: true }), finMs)),
       ]);
-    } catch { throw new Error('FIN wait failed'); }
-    if (tail && tail.timeout) throw new Error('no FIN (timeout) after AU');
-    if (!tail.done) throw new Error('trailing bytes after AU');
+    } catch {
+      throw new Error("FIN wait failed");
+    }
+    if (tail && tail.timeout) throw new Error("no FIN (timeout) after AU");
+    if (!tail.done) throw new Error("trailing bytes after AU");
     const v = tail.value;
-    if (v && v.length) throw new Error('trailing bytes after AU');
+    if (v && v.length) throw new Error("trailing bytes after AU");
     return { h, hvcc, au };
   } catch (e) {
-    try { if (typeof reader.cancel === 'function') await reader.cancel(e.message); } catch { /* noop */ }
+    try {
+      if (typeof reader.cancel === "function") await reader.cancel(e.message);
+    } catch {
+      /* noop */
+    }
     throw e;
   } finally {
-    try { reader.releaseLock(); } catch { /* noop */ }
+    try {
+      reader.releaseLock();
+    } catch {
+      /* noop */
+    }
   }
 }
 
@@ -516,7 +588,7 @@ export async function readPairStream(stream, opts = {}) {
     let hvccR = null;
     if (hR.hvccLen > 0) hvccR = await buf.readExactly(reader, hR.hvccLen, HVCC_CAP, deadline);
     const auR = await buf.readExactly(reader, hR.auLen, AU_CAP, deadline);
-    if (buf.left && buf.left.length) throw new Error('trailing bytes after pair AU');
+    if (buf.left && buf.left.length) throw new Error("trailing bytes after pair AU");
     const finMs = Math.min(FIN_WAIT_MS, Math.max(1, deadline - performance.now()));
     let tail;
     try {
@@ -524,31 +596,41 @@ export async function readPairStream(stream, opts = {}) {
         reader.read(),
         new Promise((res) => setTimeout(() => res({ timeout: true }), finMs)),
       ]);
-    } catch { throw new Error('FIN wait failed'); }
-    if (tail && tail.timeout) throw new Error('no FIN (timeout) after pair AU');
-    if (!tail.done) throw new Error('trailing bytes after pair AU');
+    } catch {
+      throw new Error("FIN wait failed");
+    }
+    if (tail && tail.timeout) throw new Error("no FIN (timeout) after pair AU");
+    if (!tail.done) throw new Error("trailing bytes after pair AU");
     const v = tail.value;
-    if (v && v.length) throw new Error('trailing bytes after pair AU');
-    if (hL.eye !== 0 || hR.eye !== 1) throw new Error('pair-stream eye order must be L,R');
+    if (v && v.length) throw new Error("trailing bytes after pair AU");
+    if (hL.eye !== 0 || hR.eye !== 1) throw new Error("pair-stream eye order must be L,R");
     return { hL, hvccL, auL, hR, hvccR, auR };
   } catch (e) {
-    try { if (typeof reader.cancel === 'function') await reader.cancel(e.message); } catch { /* noop */ }
+    try {
+      if (typeof reader.cancel === "function") await reader.cancel(e.message);
+    } catch {
+      /* noop */
+    }
     throw e;
   } finally {
-    try { reader.releaseLock(); } catch { /* noop */ }
+    try {
+      reader.releaseLock();
+    } catch {
+      /* noop */
+    }
   }
 }
 
 // Optional projection-layer resolution: ?layerScale=1.22 (URL) or
 // opts.layerScale (override wins). Validated to [1.0, 1.35]; default 1.10
 // unchanged. Pure (node-testable): no DOM/WebXR/WebTransport access.
-export const LAYER_SCALE_DEFAULT = 1.10;
+export const LAYER_SCALE_DEFAULT = 1.1;
 export const LAYER_SCALE_MIN = 1.0;
 export const LAYER_SCALE_MAX = 1.35;
 
 export function parseLayerScale(value) {
-  if (value === null || value === undefined || value === '') return null;
-  const n = typeof value === 'number' ? value : Number(String(value).trim());
+  if (value === null || value === undefined || value === "") return null;
+  const n = typeof value === "number" ? value : Number(String(value).trim());
   if (!Number.isFinite(n)) return null;
   if (n < LAYER_SCALE_MIN || n > LAYER_SCALE_MAX) return null;
   return n;
@@ -556,7 +638,7 @@ export function parseLayerScale(value) {
 
 export function resolveLayerScale(opts = {}, search) {
   const rawOpts = opts?.layerScale;
-  const hasExplicitOpts = rawOpts !== undefined && rawOpts !== null && rawOpts !== '';
+  const hasExplicitOpts = rawOpts !== undefined && rawOpts !== null && rawOpts !== "";
   if (hasExplicitOpts) {
     const fromOpts = parseLayerScale(rawOpts);
     // Explicit but invalid never falls through to URL: safe default.
@@ -565,9 +647,11 @@ export function resolveLayerScale(opts = {}, search) {
   }
   let raw = null;
   try {
-    const s = search ?? globalThis.location?.search ?? '';
-    raw = new URLSearchParams(s || '').get('layerScale');
-  } catch { raw = null; }
+    const s = search ?? globalThis.location?.search ?? "";
+    raw = new URLSearchParams(s || "").get("layerScale");
+  } catch {
+    raw = null;
+  }
   return parseLayerScale(raw) ?? LAYER_SCALE_DEFAULT;
 }
 
@@ -590,10 +674,10 @@ export function layerScaleCandidates(requested, nativeScale) {
 // await (user activation). Returns the promise; the viewer awaits it later.
 // Call this as the FIRST statement of the Start-button onclick.
 export function requestImmersiveSessionNow() {
-  if (!navigator.xr) throw new Error('no navigator.xr');
-  return navigator.xr.requestSession('immersive-vr', {
-    requiredFeatures: ['layers'],
-    optionalFeatures: ['local-floor', 'hand-tracking'],
+  if (!navigator.xr) throw new Error("no navigator.xr");
+  return navigator.xr.requestSession("immersive-vr", {
+    requiredFeatures: ["layers"],
+    optionalFeatures: ["local-floor", "hand-tracking"],
   });
 }
 
@@ -604,26 +688,28 @@ export class Q72Viewer {
     // CA-signed mode (--cert/--key): no SHA-256 pin is used at all. The
     // optional auth token (never logged) authenticates /api/status fetches
     // via header and the WebTransport handshake via ?token=.
-    this.caTrusted = opts.caTrusted === true || opts.certMode === 'ca';
+    this.caTrusted = opts.caTrusted === true || opts.certMode === "ca";
     this.token = resolveAuthToken(opts);
-    if (this.caTrusted) this.certHashHex = '';
+    if (this.caTrusted) this.certHashHex = "";
     this.overscan = opts.overscan ?? 0.07;
     this.layerScale = resolveLayerScale(opts);
-    this.mode = opts.mode ?? 'xr'; // 'xr' | 'noxr'
-    this.turnMode = opts.turnMode ?? 'snap';
+    this.mode = opts.mode ?? "xr"; // 'xr' | 'noxr'
+    this.turnMode = opts.turnMode ?? "snap";
     this.enableAudio = opts.enableAudio ?? true;
     this.enableMic = opts.enableMic ?? false;
     // Mic stream may already be acquired inside the click gesture by index.html.
     // The host's preferred uplink codec comes from /api/status (or ?micCodec=).
     this.micStreamPromise = opts.micStreamPromise ?? null;
-    const micQs = new URLSearchParams(globalThis.location?.search || '');
-    const qMicCodec = micQs.get('micCodec');
-    this.micCodec = qMicCodec === 'mulaw' || qMicCodec === 'opus' ? qMicCodec : null;
-    this.aec = opts.aec ?? (micQs.get('aec') === '1');
-    this.audio = opts.audioEngine ?? new Q72AudioEngine({
-      onMicPacket: (dg) => this.sendMic(dg),
-      onLog: (s) => this.log(s),
-    });
+    const micQs = new URLSearchParams(globalThis.location?.search || "");
+    const qMicCodec = micQs.get("micCodec");
+    this.micCodec = qMicCodec === "mulaw" || qMicCodec === "opus" ? qMicCodec : null;
+    this.aec = opts.aec ?? micQs.get("aec") === "1";
+    this.audio =
+      opts.audioEngine ??
+      new Q72AudioEngine({
+        onMicPacket: (dg) => this.sendMic(dg),
+        onLog: (s) => this.log(s),
+      });
     if (opts.audioEngine) {
       this.audio.onMicPacket = (dg) => this.sendMic(dg);
       this.audio.onLog = (s) => this.log(s);
@@ -632,10 +718,19 @@ export class Q72Viewer {
     this.worldViewMats = [new Float32Array(16), new Float32Array(16)];
     this.poseBuf = new Float32Array(64);
     this.combinedBuf = new Uint8Array(COMBINED_LEN);
-    this.texDims = [[2048, 2048], [2048, 2048]];
-    this.texAllocated = [[0, 0], [0, 0]];
+    this.texDims = [
+      [2048, 2048],
+      [2048, 2048],
+    ];
+    this.texAllocated = [
+      [0, 0],
+      [0, 0],
+    ];
     this.rtexRing = null; // 7-slot ring: 1 active + up to 6 pending [[texL,texR] x7]; GL storage allocated on first use per slot
-    this.texAllocatedRing = eyeSlots(() => [[0, 0], [0, 0]]);
+    this.texAllocatedRing = eyeSlots(() => [
+      [0, 0],
+      [0, 0],
+    ]);
     this.texTopDownRing = eyeSlots(() => [false, false]);
     this.activeTexSlot = 0;
     this.layerWidth = 0;
@@ -657,26 +752,26 @@ export class Q72Viewer {
     this.gen = 0; // stop generation: stale loops exit
     // Phase 3 (Track 3) transport watchdog state. Intentional stop/start and
     // single-flight reconnect guards are separate from the render generation.
-    this._stopping = false;      // stop() in flight: never reconnect, never re-enter stop
-    this._starting = false;      // start() in flight: no reconnect until the run is live
-    this._reconnectTimer = null;  // pending transport-only reconnect (never an XR restart)
-    this._reconnectAttempt = 0;   // backoff step; reset on the first paired frame
-    this._freezeStrikes = 0;      // 2-strike ingress freeze watchdog
-    this._reconnecting = false;   // _rebindTransport single-flight
-    this._replacedFatal = false;  // newer client took over: auto-reconnect disabled
-    this._transportGen = 0;       // transport epoch: stale closed handlers are ignored
+    this._stopping = false; // stop() in flight: never reconnect, never re-enter stop
+    this._starting = false; // start() in flight: no reconnect until the run is live
+    this._reconnectTimer = null; // pending transport-only reconnect (never an XR restart)
+    this._reconnectAttempt = 0; // backoff step; reset on the first paired frame
+    this._freezeStrikes = 0; // 2-strike ingress freeze watchdog
+    this._reconnecting = false; // _rebindTransport single-flight
+    this._replacedFatal = false; // newer client took over: auto-reconnect disabled
+    this._transportGen = 0; // transport epoch: stale closed handlers are ignored
     this._transportClosed = true; // no live transport yet
     this.transport = null;
-    this.uniReader = null;   // single stable reader for incomingUnidirectionalStreams
-    this.dgReader = null;    // single stable datagram reader
-    this.dgWriter = null;    // single cached datagram writer (latest-only, no await)
+    this.uniReader = null; // single stable reader for incomingUnidirectionalStreams
+    this.dgReader = null; // single stable datagram reader
+    this.dgWriter = null; // single cached datagram writer (latest-only, no await)
     this.decoders = [null, null];
     // Ratchet #40 dedicated decode worker (XR mode only, lazy-created on the
     // first stream; null = main-thread decode path is active/fallback).
     this.decodeWorker = null;
-    this._workerFailed = false;  // latched per start(): worker/transfer failure -> main-thread fallback
-    this._workerGen = -1;        // viewer generation the live worker was created for
-    this._workerStallBase = 0;   // main-thread ingressStalls offset folded into worker snapshots
+    this._workerFailed = false; // latched per start(): worker/transfer failure -> main-thread fallback
+    this._workerGen = -1; // viewer generation the live worker was created for
+    this._workerStallBase = 0; // main-thread ingressStalls offset folded into worker snapshots
     this._workerRingIdx = new Map(); // "poseSeq:eye" -> ring row index (bounded, see _setWorkerRingIdx)
     this.configured = [false, false];
     this.configCodec = [null, null]; // derived codec string per eye
@@ -684,72 +779,71 @@ export class Q72Viewer {
     this.inflight = 0;
     this.rtts = [];
     this.pingSeq = 1;
-    this.pingAt = new Map();  // nonce -> {sendMs, sentNowMs, gen}, bounded PING_CAP
+    this.pingAt = new Map(); // nonce -> {sendMs, sentNowMs, gen}, bounded PING_CAP
     this.rttAttempted = 0; // rttLoop wakes that attempted one probe
-    this.rttSkipped = 0;    // local admission skip (desiredSize<=0 / no transport)
-    this.rttSent = 0;       // writes submitted to the datagram writer
-    this.rttRejected = 0;   // async write rejections (post-submit promise reject)
-    this.rttEchoes = 0;     // valid echoes total (unbounded count; rtts vector is p95 window)
-    this.micSent = 0;        // mic datagrams submitted to the local writer
-    this.micRejected = 0;   // asynchronously rejected by the current writer
-    this.micDropped = 0;     // mic local admission drops (in-flight cap full / no transport)
-    this._micInflight = 0;   // pending mic write promises (bounded MIC_INFLIGHT_CAP, never awaited)
-    this._micEpoch = 0;      // bumped on teardown/reset: stale write settles never touch the new run
-    this.rttReady = new URLSearchParams(globalThis.location?.search).get('rttReady') !== '0';
-    this.fastSubmitIndex = new URLSearchParams(globalThis.location?.search).get('fastSubmitIndex') === '1';
+    this.rttSkipped = 0; // local admission skip (desiredSize<=0 / no transport)
+    this.rttSent = 0; // writes submitted to the datagram writer
+    this.rttRejected = 0; // async write rejections (post-submit promise reject)
+    this.rttEchoes = 0; // valid echoes total (unbounded count; rtts vector is p95 window)
+    this.micSent = 0; // mic datagrams submitted to the local writer
+    this.micRejected = 0; // asynchronously rejected by the current writer
+    this.micDropped = 0; // mic local admission drops (in-flight cap full / no transport)
+    this._micInflight = 0; // pending mic write promises (bounded MIC_INFLIGHT_CAP, never awaited)
+    this._micEpoch = 0; // bumped on teardown/reset: stale write settles never touch the new run
+    this.rttReady = new URLSearchParams(globalThis.location?.search).get("rttReady") !== "0";
+    this.fastSubmitIndex = new URLSearchParams(globalThis.location?.search).get("fastSubmitIndex") === "1";
     // Opt-in diagnostic pair-stream: explicit wire-only query pairStream=1,
     // honored ONLY in noxr mode (this.mode === 'noxr'). Default absent: zero
     // behavior change (per-eye streams via readFrameStream/handleStream).
-    this.pairStream = hasPairStreamFlag(globalThis.location?.search, opts.url) && this.mode === 'noxr';
+    this.pairStream = hasPairStreamFlag(globalThis.location?.search, opts.url) && this.mode === "noxr";
     // Opt-in no-XR Quest WebGL2 VideoFrame upload-only arm (exact URL: ?noxrGlUpload=1).
     // Honored ONLY in noxr mode (retainPair no-XR branch). Default '0'/absent:
     // zero behavior change (no GL context, no uploads, no extra metrics cost).
-    this.noxrGlUpload = new URLSearchParams(globalThis.location?.search).get('noxrGlUpload') === '1';
-    this.glUploadPairs = 0;  // verified successful upload pairs (one gl.getError each)
-    this.glUploadFail = 0;   // failed upload pairs (first error kept, never thrown)
+    this.noxrGlUpload = new URLSearchParams(globalThis.location?.search).get("noxrGlUpload") === "1";
+    this.glUploadPairs = 0; // verified successful upload pairs (one gl.getError each)
+    this.glUploadFail = 0; // failed upload pairs (first error kept, never thrown)
     this.glUploadErrorFirst = null;
     this.glUploadTimes = []; // bounded synchronous-issue ms per verified pair (VEC_CAP)
     this.glUploadReady = false;
-    this.glRenderer = '';
-    this.glVendor = '';
+    this.glRenderer = "";
+    this.glVendor = "";
     // Opt-in no-XR Quest WebGPU importExternalTexture upload-only arm (exact
     // URL: ?noxrWebGpu=1). Honored ONLY in noxr mode, mutually exclusive with
     // the equivalent ?noxrGlUpload=1 flag (never stacked: active requires the
     // GL flag absent; both set disables WebGPU with an explicit diagnostic).
     // Default '0'/absent: zero behavior change (no adapter/device, no extra
     // metrics cost).
-    this.noxrWebGpu = new URLSearchParams(globalThis.location?.search).get('noxrWebGpu') === '1';
-    this.noxrWebGpuActive = this.noxrWebGpu && this.mode === 'noxr' && !this.noxrGlUpload;
-    this.wgpuPairs = 0;   // verified successful upload pairs (one submit each)
-    this.wgpuFail = 0;    // failed upload pairs (first error kept, never thrown)
+    this.noxrWebGpu = new URLSearchParams(globalThis.location?.search).get("noxrWebGpu") === "1";
+    this.noxrWebGpuActive = this.noxrWebGpu && this.mode === "noxr" && !this.noxrGlUpload;
+    this.wgpuPairs = 0; // verified successful upload pairs (one submit each)
+    this.wgpuFail = 0; // failed upload pairs (first error kept, never thrown)
     this.wgpuErrorFirst = null;
-    this.wgpuTimes = [];  // bounded synchronous-issue ms per verified pair (VEC_CAP)
+    this.wgpuTimes = []; // bounded synchronous-issue ms per verified pair (VEC_CAP)
     this.wgpuReady = false;
-    this.wgpuAdapter = ''; // adapter census string only, NOT a hardware claim
+    this.wgpuAdapter = ""; // adapter census string only, NOT a hardware claim
     this.wgpuInitMs = 0;
-    this.wgpuUnsupportedReason = (this.noxrWebGpu && !!this.noxrGlUpload)
-      ? 'mutually exclusive with noxrGlUpload; webgpu disabled'
-      : null;
+    this.wgpuUnsupportedReason =
+      this.noxrWebGpu && this.noxrGlUpload ? "mutually exclusive with noxrGlUpload; webgpu disabled" : null;
     this.wgpuValidationErrors = 0;
     this.wgpuLost = 0;
     this.wgpuProbe = null;
     this.rttReadyWaited = 0;
     this.rttReadyTimedOut = 0;
     this.rttReadyWaitMaxMs = 0;
-    this.rttEvicted = 0;    // pending evictions to keep PING_CAP bounded
+    this.rttEvicted = 0; // pending evictions to keep PING_CAP bounded
     this.ingressStalls = 0;
     this.lastReceiptMs = 0;
     this.pairedCount = 0;
     this.submittedPairs = 0;
-    this.freshUploads = 0;    // fresh GPU uploads (once per new pair identity)
+    this.freshUploads = 0; // fresh GPU uploads (once per new pair identity)
     this.preservedQueuedPairs = 0; // fronts kept by shouldKeepQueuedPair/Triple over the >60ms drain
     this.deliveryPhase = new DeliveryPhase();
     this.lastFreshAt = 0;
     this.pacedRepeats = 0;
     this.stillBurstDraws = 0;
-    this.queueOverflowDrops = 0;   // retainPair: oldest pending evicted/reused when pending slots are full
-    this.queueAgeShedDrops = 0;    // drawTrackedPair: stale or motion-incompatible fronts shed
-    this.reprojectDraws = 0;  // every-RAF reprojection draws from cached textures
+    this.queueOverflowDrops = 0; // retainPair: oldest pending evicted/reused when pending slots are full
+    this.queueAgeShedDrops = 0; // drawTrackedPair: stale or motion-incompatible fronts shed
+    this.reprojectDraws = 0; // every-RAF reprojection draws from cached textures
     this.decodedCount = [0, 0];
     // Lean per-eye stall telemetry: scalar numbers only (no frames, no
     // image/mic bytes). Decoded* tracks the latest decoder OUTPUT per eye;
@@ -779,7 +873,7 @@ export class Q72Viewer {
     this._fbPrevStalls = 0;
     this._fbPrevOutOfRange = 0;
     this._fbPrevDrawErr = 0;
-    this.enableHud = opts.enableHud ?? (new URLSearchParams(globalThis.location?.search).get('hud') === '1');
+    this.enableHud = opts.enableHud ?? new URLSearchParams(globalThis.location?.search).get("hud") === "1";
     this.hudAuBytes = 0;
     this.lastAuBytes = [0, 0];
     this.xrYawRateDps = 0;
@@ -796,22 +890,24 @@ export class Q72Viewer {
     this.hudTex = null;
     this.hudCanvas = null;
     this.hudCtx = null;
-    this.gl = null; this.xrBinding = null; this.projLayer = null;
-    this.xrFBO = null;         // private reusable FBO for texture-type layers
-    this.rvao = null;          // WebGL2 VAO for the reproject fullscreen triangle (null = fallback path)
+    this.gl = null;
+    this.xrBinding = null;
+    this.projLayer = null;
+    this.xrFBO = null; // private reusable FBO for texture-type layers
+    this.rvao = null; // WebGL2 VAO for the reproject fullscreen triangle (null = fallback path)
     this._boundXrColorTex = null; // colorTexture currently attached to xrFBO (TBDR flush avoidance)
-    this.pairQueue = [];      // bounded FIFO pending queue: up to 6 pre-uploaded pairs (7-slot ring, 1 active) absorbs decode bursts
-    this.cachedPair = null;   // uploaded GPU textures: {poseSeq,epoch,capC2W_L,capProj_L,capC2W_R,capProj_R,sampleMs,recvMs,decodeMs}
-    this.poseMats = null;     // latest local pose matrices for uplink
-    this.rafTimes = new TimeRing(SUBMIT_CAP);  // XR RAF timestamps (O(1) ring, zero splice)
+    this.pairQueue = []; // bounded FIFO pending queue: up to 6 pre-uploaded pairs (7-slot ring, 1 active) absorbs decode bursts
+    this.cachedPair = null; // uploaded GPU textures: {poseSeq,epoch,capC2W_L,capProj_L,capC2W_R,capProj_R,sampleMs,recvMs,decodeMs}
+    this.poseMats = null; // latest local pose matrices for uplink
+    this.rafTimes = new TimeRing(SUBMIT_CAP); // XR RAF timestamps (O(1) ring, zero splice)
     this.drawTimes = new TimeRing(SUBMIT_CAP); // fresh app-draw timestamps (O(1) ring)
-    this.noxrHz = 0;          // explicit no-XR scorer window rate (NOT native timing)
+    this.noxrHz = 0; // explicit no-XR scorer window rate (NOT native timing)
     this._pairTimes = [];
     this._lastLogAt = 0;
-    this._lastDropLogAt = 0;  // throttle dependency-drop logs (no per-frame log)
+    this._lastDropLogAt = 0; // throttle dependency-drop logs (no per-frame log)
   }
   setTurnMode(mode) {
-    this.turnMode = mode === 'smooth' ? 'smooth' : 'snap';
+    this.turnMode = mode === "smooth" ? "smooth" : "snap";
     if (this.locomotor) this.locomotor.turnMode = this.turnMode;
   }
 
@@ -828,14 +924,14 @@ export class Q72Viewer {
   }
 
   log(...a) {
-    const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-    if (now - this._lastLogAt < 200 && String(a[0]).startsWith('eye')) return; // throttle hot path
+    const now = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+    if (now - this._lastLogAt < 200 && String(a[0]).startsWith("eye")) return; // throttle hot path
     this._lastLogAt = now;
-    this.onLog(a.join(' '));
+    this.onLog(a.join(" "));
   }
   dropLog(msg) {
     // Dependency/transport drops: counted always, logged at most 1 Hz.
-    const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    const now = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
     if (now - this._lastDropLogAt < 1000) return;
     this._lastDropLogAt = now;
     this.onLog(msg);
@@ -851,7 +947,10 @@ export class Q72Viewer {
     this._reconnectAttempt = 0;
     this._freezeStrikes = 0;
     this.resetEyeTelemetry(); // fresh session: stale per-eye ages/IDs must not leak across runs
-    if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
     this._starting = true;
     try {
       await this._startInner();
@@ -870,8 +969,9 @@ export class Q72Viewer {
     // transport/decoders (baseline wire+decode still runs).
     if (this.noxrWebGpuActive) {
       const generation = this.gen;
-      try { await this.ensureNoxrWebGpu(); }
-      catch (e) {
+      try {
+        await this.ensureNoxrWebGpu();
+      } catch (e) {
         this.wgpuReady = false;
         if (!this.wgpuErrorFirst) this.wgpuErrorFirst = String((e && e.message) || e);
         if (!this.wgpuUnsupportedReason) this.wgpuUnsupportedReason = String((e && e.message) || e);
@@ -891,16 +991,18 @@ export class Q72Viewer {
       if (!this.micCodec && liveInfo.micCodec) this.micCodec = liveInfo.micCodec;
       if (liveInfo.caTrusted) {
         this.caTrusted = true;
-        this.certHashHex = '';
+        this.certHashHex = "";
       } else if (liveInfo.hashHex) {
-        const curHash = String(this.certHashHex || '').replace(/[^0-9a-fA-F]/g, '').toLowerCase();
+        const curHash = String(this.certHashHex || "")
+          .replace(/[^0-9a-fA-F]/g, "")
+          .toLowerCase();
         if (liveInfo.hashHex !== curHash) {
-          this.log('cert hash refreshed from live /api/status (stale pin replaced)');
+          this.log("cert hash refreshed from live /api/status (stale pin replaced)");
           this.certHashHex = liveInfo.hashHex;
         }
       }
     }
-    if (this.caTrusted) this.certHashHex = '';
+    if (this.caTrusted) this.certHashHex = "";
     // Browsers cannot set headers on WebTransport: the token rides as
     // ?token= on the handshake URL (when not already present). Never log it.
     const wtUrl = appendTokenToUrl(this.url, this.token);
@@ -908,7 +1010,10 @@ export class Q72Viewer {
       this.transport = new WebTransport(wtUrl, { allowPooling: false });
     } else {
       const hashes = [hexToBytes(this.certHashHex)];
-      this.transport = new WebTransport(wtUrl, { allowPooling: false, serverCertificateHashes: hashes.map((b) => ({ algorithm: 'sha-256', value: b.buffer })) });
+      this.transport = new WebTransport(wtUrl, {
+        allowPooling: false,
+        serverCertificateHashes: hashes.map((b) => ({ algorithm: "sha-256", value: b.buffer })),
+      });
     }
     // Transport epoch: any closed handler from a previous run/rebind is stale.
     this._transportClosed = false;
@@ -917,36 +1022,48 @@ export class Q72Viewer {
     // stop() may have bumped the generation while ready was pending: never
     // continue into readers/loops for a run the user already stopped.
     if (genAtStart !== this.gen) {
-      try { this.transport?.close(); } catch { /* noop */ }
+      try {
+        this.transport?.close();
+      } catch {
+        /* noop */
+      }
       return;
     }
-    if (!this.running && this.gen === 0) { /* fall through: start below */ }
-    this.log('WT ready');
+    if (!this.running && this.gen === 0) {
+      /* fall through: start below */
+    }
+    this.log("WT ready");
     this.running = true;
     const gen = this.gen;
     this.setupDecoders();
     // Single stable readers/writers (never a fresh lock per iteration).
     try {
       this.uniReader = this.transport.incomingUnidirectionalStreams.getReader();
-    } catch (e) { throw new Error(`uni streams reader: ${e.message}`); }
+    } catch (e) {
+      throw new Error(`uni streams reader: ${e.message}`);
+    }
     try {
       this.dgReader = this.transport.datagrams.readable.getReader();
       this.dgWriter = this.transport.datagrams.writable.getWriter();
-    } catch { /* datagrams optional-degraded: poseLoop falls back per-packet */ }
+    } catch {
+      /* datagrams optional-degraded: poseLoop falls back per-packet */
+    }
     this.recvDatagrams(gen).catch(() => {});
     this.acceptStreams(gen).catch(() => {});
     this.rttLoop(gen).catch(() => {});
     this.feedbackLoop(gen).catch(() => {});
     if (this.enableAudio || this.enableMic) {
-      this.audio.start({
-        enableSpeaker: this.enableAudio,
-        enableMic: this.enableMic,
-        micStreamPromise: this.micStreamPromise,
-        micCodec: this.micCodec,
-        aec: this.aec,
-      }).catch((e) => this.log(`audio start warn: ${e?.message || e}`));
+      this.audio
+        .start({
+          enableSpeaker: this.enableAudio,
+          enableMic: this.enableMic,
+          micStreamPromise: this.micStreamPromise,
+          micCodec: this.micCodec,
+          aec: this.aec,
+        })
+        .catch((e) => this.log(`audio start warn: ${e?.message || e}`));
     }
-    if (this.mode === 'xr') {
+    if (this.mode === "xr") {
       this.poseFromRafOnly = true; // uplink driven by XR RAF (latest-only)
       await this.startXR(gen);
     } else {
@@ -954,14 +1071,18 @@ export class Q72Viewer {
       this.noxrLoop();
     }
     if (this.xrSession) {
-      this.xrSession.addEventListener('end', () => {
-        // Intentional stop() ends the session itself: never re-enter stop
-        // (that would double-bump gen and tear down a fresh run).
-        if (this._stopping) return;
-        // Quest sleep / Oculus button exit ends the XRSession without a Stop
-        // click: tear down and let the UI offer one-tap Resume VR.
-        this.stop('xr-end').catch(() => {});
-      }, { once: true });
+      this.xrSession.addEventListener(
+        "end",
+        () => {
+          // Intentional stop() ends the session itself: never re-enter stop
+          // (that would double-bump gen and tear down a fresh run).
+          if (this._stopping) return;
+          // Quest sleep / Oculus button exit ends the XRSession without a Stop
+          // click: tear down and let the UI offer one-tap Resume VR.
+          this.stop("xr-end").catch(() => {});
+        },
+        { once: true },
+      );
     }
   }
 
@@ -970,9 +1091,13 @@ export class Q72Viewer {
   // context/layers and the 90 Hz RAF keep running untouched; only the dead
   // WebTransport plus its readers/worker/decoders are rebuilt.
   _watchTransportClosed(transport, transportGen) {
-    if (!transport || !transport.closed || typeof transport.closed.then !== 'function') return;
+    if (!transport || !transport.closed || typeof transport.closed.then !== "function") return;
     const onClosed = (info) => this._onTransportClosed(transportGen, info);
-    try { transport.closed.then(onClosed, onClosed).catch(() => {}); } catch { /* noop */ }
+    try {
+      transport.closed.then(onClosed, onClosed).catch(() => {});
+    } catch {
+      /* noop */
+    }
   }
 
   _onTransportClosed(transportGen, info) {
@@ -981,16 +1106,17 @@ export class Q72Viewer {
     if (this._stopping || this._starting) return; // intentional stop / startup owns teardown
     if (isReplacedClose(info)) {
       this._replacedFatal = true;
-      this.log('session replaced by newer client — auto-reconnect disabled');
+      this.log("session replaced by newer client — auto-reconnect disabled");
       // Phase 8: a takeover ends this client's run so the UI can offer Resume.
-      this.stop('replaced').catch(() => {});
+      this.stop("replaced").catch(() => {});
       return;
     }
-    if (this.running) this._scheduleTransportReconnect('transport closed');
+    if (this.running) this._scheduleTransportReconnect("transport closed");
   }
 
   _scheduleTransportReconnect(reason) {
-    if (!this.running || this._stopping || this._starting || this._replacedFatal || this._reconnecting) return;
+    if (!this.running || this._stopping || this._starting || this._replacedFatal || this._reconnecting)
+      return;
     if (this._reconnectTimer) return; // single-flight: one pending attempt
     const attempt = this._reconnectAttempt++;
     // Deterministic exponential base + small jitter so two viewers never
@@ -1017,25 +1143,49 @@ export class Q72Viewer {
     const old = this.transport;
     this.transport = null;
     this._transportClosed = true;
-    try { old?.close(); } catch { /* noop */ }
-    try { this.decodeWorker?.postMessage({ type: 'reset' }); } catch { /* noop */ }
-    try { this.decodeWorker?.terminate(); } catch { /* noop */ }
+    try {
+      old?.close();
+    } catch {
+      /* noop */
+    }
+    try {
+      this.decodeWorker?.postMessage({ type: "reset" });
+    } catch {
+      /* noop */
+    }
+    try {
+      this.decodeWorker?.terminate();
+    } catch {
+      /* noop */
+    }
     this.decodeWorker = null;
     this._workerGen = -1;
     this._workerFailed = false; // allow a fresh worker for the new transport
     this._workerRingIdx.clear();
-    for (const d of this.decoders) { try { d?.close(); } catch { /* noop */ } }
+    for (const d of this.decoders) {
+      try {
+        d?.close();
+      } catch {
+        /* noop */
+      }
+    }
     this.decoders = [null, null];
     this.configured = [false, false];
     this.configCodec = [null, null];
-    this.pendingDecode[0].clear(); this.pendingDecode[1].clear();
-    this.keyHvcc[0].clear(); this.keyHvcc[1].clear();
+    this.pendingDecode[0].clear();
+    this.pendingDecode[1].clear();
+    this.keyHvcc[0].clear();
+    this.keyHvcc[1].clear();
     this.pingAt.clear();
     this._resetMicInflight(); // stale mic write settles must not touch the rebound transport
-    try { this.asm._setNeedKey(performance.now()); } catch { this.asm.needKey = true; }
+    try {
+      this.asm._setNeedKey(performance.now());
+    } catch {
+      this.asm.needKey = true;
+    }
   }
 
-  async _rebindTransport(reason = 'transport') {
+  async _rebindTransport(reason = "transport") {
     if (this._reconnecting || this._stopping || !this.running || this._replacedFatal) return;
     this._reconnecting = true;
     const genAtStart = this.gen;
@@ -1048,12 +1198,14 @@ export class Q72Viewer {
       if (!this.micCodec && liveInfo.micCodec) this.micCodec = liveInfo.micCodec;
       if (liveInfo.caTrusted) {
         this.caTrusted = true;
-        this.certHashHex = '';
+        this.certHashHex = "";
       } else if (liveInfo.hashHex) {
-        const curHash = String(this.certHashHex || '').replace(/[^0-9a-fA-F]/g, '').toLowerCase();
+        const curHash = String(this.certHashHex || "")
+          .replace(/[^0-9a-fA-F]/g, "")
+          .toLowerCase();
         if (liveInfo.hashHex !== curHash) this.certHashHex = liveInfo.hashHex;
       }
-      if (this.caTrusted) this.certHashHex = '';
+      if (this.caTrusted) this.certHashHex = "";
       this._teardownTransportForRebind();
       const wtUrl = appendTokenToUrl(this.url, this.token);
       let transport;
@@ -1061,27 +1213,46 @@ export class Q72Viewer {
         transport = new WebTransport(wtUrl, { allowPooling: false });
       } else {
         const hashes = [hexToBytes(this.certHashHex)];
-        transport = new WebTransport(wtUrl, { allowPooling: false, serverCertificateHashes: hashes.map((b) => ({ algorithm: 'sha-256', value: b.buffer })) });
+        transport = new WebTransport(wtUrl, {
+          allowPooling: false,
+          serverCertificateHashes: hashes.map((b) => ({ algorithm: "sha-256", value: b.buffer })),
+        });
       }
       this.transport = transport;
       this._transportClosed = false;
       this._watchTransportClosed(transport, ++this._transportGen);
-      try { await transport.ready; } catch (e) {
-        if (this.transport === transport) { this.transport = null; this._transportClosed = true; }
+      try {
+        await transport.ready;
+      } catch (e) {
+        if (this.transport === transport) {
+          this.transport = null;
+          this._transportClosed = true;
+        }
         throw e;
       }
       if (this._stopping || !this.running || genAtStart !== this.gen) {
-        try { transport.close(); } catch { /* noop */ }
-        if (this.transport === transport) { this.transport = null; this._transportClosed = true; }
+        try {
+          transport.close();
+        } catch {
+          /* noop */
+        }
+        if (this.transport === transport) {
+          this.transport = null;
+          this._transportClosed = true;
+        }
         return;
       }
       try {
         this.uniReader = transport.incomingUnidirectionalStreams.getReader();
-      } catch (e) { throw new Error(`uni streams reader: ${e.message}`); }
+      } catch (e) {
+        throw new Error(`uni streams reader: ${e.message}`);
+      }
       try {
         this.dgReader = transport.datagrams.readable.getReader();
         this.dgWriter = transport.datagrams.writable.getWriter();
-      } catch { /* datagrams optional-degraded: poseLoop falls back per-packet */ }
+      } catch {
+        /* datagrams optional-degraded: poseLoop falls back per-packet */
+      }
       this.setupDecoders();
       // Restart ONLY the transport-fed loops on the existing gen/session;
       // rtt/feedback/pose/XR loops never stopped.
@@ -1098,7 +1269,7 @@ export class Q72Viewer {
       this._reconnecting = false;
       // Schedule after releasing the single-flight latch, else the retry
       // would be rejected by our own _reconnecting guard.
-      if (retry) this._scheduleTransportReconnect('rebind failed');
+      if (retry) this._scheduleTransportReconnect("rebind failed");
     }
   }
 
@@ -1125,24 +1296,40 @@ export class Q72Viewer {
     // (error callback != closed); reset clears queues deterministically.
     this.pendingDecode[eye].clear();
     this.configured[eye] = false;
-    try { this.asm._setNeedKey(performance.now()); } catch { this.asm.needKey = true; }
-    try { this.decoders[eye].reset(); } catch { /* recreate lazily on next key */ }
+    try {
+      this.asm._setNeedKey(performance.now());
+    } catch {
+      this.asm.needKey = true;
+    }
+    try {
+      this.decoders[eye].reset();
+    } catch {
+      /* recreate lazily on next key */
+    }
     this.log(`decoder${eye} error ${e && e.message ? e.message : e}; needKey (flight cleared)`);
   }
 
   onDecoded(eye, frame) {
     const now = performance.now();
-    const ts = (frame && typeof frame.timestamp === 'number') ? Math.round(frame.timestamp) : NaN;
+    const ts = frame && typeof frame.timestamp === "number" ? Math.round(frame.timestamp) : NaN;
     const map = this.pendingDecode[eye];
     const h = map.get(ts);
     if (!Number.isFinite(ts) || !h) {
       this.orphanOutputs++;
-      try { frame.close(); } catch { /* noop */ }
+      try {
+        frame.close();
+      } catch {
+        /* noop */
+      }
       return; // never backlog unknown output
     }
     map.delete(ts);
-    frame._poseSeq = h.poseSeq; frame._epoch = h.epoch; frame._recvMs = h._recvMs;
-    frame._sampleMs = h.sampleMs; frame._capC2W = h.c2w; frame._capProj = h.proj;
+    frame._poseSeq = h.poseSeq;
+    frame._epoch = h.epoch;
+    frame._recvMs = h._recvMs;
+    frame._sampleMs = h.sampleMs;
+    frame._capC2W = h.c2w;
+    frame._capProj = h.proj;
     frame._topDown = !!h.topDown;
     const dropped = this.asm.slots[eye].set(frame); // latest-frame-wins: closes superseded
     if (dropped) this.log(`eye${eye} superseded close poseSeq=${h.poseSeq}`);
@@ -1153,7 +1340,10 @@ export class Q72Viewer {
     this.eyeDecodedPoseSeq[eye] = h.poseSeq;
     this.eyeDecodedSampleMs[eye] = h.sampleMs || 0;
     const rowIndex = this.ring.n;
-    if (this.ring.push([h.poseSeq, h.sampleMs, h._recvMs, now, 0, h.auLen, h.isKey ? 1 : 0, eye]) && this.fastSubmitIndex) {
+    if (
+      this.ring.push([h.poseSeq, h.sampleMs, h._recvMs, now, 0, h.auLen, h.isKey ? 1 : 0, eye]) &&
+      this.fastSubmitIndex
+    ) {
       frame._ringIdx = rowIndex;
     }
     this.retainPair(now);
@@ -1166,8 +1356,16 @@ export class Q72Viewer {
       const p = this.pairQueue.shift();
       // Handles both raw VideoFrame entries ({L,R}) and lightweight
       // pre-uploaded metadata entries ({preUploadedSlot,...} with no L/R).
-      try { p?.L?.close(); } catch { /* noop */ }
-      try { p?.R?.close(); } catch { /* noop */ }
+      try {
+        p?.L?.close();
+      } catch {
+        /* noop */
+      }
+      try {
+        p?.R?.close();
+      } catch {
+        /* noop */
+      }
     }
   }
 
@@ -1190,7 +1388,7 @@ export class Q72Viewer {
       if (this.laterEyeGaps.length > VEC_CAP) this.laterEyeGaps.shift();
     }
     this.lastPairMs = now;
-    if (this.mode === 'xr') {
+    if (this.mode === "xr") {
       // Ratchet #6 (Grok r06): NEVER upload VideoFrames inside the XR RAF.
       // The ring holds 1 active slot plus up to 6 pending pre-uploads.
       // Pick a free slot that is neither activeTexSlot nor referenced by
@@ -1205,8 +1403,16 @@ export class Q72Viewer {
         if (this.pairQueue.length >= slotCount - 1 && this.pairQueue.length) {
           const evicted = this.pairQueue.shift();
           this.queueOverflowDrops++;
-          try { evicted?.L?.close(); } catch { /* noop */ }
-          try { evicted?.R?.close(); } catch { /* noop */ }
+          try {
+            evicted?.L?.close();
+          } catch {
+            /* noop */
+          }
+          try {
+            evicted?.R?.close();
+          } catch {
+            /* noop */
+          }
         }
         // At most six reservations plus the active slot. No Set or
         // per-frame array allocations on this path.
@@ -1215,29 +1421,43 @@ export class Q72Viewer {
           if (Number.isInteger(e.preUploadedSlot)) pinned |= 1 << e.preUploadedSlot;
         }
         let slot = 0;
-        while (slot < slotCount && (pinned & (1 << slot))) slot++;
+        while (slot < slotCount && pinned & (1 << slot)) slot++;
         let uploaded = false;
         if (slot < slotCount) {
           try {
             this.uploadEyeTextureToSlot(0, pair.L, slot);
             this.uploadEyeTextureToSlot(1, pair.R, slot);
             uploaded = true;
-          } catch { uploaded = false; }
+          } catch {
+            uploaded = false;
+          }
         }
-        try { pair.L.close(); } catch { /* noop */ }
-        try { pair.R.close(); } catch { /* noop */ }
+        try {
+          pair.L.close();
+        } catch {
+          /* noop */
+        }
+        try {
+          pair.R.close();
+        } catch {
+          /* noop */
+        }
         if (uploaded) {
           const meta = {
             preUploadedSlot: slot,
             queuedAtMs: performance.now(), // successful pre-upload stamp (Window clock)
-            poseSeq: pair.poseSeq, epoch: pair.epoch,
-            sampleMs: pair.L?._sampleMs || 0, recvMs: pair.L?._recvMs || 0,
-            ringIdxL: pair.L?._ringIdx, ringIdxR: pair.R?._ringIdx,
+            poseSeq: pair.poseSeq,
+            epoch: pair.epoch,
+            sampleMs: pair.L?._sampleMs || 0,
+            recvMs: pair.L?._recvMs || 0,
+            ringIdxL: pair.L?._ringIdx,
+            ringIdxR: pair.R?._ringIdx,
             capC2W_L: pair.L?._capC2W ?? null,
             capProj_L: pair.L?._capProj ?? null,
             capC2W_R: pair.R?._capC2W ?? null,
             capProj_R: pair.R?._capProj ?? null,
-            topDownL: !!pair.L?._topDown, topDownR: !!pair.R?._topDown,
+            topDownL: !!pair.L?._topDown,
+            topDownR: !!pair.R?._topDown,
           };
           this.deliveryPhase.observe(meta.queuedAtMs);
           this.pairQueue.push(meta);
@@ -1249,16 +1469,32 @@ export class Q72Viewer {
         // Pre-GL-init fallback (before XR GL completes): no textures exist,
         // so close immediately to stay leak-free; drawTrackedPair shows the
         // loading state until pre-uploads begin. NEVER queues raw frames.
-        try { pair.L.close(); } catch { /* noop */ }
-        try { pair.R.close(); } catch { /* noop */ }
+        try {
+          pair.L.close();
+        } catch {
+          /* noop */
+        }
+        try {
+          pair.R.close();
+        } catch {
+          /* noop */
+        }
       }
       // Draw happens ONLY inside the XR RAF (drawTrackedPair), never here.
     } else {
       if (this.noxrWebGpuActive) this.present2DWebGpuUploadOnly(pair);
       if (this.noxrGlUpload) this.present2DGlUploadOnly(pair);
       this.present2D(pair, now);
-      try { pair.L.close(); } catch { /* noop */ }
-      try { pair.R.close(); } catch { /* noop */ }
+      try {
+        pair.L.close();
+      } catch {
+        /* noop */
+      }
+      try {
+        pair.R.close();
+      } catch {
+        /* noop */
+      }
       this.submittedPairs++;
       // Per-eye presented source IDs: submitted to the 2D app draw path here,
       // NOT a compositor/display vsync claim.
@@ -1289,7 +1525,9 @@ export class Q72Viewer {
       let next;
       try {
         next = await this.uniReader.read();
-      } catch { return; }
+      } catch {
+        return;
+      }
       if (!next || next.done || !this.running || gen !== this.gen) return;
       const stream = next.value;
       const now = performance.now();
@@ -1297,8 +1535,16 @@ export class Q72Viewer {
       this.lastReceiptMs = now;
       if (this.inflight >= MAX_STREAMS) {
         this.log(`drop stream: concurrency cap ${MAX_STREAMS}`);
-        try { await stream.cancel?.('concurrency-cap'); } catch { /* noop */ }
-        try { stream.getReader?.().releaseLock?.(); } catch { /* noop */ }
+        try {
+          await stream.cancel?.("concurrency-cap");
+        } catch {
+          /* noop */
+        }
+        try {
+          stream.getReader?.().releaseLock?.();
+        } catch {
+          /* noop */
+        }
         continue;
       }
       // Ratchet #40: in XR mode hand the Q72S uni-stream to the dedicated
@@ -1309,12 +1555,20 @@ export class Q72Viewer {
       if (!this.pairStream && this.tryTransferStreamToDecodeWorker(stream, gen)) continue;
       this.inflight++;
       const handler = this.pairStream ? this.handlePairStream(stream) : this.handleStream(stream, gen);
-      handler.catch((e) => {
-        this.log(`stream reject: ${e.message}`);
-        if (this.running && gen === this.gen) {
-          try { this.asm._setNeedKey(performance.now()); } catch { this.asm.needKey = true; }
-        }
-      }).finally(() => { this.inflight--; });
+      handler
+        .catch((e) => {
+          this.log(`stream reject: ${e.message}`);
+          if (this.running && gen === this.gen) {
+            try {
+              this.asm._setNeedKey(performance.now());
+            } catch {
+              this.asm.needKey = true;
+            }
+          }
+        })
+        .finally(() => {
+          this.inflight--;
+        });
     }
   }
 
@@ -1325,13 +1579,19 @@ export class Q72Viewer {
     // partial single eye (read failure throws first).
     const { hL, hvccL, auL, hR, hvccR, auR } = await readPairStream(stream);
     const now = performance.now(); // same-stream FIN, browser clock
-    if (hL.poseSeq !== hR.poseSeq || hL.epoch !== hR.epoch ||
-        hL.width !== hR.width || hL.height !== hR.height) {
+    if (
+      hL.poseSeq !== hR.poseSeq ||
+      hL.epoch !== hR.epoch ||
+      hL.width !== hR.width ||
+      hL.height !== hR.height
+    ) {
       this.dropLog(`drop pair-stream poseSeq=${hL.poseSeq}/${hR.poseSeq}: pair identity mismatch`);
       return;
     }
-    hL._recvMs = now; hR._recvMs = now;
-    hL._au = auL; hR._au = auR;
+    hL._recvMs = now;
+    hR._recvMs = now;
+    hL._au = auL;
+    hR._au = auR;
     this.lastAuBytes[0] = auL?.byteLength || 0;
     this.lastAuBytes[1] = auR?.byteLength || 0;
     this.hudAuBytes += this.lastAuBytes[0] + this.lastAuBytes[1];
@@ -1345,10 +1605,24 @@ export class Q72Viewer {
       if (km.size >= PENDING_CAP) km.delete(km.keys().next().value);
       km.set(hR.poseSeq, hvccR);
     }
+    if (hL.isLtrRefresh && this.configured[0]) {
+      this.asm.needKey = false;
+      this.asm.needKeySince = 0;
+    }
+    if (hR.isLtrRefresh && this.configured[1]) {
+      this.asm.needKey = false;
+      this.asm.needKeySince = 0;
+    }
     const aL = this.asm.admit(hL, now);
-    if (!aL.admit) { this.dropLog(`drop poseSeq=${hL.poseSeq} eye=0: ${aL.reason}`); return; }
+    if (!aL.admit) {
+      this.dropLog(`drop poseSeq=${hL.poseSeq} eye=0: ${aL.reason}`);
+      return;
+    }
     const aR = this.asm.admit(hR, now);
-    if (!aR.admit) { this.dropLog(`drop poseSeq=${hR.poseSeq} eye=1: ${aR.reason}`); return; }
+    if (!aR.admit) {
+      this.dropLog(`drop poseSeq=${hR.poseSeq} eye=1: ${aR.reason}`);
+      return;
+    }
     for (let eye = 0; eye < 2; eye++) {
       let nxt;
       while ((nxt = this.asm.nextReady(eye))) {
@@ -1371,9 +1645,13 @@ export class Q72Viewer {
       if (km.size >= PENDING_CAP) km.delete(km.keys().next().value);
       km.set(h.poseSeq, hvcc);
     }
+    if (h.isLtrRefresh && this.configured[h.eye]) {
+      this.asm.needKey = false;
+      this.asm.needKeySince = 0;
+    }
     const adm = this.asm.admit(h, now);
     if (!adm.admit) {
-      if (adm.reason !== 'stale-epoch') this.dropLog(`drop poseSeq=${h.poseSeq} eye=${h.eye}: ${adm.reason}`);
+      if (adm.reason !== "stale-epoch") this.dropLog(`drop poseSeq=${h.poseSeq} eye=${h.eye}: ${adm.reason}`);
       return;
     }
     // Drain in actual dependency order: submit parent before child even if
@@ -1387,11 +1665,9 @@ export class Q72Viewer {
   }
 
   async handleStream(stream, gen) {
-    await consumeEyeStream(
-      stream,
-      (h, hvcc, au) => this.onWireFrame(h, hvcc, au),
-      { isRunning: () => this.running && gen === this.gen },
-    );
+    await consumeEyeStream(stream, (h, hvcc, au) => this.onWireFrame(h, hvcc, au), {
+      isRunning: () => this.running && gen === this.gen,
+    });
   }
 
   // ---- Ratchet #40: dedicated decode worker lifecycle ----
@@ -1404,24 +1680,29 @@ export class Q72Viewer {
   ensureDecodeWorker(gen) {
     if (this.decodeWorker) return true;
     if (this._workerFailed) return false;
-    if (!(this.mode === 'xr' && typeof Worker === 'function' && typeof window !== 'undefined')) return false;
+    if (!(this.mode === "xr" && typeof Worker === "function" && typeof window !== "undefined")) return false;
     let w;
     try {
-      w = new Worker(new URL('./q72-decode-worker.mjs', import.meta.url), { type: 'module' });
+      w = new Worker(new URL("./q72-decode-worker.mjs", import.meta.url), { type: "module" });
     } catch (e) {
       this._latchDecodeWorkerFailed(`create failed: ${(e && e.message) || e}`);
       return false;
     }
     const genAtCreate = gen;
     w.onmessage = (ev) => {
-      try { this.onDecodeWorkerMessage((ev && ev.data) || {}, genAtCreate); }
-      catch (e) { this.log(`decode worker message error: ${(e && e.message) || e}`); }
+      try {
+        this.onDecodeWorkerMessage((ev && ev.data) || {}, genAtCreate);
+      } catch (e) {
+        this.log(`decode worker message error: ${(e && e.message) || e}`);
+      }
     };
     w.onerror = (ev) => {
-      if (genAtCreate === this.gen) this._latchDecodeWorkerFailed(`error: ${(ev && ev.message) || 'worker error'}`);
+      if (genAtCreate === this.gen)
+        this._latchDecodeWorkerFailed(`error: ${(ev && ev.message) || "worker error"}`);
     };
     w.onmessageerror = () => {
-      if (genAtCreate === this.gen) this._latchDecodeWorkerFailed('messageerror (ReadableStream transfer unsupported)');
+      if (genAtCreate === this.gen)
+        this._latchDecodeWorkerFailed("messageerror (ReadableStream transfer unsupported)");
     };
     this.decodeWorker = w;
     this._workerGen = genAtCreate;
@@ -1431,7 +1712,7 @@ export class Q72Viewer {
       // winNow() = performance.now() + (workerTimeOrigin - mainTimeOrigin), so
       // every timestamp stays on this exact Window clock.
       w.postMessage({
-        type: 'init',
+        type: "init",
         mainTimeOrigin: performance.timeOrigin,
         holdMs: this.asm.holdMs,
         encodeHoldMs: this.asm.encodeHoldMs,
@@ -1444,11 +1725,11 @@ export class Q72Viewer {
   }
 
   tryTransferStreamToDecodeWorker(stream, gen) {
-    if (!(this.mode === 'xr' && typeof Worker === 'function' && typeof window !== 'undefined')) return false;
+    if (!(this.mode === "xr" && typeof Worker === "function" && typeof window !== "undefined")) return false;
     if (this.pairStream) return false;
     if (!this.ensureDecodeWorker(gen)) return false;
     try {
-      this.decodeWorker.postMessage({ type: 'stream', readable: stream, epoch: gen }, [stream]);
+      this.decodeWorker.postMessage({ type: "stream", readable: stream, epoch: gen }, [stream]);
       return true;
     } catch (e) {
       this._latchDecodeWorkerFailed(`stream transfer failed: ${(e && e.message) || e}`);
@@ -1459,7 +1740,11 @@ export class Q72Viewer {
   _latchDecodeWorkerFailed(reason) {
     if (!this._workerFailed) this.log(`decode worker unavailable (${reason}); main-thread decode fallback`);
     this._workerFailed = true;
-    try { this.decodeWorker?.terminate(); } catch { /* noop */ }
+    try {
+      this.decodeWorker?.terminate();
+    } catch {
+      /* noop */
+    }
     this.decodeWorker = null;
     this._workerGen = -1;
     this._workerRingIdx.clear();
@@ -1467,13 +1752,19 @@ export class Q72Viewer {
     // fresh paired-key configuration on the fallback path.
     this.configured = [false, false];
     this.configCodec = [null, null];
-    for (const d of this.decoders) { try { d?.reset?.(); } catch { /* noop */ } }
+    for (const d of this.decoders) {
+      try {
+        d?.reset?.();
+      } catch {
+        /* noop */
+      }
+    }
   }
 
   forwardWorkerNeedKey() {
     if (!this.decodeWorker || this._workerFailed) return;
     try {
-      this.decodeWorker.postMessage({ type: 'need-key', nowMs: performance.now() });
+      this.decodeWorker.postMessage({ type: "need-key", nowMs: performance.now() });
     } catch (e) {
       this._latchDecodeWorkerFailed(`need-key forward failed: ${(e && e.message) || e}`);
     }
@@ -1491,7 +1782,7 @@ export class Q72Viewer {
   // main thread consumes; ingressStalls folds in the main-thread offset taken
   // at worker creation so stream-arrival stalls counted here are preserved.
   applyWorkerStats(sd) {
-    if (!sd || typeof sd !== 'object') return;
+    if (!sd || typeof sd !== "object") return;
     if (Number.isInteger(sd.ingressStalls)) {
       this.ingressStalls = sd.ingressStalls + (this._workerStallBase | 0);
     }
@@ -1511,7 +1802,7 @@ export class Q72Viewer {
       this.configured[0] = !!sd.configured[0];
       this.configured[1] = !!sd.configured[1];
     }
-    if (sd.asm && typeof sd.asm === 'object') {
+    if (sd.asm && typeof sd.asm === "object") {
       this.asm.needKey = !!sd.asm.needKey;
       this.asm.needKeySince = sd.asm.needKeySince || 0;
       this.asm.droppedDep = sd.asm.droppedDep || 0;
@@ -1529,53 +1820,82 @@ export class Q72Viewer {
   onDecodeWorkerMessage(data, gen) {
     if (gen !== this.gen) {
       // Stale worker from a prior generation: close any frames, touch nothing.
-      try { data?.L?.close(); } catch { /* noop */ }
-      try { data?.R?.close(); } catch { /* noop */ }
+      try {
+        data?.L?.close();
+      } catch {
+        /* noop */
+      }
+      try {
+        data?.R?.close();
+      } catch {
+        /* noop */
+      }
       return;
     }
-    if (!data || typeof data.type !== 'string') return;
+    if (!data || typeof data.type !== "string") return;
     switch (data.type) {
-      case 'pair':
+      case "pair":
         this.handleWorkerPair(data);
         return;
-      case 'ready':
+      case "ready":
         this.applyWorkerStats(data.statsDelta);
-        this.log('decode worker ready (clock-synced)');
+        this.log("decode worker ready (clock-synced)");
         return;
-      case 'decoded': {
+      case "ltrAck": {
+        this.applyWorkerStats(data.statsDelta);
+        try {
+          const w = this.dgWriter;
+          if (w && (data.eye === 0 || data.eye === 1)) {
+            const pkt = encodeLtrAck({ eye: data.eye, token: data.token });
+            Promise.resolve(w.write(pkt)).catch(() => {});
+          }
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+      case "decoded": {
         this.applyWorkerStats(data.statsDelta);
         const row = data.frameRing;
-        if (Array.isArray(row) && row.length >= 8 && Number.isInteger(data.poseSeq) &&
-            (data.eye === 0 || data.eye === 1)) {
+        if (
+          Array.isArray(row) &&
+          row.length >= 8 &&
+          Number.isInteger(data.poseSeq) &&
+          (data.eye === 0 || data.eye === 1)
+        ) {
           const idx = this.ring.n;
           if (this.ring.push(row)) this._setWorkerRingIdx(data.poseSeq, data.eye, idx);
           // Worker decode output per eye: mirror the stall telemetry the
           // main-thread onDecoded path maintains. row[3] is the worker's
           // Window-clock decode stamp; row[1] the source sampleMs.
-          this.eyeDecodedAtMs[data.eye] = (Number.isFinite(row[3]) && row[3] > 0) ? row[3] : performance.now();
+          this.eyeDecodedAtMs[data.eye] = Number.isFinite(row[3]) && row[3] > 0 ? row[3] : performance.now();
           this.eyeDecodedPoseSeq[data.eye] = data.poseSeq;
           this.eyeDecodedSampleMs[data.eye] = row[1] || 0;
         }
         return;
       }
-      case 'decoder-error':
+      case "decoder-error":
         this.applyWorkerStats(data.statsDelta);
-        this.log(data.message || 'decoder error');
+        this.log(data.message || "decoder error");
         return;
-      case 'reconfigured':
+      case "reconfigured":
         this.applyWorkerStats(data.statsDelta); // silent, exactly like submitEncoded
         return;
-      case 'drop':
+      case "drop":
         this.applyWorkerStats(data.statsDelta);
         if (data.message) this.dropLog(data.message);
         return;
-      case 'stream-error':
+      case "stream-error":
         this.applyWorkerStats(data.statsDelta);
-        this.log(`stream reject: ${data.message || 'worker stream error'}`);
+        this.log(`stream reject: ${data.message || "worker stream error"}`);
         // Mirror the acceptStreams rejection path (worker stats already carry
         // needKey; this keeps the flag up even if a snapshot raced a reset).
         if (this.running && gen === this.gen) {
-          try { this.asm._setNeedKey(performance.now()); } catch { this.asm.needKey = true; }
+          try {
+            this.asm._setNeedKey(performance.now());
+          } catch {
+            this.asm.needKey = true;
+          }
         }
         return;
       default:
@@ -1590,13 +1910,29 @@ export class Q72Viewer {
     const { L, R, meta, frameRings } = data;
     this.applyWorkerStats(data.statsDelta);
     if (!L || !R || !meta) {
-      try { L?.close(); } catch { /* noop */ }
-      try { R?.close(); } catch { /* noop */ }
+      try {
+        L?.close();
+      } catch {
+        /* noop */
+      }
+      try {
+        R?.close();
+      } catch {
+        /* noop */
+      }
       return;
     }
     if (!this.running) {
-      try { L.close(); } catch { /* noop */ }
-      try { R.close(); } catch { /* noop */ }
+      try {
+        L.close();
+      } catch {
+        /* noop */
+      }
+      try {
+        R.close();
+      } catch {
+        /* noop */
+      }
       return;
     }
     // Ring identity: decoded events normally pre-push both rows (FIFO port);
@@ -1618,16 +1954,22 @@ export class Q72Viewer {
     // stamps. Never clobbers a newer eye record with an older pair: only a
     // strictly newer source pair ID backfills (stale/duplicate pairs keep
     // the newer decode age and IDs intact).
-    if (Number.isInteger(meta.poseSeq) &&
-        Number.isFinite(meta.decodeMsL) && meta.decodeMsL > 0 &&
-        (this.eyeDecodedPoseSeq[0] === 0 || this.eyeDecodedPoseSeq[0] < meta.poseSeq)) {
+    if (
+      Number.isInteger(meta.poseSeq) &&
+      Number.isFinite(meta.decodeMsL) &&
+      meta.decodeMsL > 0 &&
+      (this.eyeDecodedPoseSeq[0] === 0 || this.eyeDecodedPoseSeq[0] < meta.poseSeq)
+    ) {
       this.eyeDecodedAtMs[0] = meta.decodeMsL;
       this.eyeDecodedPoseSeq[0] = meta.poseSeq;
       this.eyeDecodedSampleMs[0] = meta.sampleMs || 0;
     }
-    if (Number.isInteger(meta.poseSeq) &&
-        Number.isFinite(meta.decodeMsR) && meta.decodeMsR > 0 &&
-        (this.eyeDecodedPoseSeq[1] === 0 || this.eyeDecodedPoseSeq[1] < meta.poseSeq)) {
+    if (
+      Number.isInteger(meta.poseSeq) &&
+      Number.isFinite(meta.decodeMsR) &&
+      meta.decodeMsR > 0 &&
+      (this.eyeDecodedPoseSeq[1] === 0 || this.eyeDecodedPoseSeq[1] < meta.poseSeq)
+    ) {
       this.eyeDecodedAtMs[1] = meta.decodeMsR;
       this.eyeDecodedPoseSeq[1] = meta.poseSeq;
       this.eyeDecodedSampleMs[1] = meta.sampleMs || 0;
@@ -1635,19 +1977,29 @@ export class Q72Viewer {
     // Frame expandos do not reliably survive transfer: rebuild every field
     // retainPair/drawTrackedPair reads from meta (all Window-clock stamps).
     try {
-      L._poseSeq = meta.poseSeq; L._epoch = meta.epoch;
-      L._recvMs = meta.recvMs || 0; L._sampleMs = meta.sampleMs || 0;
-      L._capC2W = meta.capC2W_L ?? null; L._capProj = meta.capProj_L ?? null;
+      L._poseSeq = meta.poseSeq;
+      L._epoch = meta.epoch;
+      L._recvMs = meta.recvMs || 0;
+      L._sampleMs = meta.sampleMs || 0;
+      L._capC2W = meta.capC2W_L ?? null;
+      L._capProj = meta.capProj_L ?? null;
       L._topDown = !!meta.topDownL;
       if (Number.isInteger(ringIdxL)) L._ringIdx = ringIdxL;
-    } catch { /* noop */ }
+    } catch {
+      /* noop */
+    }
     try {
-      R._poseSeq = meta.poseSeq; R._epoch = meta.epoch;
-      R._recvMs = meta.recvMs || 0; R._sampleMs = meta.sampleMs || 0;
-      R._capC2W = meta.capC2W_R ?? null; R._capProj = meta.capProj_R ?? null;
+      R._poseSeq = meta.poseSeq;
+      R._epoch = meta.epoch;
+      R._recvMs = meta.recvMs || 0;
+      R._sampleMs = meta.sampleMs || 0;
+      R._capC2W = meta.capC2W_R ?? null;
+      R._capProj = meta.capProj_R ?? null;
       R._topDown = !!meta.topDownR;
       if (Number.isInteger(ringIdxR)) R._ringIdx = ringIdxR;
-    } catch { /* noop */ }
+    } catch {
+      /* noop */
+    }
     this.retainPair(performance.now(), { L, R, poseSeq: meta.poseSeq, epoch: meta.epoch });
   }
 
@@ -1657,19 +2009,41 @@ export class Q72Viewer {
       // Paired-IDR config: require the stored hvcC, same epoch already paired
       // in the assembler. Configure ONLY by the real key.
       const hvcc = this.keyHvcc[h.eye].get(h.poseSeq);
-      if (!hvcc) { this.dropLog(`drop key eye=${h.eye}: missing hvcC`); return true; }
+      if (!hvcc) {
+        this.dropLog(`drop key eye=${h.eye}: missing hvcC`);
+        return true;
+      }
       let codec;
-      try { codec = deriveHevcCodec(hvcc); }
-      catch (e) { this.dropLog(`drop key: bad hvcC (${e.message})`); return true; }
+      try {
+        codec = deriveHevcCodec(hvcc);
+      } catch (e) {
+        this.dropLog(`drop key: bad hvcC (${e.message})`);
+        return true;
+      }
       try {
         if (!this.configured[h.eye] || this.configCodec[h.eye] !== codec) {
-          this.decoders[h.eye].configure({ codec, description: hvcc, optimizeForLatency: true, latencyMode: 'realtime', hardwareAcceleration: 'prefer-hardware' });
-          this.configured[h.eye] = true; this.configCodec[h.eye] = codec;
+          this.decoders[h.eye].configure({
+            codec,
+            description: hvcc,
+            optimizeForLatency: true,
+            latencyMode: "realtime",
+            hardwareAcceleration: "prefer-hardware",
+          });
+          this.configured[h.eye] = true;
+          this.configCodec[h.eye] = codec;
           this.reconfigs++;
         }
-      } catch (e) {
+      } catch (_e) {
         this.pendingDecode[h.eye].clear();
-        try { this.decoders[h.eye].reset(); } catch { try { this.makeDecoder(h.eye); } catch { /* noop */ } }
+        try {
+          this.decoders[h.eye].reset();
+        } catch {
+          try {
+            this.makeDecoder(h.eye);
+          } catch {
+            /* noop */
+          }
+        }
         this.configured[h.eye] = false;
         return true;
       }
@@ -1677,16 +2051,28 @@ export class Q72Viewer {
     }
     if (!this.configured[h.eye]) return true; // await paired key; counted via needKey
     const dec = this.decoders[h.eye];
-    if (dec && typeof dec.decodeQueueSize === 'number' && dec.decodeQueueSize >= PENDING_CAP) {
-      try { this.asm._setNeedKey(now); } catch { this.asm.needKey = true; }
+    if (dec && typeof dec.decodeQueueSize === "number" && dec.decodeQueueSize >= PENDING_CAP) {
+      try {
+        this.asm._setNeedKey(now);
+      } catch {
+        this.asm.needKey = true;
+      }
       this.dropLog(`decoder${h.eye} queue backpressure (${dec.decodeQueueSize}); requesting IDR`);
       return false;
     }
-    const chunkType = h.isKey ? 'key' : 'delta';
+    const chunkType = h.isKey ? "key" : "delta";
     const ts = h.poseSeq;
     const map = this.pendingDecode[h.eye];
     if (map.size >= PENDING_CAP) map.delete(map.keys().next().value);
     map.set(ts, h);
+    if (h.hasLtrToken) {
+      try {
+        const w = this.dgWriter;
+        if (w) Promise.resolve(w.write(encodeLtrAck({ eye: h.eye, token: h.ltrToken }))).catch(() => {});
+      } catch {
+        /* ignore */
+      }
+    }
     try {
       dec.decode(new EncodedVideoChunk({ type: chunkType, timestamp: ts, duration: 11111, data: h._au }));
     } catch (e) {
@@ -1697,13 +2083,13 @@ export class Q72Viewer {
   }
 
   currentFlags() {
-    let f = this.mode === 'noxr' ? 2 : 0; // bit1 bench/fixture
+    let f = this.mode === "noxr" ? 2 : 0; // bit1 bench/fixture
     // Bounded IDR request: short 220 ms burst on entry, then re-pulse briefly
     // every 800 ms (> server 600 ms cooldown) if still stranded in needKey so
     // back-to-back losses never stall for 2.5s while still preventing epoch churn.
     if (this.asm.needKey) {
       const elapsed = performance.now() - (this.asm.needKeySince || performance.now());
-      if (elapsed < IDR_HOLD_MS || (elapsed % 800) < 220) f |= 1;
+      if (elapsed < IDR_HOLD_MS || elapsed % 800 < 220) f |= 1;
     }
     return f;
   }
@@ -1715,14 +2101,35 @@ export class Q72Viewer {
     try {
       if (!this.dgWriter) {
         const w = this.transport.datagrams.writable.getWriter();
-        w.write(dg).catch((e) => { try { onRejected?.(e); } catch { /* noop */ } })
-          .finally(() => { try { w.releaseLock(); } catch { /* noop */ } });
+        w.write(dg)
+          .catch((e) => {
+            try {
+              onRejected?.(e);
+            } catch {
+              /* noop */
+            }
+          })
+          .finally(() => {
+            try {
+              w.releaseLock();
+            } catch {
+              /* noop */
+            }
+          });
         return true;
       }
       if (this.dgWriter.desiredSize != null && this.dgWriter.desiredSize <= 0) return false; // drop stale, keep latest
-      this.dgWriter.write(dg).catch((e) => { try { onRejected?.(e); } catch { /* noop */ } });
+      this.dgWriter.write(dg).catch((e) => {
+        try {
+          onRejected?.(e);
+        } catch {
+          /* noop */
+        }
+      });
       return true;
-    } catch { return false; /* never gates media path */ }
+    } catch {
+      return false; /* never gates media path */
+    }
   }
 
   // Poses go stale, but dropping consecutive 10 ms mic packets loses
@@ -1738,7 +2145,11 @@ export class Q72Viewer {
     let writer;
     const release = () => {
       if (!cached) {
-        try { writer?.releaseLock(); } catch { /* transport already closed */ }
+        try {
+          writer?.releaseLock();
+        } catch {
+          /* transport already closed */
+        }
       }
     };
     try {
@@ -1755,7 +2166,10 @@ export class Q72Viewer {
           if (failed) this.micRejected++;
         }
       };
-      Promise.resolve(pending).then(() => settle(false), () => settle(true));
+      Promise.resolve(pending).then(
+        () => settle(false),
+        () => settle(true),
+      );
       return true;
     } catch {
       release();
@@ -1781,14 +2195,16 @@ export class Q72Viewer {
       } else {
         this.sendLatest(dg);
       }
-    } catch { /* noop */ }
+    } catch {
+      /* noop */
+    }
   }
 
   async poseLoop(gen) {
     let last = performance.now();
     while (this.running && gen === this.gen) {
       const now = performance.now();
-      const wait = Math.max(0, (1000 / POSE_HZ) - (now - last));
+      const wait = Math.max(0, 1000 / POSE_HZ - (now - last));
       await new Promise((r) => setTimeout(r, wait));
       if (!this.running || gen !== this.gen) return;
       last = performance.now();
@@ -1799,18 +2215,31 @@ export class Q72Viewer {
         mats = this.poseBuf;
         mats.fill(0);
         const yaw = Math.sin(last * 0.00055) * 0.28;
-        const cy = Math.cos(yaw), sy = Math.sin(yaw);
-        const f = 1.0, zn = 0.05, zf = 100.0;
-        const a = -(zf + zn) / (zf - zn), b = -(2.0 * zf * zn) / (zf - zn);
+        const cy = Math.cos(yaw),
+          sy = Math.sin(yaw);
+        const f = 1.0,
+          zn = 0.05,
+          zf = 100.0;
+        const a = -(zf + zn) / (zf - zn),
+          b = -(2.0 * zf * zn) / (zf - zn);
         for (let eye = 0; eye < 2; eye++) {
           const ipd = eye === 0 ? -0.032 : 0.032;
           const c = eye * 32;
-          mats[c + 0] = cy;  mats[c + 2] = -sy;
+          mats[c + 0] = cy;
+          mats[c + 2] = -sy;
           mats[c + 5] = 1.0;
-          mats[c + 8] = sy;  mats[c + 10] = cy;
-          mats[c + 12] = cy * ipd; mats[c + 13] = 1.60; mats[c + 14] = -sy * ipd; mats[c + 15] = 1.0;
+          mats[c + 8] = sy;
+          mats[c + 10] = cy;
+          mats[c + 12] = cy * ipd;
+          mats[c + 13] = 1.6;
+          mats[c + 14] = -sy * ipd;
+          mats[c + 15] = 1.0;
           const p = eye * 32 + 16;
-          mats[p + 0] = f; mats[p + 5] = f; mats[p + 10] = a; mats[p + 11] = -1.0; mats[p + 14] = b;
+          mats[p + 0] = f;
+          mats[p + 5] = f;
+          mats[p + 10] = a;
+          mats[p + 11] = -1.0;
+          mats[p + 14] = b;
         }
       }
       this.sampleAndSendPose(last, mats);
@@ -1832,14 +2261,19 @@ export class Q72Viewer {
           const started = performance.now();
           let timeout;
           const status = await Promise.race([
-            writer.ready.then(() => 'ready', () => 'rejected'),
-            new Promise((resolve) => { timeout = setTimeout(() => resolve('timeout'), RTT_READY_WAIT_MS); }),
+            writer.ready.then(
+              () => "ready",
+              () => "rejected",
+            ),
+            new Promise((resolve) => {
+              timeout = setTimeout(() => resolve("timeout"), RTT_READY_WAIT_MS);
+            }),
           ]).finally(() => clearTimeout(timeout));
           if (!this.running || genAtSend !== this.gen) return;
           this.rttReadyWaitMaxMs = Math.max(this.rttReadyWaitMaxMs, performance.now() - started);
-          if (status !== 'ready') {
+          if (status !== "ready") {
             this.rttSkipped++;
-            if (status === 'timeout') this.rttReadyTimedOut++;
+            if (status === "timeout") this.rttReadyTimedOut++;
             continue;
           }
           this.rttReadyWaited++;
@@ -1874,7 +2308,9 @@ export class Q72Viewer {
         }
         this.pingAt.set(nonce, { sendMs: nowMs, sentNowMs: nowMs, gen: genAtSend });
         this.rttSent++;
-      } catch { /* low-rate check never gates poses */ }
+      } catch {
+        /* low-rate check never gates poses */
+      }
     }
   }
 
@@ -1903,9 +2339,10 @@ export class Q72Viewer {
         this._fbPrevOutOfRange = this.outOfRange;
 
         const nowFb = performance.now();
-        const ageDrawMs = (this.cachedPair && this.cachedPair.sampleMs > 0)
-          ? Math.max(0, Math.min(250, nowFb - this.cachedPair.sampleMs))
-          : rttMs;
+        const ageDrawMs =
+          this.cachedPair && this.cachedPair.sampleMs > 0
+            ? Math.max(0, Math.min(250, nowFb - this.cachedPair.sampleMs))
+            : rttMs;
         const clampU16 = (v) => Math.max(0, Math.min(65535, Math.round(v)));
         const clampI16 = (v) => Math.max(-32768, Math.min(32767, Math.round(v)));
         const pkt = encodeFeedback({
@@ -1925,7 +2362,7 @@ export class Q72Viewer {
           stillArtifactVote: 0,
           version: FEEDBACK_VERSION,
         });
-        const fov = (typeof window !== 'undefined' && window.__q72Fov) || { cx: 0.5, cy: 0.5, kx: 0 };
+        const fov = (typeof window !== "undefined" && window.__q72Fov) || { cx: 0.5, cy: 0.5, kx: 0 };
         encodeGazeTrailer(pkt, {
           gazeU: fov.cx ?? 0.5,
           gazeV: fov.cy ?? 0.5,
@@ -1935,7 +2372,9 @@ export class Q72Viewer {
           flags: 0,
         });
         if (this.sendLatest(pkt)) this.feedbackSent++;
-      } catch { /* never gates media path */ }
+      } catch {
+        /* never gates media path */
+      }
     }
   }
 
@@ -1945,8 +2384,8 @@ export class Q72Viewer {
   _runFreezeWatchdog() {
     if (this._stopping || this._starting || this._replacedFatal) return;
     const nowMs = performance.now();
-    const hidden = typeof document !== 'undefined' && document.hidden === true;
-    const xrVisible = !this.xrSession || this.xrSession.visibilityState !== 'hidden';
+    const hidden = typeof document !== "undefined" && document.hidden === true;
+    const xrVisible = !this.xrSession || this.xrSession.visibilityState !== "hidden";
     const verdict = evalFreezeWatchdog({
       running: this.running,
       pairedCount: this.pairedCount,
@@ -1957,18 +2396,22 @@ export class Q72Viewer {
       strikes: this._freezeStrikes,
       thresholdMs: FREEZE_THRESHOLD_MS,
     });
-    if (verdict === 'probe_idr') {
+    if (verdict === "probe_idr") {
       this._freezeStrikes++;
       this.lastReceiptMs = nowMs; // a second strike needs another full 2.5 s window
       this._probeRtt();
-      try { this.asm._setNeedKey(nowMs); } catch { this.asm.needKey = true; }
+      try {
+        this.asm._setNeedKey(nowMs);
+      } catch {
+        this.asm.needKey = true;
+      }
       this.forwardWorkerNeedKey();
-      this.log('ingress freeze 2.5s: IDR probe (strike 1)');
-    } else if (verdict === 'reconnect') {
+      this.log("ingress freeze 2.5s: IDR probe (strike 1)");
+    } else if (verdict === "reconnect") {
       // Restamp so a slow backoff does not re-log/re-probe every 100 ms tick;
       // _scheduleTransportReconnect dedupes the pending attempt itself.
       this.lastReceiptMs = nowMs;
-      this._scheduleTransportReconnect('ingress freeze');
+      this._scheduleTransportReconnect("ingress freeze");
     }
   }
 
@@ -1986,14 +2429,19 @@ export class Q72Viewer {
       }
       this.pingAt.set(nonce, { sendMs: nowMs, sentNowMs: nowMs, gen: this.gen });
       this.rttSent++;
-    } catch { /* probe is best-effort, never gates media */ }
+    } catch {
+      /* probe is best-effort, never gates media */
+    }
   }
 
   async recvDatagrams(gen) {
     while (this.running && gen === this.gen) {
       let res;
-      try { res = await this.dgReader.read(); }
-      catch { return; }
+      try {
+        res = await this.dgReader.read();
+      } catch {
+        return;
+      }
       if (!this.running || gen !== this.gen) return; // stale reader: never touch new run
       if (!res || res.done) return;
       const value = res.value;
@@ -2002,7 +2450,11 @@ export class Q72Viewer {
         continue;
       }
       if (isQ72H(value)) {
-        try { this.playHaptic(decodeQ72H(value)); } catch { /* noop */ }
+        try {
+          this.playHaptic(decodeQ72H(value));
+        } catch {
+          /* noop */
+        }
         continue;
       }
       try {
@@ -2016,7 +2468,9 @@ export class Q72Viewer {
           this.rtts.push(performance.now() - rec.sendMs); // same-clock RTT
           if (this.rtts.length > VEC_CAP) this.rtts.shift();
         }
-      } catch { /* pose path sends Q72P uplink only; ignore non-RTT */ }
+      } catch {
+        /* pose path sends Q72P uplink only; ignore non-RTT */
+      }
     }
   }
 
@@ -2024,7 +2478,7 @@ export class Q72Viewer {
     if (!this.xrSession || !h || h.hand > 1) return;
     if (h.seq > 0 && h.seq <= this.lastHapticSeq[h.hand]) return;
     if (h.seq > 0) this.lastHapticSeq[h.hand] = h.seq;
-    const want = h.hand === 0 ? 'left' : 'right';
+    const want = h.hand === 0 ? "left" : "right";
     const strength = Math.max(0, Math.min(1, h.intensity / 255));
     const dur = Math.max(1, Math.min(4000, h.durationMs || 25));
     for (const src of this.xrSession.inputSources || []) {
@@ -2036,44 +2490,56 @@ export class Q72Viewer {
       const actuators = gp.hapticActuators;
       if (!actuators || actuators.length === 0) continue;
       try {
-        const actuator = actuators.find((a) => a && typeof a.pulse === 'function');
+        const actuator = actuators.find((a) => a && typeof a.pulse === "function");
         if (actuator) {
           actuator.pulse(strength, dur).catch(() => {});
           this.hapticsPlayed++;
           return;
         }
-        if (gp.vibrationActuator && typeof gp.vibrationActuator.playEffect === 'function') {
-          gp.vibrationActuator.playEffect('dual-rumble', {
-            duration: dur,
-            strongMagnitude: (h.flags & 2) ? strength * 0.5 : strength,
-            weakMagnitude: strength,
-          }).catch(() => {});
+        if (gp.vibrationActuator && typeof gp.vibrationActuator.playEffect === "function") {
+          gp.vibrationActuator
+            .playEffect("dual-rumble", {
+              duration: dur,
+              strongMagnitude: h.flags & 2 ? strength * 0.5 : strength,
+              weakMagnitude: strength,
+            })
+            .catch(() => {});
           this.hapticsPlayed++;
           return;
         }
-      } catch { /* ignore unsupported actuator */ }
+      } catch {
+        /* ignore unsupported actuator */
+      }
     }
   }
 
   // ---- WebXR: SRGB8_ALPHA8 projection layer, native 90 after first rAF ----
   async startXR(gen) {
-    if (!navigator.xr) throw new Error('no navigator.xr');
+    if (!navigator.xr) throw new Error("no navigator.xr");
     let session = null;
     if (this.xrSessionPromise) {
       session = await this.xrSessionPromise; // requested synchronously in click
     } else {
-      const ok = await navigator.xr.isSessionSupported('immersive-vr');
-      if (!ok) throw new Error('immersive-vr unsupported');
-      session = await navigator.xr.requestSession('immersive-vr', {
-        requiredFeatures: ['layers'], optionalFeatures: ['local-floor', 'hand-tracking'],
+      const ok = await navigator.xr.isSessionSupported("immersive-vr");
+      if (!ok) throw new Error("immersive-vr unsupported");
+      session = await navigator.xr.requestSession("immersive-vr", {
+        requiredFeatures: ["layers"],
+        optionalFeatures: ["local-floor", "hand-tracking"],
       });
     }
-    if (!this.running || gen !== this.gen) { try { await session.end(); } catch { /* noop */ } return; }
+    if (!this.running || gen !== this.gen) {
+      try {
+        await session.end();
+      } catch {
+        /* noop */
+      }
+      return;
+    }
     this.xrSession = session;
     try {
-      this.xrRefSpace = await session.requestReferenceSpace('local-floor');
+      this.xrRefSpace = await session.requestReferenceSpace("local-floor");
     } catch {
-      this.xrRefSpace = await session.requestReferenceSpace('viewer');
+      this.xrRefSpace = await session.requestReferenceSpace("viewer");
     }
     // Recover seamlessly when Quest OS shifts the reference space (sitting <-> standing,
     // Guardian floor recalibration, or Meta-button recenter) or returns from system overlay.
@@ -2088,11 +2554,13 @@ export class Q72Viewer {
       this.lastReceiptMs = performance.now();
       this._freezeStrikes = 0;
       if ((!this.transport || this._transportClosed) && !this._replacedFatal) {
-        this._scheduleTransportReconnect('xr wake');
+        this._scheduleTransportReconnect("xr wake");
       }
       if (this.locomotor) this.locomotor.absorbMat = null;
       const needDecoderKey = !this.configured[0] || !this.configured[1];
-      this.log(`XR space/visibility reset (${reason}); synced to local-floor${needDecoderKey ? ' & requesting IDR' : ' (stream healthy)'}`);
+      this.log(
+        `XR space/visibility reset (${reason}); synced to local-floor${needDecoderKey ? " & requesting IDR" : " (stream healthy)"}`,
+      );
       if (needDecoderKey) this.cachedPair = null;
       this._boundXrColorTex = null; // session/space reset: force FBO (re)attach on next drawEye
       this._prevXrFwd = null;
@@ -2103,29 +2571,37 @@ export class Q72Viewer {
       // Guardian/visibilitychange (avoids 1-2.5s blue-screen stalls); the very next
       // decoded stereo pair (~25-35 ms) refreshes cachedPair cleanly in the new floor space.
       if (needDecoderKey) {
-        try { this.asm._setNeedKey(performance.now()); } catch { this.asm.needKey = true; }
+        try {
+          this.asm._setNeedKey(performance.now());
+        } catch {
+          this.asm.needKey = true;
+        }
         this.forwardWorkerNeedKey(); // Ratchet #40: mirror into the decode worker's assembler
       }
     };
     try {
-      this.xrRefSpace.addEventListener('reset', () => onSpaceReset('refSpace.reset'));
-    } catch { /* noop */ }
+      this.xrRefSpace.addEventListener("reset", () => onSpaceReset("refSpace.reset"));
+    } catch {
+      /* noop */
+    }
     try {
-      session.addEventListener('visibilitychange', () => {
-        if (session.visibilityState === 'visible') onSpaceReset('visibilitychange');
+      session.addEventListener("visibilitychange", () => {
+        if (session.visibilityState === "visible") onSpaceReset("visibilitychange");
       });
-    } catch { /* noop */ }
-    const canvas = document.getElementById('q72gl');
-    this.gl = canvas.getContext('webgl2', {
+    } catch {
+      /* noop */
+    }
+    const canvas = document.getElementById("q72gl");
+    this.gl = canvas.getContext("webgl2", {
       xrCompatible: true,
-      colorSpace: 'srgb',
+      colorSpace: "srgb",
       antialias: false,
       depth: false,
       stencil: false,
       alpha: false,
-      powerPreference: 'high-performance',
+      powerPreference: "high-performance",
     });
-    if (!this.gl) throw new Error('webgl2 unavailable');
+    if (!this.gl) throw new Error("webgl2 unavailable");
     await this.gl.makeXRCompatible();
     this.xrBinding = new XRWebGLBinding(session, this.gl);
     // Target 1.10x default (~1848x1936 per eye — >1:1 match to our 1792x1792 foveated
@@ -2135,42 +2611,69 @@ export class Q72Viewer {
     // 1.0..1.35, opts.layerScale wins) for 2048/2176-class streams.
     let nativeScale = 1.0;
     try {
-      if (typeof XRWebGLLayer !== 'undefined' && typeof XRWebGLLayer.getNativeFramebufferScaleFactor === 'function') {
+      if (
+        typeof XRWebGLLayer !== "undefined" &&
+        typeof XRWebGLLayer.getNativeFramebufferScaleFactor === "function"
+      ) {
         nativeScale = XRWebGLLayer.getNativeFramebufferScaleFactor(session) || 1.0;
       }
-    } catch { /* noop */ }
+    } catch {
+      /* noop */
+    }
     const candidates = layerScaleCandidates(this.layerScale, nativeScale);
     this.projLayer = null;
     for (const sf of candidates) {
       if (!(sf > 0)) continue;
       try {
         this.projLayer = this.xrBinding.createProjectionLayer({
-          textureType: 'texture',
+          textureType: "texture",
           colorFormat: this.gl.SRGB8_ALPHA8,
           scaleFactor: sf,
         });
         this.layerScaleFactor = sf;
         break;
-      } catch { /* try next scaleFactor */ }
+      } catch {
+        /* try next scaleFactor */
+      }
     }
     if (!this.projLayer) {
       this.projLayer = this.xrBinding.createProjectionLayer({
-        textureType: 'texture', colorFormat: this.gl.SRGB8_ALPHA8,
+        textureType: "texture",
+        colorFormat: this.gl.SRGB8_ALPHA8,
       });
       this.layerScaleFactor = 1.0;
     }
+    // Disable Quest compositor fixed-foveated rendering so it does not double-blur
+    // the periphery on top of OpenCloudXR's Metal Möbius foveated warp.
+    if ("fixedFoveation" in this.projLayer) {
+      try {
+        this.projLayer.fixedFoveation = 0;
+      } catch {
+        /* noop */
+      }
+    }
     this.layerWidth = this.projLayer.textureWidth || 0;
     this.layerHeight = this.projLayer.textureHeight || 0;
-    this.log(`XR layer ${this.layerWidth}x${this.layerHeight} scale=${this.layerScaleFactor.toFixed(2)} (native=${nativeScale.toFixed(2)})`);
+    this.log(
+      `XR layer ${this.layerWidth}x${this.layerHeight} scale=${this.layerScaleFactor.toFixed(2)} (native=${nativeScale.toFixed(2)})`,
+    );
     session.updateRenderState({ layers: [this.projLayer] });
     this.buildReprojectGL();
     let first = true;
     const tick = (t, frame) => {
       if (!this.running || gen !== this.gen) return;
-      try { this.onXRFrame(t, frame); } catch (e) { this.noteDrawError(e); }
+      try {
+        this.onXRFrame(t, frame);
+      } catch (e) {
+        this.noteDrawError(e);
+      }
       if (first) {
         first = false;
-        try { session.updateTargetFrameRate?.(90); } catch { /* native 90 best-effort */ }
+        try {
+          session.updateTargetFrameRate?.(90);
+        } catch {
+          /* native 90 best-effort */
+        }
       }
       session.requestAnimationFrame(tick);
     };
@@ -2206,7 +2709,8 @@ export class Q72Viewer {
       gl_FragColor=texture2D(t, encUV);}`;
     const comp = (t, s) => {
       const o = gl.createShader(t);
-      gl.shaderSource(o, s); gl.compileShader(o);
+      gl.shaderSource(o, s);
+      gl.compileShader(o);
       if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) {
         const info = gl.getShaderInfoLog(o);
         gl.deleteShader(o);
@@ -2223,12 +2727,12 @@ export class Q72Viewer {
     }
     this.rprog = pr;
     this.rloc = {
-      t: gl.getUniformLocation(pr, 't'),
-      H: gl.getUniformLocation(pr, 'H'),
-      p: gl.getAttribLocation(pr, 'p'),
-      uFovCenter: gl.getUniformLocation(pr, 'uFovCenter'),
-      uFovK: gl.getUniformLocation(pr, 'uFovK'),
-      uFlipY: gl.getUniformLocation(pr, 'uFlipY'),
+      t: gl.getUniformLocation(pr, "t"),
+      H: gl.getUniformLocation(pr, "H"),
+      p: gl.getAttribLocation(pr, "p"),
+      uFovCenter: gl.getUniformLocation(pr, "uFovCenter"),
+      uFovK: gl.getUniformLocation(pr, "uFovK"),
+      uFlipY: gl.getUniformLocation(pr, "uFlipY"),
     };
     // Sampler unit is invariant for the whole session: set it once at init
     // (uniforms are per-program state) instead of per eye per frame.
@@ -2243,7 +2747,7 @@ export class Q72Viewer {
     // bindBuffer/enableVertexAttribArray/vertexAttribPointer. Graceful
     // fallback (this.rvao stays null) when VAOs are unavailable.
     this.rvao = null;
-    if (typeof gl.createVertexArray === 'function' && typeof gl.bindVertexArray === 'function') {
+    if (typeof gl.createVertexArray === "function" && typeof gl.bindVertexArray === "function") {
       this.rvao = gl.createVertexArray();
       if (this.rvao) {
         gl.bindVertexArray(this.rvao);
@@ -2269,32 +2773,46 @@ export class Q72Viewer {
     }
     this.activeTexSlot = 0;
     this.rtex = this.rtexRing[0]; // legacy alias: active slot
-    this.texAllocatedRing = eyeSlots(() => [[0, 0], [0, 0]]);
+    this.texAllocatedRing = eyeSlots(() => [
+      [0, 0],
+      [0, 0],
+    ]);
     this.texAllocated = this.texAllocatedRing[0]; // legacy alias: active slot
     this.texTopDownRing = eyeSlots(() => [false, false]);
     this.texTopDown = this.texTopDownRing[0]; // legacy alias: active slot
     try {
-      if ('unpackColorSpace' in gl) gl.unpackColorSpace = 'srgb'; // decode once
-    } catch { /* noop */ }
+      if ("unpackColorSpace" in gl) gl.unpackColorSpace = "srgb"; // decode once
+    } catch {
+      /* noop */
+    }
     // Private reusable FBO for texture-type projection layers (spec: no
     // framebuffer on XRWebGLSubImage; attach colorTexture each frame).
     this.xrFBO = gl.createFramebuffer();
-    try { gl.bindFramebuffer(gl.FRAMEBUFFER, null); } catch { /* noop */ }
-    try { gl.disable(gl.DEPTH_TEST); } catch { /* noop */ } // inactive depth
+    try {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    } catch {
+      /* noop */
+    }
+    try {
+      gl.disable(gl.DEPTH_TEST);
+    } catch {
+      /* noop */
+    } // inactive depth
     if (this.enableHud) this.buildHudGL();
     this.glReady = true;
   }
 
   buildHudGL() {
     const gl = this.gl;
-    if (!gl || typeof document === 'undefined') return;
+    if (!gl || typeof document === "undefined") return;
     const vs = `precision highp float;attribute vec2 p;uniform vec4 uRect;uniform float uShiftX;varying vec2 vUV;
       void main(){vUV=vec2(p.x,1.-p.y);gl_Position=vec4(uRect.x+p.x*uRect.z+uShiftX,uRect.y+p.y*uRect.w,0.,1.);}`;
     const fs = `precision highp float;varying vec2 vUV;uniform sampler2D uHud;
       void main(){gl_FragColor=texture2D(uHud,vUV);}`;
     const comp = (t, s) => {
       const o = gl.createShader(t);
-      gl.shaderSource(o, s); gl.compileShader(o);
+      gl.shaderSource(o, s);
+      gl.compileShader(o);
       if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) {
         const info = gl.getShaderInfoLog(o);
         gl.deleteShader(o);
@@ -2311,20 +2829,20 @@ export class Q72Viewer {
     }
     this.hudProg = pr;
     this.hudLoc = {
-      p: gl.getAttribLocation(pr, 'p'),
-      uRect: gl.getUniformLocation(pr, 'uRect'),
-      uShiftX: gl.getUniformLocation(pr, 'uShiftX'),
-      uHud: gl.getUniformLocation(pr, 'uHud'),
+      p: gl.getAttribLocation(pr, "p"),
+      uRect: gl.getUniformLocation(pr, "uRect"),
+      uShiftX: gl.getUniformLocation(pr, "uShiftX"),
+      uHud: gl.getUniformLocation(pr, "uHud"),
     };
     this.hudQuad = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, this.hudQuad);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 0, 1]), gl.STATIC_DRAW);
 
-    const cvs = document.createElement('canvas');
+    const cvs = document.createElement("canvas");
     cvs.width = 512;
     cvs.height = 48;
     this.hudCanvas = cvs;
-    this.hudCtx = cvs.getContext('2d', { alpha: true });
+    this.hudCtx = cvs.getContext("2d", { alpha: true });
 
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -2350,23 +2868,23 @@ export class Q72Viewer {
 
     const fps = this.xrRafHz() || this.noxrHz || 0;
     const rtt = this.rtts.length > 0 ? this.rtts[this.rtts.length - 1] : 0;
-    const aBuf = this.audio ? (this.audio.bufferMs || 0) : 0;
-    const fovK = (typeof window !== 'undefined' && window.__q72Fov) ? (window.__q72Fov.kx || 0) : 0;
+    const aBuf = this.audio ? this.audio.bufferMs || 0 : 0;
+    const fovK = typeof window !== "undefined" && window.__q72Fov ? window.__q72Fov.kx || 0 : 0;
     const line = `${Math.round(fps)}fps  ${rtt.toFixed(1)}ms  ${this.hudBitrateMbps.toFixed(1)}M  a${Math.round(aBuf)}ms  k${fovK.toFixed(2)}`;
 
     const ctx = this.hudCtx;
     ctx.clearRect(0, 0, 512, 48);
-    ctx.fillStyle = 'rgba(10, 14, 22, 0.72)';
+    ctx.fillStyle = "rgba(10, 14, 22, 0.72)";
     ctx.beginPath();
     ctx.roundRect ? ctx.roundRect(4, 4, 504, 40, 10) : ctx.rect(4, 4, 504, 40);
     ctx.fill();
-    ctx.strokeStyle = 'rgba(56, 139, 253, 0.45)';
+    ctx.strokeStyle = "rgba(56, 139, 253, 0.45)";
     ctx.lineWidth = 1.5;
     ctx.stroke();
-    ctx.font = '600 22px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillStyle = '#e6edf3';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
+    ctx.font = "600 22px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#e6edf3";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
     ctx.fillText(line, 256, 25);
     this.hudDirty = true;
   }
@@ -2395,7 +2913,7 @@ export class Q72Viewer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.hudTex);
     gl.uniform1i(this.hudLoc.uHud, 0);
-    gl.uniform4f(this.hudLoc.uRect, -0.22, -0.72, 0.44, 0.070);
+    gl.uniform4f(this.hudLoc.uRect, -0.22, -0.72, 0.44, 0.07);
     gl.uniform1f(this.hudLoc.uShiftX, shiftX);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -2416,39 +2934,64 @@ export class Q72Viewer {
     try {
       const pose = frame.getViewerPose(this.xrRefSpace);
       views = pose ? pose.views : null;
-    } catch (e) { this.noteDrawError(e); return; }
+    } catch (e) {
+      this.noteDrawError(e);
+      return;
+    }
     // Never draw with stale XRView objects: only the current frame's views.
     if (views && views.length >= 2) {
       // Sample IWSDK hands/controllers + step Slide/SnapTurn/Teleport locomotor.
-      const inputDg = this.locomotor.updateFromXRFrame(frame, this.xrRefSpace, views[0].transform.matrix, sampleMs);
+      const inputDg = this.locomotor.updateFromXRFrame(
+        frame,
+        this.xrRefSpace,
+        views[0].transform.matrix,
+        sampleMs,
+      );
       const wL = this.locomotor.worldMatrix(views[0].transform.matrix, this.worldViewMats[0]);
       const wR = this.locomotor.worldMatrix(views[1].transform.matrix, this.worldViewMats[1]);
       // Track honest signed head angular rates (deg/s) for 10 Hz feedback telemetry.
-      const fx = -wL[8], fy = -wL[9], fz = -wL[10];
+      const fx = -wL[8],
+        fy = -wL[9],
+        fz = -wL[10];
       if (this._prevXrFwd && sampleMs > this._prevXrSampleMs) {
         const dtS = (sampleMs - this._prevXrSampleMs) / 1000;
         if (dtS > 0.002 && dtS < 0.25) {
-          const dot = Math.max(-1, Math.min(1, fx * this._prevXrFwd[0] + fy * this._prevXrFwd[1] + fz * this._prevXrFwd[2]));
+          const dot = Math.max(
+            -1,
+            Math.min(1, fx * this._prevXrFwd[0] + fy * this._prevXrFwd[1] + fz * this._prevXrFwd[2]),
+          );
           const angDeg = Math.acos(dot) * (180 / Math.PI);
           if (angDeg > 12.0) {
             this.xrYawRateDps = 0;
             this.xrPitchRateDps = 0;
           } else {
-            const dfx = fx - this._prevXrFwd[0], dfy = fy - this._prevXrFwd[1], dfz = fz - this._prevXrFwd[2];
-            const yDps = Math.asin(Math.max(-1, Math.min(1, dfx * wL[0] + dfy * wL[1] + dfz * wL[2]))) * (180 / Math.PI) / dtS;
-            const pDps = Math.asin(Math.max(-1, Math.min(1, dfx * wL[4] + dfy * wL[5] + dfz * wL[6]))) * (180 / Math.PI) / dtS;
+            const dfx = fx - this._prevXrFwd[0],
+              dfy = fy - this._prevXrFwd[1],
+              dfz = fz - this._prevXrFwd[2];
+            const yDps =
+              (Math.asin(Math.max(-1, Math.min(1, dfx * wL[0] + dfy * wL[1] + dfz * wL[2]))) *
+                (180 / Math.PI)) /
+              dtS;
+            const pDps =
+              (Math.asin(Math.max(-1, Math.min(1, dfx * wL[4] + dfy * wL[5] + dfz * wL[6]))) *
+                (180 / Math.PI)) /
+              dtS;
             this.xrYawRateDps = 0.5 * yDps + 0.5 * this.xrYawRateDps;
             this.xrPitchRateDps = 0.5 * pDps + 0.5 * this.xrPitchRateDps;
           }
         }
       }
       if (!this._prevXrFwd) this._prevXrFwd = new Float32Array(3);
-      this._prevXrFwd[0] = fx; this._prevXrFwd[1] = fy; this._prevXrFwd[2] = fz;
+      this._prevXrFwd[0] = fx;
+      this._prevXrFwd[1] = fy;
+      this._prevXrFwd[2] = fz;
       this._prevXrSampleMs = sampleMs;
       const m = this.poseBuf;
       // WIRE order: L c2w, L proj, R c2w, R proj (column-major, world rig space).
-      m.set(wL, 0); m.set(views[0].projectionMatrix, 16);
-      m.set(wR, 32); m.set(views[1].projectionMatrix, 48);
+      m.set(wL, 0);
+      m.set(views[0].projectionMatrix, 16);
+      m.set(wR, 32);
+      m.set(views[1].projectionMatrix, 48);
       this.poseMats = m;
       // XR RAF uplink: single atomic 536-byte Q72X datagram (pose + hands/controllers)
       // so WebTransport highWaterMark=1 never drops hand/controller updates.
@@ -2481,39 +3024,61 @@ export class Q72Viewer {
       const left = worldMats?.[0] ?? views[0]?.transform?.matrix;
       const right = worldMats?.[1] ?? views[1]?.transform?.matrix;
       const cached = this.cachedPair;
-      const pacing = until < 230 && this.glReady && cached &&
+      const pacing =
+        until < 230 &&
+        this.glReady &&
+        cached &&
         cached.epoch === this.pairQueue[0]?.epoch &&
-        poseStill(cached.capC2W_L, left) && poseStill(cached.capC2W_R, right) &&
+        poseStill(cached.capC2W_L, left) &&
+        poseStill(cached.capC2W_R, right) &&
         canDrainStillBurst(this.pairQueue, now, slotCount, left, right, true);
       // Ease into a predicted gap, then divide the remaining time among
       // the available frames. Limit the interval and reserve at most three
       // pairs so a false prediction cannot fill all six pending slots.
       const pending = this.pairQueue.length;
-      const interval = pacing && until < 110
-        ? Math.min(36, Math.max(19, until / pending)) : 24;
-      const hold = pacing && pending < 4 &&
+      const interval = pacing && until < 110 ? Math.min(36, Math.max(19, until / pending)) : 24;
+      const hold =
+        pacing &&
+        pending < 4 &&
         now - this.lastFreshAt < interval &&
-        now - this.pairQueue[0].queuedAtMs < 89 && now - cached.sampleMs < 189;
+        now - this.pairQueue[0].queuedAtMs < 89 &&
+        now - cached.sampleMs < 189;
       if (hold) this.pacedRepeats++;
       while (!pacing && this.pairQueue.length >= 2) {
         const front = this.pairQueue[0];
         const sample = front?.L?._sampleMs ?? front?.sampleMs ?? 0;
         const age = sample > 0 ? now - sample : 0;
-        if (this.pairQueue.length === 2 &&
-            (!(age > 60 && age < 2000) ||
-             shouldKeepQueuedPair(front, this.pairQueue[1], now, slotCount))) {
+        if (
+          this.pairQueue.length === 2 &&
+          (!(age > 60 && age < 2000) || shouldKeepQueuedPair(front, this.pairQueue[1], now, slotCount))
+        ) {
           if (age > 60 && age < 2000) this.preservedQueuedPairs++;
           break;
         }
-        if (slotCount > 3 && canDrainStillBurst(this.pairQueue, now, slotCount,
+        if (
+          slotCount > 3 &&
+          canDrainStillBurst(
+            this.pairQueue,
+            now,
+            slotCount,
             worldMats?.[0] ?? views[0]?.transform?.matrix,
-            worldMats?.[1] ?? views[1]?.transform?.matrix)) {
+            worldMats?.[1] ?? views[1]?.transform?.matrix,
+          )
+        ) {
           this.stillBurstDraws++;
           break;
         }
         this.pairQueue.shift();
-        try { front?.L?.close(); } catch { /* noop */ }
-        try { front?.R?.close(); } catch { /* noop */ }
+        try {
+          front?.L?.close();
+        } catch {
+          /* noop */
+        }
+        try {
+          front?.R?.close();
+        } catch {
+          /* noop */
+        }
         this.queueAgeShedDrops++;
       }
       while (!hold && this.pairQueue.length > 0) {
@@ -2522,8 +3087,16 @@ export class Q72Viewer {
           fresh = cand;
           break;
         }
-        try { cand?.L?.close(); } catch { /* noop */ }
-        try { cand?.R?.close(); } catch { /* noop */ }
+        try {
+          cand?.L?.close();
+        } catch {
+          /* noop */
+        }
+        try {
+          cand?.R?.close();
+        } catch {
+          /* noop */
+        }
       }
       if (fresh) {
         if (fresh.preUploadedSlot !== undefined) {
@@ -2543,7 +3116,13 @@ export class Q72Viewer {
           for (let eye = 0; eye < 2; eye++) {
             const curProj = views[eye].projectionMatrix;
             const curC2W = worldMats ? worldMats[eye] : views[eye].transform.matrix;
-            let H = computeAdaptiveReprojectHomography(caps[eye].c2w, caps[eye].proj, curC2W, curProj, swayGain);
+            let H = computeAdaptiveReprojectHomography(
+              caps[eye].c2w,
+              caps[eye].proj,
+              curC2W,
+              curProj,
+              swayGain,
+            );
             if (!H || !(H[8] > 1e-6)) {
               this.outOfRange++;
               H = IDENT_H;
@@ -2561,7 +3140,7 @@ export class Q72Viewer {
           ];
           if (this.enableHud && views) {
             const gl = this.gl;
-            if (this.rvao && typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
+            if (this.rvao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
             gl.enable(gl.SCISSOR_TEST);
             for (let eye = 0; eye < 2; eye++) {
               const vp = eyeViewports[eye];
@@ -2572,7 +3151,7 @@ export class Q72Viewer {
               this.drawHud(eye, views);
             }
             gl.disable(gl.SCISSOR_TEST);
-            if (this.rvao && typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
+            if (this.rvao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
           }
           this.lastFreshAt = now;
           this.submittedPairs++;
@@ -2589,88 +3168,108 @@ export class Q72Viewer {
           this.submitRing.push([fresh.poseSeq, fresh.epoch, fresh.sampleMs, fresh.recvMs, now, now]);
           this.drawTimes.push(now);
           this.cachedPair = {
-            poseSeq: fresh.poseSeq, epoch: fresh.epoch, sampleMs: fresh.sampleMs || 0,
-            capC2W_L: fresh.capC2W_L, capProj_L: fresh.capProj_L,
-            capC2W_R: fresh.capC2W_R, capProj_R: fresh.capProj_R,
+            poseSeq: fresh.poseSeq,
+            epoch: fresh.epoch,
+            sampleMs: fresh.sampleMs || 0,
+            capC2W_L: fresh.capC2W_L,
+            capProj_L: fresh.capProj_L,
+            capC2W_R: fresh.capC2W_R,
+            capProj_R: fresh.capProj_R,
           };
           fresh = null;
         } else {
-        // Upload BOTH eyes before any success claim; close exactly once.
-        const Hs = [null, null];
-        const swayGain = this.locomotor ? this.locomotor.swayReprojectGain(now) : 1.0;
-        for (let eye = 0; eye < 2; eye++) {
-          const cap = eye === 0 ? fresh.L : fresh.R;
-          const curProj = views[eye].projectionMatrix;
-          const curC2W = worldMats ? worldMats[eye] : views[eye].transform.matrix;
-          // Pitch-adaptive tangential-only physical-sway ATW: exact pure rotation when
-          // looking up at the sky or walking via thumbstick (0 px sky warp / 0 px vergence
-          // shift), and VOR-locked tangential compensation when looking down & swaying.
-          let H = computeAdaptiveReprojectHomography(cap._capC2W, cap._capProj, curC2W, curProj, swayGain);
-          if (!H || !(H[8] > 1e-6)) {
-            // Never discard a fresh frame across a sitting<->standing recenter or >90deg jump:
-            // fall back to identity homography so cachedPair updates immediately to the new space.
-            this.outOfRange++;
-            H = IDENT_H;
-          } else if (!homographyCoversViewport(H)) {
-            this.outOfRange++;
-          }
-          Hs[eye] = H;
-        }
-        // Both homographies valid -> upload both textures, then draw both.
-        for (let eye = 0; eye < 2; eye++) {
-          const cap = eye === 0 ? fresh.L : fresh.R;
-          this.uploadEyeTexture(eye, cap);
-        }
-        this.uploadHudIfDirty();
-        const eyeViewports = [
-          this.drawEye(0, views[0], Hs[0], views, true),
-          this.drawEye(1, views[1], Hs[1], views, true),
-        ];
-        if (this.enableHud && views) {
-          const gl = this.gl;
-          if (this.rvao && typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
-          gl.enable(gl.SCISSOR_TEST);
+          // Upload BOTH eyes before any success claim; close exactly once.
+          const Hs = [null, null];
+          const swayGain = this.locomotor ? this.locomotor.swayReprojectGain(now) : 1.0;
           for (let eye = 0; eye < 2; eye++) {
-            const vp = eyeViewports[eye];
-            if (vp) {
-              gl.scissor(vp.x, vp.y, vp.width, vp.height);
-              gl.viewport(vp.x, vp.y, vp.width, vp.height);
+            const cap = eye === 0 ? fresh.L : fresh.R;
+            const curProj = views[eye].projectionMatrix;
+            const curC2W = worldMats ? worldMats[eye] : views[eye].transform.matrix;
+            // Pitch-adaptive tangential-only physical-sway ATW: exact pure rotation when
+            // looking up at the sky or walking via thumbstick (0 px sky warp / 0 px vergence
+            // shift), and VOR-locked tangential compensation when looking down & swaying.
+            let H = computeAdaptiveReprojectHomography(cap._capC2W, cap._capProj, curC2W, curProj, swayGain);
+            if (!H || !(H[8] > 1e-6)) {
+              // Never discard a fresh frame across a sitting<->standing recenter or >90deg jump:
+              // fall back to identity homography so cachedPair updates immediately to the new space.
+              this.outOfRange++;
+              H = IDENT_H;
+            } else if (!homographyCoversViewport(H)) {
+              this.outOfRange++;
             }
-            this.drawHud(eye, views);
+            Hs[eye] = H;
           }
-          gl.disable(gl.SCISSOR_TEST);
-          if (this.rvao && typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
-        }
-        this.submittedPairs++;
-        this.freshUploads++;
-        this.reprojectDraws++;
-        this.ring.markSubmit(fresh.poseSeq, 0, now, fresh.L._ringIdx);
-        this.ring.markSubmit(fresh.poseSeq, 1, now, fresh.R._ringIdx);
-        // Per-eye presented source IDs: uploaded + drawn on the XR app path
-        // here, NOT a compositor/display claim.
-        this.eyePresentedPoseSeq[0] = fresh.poseSeq;
-        this.eyePresentedPoseSeq[1] = fresh.poseSeq;
-        this.eyePresentedSampleMs[0] = fresh.L._sampleMs || 0;
-        this.eyePresentedSampleMs[1] = fresh.R._sampleMs || 0;
-        this.submitRing.push([fresh.poseSeq, fresh.epoch, fresh.L._sampleMs, fresh.L._recvMs, now, now]);
-        this.drawTimes.push(now);
-        this.cachedPair = {
-          poseSeq: fresh.poseSeq, epoch: fresh.epoch, sampleMs: fresh.L._sampleMs || 0,
-          capC2W_L: fresh.L._capC2W, capProj_L: fresh.L._capProj,
-          capC2W_R: fresh.R._capC2W, capProj_R: fresh.R._capProj,
-        };
-        try { fresh.L.close(); } catch { /* noop */ }
-        try { fresh.R.close(); } catch { /* noop */ }
-        fresh = null;
+          // Both homographies valid -> upload both textures, then draw both.
+          for (let eye = 0; eye < 2; eye++) {
+            const cap = eye === 0 ? fresh.L : fresh.R;
+            this.uploadEyeTexture(eye, cap);
+          }
+          this.uploadHudIfDirty();
+          const eyeViewports = [
+            this.drawEye(0, views[0], Hs[0], views, true),
+            this.drawEye(1, views[1], Hs[1], views, true),
+          ];
+          if (this.enableHud && views) {
+            const gl = this.gl;
+            if (this.rvao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
+            gl.enable(gl.SCISSOR_TEST);
+            for (let eye = 0; eye < 2; eye++) {
+              const vp = eyeViewports[eye];
+              if (vp) {
+                gl.scissor(vp.x, vp.y, vp.width, vp.height);
+                gl.viewport(vp.x, vp.y, vp.width, vp.height);
+              }
+              this.drawHud(eye, views);
+            }
+            gl.disable(gl.SCISSOR_TEST);
+            if (this.rvao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
+          }
+          this.submittedPairs++;
+          this.freshUploads++;
+          this.reprojectDraws++;
+          this.ring.markSubmit(fresh.poseSeq, 0, now, fresh.L._ringIdx);
+          this.ring.markSubmit(fresh.poseSeq, 1, now, fresh.R._ringIdx);
+          // Per-eye presented source IDs: uploaded + drawn on the XR app path
+          // here, NOT a compositor/display claim.
+          this.eyePresentedPoseSeq[0] = fresh.poseSeq;
+          this.eyePresentedPoseSeq[1] = fresh.poseSeq;
+          this.eyePresentedSampleMs[0] = fresh.L._sampleMs || 0;
+          this.eyePresentedSampleMs[1] = fresh.R._sampleMs || 0;
+          this.submitRing.push([fresh.poseSeq, fresh.epoch, fresh.L._sampleMs, fresh.L._recvMs, now, now]);
+          this.drawTimes.push(now);
+          this.cachedPair = {
+            poseSeq: fresh.poseSeq,
+            epoch: fresh.epoch,
+            sampleMs: fresh.L._sampleMs || 0,
+            capC2W_L: fresh.L._capC2W,
+            capProj_L: fresh.L._capProj,
+            capC2W_R: fresh.R._capC2W,
+            capProj_R: fresh.R._capProj,
+          };
+          try {
+            fresh.L.close();
+          } catch {
+            /* noop */
+          }
+          try {
+            fresh.R.close();
+          } catch {
+            /* noop */
+          }
+          fresh = null;
         }
       } else if (this.cachedPair && this.glReady) {
         // Validate both eyes before touching either XR sub-image.
         const swayGain = this.locomotor ? this.locomotor.swayReprojectGain(now) : 1.0;
-        const Hs = views.map((view, eye) => computeAdaptiveReprojectHomography(
-          eye === 0 ? this.cachedPair.capC2W_L : this.cachedPair.capC2W_R,
-          eye === 0 ? this.cachedPair.capProj_L : this.cachedPair.capProj_R,
-          worldMats ? worldMats[eye] : view.transform.matrix, view.projectionMatrix, swayGain,
-        ));
+        const Hs = views.map((view, eye) =>
+          computeAdaptiveReprojectHomography(
+            eye === 0 ? this.cachedPair.capC2W_L : this.cachedPair.capC2W_R,
+            eye === 0 ? this.cachedPair.capProj_L : this.cachedPair.capProj_R,
+            worldMats ? worldMats[eye] : view.transform.matrix,
+            view.projectionMatrix,
+            swayGain,
+          ),
+        );
         if (!Hs.every((h) => h && h[8] > 1e-6)) {
           this.outOfRange++;
           // Head turned >90deg away from stale frame (e.g. Guardian/recenter): draw clean
@@ -2680,7 +3279,9 @@ export class Q72Viewer {
           for (let eye = 0; eye < 2; eye++) this.drawLoadingEye(eye, views[eye], pulse, views);
           return;
         }
-        if (!Hs.every(homographyCoversViewport)) { this.outOfRange++; }
+        if (!Hs.every(homographyCoversViewport)) {
+          this.outOfRange++;
+        }
         this.uploadHudIfDirty();
         const eyeViewports = [
           this.drawEye(0, views[0], Hs[0], views, true),
@@ -2688,7 +3289,7 @@ export class Q72Viewer {
         ];
         if (this.enableHud && views) {
           const gl = this.gl;
-          if (this.rvao && typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
+          if (this.rvao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
           gl.enable(gl.SCISSOR_TEST);
           for (let eye = 0; eye < 2; eye++) {
             const vp = eyeViewports[eye];
@@ -2699,7 +3300,7 @@ export class Q72Viewer {
             this.drawHud(eye, views);
           }
           gl.disable(gl.SCISSOR_TEST);
-          if (this.rvao && typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
+          if (this.rvao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
         }
         this.reprojectDraws++;
       } else if (this.glReady) {
@@ -2713,8 +3314,16 @@ export class Q72Viewer {
       // On failed fresh upload: close exactly once to avoid leaks, keep cache.
       // Pre-uploaded metadata entries hold no VideoFrames (already closed).
       if (fresh) {
-        try { fresh?.L?.close(); } catch { /* noop */ }
-        try { fresh?.R?.close(); } catch { /* noop */ }
+        try {
+          fresh?.L?.close();
+        } catch {
+          /* noop */
+        }
+        try {
+          fresh?.R?.close();
+        } catch {
+          /* noop */
+        }
         fresh = null;
       }
     }
@@ -2722,14 +3331,17 @@ export class Q72Viewer {
 
   uploadEyeTextureToSlot(eye, frame, slot) {
     const gl = this.gl;
-    if (!gl || !this.rtexRing) throw new Error('GL textures not ready');
+    if (!gl || !this.rtexRing) throw new Error("GL textures not ready");
     const slotCount = this.rtexRing.length;
     if (!Number.isInteger(slot) || slot < 0 || slot >= slotCount) throw new Error(`slot 0..${slotCount - 1}`);
-    const fw = (frame && frame.displayWidth > 0) ? frame.displayWidth : this.texDims[eye][0];
-    const fh = (frame && frame.displayHeight > 0) ? frame.displayHeight : this.texDims[eye][1];
+    const fw = frame && frame.displayWidth > 0 ? frame.displayWidth : this.texDims[eye][0];
+    const fh = frame && frame.displayHeight > 0 ? frame.displayHeight : this.texDims[eye][1];
     this.texDims[eye][0] = fw;
     this.texDims[eye][1] = fh;
-    this.texTopDownRing[slot][eye] = !!(frame && (frame._topDown ?? (slot === this.activeTexSlot ? this.texTopDown?.[eye] : false)));
+    this.texTopDownRing[slot][eye] = !!(
+      frame &&
+      (frame._topDown ?? (slot === this.activeTexSlot ? this.texTopDown?.[eye] : false))
+    );
     // When uploading into the active slot keep the legacy alias coherent;
     // pre-RAF uploads target a free pending slot so the alias flips on draw.
     if (slot === this.activeTexSlot) {
@@ -2746,7 +3358,9 @@ export class Q72Viewer {
         this.texAllocatedRing[slot][eye][0] = fw;
         this.texAllocatedRing[slot][eye][1] = fh;
       }
-    } catch (e) { throw new Error(`texImage2D eye${eye}: ${(e && e.message) || e}`); }
+    } catch (e) {
+      throw new Error(`texImage2D eye${eye}: ${(e && e.message) || e}`);
+    }
   }
 
   uploadEyeTexture(eye, frame) {
@@ -2754,9 +3368,9 @@ export class Q72Viewer {
     // currently active ping-pong slot so behavior is unchanged.
     if (this.rtexRing) return this.uploadEyeTextureToSlot(eye, frame, this.activeTexSlot | 0);
     const gl = this.gl;
-    if (!gl || !this.rtex) throw new Error('GL textures not ready');
-    const fw = (frame && frame.displayWidth > 0) ? frame.displayWidth : this.texDims[eye][0];
-    const fh = (frame && frame.displayHeight > 0) ? frame.displayHeight : this.texDims[eye][1];
+    if (!gl || !this.rtex) throw new Error("GL textures not ready");
+    const fw = frame && frame.displayWidth > 0 ? frame.displayWidth : this.texDims[eye][0];
+    const fh = frame && frame.displayHeight > 0 ? frame.displayHeight : this.texDims[eye][1];
     this.texDims[eye][0] = fw;
     this.texDims[eye][1] = fh;
     this.texTopDown = this.texTopDown || [false, false];
@@ -2770,7 +3384,9 @@ export class Q72Viewer {
         this.texAllocated[eye][0] = fw;
         this.texAllocated[eye][1] = fh;
       }
-    } catch (e) { throw new Error(`texImage2D eye${eye}: ${(e && e.message) || e}`); }
+    } catch (e) {
+      throw new Error(`texImage2D eye${eye}: ${(e && e.message) || e}`);
+    }
   }
 
   drawLoadingEye(eye, view, pulse, views = null) {
@@ -2798,19 +3414,20 @@ export class Q72Viewer {
     // deferHud, the caller draws BOTH eyes first, then both HUDs, and uses
     // the returned viewport for the deferred HUD pass.
     const gl = this.gl;
-    if (!gl || !this.xrBinding || !this.projLayer) throw new Error('GL/XR binding not ready');
-    if (!view) throw new Error('no current view (stale views forbidden)');
-    if (eye !== 0 && eye !== 1) throw new Error('eye 0/1');
-    if (!H || H.length !== 9) throw new Error('homography 3x3 required');
-    for (let i = 0; i < 9; i++) if (!Number.isFinite(H[i])) throw new Error('homography non-finite');
+    if (!gl || !this.xrBinding || !this.projLayer) throw new Error("GL/XR binding not ready");
+    if (!view) throw new Error("no current view (stale views forbidden)");
+    if (eye !== 0 && eye !== 1) throw new Error("eye 0/1");
+    if (!H || H.length !== 9) throw new Error("homography 3x3 required");
+    for (let i = 0; i < 9; i++) if (!Number.isFinite(H[i])) throw new Error("homography non-finite");
     const sub = this.xrBinding.getViewSubImage(this.projLayer, view);
     // Actual spec names only: colorTexture + viewport (+imageIndex/depth).
-    if (!sub || !sub.colorTexture || !sub.viewport) throw new Error('missing XR sub-image colorTexture/viewport');
-    if ('framebuffer' in sub && sub.framebuffer !== undefined) {
+    if (!sub || !sub.colorTexture || !sub.viewport)
+      throw new Error("missing XR sub-image colorTexture/viewport");
+    if ("framebuffer" in sub && sub.framebuffer !== undefined) {
       // Texture-type layers must not expose a framebuffer; using our own FBO.
       void 0;
     }
-    if (!this.xrFBO) throw new Error('private XR FBO not ready');
+    if (!this.xrFBO) throw new Error("private XR FBO not ready");
     // Deferred stereo pass: eye 1 runs immediately after eye 0 with no
     // intervening GL call in drawTrackedPair, so eye 0's FBO binding (and
     // below: program, VAO, texture unit, depth, FOV uniforms) is still in
@@ -2829,7 +3446,9 @@ export class Q72Viewer {
     if (sub.colorTexture !== this._boundXrColorTex) {
       try {
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sub.colorTexture, 0);
-      } catch (e) { throw new Error(`FBO attach eye${eye}: ${(e && e.message) || e}`); }
+      } catch (e) {
+        throw new Error(`FBO attach eye${eye}: ${(e && e.message) || e}`);
+      }
       this._boundXrColorTex = sub.colorTexture;
     }
     const verifyGL = this._glCheckedDraws === 0;
@@ -2841,10 +3460,14 @@ export class Q72Viewer {
     const vp = sub.viewport;
     gl.viewport(vp.x, vp.y, vp.width, vp.height);
     if (eyePassStart) {
-      try { gl.disable(gl.DEPTH_TEST); } catch { /* inactive depth */ }
+      try {
+        gl.disable(gl.DEPTH_TEST);
+      } catch {
+        /* inactive depth */
+      }
       gl.useProgram(this.rprog);
     }
-    if (this.rvao && typeof gl.bindVertexArray === 'function') {
+    if (this.rvao && typeof gl.bindVertexArray === "function") {
       if (eyePassStart) gl.bindVertexArray(this.rvao);
     } else {
       gl.bindBuffer(gl.ARRAY_BUFFER, this.rquad);
@@ -2852,24 +3475,30 @@ export class Q72Viewer {
       gl.vertexAttribPointer(this.rloc.p, 2, gl.FLOAT, false, 0, 0);
     }
     if (eyePassStart) gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, (this.rtexRing ? this.rtexRing[this.activeTexSlot | 0][eye] : this.rtex[eye])); // cached upload, no VideoFrame here
+    gl.bindTexture(
+      gl.TEXTURE_2D,
+      this.rtexRing ? this.rtexRing[this.activeTexSlot | 0][eye] : this.rtex[eye],
+    ); // cached upload, no VideoFrame here
     if (eyePassStart) gl.uniform1i(this.rloc.t, 0);
     try {
       // FOV uniforms are program-global (window.__q72Fov): eye 0 sets them
       // for the pass; eye 1 would re-upload identical values.
       if (eyePassStart) {
-        const _fov = (typeof window !== 'undefined' && window.__q72Fov) || DEFAULT_FOV;
+        const _fov = (typeof window !== "undefined" && window.__q72Fov) || DEFAULT_FOV;
         if (this.rloc.uFovCenter) gl.uniform2f(this.rloc.uFovCenter, _fov.cx ?? 0.5, _fov.cy ?? 0.5);
         if (this.rloc.uFovK) gl.uniform2f(this.rloc.uFovK, _fov.kx ?? 0, _fov.ky ?? 0);
       }
-      if (this.rloc.uFlipY) gl.uniform1f(this.rloc.uFlipY, (this.texTopDown && this.texTopDown[eye]) ? 1.0 : 0.0);
+      if (this.rloc.uFlipY)
+        gl.uniform1f(this.rloc.uFlipY, this.texTopDown && this.texTopDown[eye] ? 1.0 : 0.0);
       gl.uniformMatrix3fv(this.rloc.H, false, H);
-    } catch (e) { throw new Error(`homography uniform eye${eye}: ${(e && e.message) || e}`); }
+    } catch (e) {
+      throw new Error(`homography uniform eye${eye}: ${(e && e.message) || e}`);
+    }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     if (!deferHud && this.enableHud && views) {
       // drawHud issues its own VAO-less attrib setup: unbind rvao first so
       // it cannot capture (corrupt) the reproject VAO's attributes.
-      if (this.rvao && typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
+      if (this.rvao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
       gl.enable(gl.SCISSOR_TEST);
       gl.scissor(vp.x, vp.y, vp.width, vp.height);
       this.drawHud(eye, views);
@@ -2884,7 +3513,7 @@ export class Q72Viewer {
 
   // ---- Paced no-XR mode: same wire + dual decode, 2D canvas present ----
   noxrLoop() {
-    const cvs = [document.getElementById('eyeL'), document.getElementById('eyeR')];
+    const cvs = [document.getElementById("eyeL"), document.getElementById("eyeR")];
     this.noxrCanvas = cvs;
     const tick = () => {
       if (!this.running) return;
@@ -2892,16 +3521,18 @@ export class Q72Viewer {
       // monitor; scored metrics use exact pairs from retainPair).
       for (let eye = 0; eye < 2; eye++) {
         const f = this.asm.slots[eye].cur;
-        if (f && f._poseSeq !== this['_shown' + eye] && cvs[eye]) {
+        if (f && f._poseSeq !== this["_shown" + eye] && cvs[eye]) {
           try {
-            const ctx = cvs[eye].getContext('2d');
+            const ctx = cvs[eye].getContext("2d");
             ctx.save();
             ctx.translate(0, cvs[eye].height);
             ctx.scale(1, -1);
             ctx.drawImage(f, 0, 0, cvs[eye].width, cvs[eye].height);
             ctx.restore();
-            this['_shown' + eye] = f._poseSeq;
-          } catch { /* noop */ }
+            this["_shown" + eye] = f._poseSeq;
+          } catch {
+            /* noop */
+          }
         }
       }
       // Pacing ~90 Hz monitor; decode/pairing still event-driven.
@@ -2918,24 +3549,24 @@ export class Q72Viewer {
     // WEBGL_debug_renderer_info when present (adapter string only, NOT a
     // hardware decode/copy claim).
     if (this.glUploadReady) return;
-    if (typeof document === 'undefined') throw new Error('no document for #q72gl');
-    const cvs = document.getElementById('q72gl');
-    if (!cvs) throw new Error('missing #q72gl canvas');
-    const gl = cvs.getContext('webgl2', { colorSpace: 'srgb' });
-    if (!gl) throw new Error('webgl2 unavailable (upload-only arm)');
+    if (typeof document === "undefined") throw new Error("no document for #q72gl");
+    const cvs = document.getElementById("q72gl");
+    if (!cvs) throw new Error("missing #q72gl canvas");
+    const gl = cvs.getContext("webgl2", { colorSpace: "srgb" });
+    if (!gl) throw new Error("webgl2 unavailable (upload-only arm)");
     this.gl = gl;
     this.buildReprojectGL();
     try {
-      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      const ext = gl.getExtension("WEBGL_debug_renderer_info");
       if (ext) {
-        this.glVendor = String(gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) ?? '');
-        this.glRenderer = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) ?? '');
+        this.glVendor = String(gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) ?? "");
+        this.glRenderer = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) ?? "");
       } else {
-        this.glVendor = 'masked (no debug ext)';
-        this.glRenderer = String(gl.getParameter(gl.RENDERER) ?? '');
+        this.glVendor = "masked (no debug ext)";
+        this.glRenderer = String(gl.getParameter(gl.RENDERER) ?? "");
       }
     } catch {
-      if (!this.glVendor) this.glVendor = 'unknown';
+      if (!this.glVendor) this.glVendor = "unknown";
     }
     this.glUploadReady = true;
   }
@@ -2951,18 +3582,18 @@ export class Q72Viewer {
     // synchronous issue time only (performance.now around the two uploads +
     // getError), bounded VEC_CAP vector for p95. Never draws (no drawEye, no
     // XR sub-image): no XR projection/compositor claims.
-    if (this.mode !== 'noxr' || !this.noxrGlUpload || !this.running) return;
-    const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    if (this.mode !== "noxr" || !this.noxrGlUpload || !this.running) return;
+    const t0 = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
     try {
       if (!this.glUploadReady) this.ensureNoxrGl();
-      if (!this.glUploadReady || !this.gl) throw new Error('no-XR GL unavailable');
+      if (!this.glUploadReady || !this.gl) throw new Error("no-XR GL unavailable");
       this.uploadEyeTexture(0, pair.L);
       this.uploadEyeTexture(1, pair.R);
       const gl = this.gl;
       const err = gl.getError();
       if (err !== gl.NO_ERROR) throw new Error(`GL error after upload pair: ${err}`);
       this.glUploadPairs++;
-      const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      const now = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
       this.glUploadTimes.push(now - t0);
       if (this.glUploadTimes.length > VEC_CAP) this.glUploadTimes.shift();
     } catch (e) {
@@ -2977,14 +3608,15 @@ export class Q72Viewer {
     // Throws fail-closed Error('webgpu unsupported: ...') on platforms
     // without WebGPU/importExternalTexture; start() records the diagnostic.
     if (this.wgpuReady && this.wgpuProbe) return;
-    if (this.mode !== 'noxr') throw new Error('webgpu unsupported: noxr mode only');
-    if (!this.noxrWebGpuActive) throw new Error(`webgpu unsupported: ${this.wgpuUnsupportedReason || 'arm inactive'}`);
+    if (this.mode !== "noxr") throw new Error("webgpu unsupported: noxr mode only");
+    if (!this.noxrWebGpuActive)
+      throw new Error(`webgpu unsupported: ${this.wgpuUnsupportedReason || "arm inactive"}`);
     const generation = this.gen;
     const probe = new WgpuLiveProbe();
     await probe.init();
     if (generation !== this.gen) {
       probe.destroy();
-      throw new Error('WebGPU initialization interrupted');
+      throw new Error("WebGPU initialization interrupted");
     }
     this.wgpuProbe = probe;
     this.wgpuAdapter = probe.adapterLabel;
@@ -3007,13 +3639,14 @@ export class Q72Viewer {
     // (performance.now around the single submit), bounded VEC_CAP vector for
     // p95. Never touches XR compositor/session; no zero-copy or parity
     // claims (import may copy internally; shader color not gated).
-    if (this.mode !== 'noxr' || !this.noxrWebGpuActive || !this.running) return;
-    const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    if (this.mode !== "noxr" || !this.noxrWebGpuActive || !this.running) return;
+    const t0 = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
     try {
-      if (!this.wgpuReady || !this.wgpuProbe) throw new Error(this.wgpuUnsupportedReason || 'no-XR WebGPU unavailable');
+      if (!this.wgpuReady || !this.wgpuProbe)
+        throw new Error(this.wgpuUnsupportedReason || "no-XR WebGPU unavailable");
       this.wgpuProbe.submitPair(pair.L, pair.R);
       this.wgpuPairs++;
-      const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      const now = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
       this.wgpuTimes.push(now - t0);
       if (this.wgpuTimes.length > VEC_CAP) this.wgpuTimes.shift();
       // Sync async-only diagnostics (property reads, never awaited/blocking).
@@ -3029,11 +3662,14 @@ export class Q72Viewer {
     // Scored no-XR present: draw the EXACT pair (closure still owned by retainPair).
     // Explicit scorer window: noxrHz (pair rate over trailing window) is the
     // fixture score — NOT native XR timing (no compositor/decoder/radio here).
-    for (const [eye, f] of [[0, pair.L], [1, pair.R]]) {
+    for (const [eye, f] of [
+      [0, pair.L],
+      [1, pair.R],
+    ]) {
       const c = this.noxrCanvas?.[eye];
       if (c) {
         try {
-          const ctx = c.getContext('2d');
+          const ctx = c.getContext("2d");
           if (f._topDown) {
             ctx.drawImage(f, 0, 0, c.width, c.height);
           } else {
@@ -3043,8 +3679,10 @@ export class Q72Viewer {
             ctx.drawImage(f, 0, 0, c.width, c.height);
             ctx.restore();
           }
-        } catch { /* noop */ }
-        this['_shown' + eye] = f._poseSeq;
+        } catch {
+          /* noop */
+        }
+        this["_shown" + eye] = f._poseSeq;
       }
     }
   }
@@ -3054,9 +3692,13 @@ export class Q72Viewer {
   }
 
   metricsSummary() {
-    const q = (a, p) => { if (!a.length) return 0; const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
+    const q = (a, p) => {
+      if (!a.length) return 0;
+      const s = [...a].sort((x, y) => x - y);
+      return s[Math.min(s.length - 1, Math.floor(p * s.length))];
+    };
     const drawHz = this.drawTimes.hz();
-    const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    const nowMs = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
     return {
       paired: this.pairedCount,
       submitted: this.submittedPairs,
@@ -3117,8 +3759,8 @@ export class Q72Viewer {
       drawErrors: this.drawErrors,
       drawErrorFirst: this.drawErrorFirst,
       outOfRange: this.outOfRange,
-      xrRafHz: this.xrRafHz(),   // exact-90 readback on device; 0 until XR RAF runs
-      noxrHz: this.noxrHz,       // fixture scorer window only, never native timing
+      xrRafHz: this.xrRafHz(), // exact-90 readback on device; 0 until XR RAF runs
+      noxrHz: this.noxrHz, // fixture scorer window only, never native timing
       noxrGlUpload: this.noxrGlUpload, // exact opt-in flag (?noxrGlUpload=1); false = untouched default
       glUploadPairs: this.glUploadPairs, // verified upload-only pairs (one getError each)
       glUploadFail: this.glUploadFail,
@@ -3147,13 +3789,15 @@ export class Q72Viewer {
       layerScaleFactor: this.layerScaleFactor,
       texWidth: this.texDims[0][0],
       texHeight: this.texDims[0][1],
-      locomotor: this.locomotor ? {
-        x: Number(this.locomotor.rigX.toFixed(2)),
-        z: Number(this.locomotor.rigZ.toFixed(2)),
-        yawDeg: Math.round((this.locomotor.rigYaw * 180) / Math.PI),
-        turnMode: this.locomotor.turnMode,
-        floorLocked: !this.locomotor.absorbMat,
-      } : null,
+      locomotor: this.locomotor
+        ? {
+            x: Number(this.locomotor.rigX.toFixed(2)),
+            z: Number(this.locomotor.rigZ.toFixed(2)),
+            yawDeg: Math.round((this.locomotor.rigYaw * 180) / Math.PI),
+            turnMode: this.locomotor.turnMode,
+            floorLocked: !this.locomotor.absorbMat,
+          }
+        : null,
       audio: this.audio ? this.audio.summary() : null,
       hapticsPlayed: this.hapticsPlayed,
       feedbackSent: this.feedbackSent,
@@ -3162,73 +3806,167 @@ export class Q72Viewer {
 
   // Export ONLY after stop: fixed numeric rows, no per-frame I/O in hot path.
   exportRing() {
-    if (this.running) throw new Error('export only after stop');
-    return JSON.stringify({ ...this.ring.export(), receiptBasis: 'complete-au-fin', timeOriginMs: performance.timeOrigin, submits: this.submitRing.export(), metrics: this.metricsSummary() });
+    if (this.running) throw new Error("export only after stop");
+    return JSON.stringify({
+      ...this.ring.export(),
+      receiptBasis: "complete-au-fin",
+      timeOriginMs: performance.timeOrigin,
+      submits: this.submitRing.export(),
+      metrics: this.metricsSummary(),
+    });
   }
 
-  async stop(reason = 'stopped') {
+  async stop(reason = "stopped") {
     // Intentional stop: latch BEFORE the first await. The XR 'end' listener
     // and any in-flight transport closed handler check this latch so stop()
     // is never re-entered and the generation never double-bumps.
     this._stopping = true;
-    if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
     this._transportGen++; // stale transport.closed handler from this run
     if (!this.running && this.gen !== 0 && !this.xrSession && !this.transport) return;
     this.gen++;
     this.running = false;
-    if (this.hudTimer) { clearInterval(this.hudTimer); this.hudTimer = null; }
-    try { await this.audio?.stop(); } catch { /* noop */ }
-    const s = this.xrSession; this.xrSession = null;
-    try { await s?.end(); } catch { /* noop */ }
+    if (this.hudTimer) {
+      clearInterval(this.hudTimer);
+      this.hudTimer = null;
+    }
+    try {
+      await this.audio?.stop();
+    } catch {
+      /* noop */
+    }
+    const s = this.xrSession;
+    this.xrSession = null;
+    try {
+      await s?.end();
+    } catch {
+      /* noop */
+    }
     ignoreStreamOp(() => this.uniReader?.cancel?.());
     ignoreStreamOp(() => this.uniReader?.releaseLock?.());
     ignoreStreamOp(() => this.dgReader?.cancel?.());
     ignoreStreamOp(() => this.dgReader?.releaseLock?.());
     ignoreStreamOp(() => this.dgWriter?.releaseLock?.());
     this.uniReader = this.dgReader = this.dgWriter = null;
-    for (const d of this.decoders) try { d?.close(); } catch { /* noop */ }
+    for (const d of this.decoders)
+      try {
+        d?.close();
+      } catch {
+        /* noop */
+      }
     this.decoders = [null, null];
     // Ratchet #40: reset + terminate the decode worker cleanly (a later
     // start() lazily creates a fresh worker under the new generation).
-    try { this.decodeWorker?.postMessage({ type: 'reset' }); } catch { /* noop */ }
-    try { this.decodeWorker?.terminate(); } catch { /* noop */ }
+    try {
+      this.decodeWorker?.postMessage({ type: "reset" });
+    } catch {
+      /* noop */
+    }
+    try {
+      this.decodeWorker?.terminate();
+    } catch {
+      /* noop */
+    }
     this.decodeWorker = null;
     this._workerGen = -1;
     this._workerRingIdx.clear();
-    this.pendingDecode[0].clear(); this.pendingDecode[1].clear();
-    this.keyHvcc[0].clear(); this.keyHvcc[1].clear();
+    this.pendingDecode[0].clear();
+    this.pendingDecode[1].clear();
+    this.keyHvcc[0].clear();
+    this.keyHvcc[1].clear();
     this.pingAt.clear();
     this._resetMicInflight(); // stale mic write settles must not touch the rebound transport
-    try { this.transport?.close(); } catch { /* noop */ }
+    try {
+      this.transport?.close();
+    } catch {
+      /* noop */
+    }
     this.transport = null;
     try {
       if (this.gl) {
-        if (this.xrFBO) { this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null); this.gl.deleteFramebuffer(this.xrFBO); }
+        if (this.xrFBO) {
+          this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
+          this.gl.deleteFramebuffer(this.xrFBO);
+        }
         if (this.hudTex) this.gl.deleteTexture(this.hudTex);
         if (this.hudQuad) this.gl.deleteBuffer(this.hudQuad);
         if (this.hudProg) this.gl.deleteProgram(this.hudProg);
-        if (this.rtexRing) for (const slot of this.rtexRing) for (const tx of slot) { try { this.gl.deleteTexture(tx); } catch { /* noop */ } }
-        else if (this.rtex) for (const tx of this.rtex) { try { this.gl.deleteTexture(tx); } catch { /* noop */ } }
-        if (this.rvao && typeof this.gl.deleteVertexArray === 'function') { try { this.gl.bindVertexArray(null); this.gl.deleteVertexArray(this.rvao); } catch { /* noop */ } }
-        if (this.rquad) { try { this.gl.deleteBuffer(this.rquad); } catch { /* noop */ } }
-        if (this.rprog) { try { this.gl.deleteProgram(this.rprog); } catch { /* noop */ } }
+        if (this.rtexRing)
+          for (const slot of this.rtexRing)
+            for (const tx of slot) {
+              try {
+                this.gl.deleteTexture(tx);
+              } catch {
+                /* noop */
+              }
+            }
+        else if (this.rtex)
+          for (const tx of this.rtex) {
+            try {
+              this.gl.deleteTexture(tx);
+            } catch {
+              /* noop */
+            }
+          }
+        if (this.rvao && typeof this.gl.deleteVertexArray === "function") {
+          try {
+            this.gl.bindVertexArray(null);
+            this.gl.deleteVertexArray(this.rvao);
+          } catch {
+            /* noop */
+          }
+        }
+        if (this.rquad) {
+          try {
+            this.gl.deleteBuffer(this.rquad);
+          } catch {
+            /* noop */
+          }
+        }
+        if (this.rprog) {
+          try {
+            this.gl.deleteProgram(this.rprog);
+          } catch {
+            /* noop */
+          }
+        }
       }
-    } catch { /* noop */ }
+    } catch {
+      /* noop */
+    }
     this.xrFBO = null;
     this._boundXrColorTex = null; // session stop: no texture is attached any more
-    this.hudTex = null; this.hudQuad = null; this.hudProg = null; this.hudLoc = null;
-    this.rtex = null; this.rtexRing = null; this.rquad = null; this.rprog = null; this.rloc = null; this.rvao = null;
+    this.hudTex = null;
+    this.hudQuad = null;
+    this.hudProg = null;
+    this.hudLoc = null;
+    this.rtex = null;
+    this.rtexRing = null;
+    this.rquad = null;
+    this.rprog = null;
+    this.rloc = null;
+    this.rvao = null;
     this.activeTexSlot = 0;
     // Ring textures deleted above (generic loop covers all 4 slots);
     // reset per-slot bookkeeping so no stale allocation dims survive.
-    this.texAllocatedRing = eyeSlots(() => [[0, 0], [0, 0]]);
+    this.texAllocatedRing = eyeSlots(() => [
+      [0, 0],
+      [0, 0],
+    ]);
     this.texAllocated = this.texAllocatedRing[0];
     this.texTopDownRing = eyeSlots(() => [false, false]);
     this.texTopDown = this.texTopDownRing[0];
     this.glReady = false;
     // Upload-only arm cleanup (generation-guarded via stop's gen++ above):
     if (this.noxrGlUpload && this.glUploadReady) {
-      try { this.gl?.getExtension?.('WEBGL_lose_context')?.loseContext(); } catch { /* noop */ }
+      try {
+        this.gl?.getExtension?.("WEBGL_lose_context")?.loseContext();
+      } catch {
+        /* noop */
+      }
       this.gl = null;
       this.glUploadReady = false;
     }
@@ -3237,7 +3975,11 @@ export class Q72Viewer {
     // stale device; never touches XR/GL session state. Default runs (flag
     // off / never ready) take no action here.
     if (this.wgpuProbe) {
-      try { this.wgpuProbe.destroy(); } catch { /* noop */ }
+      try {
+        this.wgpuProbe.destroy();
+      } catch {
+        /* noop */
+      }
       this.wgpuProbe = null;
     }
     this.wgpuReady = false;
@@ -3245,14 +3987,27 @@ export class Q72Viewer {
     // Final closure audit: retained queue + slots closed exactly once.
     this.closePairQueue();
     for (const sl of this.asm.slots) {
-      if (typeof sl.closeAll === 'function') sl.closeAll();
-      else { const f = sl.take(); if (f) { try { f.close(); } catch { /* noop */ } } }
+      if (typeof sl.closeAll === "function") sl.closeAll();
+      else {
+        const f = sl.take();
+        if (f) {
+          try {
+            f.close();
+          } catch {
+            /* noop */
+          }
+        }
+      }
     }
     // Phase 8: notify once, after teardown is complete, so the UI can re-arm
     // Start / Resume VR. A concurrent second stop() call never double-fires.
     if (!this._stoppedNotified) {
       this._stoppedNotified = true;
-      try { this.onStopped?.(reason); } catch { /* UI callback must never break teardown */ }
+      try {
+        this.onStopped?.(reason);
+      } catch {
+        /* UI callback must never break teardown */
+      }
     }
   }
 }
