@@ -28,6 +28,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import urllib.request
@@ -135,19 +136,26 @@ class DeviceServiceCase(unittest.TestCase):
             env=env,
         )
         lines: list[str] = []
+
+        # Pump child stdout from a thread: select()+readline() on the
+        # buffered TextIOWrapper loses lines already pulled into Python's
+        # buffer (warm-up confirmations raced the health check and were
+        # never captured). A blocking reader thread captures every line.
+        def _pump_lines() -> None:
+            if proc.stdout is None:
+                return
+            try:
+                for raw in proc.stdout:
+                    lines.append(raw.rstrip())
+            except Exception:  # noqa: BLE001 - diagnostics only
+                pass
+
+        pump = threading.Thread(target=_pump_lines, daemon=True)
+        pump.start()
         base = f"http://127.0.0.1:{port}"
         deadline = time.time() + 180
         health = None
         while time.time() < deadline:
-            line = ""
-            if proc.stdout is not None:
-                import select
-
-                ready, _, _ = select.select([proc.stdout], [], [], 0.1)
-                if ready:
-                    line = proc.stdout.readline()
-                    if line:
-                        lines.append(line.rstrip())
             if proc.poll() is not None:
                 break
             try:
@@ -167,7 +175,7 @@ class DeviceServiceCase(unittest.TestCase):
                         pass
             except Exception:
                 pass
-            if line == "" and proc.poll() is None:
+            if proc.poll() is None:
                 time.sleep(1)
         if health is None or proc.poll() is not None:
             try:
@@ -175,19 +183,9 @@ class DeviceServiceCase(unittest.TestCase):
             except Exception:
                 pass
             raise RuntimeError(f"service failed to boot (device={device}): " + " | ".join(lines[-8:]))
-        # Drain remaining startup lines (warm confirmations).
+        # Let the pump thread capture remaining startup lines (warm
+        # confirmations are printed before the listening line).
         time.sleep(0.5)
-        if proc.stdout is not None:
-            import select
-
-            while True:
-                ready, _, _ = select.select([proc.stdout], [], [], 0.1)
-                if not ready:
-                    break
-                extra = proc.stdout.readline()
-                if not extra:
-                    break
-                lines.append(extra.rstrip())
         cls.child = proc
         cls.base = base
         cls.log_lines = lines

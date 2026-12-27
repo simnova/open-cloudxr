@@ -41,6 +41,78 @@ _backend = None  # (model, pipeline) once loaded
 _backend_dir: str | None = None
 
 
+_CLAUSE_BOUNDARY = frozenset(".!?;,")
+
+
+def split_clauses(text: str, min_chars: int = 24) -> list[str]:
+    """Split *text* into speakable clauses at sentence/clause boundaries.
+
+    Pure helper (no model/I/O): used by the ``/synthesize-clauses`` fast
+    path so the first clause can be synthesized and played while the rest
+    follow. Boundaries are ``. ! ? ; ,``; a ``.``/``,`` between digits
+    (``98.6``, ``1,000``) is not a boundary, and trailing closers
+    (``"`` ``'`` ``)`` ``]``) stay with the clause they close. Fragments
+    are merged forward until the accumulated clause reaches *min_chars*
+    (default 24), so every emitted clause except a possible short final
+    tail is at least *min_chars* long and per-call synthesis overhead is
+    not spent on one-word fragments. Empty/whitespace input returns
+    ``[]``; whitespace (including newlines) is normalized to single
+    spaces. ``min_chars`` below 1 is treated as 1.
+    """
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        return []
+    try:
+        min_len = max(1, int(min_chars))
+    except (TypeError, ValueError):
+        min_len = 24
+
+    fragments: list[str] = []
+    start = 0
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if ch not in _CLAUSE_BOUNDARY:
+            i += 1
+            continue
+        # Decimal / thousands separators inside a number are not pauses.
+        if (
+            ch in ".,"
+            and 0 < i < n - 1
+            and cleaned[i - 1].isdigit()
+            and cleaned[i + 1].isdigit()
+        ):
+            i += 1
+            continue
+        end = i + 1
+        # Keep runs of terminal punctuation ("...", "?!") together and
+        # let closing quotes/brackets belong to the clause they close.
+        while ch in ".!?" and end < n and cleaned[end] in ".!?":
+            end += 1
+        while end < n and cleaned[end] in "\"')]":
+            end += 1
+        fragment = cleaned[start:end].strip()
+        if fragment:
+            fragments.append(fragment)
+        start = end
+        i = end
+    tail = cleaned[start:].strip()
+    if tail:
+        fragments.append(tail)
+
+    clauses: list[str] = []
+    current = ""
+    for fragment in fragments:
+        current = f"{current} {fragment}".strip() if current else fragment
+        if len(current) >= min_len:
+            clauses.append(current)
+            current = ""
+    if current:
+        clauses.append(current)
+    return clauses
+
+
 def resolve_model_dir(explicit: str | None = None) -> Path:
     raw = explicit if explicit is not None else os.environ.get("KOKORO_MLX_DIR", "")
     raw = (raw or "").strip()

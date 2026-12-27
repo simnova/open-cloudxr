@@ -10,6 +10,10 @@ Endpoints:
                                      device, requestedDevice, fallback,
                                      mpsAvailable }
   POST /synthesize { text, voice, seed? } -> audio/wav (mono PCM16 @ 24 kHz)
+  POST /synthesize-clauses { text, voice, seed? }
+      -> JSON { ok, clauses: [{ index, text, wavBase64, durationSec,
+           elapsedMs }], totalElapsedMs } (clause-streamed fast path:
+           split_clauses in kokoro_mlx.py, clauses synthesized in order)
 
 Run:
   ~/.openclinxr-tools/kokoro/venv/bin/python tts-local.py --port 8766
@@ -48,11 +52,13 @@ from __future__ import annotations
 import argparse
 import base64
 from kokoro_alignment import aligned_visemes
+from kokoro_mlx import split_clauses
 import io
 import json
 import os
 import random
 import threading
+import time
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -272,6 +278,56 @@ def synth_wav_bytes(text: str, voice: str, seed: int | None) -> tuple[bytes, lis
     return buf.getvalue(), aligned_visemes(results)
 
 
+def _wav_duration_sec(wav: bytes) -> float:
+    """Duration (seconds) of a WAV payload; 0.0 if it cannot be parsed."""
+    try:
+        with wave.open(io.BytesIO(wav), "rb") as wf:
+            rate = wf.getframerate()
+            frames = wf.getnframes()
+            if rate:
+                return round(frames / rate, 3)
+    except Exception:  # noqa: BLE001 - fall back to the raw data chunk
+        pass
+    at = wav.find(b"data")
+    if at != -1 and len(wav) >= at + 8:
+        n_bytes = int.from_bytes(wav[at + 4 : at + 8], "little")
+        return round(n_bytes / (SAMPLE_RATE_HZ * 2), 3)
+    return 0.0
+
+
+def synthesize_clauses(text: str, voice: str, seed: int | None = None) -> dict:
+    """Clause-streamed fast path behind POST /synthesize-clauses.
+
+    Splits *text* with ``kokoro_mlx.split_clauses`` and synthesizes each
+    clause in order via the unchanged ``synth_wav_bytes`` (so the backing
+    MLX/torch inference lock stays the only serialization point; the win
+    is that the first clause is ready -- and playable -- without waiting
+    for the whole reply). Returns the response payload:
+    ``{ ok, clauses: [{ index, text, wavBase64, durationSec, elapsedMs }],
+    totalElapsedMs }``.
+    """
+    clause_texts = split_clauses((text or "").strip()[:2000])
+    total_t0 = time.perf_counter()
+    clauses: list[dict] = []
+    for index, clause_text in enumerate(clause_texts):
+        t0 = time.perf_counter()
+        wav, _cues = synth_wav_bytes(clause_text, voice, seed)
+        clauses.append(
+            {
+                "index": index,
+                "text": clause_text,
+                "wavBase64": base64.b64encode(wav).decode("ascii"),
+                "durationSec": _wav_duration_sec(wav),
+                "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 1),
+            }
+        )
+    return {
+        "ok": True,
+        "clauses": clauses,
+        "totalElapsedMs": round((time.perf_counter() - total_t0) * 1000.0, 1),
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "tts-local/1.0"
 
@@ -312,7 +368,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path.split("?")[0] != "/synthesize":
+        route = self.path.split("?")[0]
+        if route not in ("/synthesize", "/synthesize-clauses"):
             self._json(404, {"ok": False, "error": "not found"})
             return
         try:
@@ -343,6 +400,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if seed is not None and not isinstance(seed, int):
             self._json(400, {"ok": False, "error": "seed must be an int"})
+            return
+        if route == "/synthesize-clauses":
+            try:
+                result = synthesize_clauses(text, voice, seed)
+            except Exception as err:  # noqa: BLE001 - report synthesis failures as JSON
+                self._json(500, {"ok": False, "error": f"synthesis failed: {err}"})
+                return
+            self._json(200, result)
             return
         try:
             wav, cues = synth_wav_bytes(text.strip()[:2000], voice, seed)

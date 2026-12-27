@@ -25,15 +25,21 @@ Run:
 from __future__ import annotations
 
 import base64
+import importlib.util
+import io
 import json
 import os
 import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
+import wave
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -276,6 +282,264 @@ class MlxServiceCase(unittest.TestCase):
             )
         finally:
             self.shutdown()
+
+
+# --- Offline clause-streaming tests (mocked synthesis, no model) ---
+#
+# split_clauses (kokoro_mlx) and POST /synthesize-clauses (tts-local) are
+# exercised with synth_wav_bytes replaced by a fake that returns a real
+# mono PCM16 WAV @24kHz, so no venv/model/cache is needed and the legacy
+# POST /synthesize contract is re-checked against the same fake.
+
+_TTS_LOCAL_MODULE = None
+
+
+def load_tts_local():
+    """Import tts-local.py (hyphenated) once, with the demo dir on sys.path."""
+    global _TTS_LOCAL_MODULE
+    if _TTS_LOCAL_MODULE is not None:
+        return _TTS_LOCAL_MODULE
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    spec = importlib.util.spec_from_file_location("tts_local_under_test", TTS_LOCAL)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _TTS_LOCAL_MODULE = module
+    return module
+
+
+def load_kokoro_mlx():
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import kokoro_mlx
+
+    return kokoro_mlx
+
+
+def fake_wav_bytes(text: str) -> bytes:
+    """Real WAV (silence, len(text)*10 ms) so duration parsing is exercised."""
+    samples = max(240, len(text) * 240)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(b"\x00\x00" * samples)
+    return buf.getvalue()
+
+
+def post_status(url: str, payload: dict, timeout: float = 30.0):
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+            ctype = resp.headers.get("Content-Type", "")
+            if "application/json" in ctype:
+                return resp.status, json.loads(body.decode())
+            return resp.status, body
+    except urllib.error.HTTPError as err:
+        body = err.read()
+        try:
+            return err.code, json.loads(body.decode())
+        except (ValueError, UnicodeDecodeError):
+            return err.code, body
+
+
+class SplitClausesCase(unittest.TestCase):
+    def test_empty_and_short_text(self) -> None:
+        split = load_kokoro_mlx().split_clauses
+        self.assertEqual(split(""), [])
+        self.assertEqual(split("  \n\t "), [])
+        self.assertEqual(split("Hello."), ["Hello."])
+        self.assertEqual(split("  Hello   there.  "), ["Hello there."])
+
+    def test_default_merges_short_fragments_forward(self) -> None:
+        split = load_kokoro_mlx().split_clauses
+        text = (
+            "Yes, the pain is about a four right now. "
+            "Rest, drink some water, and call us tomorrow if it worsens."
+        )
+        clauses = split(text)
+        self.assertEqual(
+            clauses,
+            [
+                "Yes, the pain is about a four right now.",
+                "Rest, drink some water, and call us tomorrow if it worsens.",
+            ],
+        )
+        # Every clause but a possible final tail meets min_chars.
+        for clause in clauses[:-1]:
+            self.assertGreaterEqual(len(clause), 24)
+        self.assertEqual(" ".join(clauses), " ".join(text.split()))
+
+    def test_small_min_chars_splits_on_semicolon_and_comma(self) -> None:
+        split = load_kokoro_mlx().split_clauses
+        self.assertEqual(
+            split("One; two; three things to do right now today please.", min_chars=5),
+            ["One; two;", "three things to do right now today please."],
+        )
+        # min_chars below 1 is treated as 1 (split at every boundary).
+        self.assertEqual(
+            split("Hi. There friend.", min_chars=0), ["Hi.", "There friend."]
+        )
+
+    def test_numbers_are_not_clause_boundaries(self) -> None:
+        split = load_kokoro_mlx().split_clauses
+        text = (
+            "Your temperature is 98.6 degrees today. "
+            "Take 1,000 milligrams; rest well now please."
+        )
+        clauses = split(text)
+        joined = " ".join(clauses)
+        self.assertEqual(joined, " ".join(text.split()))
+        self.assertIn("98.6", joined)
+        self.assertIn("1,000", joined)
+        self.assertFalse(any(c.endswith("98.") or c.endswith("1,") for c in clauses))
+
+    def test_tts_local_reexports_same_helper(self) -> None:
+        self.assertIs(load_tts_local().split_clauses, load_kokoro_mlx().split_clauses)
+
+
+class SynthesizeClausesCase(unittest.TestCase):
+    """POST /synthesize-clauses + legacy /synthesize, offline and mocked."""
+
+    calls: list = []
+    server = None
+    thread = None
+    base = ""
+    tts = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tts = load_tts_local()
+        cls._orig_synth = cls.tts.synth_wav_bytes
+        cls._orig_voices = list(cls.tts.VOICES)
+        cls._orig_log = cls.tts.Handler.log_message
+
+        def fake_synth(text, voice, seed):
+            cls.calls.append((text, voice, seed))
+            return fake_wav_bytes(text), []
+
+        cls.tts.synth_wav_bytes = fake_synth
+        cls.tts.VOICES = ["af_heart", "am_adam"]
+        cls.tts.Handler.log_message = lambda self, *args: None
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), cls.tts.Handler)
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls.server is not None:
+            cls.server.shutdown()
+            cls.server.server_close()
+            cls.server = None
+        if cls.thread is not None:
+            cls.thread.join(timeout=5)
+            cls.thread = None
+        if cls.tts is not None:
+            cls.tts.synth_wav_bytes = cls._orig_synth
+            cls.tts.VOICES = cls._orig_voices
+            cls.tts.Handler.log_message = cls._orig_log
+
+    def setUp(self) -> None:
+        self.calls.clear()
+
+    def test_synthesize_clauses_shape_order_and_timing(self) -> None:
+        split = load_kokoro_mlx().split_clauses
+        text = (
+            "Yes, the pain is about a four right now. "
+            "Rest, drink some water, and call us tomorrow if it worsens."
+        )
+        status, body = post_status(
+            f"{self.base}/synthesize-clauses",
+            {"text": text, "voice": "af_heart", "seed": 7},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(set(body), {"ok", "clauses", "totalElapsedMs"})
+        self.assertTrue(body["ok"])
+        self.assertIsInstance(body["totalElapsedMs"], (int, float))
+        self.assertGreaterEqual(body["totalElapsedMs"], 0)
+
+        expected_texts = split(text)
+        self.assertGreaterEqual(len(body["clauses"]), 2)
+        self.assertEqual([c["text"] for c in body["clauses"]], expected_texts)
+        self.assertEqual(
+            [c["index"] for c in body["clauses"]], list(range(len(expected_texts)))
+        )
+        for clause in body["clauses"]:
+            self.assertEqual(
+                set(clause),
+                {"index", "text", "wavBase64", "durationSec", "elapsedMs"},
+            )
+            wav = base64.b64decode(clause["wavBase64"])
+            _, dur = wav_info(wav)
+            self.assertAlmostEqual(clause["durationSec"], dur, places=2)
+            self.assertGreater(clause["durationSec"], 0)
+            self.assertIsInstance(clause["elapsedMs"], (int, float))
+            self.assertGreaterEqual(clause["elapsedMs"], 0)
+        # Clauses synthesized in order, voice/seed passed through unchanged.
+        self.assertEqual(
+            self.calls, [(t, "af_heart", 7) for t in expected_texts]
+        )
+
+    def test_synthesize_clauses_validation_and_404(self) -> None:
+        status, body = post_status(
+            f"{self.base}/synthesize-clauses", {"voice": "af_heart"}
+        )
+        self.assertEqual(status, 400)
+        self.assertFalse(body["ok"])
+
+        status, body = post_status(
+            f"{self.base}/synthesize-clauses",
+            {"text": "Hello there friend.", "voice": "no_such_voice"},
+        )
+        self.assertEqual(status, 400)
+        self.assertFalse(body["ok"])
+        self.assertIn("af_heart", body["voices"])
+
+        status, body = post_status(
+            f"{self.base}/synthesize-clauses",
+            {"text": "Hello there friend.", "voice": "af_heart", "seed": "x"},
+        )
+        self.assertEqual(status, 400)
+        self.assertFalse(body["ok"])
+
+        status, body = post_status(
+            f"{self.base}/nope", {"text": "Hello.", "voice": "af_heart"}
+        )
+        self.assertEqual(status, 404)
+        self.assertFalse(body["ok"])
+        self.assertEqual(self.calls, [])
+
+    def test_legacy_synthesize_unchanged_against_mock(self) -> None:
+        # aligned JSON variant
+        status, body = post_status(
+            f"{self.base}/synthesize",
+            {"text": "Hello there friend.", "voice": "af_heart", "seed": 3,
+             "aligned": True},
+        )
+        self.assertEqual(status, 200)
+        wav = base64.b64decode(body["wavBase64"])
+        self.assertEqual(wav[:4], b"RIFF")
+        self.assertEqual(body["visemes"], [])
+        # Raw WAV variant (no "aligned") still returns audio/wav bytes.
+        status, raw = post_status(
+            f"{self.base}/synthesize",
+            {"text": "Hello there friend.", "voice": "am_adam", "seed": 3},
+        )
+        self.assertEqual(status, 200)
+        self.assertIsInstance(raw, bytes)
+        self.assertEqual(raw[:4], b"RIFF")
+        self.assertEqual(
+            self.calls,
+            [("Hello there friend.", "af_heart", 3),
+             ("Hello there friend.", "am_adam", 3)],
+        )
 
 
 if __name__ == "__main__":

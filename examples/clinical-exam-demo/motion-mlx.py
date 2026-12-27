@@ -2,7 +2,8 @@
 """Resident Apple Silicon MLX motion sidecar for the clinical exam demo.
 
 Uses kimodo-mlx (Kimodo-SOMA-RP-v1.2 + Qwen3-0.6B adapter in BF16) to generate
-near-realtime (~1.0-1.4s on M1 Max) upper-body/exam action clips on demand,
+near-realtime (~1.0-1.4s on M1 Max; ~530 ms burst with --fast at 8 steps)
+upper-body/exam action clips on demand,
 returning compact world-aligned MPFB delta rotation vectors over loopback HTTP.
 
 Endpoints (loopback only, default 127.0.0.1:18795):
@@ -23,6 +24,11 @@ import time
 
 import numpy as np
 from scipy.spatial.transform import Rotation
+
+DEFAULT_STEPS = 15
+FAST_STEPS = 8  # --fast live mode: ~530 ms burst latency on M1 Max
+MIN_STEPS = 6  # lowest per-request step count MotionEngine.generate accepts
+MAX_STEPS = 40
 
 # Canonical SOMA77 joint indices matching nvidia/Kimodo-SOMA-RP-v1.2
 SOMA = {
@@ -133,10 +139,15 @@ def clip_to_mpfb_tracks(
 
 
 class MotionEngine:
-    def __init__(self, models_dir: str, precision: str = "bf16", default_steps: int = 15, cache_max: int = 64):
+    def __init__(self, models_dir: str, precision: str = "bf16", default_steps: int = DEFAULT_STEPS, cache_max: int = 64, fast: bool = False):
         self.models_dir = models_dir
         self.precision = precision
-        self.default_steps = default_steps
+        # --fast (fast=True) pins the 8-step live default; an explicit
+        # non-fast default is clamped into the accepted [MIN_STEPS,
+        # MAX_STEPS] range so /generate can never run below the floor.
+        self.fast = bool(fast)
+        requested = FAST_STEPS if self.fast else default_steps
+        self.default_steps = int(min(MAX_STEPS, max(MIN_STEPS, int(requested))))
         self.cache_max = cache_max
         self._lock = threading.Lock()
         self._cache: OrderedDict[tuple, dict] = OrderedDict()
@@ -159,7 +170,9 @@ class MotionEngine:
             raise ValueError("prompt is required")
         role_norm = "nurse" if role == "nurse" else "patient"
         dur = float(min(6.0, max(2.0, float(duration))))
-        st = int(min(40, max(8, int(steps if steps is not None else self.default_steps))))
+        # Per-request steps may go down to MIN_STEPS (6) for live bursts;
+        # anything lower is clamped up, anything above MAX_STEPS down.
+        st = int(min(MAX_STEPS, max(MIN_STEPS, int(steps if steps is not None else self.default_steps))))
         sd = int(seed) & 0x7FFFFFFF
 
         key = (clean_prompt.lower(), role_norm, round(dur, 1), st, sd)
@@ -217,6 +230,8 @@ def make_handler(engine: MotionEngine):
                     "model": "Kimodo-SOMA-RP-v1.2",
                     "encoder": "qwen3-0.6b-adapter",
                     "precision": engine.precision,
+                    "defaultSteps": engine.default_steps,
+                    "fast": engine.fast,
                     "cacheSize": len(engine._cache),
                 })
                 return
@@ -252,12 +267,16 @@ def main():
     p.add_argument("--port", type=int, default=int(os.environ.get("MOTION_PORT", "18795")))
     p.add_argument("--models-dir", default=os.environ.get("KIMODO_MODELS_DIR", ".models/kimodo-mlx"))
     p.add_argument("--precision", default="bf16", choices=["bf16", "fp16", "fp32"])
-    p.add_argument("--steps", type=int, default=15)
+    p.add_argument("--steps", type=int, default=DEFAULT_STEPS)
+    p.add_argument("--fast", action="store_true",
+                   help="Fast 8-step live mode (~530 ms M1 Max burst latency); "
+                        "sets the engine default_steps to 8 (overrides --steps).")
     p.add_argument("--no-warmup", action="store_true")
     args = p.parse_args()
 
-    engine = MotionEngine(models_dir=str(Path(args.models_dir)), precision=args.precision, default_steps=args.steps)
-    print(f"[motion-mlx] Loading Kimodo-SOMA-RP-v1.2 + Qwen3-0.6B ({args.precision})...", flush=True)
+    engine = MotionEngine(models_dir=str(Path(args.models_dir)), precision=args.precision,
+                          default_steps=args.steps, fast=args.fast)
+    print(f"[motion-mlx] Loading Kimodo-SOMA-RP-v1.2 + Qwen3-0.6B ({args.precision}, steps={engine.default_steps})...", flush=True)
     t0 = time.perf_counter()
     engine.load(warmup=not args.no_warmup)
     print(f"[motion-mlx] Ready in {time.perf_counter() - t0:.2f}s on http://{args.host}:{args.port}", flush=True)

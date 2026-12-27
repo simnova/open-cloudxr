@@ -149,16 +149,27 @@ async function main() {
   execFileSync(process.execPath, actorCheck, {stdio:"inherit"});
   // Local prompt lookup drafts repeated phrases. The target model still
   // verifies every token. Older llama.cpp builds can run without drafting.
+  // MTP (multi-token prediction) is preferred when available: opt in with
+  // CLINIC_MTP=1, or auto-detect when CLINIC_LLM_MODEL / the gguf path
+  // names a qwen4 model (CLINIC_MTP=0 opts back out). MTP and prompt
+  // lookup are never combined: only one --spec-type is passed.
   const llama = env.CLINIC_LLAMA_BIN || "llama-server";
   const draft = [];
-  if (env.CLINIC_LOW_LATENCY === "1" && env.CLINIC_DRAFT !== "0") {
+  const mtpModelHint = `${env.CLINIC_LLM_MODEL ?? ""} ${env.CLINIC_GGUF ?? ""} ${gguf ?? ""} ${profile.llm.alias ?? ""}`;
+  const mtpWanted = env.CLINIC_MTP === "1"
+    || (env.CLINIC_MTP !== "0" && env.CLINIC_DRAFT !== "0" && /qwen4/i.test(mtpModelHint));
+  if (mtpWanted || (env.CLINIC_LOW_LATENCY === "1" && env.CLINIC_DRAFT !== "0")) {
     let help = "";
     try {
       help = execFileSync(llama, ["--help"], { encoding:"utf8", timeout:10000, stdio:["ignore","pipe","ignore"] });
     } catch {
-      console.warn("[clinic] Could not probe prompt lookup support, starting without it.");
+      console.warn("[clinic] Could not probe speculative drafting support, starting without it.");
     }
-    if (["--spec-type", "--spec-ngram-simple-size-n", "--spec-ngram-simple-size-m", "--spec-draft-n-max"].every(flag => help.includes(flag))) {
+    if (mtpWanted && help.includes("draft-mtp")) {
+      draft.push("--spec-type", "draft-mtp", "--spec-draft-n-max", "3");
+      console.log("[clinic] llama-server MTP drafting enabled (--spec-type draft-mtp --spec-draft-n-max 3).");
+    } else if (env.CLINIC_LOW_LATENCY === "1" && env.CLINIC_DRAFT !== "0"
+      && ["--spec-type", "--spec-ngram-simple-size-n", "--spec-ngram-simple-size-m", "--spec-draft-n-max"].every(flag => help.includes(flag))) {
       draft.push("--spec-type", "ngram-simple", "--spec-ngram-simple-size-n", "3",
         "--spec-ngram-simple-size-m", "32", "--spec-draft-n-max", "32");
     }
