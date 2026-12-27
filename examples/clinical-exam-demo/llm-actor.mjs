@@ -1531,6 +1531,14 @@ export function scriptedReply(text, phase = "history", actor, routeOpts = {}) {
         anim: nurse?.vitals?.anim || "point_chest",
       };
     }
+    // ECG / lab status questions: report honestly that neither result is available yet.
+    if (/\becg\b|\bekg\b|electrocardiogram|tracing|\blabs?\b|lab results?|troponin|blood work|blood test/i.test(t)) {
+      return {
+        actor: "nurse",
+        text: "No E C G result is available yet. No lab results are available yet.",
+        anim: "nod",
+      };
+    }
     // Small talk to the nurse stays about the nurse: no patient facts.
     if (isHowAreYouQuestion(t)) {
       return {

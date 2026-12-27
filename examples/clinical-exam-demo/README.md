@@ -9,7 +9,7 @@ to Quest Browser.
 This is a fictional training scenario. Use synthetic cases only. Generated
 answers can be wrong. The original procedural demo remains at `/basic.html`.
 
-[Watch 31 seconds of bedside rounds](docs/bedside-rounds.mp4) ·
+[Watch 90 seconds of bedside rounds](docs/bedside-rounds.mp4) ·
 [Run the recorded scenario](QUEST-TEST.md) · [Asset credits](assets/NOTICE.md)
 
 ## Quickstart (Apple Silicon Mac)
