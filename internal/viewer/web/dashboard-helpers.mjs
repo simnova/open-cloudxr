@@ -39,9 +39,40 @@ function normalizeHealth(value) {
   return typeof value === 'string' ? value.trim().toLowerCase().replace(/[\s_-]+/g, '') : '';
 }
 
+// healthSummaryOf returns the nested Go healthSummary object only when
+// it is a non-array object; any other shape (older server, junk) yields
+// null so the badges keep their pre-healthSummary behavior.
+function healthSummaryOf(s) {
+  const hs = s.healthSummary;
+  return hs && typeof hs === 'object' && !Array.isArray(hs) ? hs : null;
+}
+
+// healthCounter reads a Go uint64 counter defensively: only a finite
+// positive number counts, everything else (missing, strings, NaN) is 0
+// so junk can never manufacture a false green.
+function healthCounter(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+// healthReasonSet collects the summary's reason codes normalized the way
+// Go's normalizeHealthReason does (trim + lowercase); non-string entries
+// and a missing/non-array reasons field simply yield an empty set.
+function healthReasonSet(summary) {
+  const reasons = new Set();
+  if (Array.isArray(summary.reasons)) {
+    for (const reason of summary.reasons) {
+      if (typeof reason === 'string') reasons.add(reason.trim().toLowerCase());
+    }
+  }
+  return reasons;
+}
+
 // ltrBadge maps LTR health to badge text + tone ('good' | 'warn' | 'bad').
 // Primary input is the server-computed ltrHealth string (mirroring
-// wifiHealth); ltrEnabled/ltrUsable booleans are the fallback. Unlike
+// wifiHealth). When that is absent/unrecognized, the nested Go
+// healthSummary (Cycle 2B) is consulted next -- its LTR reason codes and
+// counters are live evidence, richer than the ltrEnabled/ltrUsable
+// boolean fallback, which itself falls back to amber 'Unknown'. Unlike
 // wifiBadge -- whose server always emits a hysteresis-backed healthy
 // default -- there is no healthy default to assume for opt-in LTR, so
 // unknown/missing health is amber 'Unknown', never a false green.
@@ -63,6 +94,30 @@ export function ltrBadge(status) {
   if (['failed', 'failure', 'error', 'down', 'broken', 'lost', 'critical'].includes(health)) {
     return { text: 'LTR: Failed', level: 'bad' };
   }
+  // Nested healthSummary: reason codes first (Go already vetted the
+  // rates), then acknowledged activity. Zero counters return nothing
+  // here, falling through to the boolean fallback/'Unknown' below so
+  // idle LTR (Go's healthy zero summary) never false-greens.
+  const summary = healthSummaryOf(s);
+  if (summary) {
+    const reasons = healthReasonSet(summary);
+    if (reasons.has('ltr_fallback_critical')) {
+      return { text: 'LTR: Failed', level: 'bad' };
+    }
+    if (reasons.has('ltr_fallback_degraded') || reasons.has('ltr_recovery_unacknowledged')) {
+      return { text: 'LTR: Degraded', level: 'warn' };
+    }
+    const recovery = healthCounter(summary.ltrRecovery);
+    const ack = healthCounter(summary.ltrAck);
+    const fallback = healthCounter(summary.ltrFallback);
+    // Acknowledged LTR activity with no LTR reason codes is healthy:
+    // this covers recovery>0 && ack>0 && fallback===0 as well as Go's
+    // below-threshold fallback shapes (e.g. 19/19/6 at a 24% rate,
+    // which Go reports healthy with no LTR reasons).
+    if (ack > 0 && (recovery > 0 || fallback === 0)) {
+      return { text: 'LTR: Healthy', level: 'good' };
+    }
+  }
   // Healthy requires an uncontradicted true: an explicit false on either
   // boolean (disabled opt-in, or capability no longer usable) wins.
   const explicitlyOff = s.ltrEnabled === false || s.ltrUsable === false;
@@ -79,8 +134,13 @@ export function ltrBadge(status) {
 // ('good' | 'warn' | 'bad'). Primary input is the server-computed
 // streamHealth string (mirroring wifiHealth/ltrHealth); when it is
 // absent or unrecognized, corroborating signals already present in
-// /api/status (connected, controllerState, eyeWaitingKey) are used.
-// Unknown health is amber 'Unknown', never a false green (see ltrBadge).
+// /api/status (connected, controllerState, eyeWaitingKey) are used,
+// and only then the nested Go healthSummary tier (Cycle 2B). The
+// disconnected/waiting signals deliberately outrank a 'healthy' tier:
+// Go computes a healthy tier from zero counters even while no headset
+// is connected, so the tier alone must never false-green a down or
+// still-warming-up stream. Unknown health is amber 'Unknown', never
+// a false green (see ltrBadge).
 export function streamHealthBadge(status) {
   const s = badgeStatus(status);
   const health = normalizeHealth(s.streamHealth);
@@ -97,12 +157,22 @@ export function streamHealthBadge(status) {
     return { text: 'Stream: Down', level: 'bad' };
   }
   const controllerState = normalizeHealth(s.controllerState);
-  if (controllerState === 'linkdown' || s.connected === false) {
+  const summary = healthSummaryOf(s);
+  const tier = summary ? normalizeHealth(summary.tier) : '';
+  // Down is the worst signal and wins over waiting/tier alike (a
+  // critical tier must not be downgraded to amber by a keyframe wait).
+  if (controllerState === 'linkdown' || s.connected === false || tier === 'critical') {
     return { text: 'Stream: Down', level: 'bad' };
   }
   const waitingForKeyframe = Array.isArray(s.eyeWaitingKey) && s.eyeWaitingKey.some((v) => v === true);
   if (controllerState === 'warmup' || controllerState === 'bootprobe' || controllerState === 'recovery' || waitingForKeyframe) {
     return { text: 'Stream: Waiting', level: 'warn' };
+  }
+  if (tier === 'degraded') {
+    return { text: 'Stream: Degraded', level: 'warn' };
+  }
+  if (tier === 'healthy') {
+    return { text: 'Stream: Healthy', level: 'good' };
   }
   return { text: 'Stream: Unknown', level: 'warn' };
 }

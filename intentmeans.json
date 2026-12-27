@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "project_id": "prj_opencloudxr",
+  "repo_slug": "simnova/open-cloudxr",
+  "workflow_mode": "pr_gated",
+  "test": {
+    "command": "make test-go && make test-js",
+    "environment_tier": "offline_ci",
+    "min_test_count": 250
+  },
+  "watch_paths": [
+    "internal/transport/",
+    "internal/viewer/web/",
+    "examples/clinical-exam-demo/"
+  ],
+  "co_change_pairs": [
+    {
+      "id": "transport-status-to-dashboard-badges",
+      "label": "Transport status to dashboard badges",
+      "left_paths": [
+        "internal/transport/server.go",
+        "internal/transport/health_summary.go"
+      ],
+      "right_paths": [
+        "internal/viewer/web/dashboard-helpers.mjs",
+        "internal/viewer/web/dashboard.html"
+      ],
+      "parity_test_paths": [
+        "internal/transport/health_summary_test.go",
+        "internal/viewer/test/dashboard_ltr_helpers.test.mjs"
+      ],
+      "rationale": "Go StatusSnapshot.HealthSummary JSON fields must stay aligned with clinician dashboard badge helpers."
+    },
+    {
+      "id": "q72-wire-go-js-parity",
+      "label": "Q72 wire Go/JS parity",
+      "left_paths": [
+        "internal/transport/server_video.go",
+        "internal/transport/server_wt.go"
+      ],
+      "right_paths": [
+        "internal/viewer/web/q72-wire.mjs",
+        "internal/viewer/web/q72-viewer.mjs"
+      ],
+      "parity_test_paths": [
+        "internal/viewer/test/q72_wire.test.mjs"
+      ],
+      "rationale": "Go WebTransport/video wire framing must match JS viewer wire parser."
+    }
+  ],
+  "integration": {
+    "commit_prefix": "integrate(opencloudxr):",
+    "merge_languages": [
+      "go"
+    ]
+  }
+}
