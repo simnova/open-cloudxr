@@ -84,6 +84,7 @@ typedef struct {
   int poolSlot;         // NV12 pool index for bgra path, else -1
   int forceKey;         // this admission must be IDR
   uint32_t epoch;       // epoch captured at admission
+  int wantLtrRefresh;   // 1 when this frame was submitted with ForceLTRRefresh
 } q72e_slot;
 
 struct q72e {
@@ -136,6 +137,16 @@ struct q72e {
   BOOL hwOK[2];
   char propReport[6144]; // startup-only per-property set-vs-readback rows
   char createErr[256];   // startup failure identity (property name + statuses)
+  // ── Opt-in LTR recovery state (all guarded by lock) ──
+  int ltrEnabled;            // 1 when Q72E_LTR_RECOVERY=1 && lowLatencyRtvc && VT accepted EnableLTR
+  int pendingAckValid[2];
+  int64_t pendingAckToken[2];
+  int ackedLtrValid[2];
+  int pendingLtrRefresh[2];
+  uint64_t lastCompletedPair[2];
+  int64_t lastLtrToken[2];
+  int lastHasLtrToken[2];
+  int lastIsLtrRefresh[2];
 };
 
 static void q72e_fault_locked(struct q72e *e, const char *t) {
@@ -502,6 +513,27 @@ static void q72e_output(void *ref, void *srcFrame, OSStatus status,
     e->completedEye[eye]++;
     e->bytesEye[eye] += auLen;
     if (isKey) e->keyEye[eye]++;
+    if (e->ltrEnabled) {
+      int ltrHasTok = 0;
+      int64_t ltrTokVal = 0;
+      if (at && CFArrayGetCount(at) > 0) {
+        CFDictionaryRef attDict = (CFDictionaryRef)CFArrayGetValueAtIndex(at, 0);
+        if (attDict && CFGetTypeID(attDict) == CFDictionaryGetTypeID()) {
+          CFTypeRef tokRef = CFDictionaryGetValue(attDict, kVTSampleAttachmentKey_RequireLTRAcknowledgementToken);
+          if (tokRef && CFGetTypeID(tokRef) == CFNumberGetTypeID()) {
+            int64_t tv = 0;
+            if (CFNumberGetValue((CFNumberRef)tokRef, kCFNumberSInt64Type, &tv)) {
+              ltrHasTok = 1;
+              ltrTokVal = tv;
+            }
+          }
+        }
+      }
+      e->lastCompletedPair[eye] = pair;
+      e->lastHasLtrToken[eye] = ltrHasTok;
+      e->lastLtrToken[eye] = ltrTokVal;
+      e->lastIsLtrRefresh[eye] = s->wantLtrRefresh;
+    }
     if (e->stillPulseEnabled) {
       // Rolling per-eye AU stats: EWMA + last-12 ring + low-byte streak.
       if (e->lastAuCount[eye] < Q72E_STILL_HIST) e->lastAuCount[eye]++;
@@ -617,6 +649,8 @@ int q72e_create_verbose(const q72e_cfg_t *cfg, q72e_frame_cb cb, void *ctx, q72e
     {
       const char *rt = getenv("Q72E_LOW_LATENCY_RTVC");
       e->lowLatencyRtvc = (rt && rt[0] == '1' && rt[1] == '\0') ? 1 : 0;
+      const char *lr = getenv("Q72E_LTR_RECOVERY");
+      e->ltrEnabled = (e->lowLatencyRtvc && lr && lr[0] == '1' && lr[1] == '\0') ? 1 : 0;
       const char *ap = getenv("Q72E_STILL_QP_PULSE");
       e->stillPulseEnabled = (ap && ap[0] == '1' && ap[1] == '\0') ? 1 : 0;
       // High-bitrate fidelity mode (>=40 Mbps/eye) already pins BaseFrameQP=14
@@ -741,6 +775,25 @@ int q72e_create_verbose(const q72e_cfg_t *cfg, q72e_frame_cb cb, void *ctx, q72e
         q72e_destroy(e); return -30 - eye;
       }
       BOOL good = YES;
+      if (e->lowLatencyRtvc && e->ltrEnabled) {
+        OSStatus ltrSet = VTSessionSetProperty(e->sess[eye], kVTCompressionPropertyKey_EnableLTR, kCFBooleanTrue);
+        if (ltrSet != noErr) {
+          char ltrRow[192];
+          snprintf(ltrRow, sizeof(ltrRow), "eye%d|EnableLTR|req=CFBoolean|set=%d|read=n/a|exact=0|numEq=0|actual=disabled:\n",
+                   eye, (int)ltrSet);
+          size_t used = strlen(e->propReport);
+          size_t room = sizeof(e->propReport) > used + 1 ? sizeof(e->propReport) - used - 1 : 0;
+          if (room) strncat(e->propReport, ltrRow, room);
+          e->ltrEnabled = 0;
+        } else {
+          char ltrRow[192];
+          snprintf(ltrRow, sizeof(ltrRow), "eye%d|EnableLTR|req=CFBoolean|set=0|read=n/a|exact=1|numEq=0|actual=CFBoolean:true\n",
+                   eye);
+          size_t used = strlen(e->propReport);
+          size_t room = sizeof(e->propReport) > used + 1 ? sizeof(e->propReport) - used - 1 : 0;
+          if (room) strncat(e->propReport, ltrRow, room);
+        }
+      }
       // MUSE-M9: when the pulse actuator is opted in, honor an explicit
       // Q72E_ADAPTIVE_BITRATE_MBPS override for AverageBitRate (default: the
       // configured 15 Mbps). Untouched when the pulse is off.
@@ -1012,6 +1065,7 @@ static int q72e_encode_eye(struct q72e *e, int eye, uint64_t pair, int64_t pts,
   e->slots[eye][slot].poolSlot = poolSlot;
   e->slots[eye][slot].forceKey = forceKey;
   e->slots[eye][slot].epoch = epoch;
+  e->slots[eye][slot].wantLtrRefresh = 0;
   VTCompressionSessionRef sess = e->sess[eye];
   // MUSE-M9 still-QP pulse arming (decided under lock, applied after unlock
   // so VTSessionSetProperty never runs under e->lock and never inside a VT
@@ -1045,6 +1099,22 @@ static int q72e_encode_eye(struct q72e *e, int eye, uint64_t pair, int64_t pts,
       stillSetQp = e->curQP;
     }
   }
+  int ltrDoAck = 0;
+  int64_t ltrAckToken = 0;
+  int ltrDoRefresh = 0;
+  if (e->ltrEnabled) {
+    if (e->pendingAckValid[eye]) {
+      ltrDoAck = 1;
+      ltrAckToken = e->pendingAckToken[eye];
+      e->pendingAckValid[eye] = 0;
+      e->ackedLtrValid[eye] = 1;
+    }
+    if (!forceKey && e->pendingLtrRefresh[eye] && e->ackedLtrValid[eye]) {
+      ltrDoRefresh = 1;
+      e->pendingLtrRefresh[eye] = 0;
+      e->slots[eye][slot].wantLtrRefresh = 1;
+    }
+  }
   pthread_mutex_unlock(&e->lock);
   if (stillSetQp && !stillUseBaseQp) {
     q72e_apply_max_qp_nolock(sess, stillSetQp);
@@ -1058,8 +1128,8 @@ static int q72e_encode_eye(struct q72e *e, int eye, uint64_t pair, int64_t pts,
   uintptr_t tok = (((uintptr_t)epoch) << 32) | (((uintptr_t)(uint32_t)eye) << 16) | (uintptr_t)(uint32_t)slot;
   CFDictionaryRef props = NULL;
   CFMutableDictionaryRef frameDict = NULL;
-  if (forceKey || (stillSetQp && stillUseBaseQp)) {
-    frameDict = CFDictionaryCreateMutable(NULL, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  if (forceKey || (stillSetQp && stillUseBaseQp) || ltrDoAck || ltrDoRefresh) {
+    frameDict = CFDictionaryCreateMutable(NULL, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     if (frameDict) {
       if (forceKey) {
         CFDictionarySetValue(frameDict, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
@@ -1070,6 +1140,25 @@ static int q72e_encode_eye(struct q72e *e, int eye, uint64_t pair, int64_t pts,
         if (bqn) {
           CFDictionarySetValue(frameDict, q72e_base_qp_frame_key(), bqn);
           CFRelease(bqn);
+        }
+      }
+      if (ltrDoAck) {
+        CFNumberRef tokN = CFNumberCreate(NULL, kCFNumberSInt64Type, &ltrAckToken);
+        if (tokN) {
+          CFArrayRef arr = CFArrayCreate(NULL, (const void **)&tokN, 1, &kCFTypeArrayCallBacks);
+          if (arr) {
+            CFDictionarySetValue(frameDict, kVTEncodeFrameOptionKey_AcknowledgedLTRTokens, arr);
+            CFRelease(arr);
+          }
+          CFRelease(tokN);
+        }
+      }
+      if (ltrDoRefresh) {
+        int one = 1;
+        CFNumberRef rn = CFNumberCreate(NULL, kCFNumberIntType, &one);
+        if (rn) {
+          CFDictionarySetValue(frameDict, kVTEncodeFrameOptionKey_ForceLTRRefresh, rn);
+          CFRelease(rn);
         }
       }
       props = frameDict;
@@ -1456,6 +1545,47 @@ int q72e_live_set_max_qp(q72e_t e, int eye, int maxQp) {
   return (int)st;
 }
 
+int q72e_ack_ltr_token(q72e_t e, int eye, int64_t token) {
+  if (!e || eye < 0 || eye > 1) return -1;
+  pthread_mutex_lock(&e->lock);
+  if (e->bad || !e->ltrEnabled) {
+    pthread_mutex_unlock(&e->lock);
+    return -1;
+  }
+  e->pendingAckValid[eye] = 1;
+  e->pendingAckToken[eye] = token;
+  pthread_mutex_unlock(&e->lock);
+  return 0;
+}
+
+int q72e_request_ltr_recovery(q72e_t e, int eye) {
+  if (!e || eye < 0 || eye > 1) return 0;
+  pthread_mutex_lock(&e->lock);
+  if (e->bad || !e->ltrEnabled || !e->ackedLtrValid[eye]) {
+    pthread_mutex_unlock(&e->lock);
+    return 0;
+  }
+  e->pendingLtrRefresh[eye] = 1;
+  pthread_mutex_unlock(&e->lock);
+  return 1;
+}
+
+int q72e_frame_ltr_meta(q72e_t e, int eye, uint64_t pair_id, int *out_has_token, int64_t *out_token, int *out_is_refresh) {
+  if (out_has_token) *out_has_token = 0;
+  if (out_token) *out_token = 0;
+  if (out_is_refresh) *out_is_refresh = 0;
+  if (!e || eye < 0 || eye > 1) return -1;
+  pthread_mutex_lock(&e->lock);
+  int ok = (e->ltrEnabled && e->lastCompletedPair[eye] == pair_id) ? 1 : 0;
+  if (ok) {
+    if (out_has_token) *out_has_token = e->lastHasLtrToken[eye];
+    if (out_token) *out_token = e->lastLtrToken[eye];
+    if (out_is_refresh) *out_is_refresh = e->lastIsLtrRefresh[eye];
+  }
+  pthread_mutex_unlock(&e->lock);
+  return ok ? 0 : -1;
+}
+
 void q72e_request_keyframe(q72e_t e) {
   if (!e) return;
   VTCompressionSessionRef s0 = NULL, s1 = NULL;
@@ -1589,19 +1719,48 @@ int cloudxr_submit_synthetic_nv12_pair(q72e_t e, uint64_t pair_id, int64_t pts_u
 extern void cloudxrGoFrameCallback(uintptr_t handle, int eye, uint64_t pair_id,
                                    int64_t pts_us, int is_key, uint32_t codec_epoch,
                                    void *hvcc, size_t hvcc_len,
-                                   void *au, size_t au_len, int status);
+                                   void *au, size_t au_len, int status,
+                                   int has_ltr_token, int64_t ltr_token, int is_ltr_refresh);
+
+typedef struct {
+  uintptr_t go_handle;
+  q72e_t enc;
+} cloudxr_cgo_ctx_t;
 
 static void cloudxr_cgo_trampoline(void *ctx, int eye, uint64_t pair_id,
                                    int64_t pts_us, int is_key, uint32_t codec_epoch,
                                    const uint8_t *hvcc, size_t hvcc_len,
                                    const uint8_t *au, size_t au_len, int status) {
-  cloudxrGoFrameCallback((uintptr_t)ctx, eye, pair_id, pts_us, is_key, codec_epoch,
-                         (void *)hvcc, hvcc_len, (void *)au, au_len, status);
+  cloudxr_cgo_ctx_t *c = (cloudxr_cgo_ctx_t *)ctx;
+  int hasTok = 0;
+  int64_t ltrTok = 0;
+  int isRefresh = 0;
+  if (c && c->enc) {
+    (void)q72e_frame_ltr_meta(c->enc, eye, pair_id, &hasTok, &ltrTok, &isRefresh);
+  }
+  cloudxrGoFrameCallback(c ? c->go_handle : 0, eye, pair_id, pts_us, is_key, codec_epoch,
+                         (void *)hvcc, hvcc_len, (void *)au, au_len, status,
+                         hasTok, ltrTok, isRefresh);
 }
 
 int cloudxr_encoder_create_cgo(const q72e_cfg_t *cfg, uintptr_t handle,
                                q72e_t *out, char *errbuf, size_t errcap,
                                char *propbuf, size_t propcap) {
-  return q72e_create_verbose(cfg, cloudxr_cgo_trampoline, (void *)handle,
-                             out, errbuf, errcap, propbuf, propcap);
+  cloudxr_cgo_ctx_t *c = (cloudxr_cgo_ctx_t *)calloc(1, sizeof(*c));
+  if (!c) return -1;
+  c->go_handle = handle;
+  int rc = q72e_create_verbose(cfg, cloudxr_cgo_trampoline, c, out, errbuf, errcap, propbuf, propcap);
+  if (rc != 0) {
+    free(c);
+    return rc;
+  }
+  c->enc = *out;
+  return 0;
+}
+
+void cloudxr_encoder_destroy_cgo(q72e_t e) {
+  if (!e) return;
+  cloudxr_cgo_ctx_t *c = (cloudxr_cgo_ctx_t *)e->ctx;
+  q72e_destroy(e);
+  if (c) free(c);
 }

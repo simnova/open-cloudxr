@@ -129,6 +129,12 @@ void q72e_stats(q72e_t e, q72e_stats_t *out);
 int q72e_live_set_bitrate_drl(q72e_t e, int eye, int bps, int drlBytes, double drlSec);
 int q72e_live_set_max_qp(q72e_t e, int eye, int maxQp);
 
+// LTR (Long-Term Reference) recovery helpers (opt-in; active only when
+// Q72E_LTR_RECOVERY=1 and the session is low-latency rtvc). All thread-safe.
+int q72e_ack_ltr_token(q72e_t e, int eye, int64_t token);   // 0 success, -1 invalid/disabled
+int q72e_request_ltr_recovery(q72e_t e, int eye);           // 1 scheduled, 0 disabled/no acked token (caller falls back to IDR)
+int q72e_frame_ltr_meta(q72e_t e, int eye, uint64_t pair_id, int *out_has_token, int64_t *out_token, int *out_is_refresh);
+
 // Raster geometry helpers (no session required).
 int q72e_raster_dims(int raster, int *w, int *h);
 
@@ -136,6 +142,7 @@ int q72e_raster_dims(int raster, int *w, int *h);
 int cloudxr_encoder_create_cgo(const q72e_cfg_t *cfg, uintptr_t handle,
                                q72e_t *out, char *errbuf, size_t errcap,
                                char *propbuf, size_t propcap);
+void cloudxr_encoder_destroy_cgo(q72e_t e);
 
 // Built-in 6-DoF head-tracked Metal 3D stereo VR demo renderer (renders both
 // eyes directly into preallocated BT.709 NV12 IOSurfaces on GPU and submits

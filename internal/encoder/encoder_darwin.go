@@ -44,7 +44,8 @@ type Session struct {
 func cloudxrGoFrameCallback(handle C.uintptr_t, eye C.int, pairID C.uint64_t,
 	ptsUs C.int64_t, isKey C.int, codecEpoch C.uint32_t,
 	hvcc unsafe.Pointer, hvccLen C.size_t,
-	au unsafe.Pointer, auLen C.size_t, status C.int) {
+	au unsafe.Pointer, auLen C.size_t, status C.int,
+	hasLTRToken C.int, ltrToken C.int64_t, isLTRRefresh C.int) {
 	if handle == 0 {
 		return
 	}
@@ -54,12 +55,15 @@ func cloudxrGoFrameCallback(handle C.uintptr_t, eye C.int, pairID C.uint64_t,
 		return
 	}
 	f := EncodedFrame{
-		Eye:        int(eye),
-		PairID:     uint64(pairID),
-		PTSMicros:  int64(ptsUs),
-		IsKey:      isKey != 0,
-		CodecEpoch: uint32(codecEpoch),
-		Status:     int(status),
+		Eye:          int(eye),
+		PairID:       uint64(pairID),
+		PTSMicros:    int64(ptsUs),
+		IsKey:        isKey != 0,
+		CodecEpoch:   uint32(codecEpoch),
+		Status:       int(status),
+		HasLTRToken:  hasLTRToken != 0,
+		LTRToken:     int64(ltrToken),
+		IsLTRRefresh: isLTRRefresh != 0,
 	}
 	if hvcc != nil && hvccLen > 0 {
 		f.HVCC = C.GoBytes(hvcc, C.int(hvccLen))
@@ -99,6 +103,11 @@ func Open(cfg Config, onFrame FrameHandler) (*Session, error) {
 		_ = os.Setenv("Q72E_STILL_QP_PULSE", "1")
 	} else {
 		_ = os.Setenv("Q72E_STILL_QP_PULSE", "0")
+	}
+	if cfg.EnableLTR {
+		_ = os.Setenv("Q72E_LTR_RECOVERY", "1")
+	} else {
+		_ = os.Setenv("Q72E_LTR_RECOVERY", "0")
 	}
 
 	cShader := C.CString(shaderPath)
@@ -361,6 +370,33 @@ func (s *Session) RequestKeyframe() {
 	}
 }
 
+// AckLTRToken acknowledges a previously reported LTR token for one eye.
+// Returns true when the token was accepted by the active LTR-enabled session.
+func (s *Session) AckLTRToken(eye int, token int64) bool {
+	s.mu.Lock()
+	h := s.handle
+	closed := s.closed
+	s.mu.Unlock()
+	if closed || h == nil {
+		return false
+	}
+	return C.q72e_ack_ltr_token(h, C.int(eye), C.int64_t(token)) == 0
+}
+
+// RequestLTRRecovery requests a ForceLTRRefresh on the next admitted frame for
+// eye. Returns true when an LTR refresh was scheduled; false means the caller
+// should fall back to RequestKeyframe().
+func (s *Session) RequestLTRRecovery(eye int) bool {
+	s.mu.Lock()
+	h := s.handle
+	closed := s.closed
+	s.mu.Unlock()
+	if closed || h == nil {
+		return false
+	}
+	return C.q72e_request_ltr_recovery(h, C.int(eye)) != 0
+}
+
 // Stats returns a thread-safe snapshot of encoder telemetry.
 func (s *Session) Stats() Stats {
 	s.mu.Lock()
@@ -405,7 +441,7 @@ func (s *Session) Close() error {
 	s.mu.Unlock()
 
 	if h != nil {
-		C.q72e_destroy(h)
+		C.cloudxr_encoder_destroy_cgo(h)
 	}
 	if sc != nil {
 		C.cloudxr_scene_destroy(sc)

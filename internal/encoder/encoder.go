@@ -62,6 +62,9 @@ type Config struct {
 	// applied in the resolve). Other rasters, and foveation off, keep
 	// encW == renderW.
 	FoveatedEncode bool
+	// EnableLTR opts in to VideoToolbox Long-Term Reference recovery (Apple
+	// Silicon, low-latency rtvc only). Default false keeps legacy behavior.
+	EnableLTR bool
 }
 
 // DefaultConfig returns the recommended Apple Silicon hevc.rtvc configuration.
@@ -112,15 +115,18 @@ func (c Config) Validate() error {
 
 // EncodedFrame is delivered to FrameHandler when VideoToolbox finishes an eye frame.
 type EncodedFrame struct {
-	Eye        int
-	PairID     uint64
-	PTSMicros  int64
-	IsKey      bool
-	CodecEpoch uint32
-	HVCC       []byte // decoder configuration record (present on key frames)
-	AU         []byte // length-prefixed AVCC HEVC access unit
-	TopDown    bool   // true when encoded row 0 is top of image (e.g. Chromium --url bridge)
-	Status     int    // 0 on success; nonzero on VideoToolbox error or drop
+	Eye          int
+	PairID       uint64
+	PTSMicros    int64
+	IsKey        bool
+	CodecEpoch   uint32
+	HVCC         []byte // decoder configuration record (present on key frames)
+	AU           []byte // length-prefixed AVCC HEVC access unit
+	TopDown      bool   // true when encoded row 0 is top of image (e.g. Chromium --url bridge)
+	Status       int    // 0 on success; nonzero on VideoToolbox error or drop
+	HasLTRToken  bool   // true when LTRToken carries a valid VT acknowledgment token
+	LTRToken     int64  // VT RequireLTRAcknowledgementToken value; meaningful only when HasLTRToken is true
+	IsLTRRefresh bool   // true when this frame was encoded with ForceLTRRefresh
 }
 
 // FrameHandler receives completed encoded eye frames from VideoToolbox threads.

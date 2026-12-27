@@ -123,6 +123,18 @@ func (s *Session) RequestKeyframe() {
 	s.core.requestKeyframe()
 }
 
+// AckLTRToken is a no-op on !darwin (no VT LTR backend). Returns false so the
+// caller can treat it as "not accepted".
+func (s *Session) AckLTRToken(eye int, token int64) bool {
+	return false
+}
+
+// RequestLTRRecovery is a no-op on !darwin. Returns false so the caller falls
+// back to RequestKeyframe().
+func (s *Session) RequestLTRRecovery(eye int) bool {
+	return false
+}
+
 // Stats returns a thread-safe snapshot of encoder telemetry.
 func (s *Session) Stats() Stats {
 	if !s.usable() {
