@@ -27,23 +27,10 @@
 //
 // Does NOT touch voice-bridge.mjs or server.mjs (imports only visemes.mjs).
 import { spawn } from "node:child_process";
-import {
-  accessSync,
-  constants,
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {
-  normalizeExternalVisemes,
-  OVR_VISEMES,
-  textToVisemes,
-  VISEME_SHAPES,
-} from "./visemes.mjs";
+import { normalizeExternalVisemes, OVR_VISEMES, textToVisemes, VISEME_SHAPES } from "./visemes.mjs";
 
 export const KOKORO_SAMPLE_RATE_HZ = 24000;
 export const KOKORO_NURSE_VOICE = "af_heart";
@@ -79,13 +66,9 @@ export function kokoroVoiceForActor(actor, env = process.env) {
 
 export function sayVoiceForActor(actor, env = process.env) {
   if (normalizeActor(actor) === "nurse") {
-    return env.OPENCLINXR_NURSE_VOICE !== undefined
-      ? env.OPENCLINXR_NURSE_VOICE
-      : "Samantha";
+    return env.OPENCLINXR_NURSE_VOICE !== undefined ? env.OPENCLINXR_NURSE_VOICE : "Samantha";
   }
-  return env.OPENCLINXR_PATIENT_VOICE !== undefined
-    ? env.OPENCLINXR_PATIENT_VOICE
-    : "Daniel";
+  return env.OPENCLINXR_PATIENT_VOICE !== undefined ? env.OPENCLINXR_PATIENT_VOICE : "Daniel";
 }
 
 // ------------------------------------------------------------ WAV utilities
@@ -131,8 +114,7 @@ export function parseWavInfo(buffer) {
 
 export function wavDurationSec(buffer) {
   const w = parseWavInfo(buffer);
-  const bytesPerSec =
-    w.sampleRate * w.channels * Math.max(1, w.bitsPerSample / 8);
+  const bytesPerSec = w.sampleRate * w.channels * Math.max(1, w.bitsPerSample / 8);
   if (bytesPerSec <= 0) return 0;
   return w.dataLength / bytesPerSec;
 }
@@ -179,10 +161,7 @@ export function computeLipAmps30(buffer, fps = 30) {
   const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
   const w = parseWavInfo(buf);
   if (w.bitsPerSample !== 16) return [];
-  const frameBytes = Math.max(
-    w.channels * 2,
-    Math.round(((w.sampleRate / fps) * w.channels * 2)),
-  );
+  const frameBytes = Math.max(w.channels * 2, Math.round((w.sampleRate / fps) * w.channels * 2));
   const rmsValues = [];
   let peak = 0;
   for (let start = w.dataOffset; start < w.dataOffset + w.dataLength; start += frameBytes) {
@@ -198,9 +177,7 @@ export function computeLipAmps30(buffer, fps = 30) {
     rmsValues.push(rms);
     if (rms > peak) peak = rms;
   }
-  return rmsValues.map((rms) =>
-    peak > 1e-6 ? Math.min(1, Math.max(0, rms / peak)) : 0,
-  );
+  return rmsValues.map((rms) => (peak > 1e-6 ? Math.min(1, Math.max(0, rms / peak)) : 0));
 }
 
 // ------------------------------------------------------- viseme construction
@@ -218,7 +195,9 @@ export function rhubarbCuesToVisemes(cues, durationSec) {
       if (!cue || typeof cue !== "object") continue;
       const t = Number(cue.start ?? cue.t);
       if (!Number.isFinite(t) || t < 0) continue;
-      const raw = String(cue.value ?? cue.v ?? "X").trim().toUpperCase();
+      const raw = String(cue.value ?? cue.v ?? "X")
+        .trim()
+        .toUpperCase();
       frames.push({ t, v: RHUBARB_TO_OVR[raw] ?? "sil" });
     }
   }
@@ -311,27 +290,28 @@ export async function visemesViaRhubarb(wav, { timeoutMs = 30000, env = process.
   if (!bin) return null;
   const durationSec = wavDurationSec(wav);
   if (!(durationSec > 0.05)) return null;
-  const run = async () => withTempDirAsync(async (dir) => {
-    const wavPath = path.join(dir, "utt.wav");
-    const outPath = path.join(dir, "cues.json");
-    writeFileSync(wavPath, wav);
-    const threads = String(env.SPEECH_RHUBARB_THREADS || "4");
-    const r = await runBin(
-      bin,
-      ["-f", "json", "-r", "phonetic", "--threads", threads, "-o", outPath, wavPath],
-      { timeoutMs },
-    );
-    if (r.code !== 0 || !existsSync(outPath)) return null;
-    try {
-      const parsed = JSON.parse(readFileSync(outPath, "utf8"));
-      const cues = parsed?.mouthCues;
-      if (!Array.isArray(cues) || cues.length === 0) return null;
-      const track = rhubarbCuesToVisemes(cues, durationSec);
-      return track.length > 0 ? track : null;
-    } catch {
-      return null;
-    }
-  });
+  const run = async () =>
+    withTempDirAsync(async (dir) => {
+      const wavPath = path.join(dir, "utt.wav");
+      const outPath = path.join(dir, "cues.json");
+      writeFileSync(wavPath, wav);
+      const threads = String(env.SPEECH_RHUBARB_THREADS || "4");
+      const r = await runBin(
+        bin,
+        ["-f", "json", "-r", "phonetic", "--threads", threads, "-o", outPath, wavPath],
+        { timeoutMs },
+      );
+      if (r.code !== 0 || !existsSync(outPath)) return null;
+      try {
+        const parsed = JSON.parse(readFileSync(outPath, "utf8"));
+        const cues = parsed?.mouthCues;
+        if (!Array.isArray(cues) || cues.length === 0) return null;
+        const track = rhubarbCuesToVisemes(cues, durationSec);
+        return track.length > 0 ? track : null;
+      } catch {
+        return null;
+      }
+    });
   try {
     return await run();
   } catch {
@@ -347,18 +327,14 @@ export function graphemeVisemes(text, wav) {
 // ------------------------------------------------------------------ engines
 
 async function synthesizeViaService(text, voice, { baseUrl, timeoutMs, seed } = {}) {
-  const base = String(
-    baseUrl ?? process.env.SPEECH_LOCAL_URL ?? TTS_LOCAL_URL_DEFAULT,
-  ).replace(/\/+$/, "");
+  const base = String(baseUrl ?? process.env.SPEECH_LOCAL_URL ?? TTS_LOCAL_URL_DEFAULT).replace(/\/+$/, "");
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs ?? 30000);
   try {
     const resp = await fetch(`${base}/synthesize`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(
-        { text, voice, seed, aligned: process.env.SPEECH_RHUBARB !== "1" },
-      ),
+      body: JSON.stringify({ text, voice, seed, aligned: process.env.SPEECH_RHUBARB !== "1" }),
       signal: controller.signal,
     });
     if (!resp.ok) return null;
@@ -366,7 +342,7 @@ async function synthesizeViaService(text, voice, { baseUrl, timeoutMs, seed } = 
     const buf = data ? Buffer.from(data.wavBase64, "base64") : Buffer.from(await resp.arrayBuffer());
     if (buf.length <= 44) return null;
     if (buf.toString("ascii", 0, 4) !== "RIFF") return null;
-    return {wav:buf, visemes:data?.visemes};
+    return { wav: buf, visemes: data?.visemes };
   } catch {
     return null;
   } finally {
@@ -387,17 +363,12 @@ async function synthesizeViaSay(text, actor, env = process.env) {
   return withTempDirAsync(async (dir) => {
     const out = path.join(dir, "say.wav");
     const trySay = async (voiceArgs) => {
-      const r = await runBin(
-        sayBin,
-        [...voiceArgs, "-o", out, "--data-format=LEI16@22050", String(text)],
-        { timeoutMs: 30000 },
-      );
+      const r = await runBin(sayBin, [...voiceArgs, "-o", out, "--data-format=LEI16@22050", String(text)], {
+        timeoutMs: 30000,
+      });
       if (r.code !== 0 || !existsSync(out)) return null;
       const data = readFileSync(out);
-      return data.length > 44 &&
-        data.toString("ascii", 0, 4) === "RIFF"
-        ? data
-        : null;
+      return data.length > 44 && data.toString("ascii", 0, 4) === "RIFF" ? data : null;
     };
     const args = voice ? ["-v", voice] : [];
     return (await trySay(args)) || (voice ? await trySay([]) : null);
@@ -405,18 +376,13 @@ async function synthesizeViaSay(text, actor, env = process.env) {
 }
 
 export function makeToneWav(text, sampleRate = 22050) {
-  const seconds = Math.min(
-    6,
-    Math.max(0.8, 0.6 + String(text).length * 0.045),
-  );
+  const seconds = Math.min(6, Math.max(0.8, 0.6 + String(text).length * 0.045));
   const n = Math.round(seconds * sampleRate);
   const samples = new Int16Array(n);
   for (let i = 0; i < n; i++) {
     const t = i / sampleRate;
     const env = Math.min(1, i / (sampleRate * 0.08), (n - i) / (sampleRate * 0.08));
-    samples[i] = Math.round(
-      Math.sin(2 * Math.PI * 220 * t) * 9000 * Math.max(0, env),
-    );
+    samples[i] = Math.round(Math.sin(2 * Math.PI * 220 * t) * 9000 * Math.max(0, env));
   }
   return writeWavPcm16(samples, sampleRate);
 }
@@ -455,26 +421,18 @@ export function normalizeSpeechCacheText(text) {
 }
 
 export function isSpeechCacheEnabled(env = process.env) {
-  const v = String(env?.SPEECH_CACHE ?? "").trim().toLowerCase();
+  const v = String(env?.SPEECH_CACHE ?? "")
+    .trim()
+    .toLowerCase();
   return v !== "0" && v !== "off" && v !== "false" && v !== "no";
 }
 
 export function resolveSpeechEndpoint(env = process.env) {
-  return String(
-    env?.SPEECH_LOCAL_URL ?? TTS_LOCAL_URL_DEFAULT,
-  ).replace(/\/+$/, "");
+  return String(env?.SPEECH_LOCAL_URL ?? TTS_LOCAL_URL_DEFAULT).replace(/\/+$/, "");
 }
 
-export function resolveSpeechCacheKey({
-  baseUrl,
-  voice,
-  text,
-  seed,
-  env = process.env,
-} = {}) {
-  const endpoint = String(
-    baseUrl ?? resolveSpeechEndpoint(env),
-  ).replace(/\/+$/, "");
+export function resolveSpeechCacheKey({ baseUrl, voice, text, seed, env = process.env } = {}) {
+  const endpoint = String(baseUrl ?? resolveSpeechEndpoint(env)).replace(/\/+$/, "");
   const normalized = normalizeSpeechCacheText(text);
   const seedKey = seed === undefined ? null : seed;
   const rhubarb = String(env?.SPEECH_RHUBARB ?? "");
@@ -550,10 +508,7 @@ function writeSpeechCache(key, wav, visemes, engine = "kokoro-aligned") {
   };
   speechCache.set(key, entry);
   speechCacheBytes += bytes;
-  while (
-    speechCache.size > SPEECH_CACHE_MAX_ITEMS ||
-    speechCacheBytes > SPEECH_CACHE_MAX_BYTES
-  ) {
+  while (speechCache.size > SPEECH_CACHE_MAX_ITEMS || speechCacheBytes > SPEECH_CACHE_MAX_BYTES) {
     const oldest = speechCache.keys().next();
     if (oldest.done) break;
     const evicted = speechCache.get(oldest.value);
@@ -595,18 +550,12 @@ export async function synthesizeSpeech({ actor, text, seed } = {}) {
   const voice = kokoroVoiceForActor(who);
   const baseUrl = resolveSpeechEndpoint();
   const cacheEnabled = isSpeechCacheEnabled();
-  const cacheKey = cacheEnabled
-    ? resolveSpeechCacheKey({ baseUrl, voice, text: line, seed })
-    : null;
+  const cacheKey = cacheEnabled ? resolveSpeechCacheKey({ baseUrl, voice, text: line, seed }) : null;
 
   const fetchAligned = async () => {
     const speech = await synthesizeViaService(line, voice, { baseUrl, seed });
     const wav = speech?.wav;
-    if (
-      wav &&
-      Array.isArray(speech.visemes) &&
-      speech.visemes.some((cue) => cue.v !== "sil")
-    ) {
+    if (wav && Array.isArray(speech.visemes) && speech.visemes.some((cue) => cue.v !== "sil")) {
       return {
         wav: ensureMonoPcm16Wav(wav),
         visemes: speech.visemes,
@@ -646,8 +595,13 @@ export async function synthesizeSpeech({ actor, text, seed } = {}) {
   } else {
     const speech = await synthesizeViaService(line, voice, { baseUrl, seed });
     let wav = speech?.wav;
-    if (wav && Array.isArray(speech.visemes) && speech.visemes.some(cue => cue.v !== "sil")) {
-      return {wav:ensureMonoPcm16Wav(wav), visemes:speech.visemes, engine:"kokoro-aligned", cached:false};
+    if (wav && Array.isArray(speech.visemes) && speech.visemes.some((cue) => cue.v !== "sil")) {
+      return {
+        wav: ensureMonoPcm16Wav(wav),
+        visemes: speech.visemes,
+        engine: "kokoro-aligned",
+        cached: false,
+      };
     }
     let engine = "kokoro";
     if (!wav) {
@@ -661,8 +615,8 @@ export async function synthesizeSpeech({ actor, text, seed } = {}) {
     wav = ensureMonoPcm16Wav(wav);
 
     const timed = await visemesViaRhubarb(wav);
-    if (timed) return { wav, visemes: timed, engine: `${engine}-rhubarb`, cached:false };
-    return { wav, visemes: graphemeVisemes(line, wav), engine, cached:false };
+    if (timed) return { wav, visemes: timed, engine: `${engine}-rhubarb`, cached: false };
+    return { wav, visemes: graphemeVisemes(line, wav), engine, cached: false };
   }
 
   // Cache miss with no cacheable service reply: fall back without caching.
@@ -677,8 +631,155 @@ export async function synthesizeSpeech({ actor, text, seed } = {}) {
   wav = ensureMonoPcm16Wav(wav);
 
   const timed = await visemesViaRhubarb(wav);
-  if (timed) return { wav, visemes: timed, engine: `${engine}-rhubarb`, cached:false };
-  return { wav, visemes: graphemeVisemes(line, wav), engine, cached:false };
+  if (timed) return { wav, visemes: timed, engine: `${engine}-rhubarb`, cached: false };
+  return { wav, visemes: graphemeVisemes(line, wav), engine, cached: false };
+}
+
+async function normalizeClauseMessage(msg, total, fallbackText) {
+  const wav = Buffer.from(String(msg?.wav_base64 ?? msg?.wavBase64 ?? ""), "base64");
+  const clauseText = String(msg?.text ?? fallbackText ?? "");
+  const mono = ensureMonoPcm16Wav(wav);
+  let visemes = Array.isArray(msg?.visemes) ? normalizeExternalVisemes(msg.visemes) : null;
+  if (!visemes || visemes.length === 0) {
+    const timed = await visemesViaRhubarb(mono).catch(() => null);
+    visemes = timed || graphemeVisemes(clauseText, mono);
+  }
+  const durationSecRaw = msg?.duration_s ?? msg?.durationSec;
+  const durationSec = Number.isFinite(Number(durationSecRaw)) ? Number(durationSecRaw) : wavDurationSec(mono);
+  return {
+    index: Number(msg?.index ?? 0),
+    total: Number(total ?? msg?.total ?? 1),
+    text: clauseText,
+    wav: mono,
+    visemes,
+    durationSec,
+    engine: "kokoro-clause",
+  };
+}
+
+export async function* synthesizeSpeechClauses({ actor, text, env = process.env, fetchImpl = fetch } = {}) {
+  const clean = String(text ?? "").trim();
+  if (!clean) throw new Error("synthesizeSpeechClauses: text is required");
+  const who = normalizeActor(actor);
+  const line = clean.slice(0, 2000);
+  const voice = kokoroVoiceForActor(who, env);
+  const baseUrl = resolveSpeechEndpoint(env);
+  let yielded = 0;
+
+  const fallbackOnce = async function* () {
+    const one = await synthesizeSpeech({ actor: who, text: line });
+    yield {
+      index: 0,
+      total: 1,
+      text: line,
+      wav: one.wav,
+      visemes: one.visemes,
+      durationSec: wavDurationSec(one.wav),
+      engine: "kokoro-clause",
+    };
+  };
+
+  try {
+    const resp = await fetchImpl(`${baseUrl}/synthesize-clauses`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: line, voice }),
+    });
+
+    if (!resp || resp.status === 404) {
+      yield* fallbackOnce();
+      return;
+    }
+    if (!resp.ok) {
+      throw new Error(`synthesize-clauses HTTP ${resp.status}`);
+    }
+
+    const processLine = async (rawLine) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed) return null;
+      let msg;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch {
+        return null;
+      }
+      if (Array.isArray(msg?.clauses)) {
+        const out = [];
+        for (const clause of msg.clauses) {
+          out.push(await normalizeClauseMessage(clause, msg.clauses.length, line));
+        }
+        return out;
+      }
+      return [await normalizeClauseMessage(msg, msg?.total, line)];
+    };
+
+    let buffer = "";
+    const body = resp.body;
+    if (body && typeof body.getReader === "function") {
+      const reader = body.getReader();
+      const decoder = new TextDecoder();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl;
+        while ((nl = buffer.indexOf("\n")) >= 0) {
+          const rawLine = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          const clauses = await processLine(rawLine);
+          if (!clauses) continue;
+          for (const clause of clauses) {
+            yielded++;
+            yield clause;
+          }
+        }
+      }
+      buffer += decoder.decode();
+    } else {
+      const textBody = typeof resp.text === "function" ? await resp.text() : String(body ?? "");
+      buffer += textBody;
+    }
+
+    if (buffer.trim()) {
+      const trimmed = buffer.trim();
+      let parsedWhole = null;
+      try {
+        parsedWhole = JSON.parse(trimmed);
+      } catch {
+        parsedWhole = null;
+      }
+      if (parsedWhole !== null) {
+        const clauses = Array.isArray(parsedWhole?.clauses)
+          ? await Promise.all(
+              parsedWhole.clauses.map((c) => normalizeClauseMessage(c, parsedWhole.clauses.length, line)),
+            )
+          : [await normalizeClauseMessage(parsedWhole, parsedWhole?.total, line)];
+        for (const clause of clauses) {
+          yielded++;
+          yield clause;
+        }
+      } else {
+        for (const rawLine of buffer.split("\n")) {
+          const clauses = await processLine(rawLine);
+          if (!clauses) continue;
+          for (const clause of clauses) {
+            yielded++;
+            yield clause;
+          }
+        }
+      }
+    }
+
+    if (yielded === 0) {
+      yield* fallbackOnce();
+    }
+  } catch (err) {
+    if (yielded === 0) {
+      yield* fallbackOnce();
+      return;
+    }
+    throw err;
+  }
 }
 
 export { OVR_VISEMES, VISEME_SHAPES };
