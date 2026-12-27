@@ -7,9 +7,11 @@ import (
 	"flag"
 	"fmt"
 	"math"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,14 +22,34 @@ import (
 
 // BenchReport is the structured output of `opencloudxr bench` (table, JSON, or Markdown).
 type BenchReport struct {
-	Version   string     `json:"version"`
-	Timestamp string     `json:"timestamp"`
-	Host      BenchHost  `json:"host"`
-	Video     BenchVideo `json:"video"`
-	Audio     BenchAudio `json:"audio"`
-	Wire      BenchWire  `json:"wire"`
-	OK        bool       `json:"ok"`
-	Notes     []string   `json:"notes,omitempty"`
+	Version    string           `json:"version"`
+	Timestamp  string           `json:"timestamp"`
+	Host       BenchHost        `json:"host"`
+	Video      BenchVideo       `json:"video"`
+	Audio      BenchAudio       `json:"audio"`
+	Wire       BenchWire        `json:"wire"`
+	OK         bool             `json:"ok"`
+	Notes      []string         `json:"notes,omitempty"`
+	Comparison *BenchComparison `json:"comparison,omitempty"`
+}
+
+// BenchMetricComparison describes the baseline-vs-current delta for one metric.
+type BenchMetricComparison struct {
+	Name          string  `json:"name"`
+	Baseline      float64 `json:"baseline"`
+	Current       float64 `json:"current"`
+	DeltaPct      float64 `json:"delta_pct"`
+	Regressed     bool    `json:"regressed"`
+	HigherIsWorse bool    `json:"higher_is_worse"`
+	Unit          string  `json:"unit,omitempty"`
+}
+
+// BenchComparison aggregates per-metric regression verdicts.
+type BenchComparison struct {
+	Passed            bool                    `json:"passed"`
+	MaxRegressionPct  float64                 `json:"max_regression_pct"`
+	Metrics           []BenchMetricComparison `json:"metrics"`
+	SkippedSubsystems []string                `json:"skipped_subsystems,omitempty"`
 }
 
 type BenchHost struct {
@@ -92,8 +114,26 @@ func runBench(args []string) error {
 	skipVideo := fs.Bool("skip-video", false, "Skip Metal + VideoToolbox stereo encode benchmark")
 	skipAudio := fs.Bool("skip-audio", false, "Skip 48 kHz spatial audio engine benchmark")
 	skipWire := fs.Bool("skip-wire", false, "Skip Q72F/Q72A/Q72I/Q72H wire codec benchmark")
+	outPath := fs.String("out", "", "Write deterministic JSON BenchReport to <path>")
+	comparePath := fs.String("compare", "", "Load previously saved JSON BenchReport baseline and compare against it")
+	maxRegressionPct := fs.Float64("max-regression-pct", 15.0, "Maximum allowed regression percent before --compare fails (must be > 0 and finite)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	// Validate the regression threshold early, before any expensive benchmark work.
+	if math.IsNaN(*maxRegressionPct) || math.IsInf(*maxRegressionPct, 0) || *maxRegressionPct <= 0 {
+		return fmt.Errorf("bench: --max-regression-pct must be > 0 and finite, got %v", *maxRegressionPct)
+	}
+
+	// Load the baseline early so a missing/corrupt file fails fast.
+	var baseline *BenchReport
+	if *comparePath != "" {
+		b, err := loadBenchBaseline(*comparePath)
+		if err != nil {
+			return err
+		}
+		baseline = b
 	}
 
 	if *frames < 30 {
@@ -119,6 +159,11 @@ func runBench(args []string) error {
 		SkipWire:  *skipWire,
 	})
 
+	if baseline != nil {
+		cmp := compareBenchReports(*baseline, report, *maxRegressionPct)
+		report.Comparison = &cmp
+	}
+
 	switch {
 	case *asJSON:
 		b, err := json.MarshalIndent(report, "", "  ")
@@ -127,15 +172,168 @@ func runBench(args []string) error {
 		}
 		fmt.Println(string(b))
 	case *asMarkdown:
-		fmt.Print(formatBenchMarkdown(report))
+		out := formatBenchMarkdown(report)
+		if report.Comparison != nil {
+			out += "\n" + formatBenchComparison(*report.Comparison) + "\n"
+		}
+		fmt.Print(out)
 	default:
-		fmt.Print(formatBenchTable(report))
+		out := formatBenchTable(report)
+		if report.Comparison != nil {
+			out += "\n" + formatBenchComparison(*report.Comparison) + "\n"
+		}
+		fmt.Print(out)
 	}
 
+	if *outPath != "" {
+		b, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			return fmt.Errorf("bench: --out: marshal report: %w", err)
+		}
+		if err := os.WriteFile(*outPath, b, 0o644); err != nil {
+			return fmt.Errorf("bench: --out: write %q: %w", *outPath, err)
+		}
+	}
+
+	if report.Comparison != nil && !report.Comparison.Passed {
+		regressed := make([]string, 0)
+		for _, m := range report.Comparison.Metrics {
+			if m.Regressed {
+				regressed = append(regressed, fmt.Sprintf("%s (%.2f%%)", m.Name, m.DeltaPct))
+			}
+		}
+		if !report.OK {
+			return fmt.Errorf("hardware benchmark did not meet real-time budget; benchmark regression exceeded --max-regression-pct=%.2f%%: %s",
+				*maxRegressionPct, strings.Join(regressed, ", "))
+		}
+		return fmt.Errorf("benchmark regression exceeded --max-regression-pct=%.2f%%: %s",
+			*maxRegressionPct, strings.Join(regressed, ", "))
+	}
 	if !report.OK {
 		return errors.New("hardware benchmark did not meet real-time budget")
 	}
 	return nil
+}
+
+func loadBenchBaseline(path string) (*BenchReport, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("bench: --compare: read baseline %q: %w", path, err)
+	}
+	var rep BenchReport
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		return nil, fmt.Errorf("bench: --compare: parse baseline %q: %w", path, err)
+	}
+	return &rep, nil
+}
+
+// compareBenchMetric computes a signed delta_pct = (current-baseline)/baseline*100.
+// Higher-is-worse metrics regress iff delta_pct > maxPct; lower-is-worse (fps)
+// metrics regress iff delta_pct < -maxPct. A zero baseline never yields
+// Inf/NaN: equal zeros give 0, any other move from zero gives +/-100.
+func compareBenchMetric(name string, baseline, current, maxPct float64, higherIsWorse bool, unit string) BenchMetricComparison {
+	var delta float64
+	switch {
+	case baseline == 0 && current == 0:
+		delta = 0
+	case baseline == 0:
+		if current > 0 {
+			delta = 100
+		} else {
+			delta = -100
+		}
+	default:
+		delta = (current - baseline) / baseline * 100
+	}
+	if math.IsNaN(delta) || math.IsInf(delta, 0) {
+		delta = 0
+	}
+	regressed := false
+	if higherIsWorse {
+		regressed = delta > maxPct
+	} else {
+		regressed = delta < -maxPct
+	}
+	return BenchMetricComparison{
+		Name:          name,
+		Baseline:      baseline,
+		Current:       current,
+		DeltaPct:      delta,
+		Regressed:     regressed,
+		HigherIsWorse: higherIsWorse,
+		Unit:          unit,
+	}
+}
+
+// compareBenchReports diffs current against baseline across all non-skipped
+// subsystems. Passed is true when no compared metric regressed.
+func compareBenchReports(baseline, current BenchReport, maxRegressionPct float64) BenchComparison {
+	cmp := BenchComparison{
+		Passed:           true,
+		MaxRegressionPct: maxRegressionPct,
+		Metrics:          []BenchMetricComparison{},
+	}
+	switch {
+	case baseline.Video.Skipped || current.Video.Skipped:
+		cmp.SkippedSubsystems = append(cmp.SkippedSubsystems, "video")
+	case baseline.Video.Supported && current.Video.Supported:
+		cmp.Metrics = append(cmp.Metrics,
+			compareBenchMetric("video.stereo_fps", baseline.Video.StereoFPS, current.Video.StereoFPS, maxRegressionPct, false, "fps"),
+			compareBenchMetric("video.p95_ms", baseline.Video.P95Ms, current.Video.P95Ms, maxRegressionPct, true, "ms"),
+			compareBenchMetric("video.p99_ms", baseline.Video.P99Ms, current.Video.P99Ms, maxRegressionPct, true, "ms"),
+		)
+	default:
+		cmp.SkippedSubsystems = append(cmp.SkippedSubsystems, "video")
+	}
+	if baseline.Audio.Skipped || current.Audio.Skipped {
+		cmp.SkippedSubsystems = append(cmp.SkippedSubsystems, "audio")
+	} else {
+		cmp.Metrics = append(cmp.Metrics,
+			compareBenchMetric("audio.mean_us", baseline.Audio.MeanUs, current.Audio.MeanUs, maxRegressionPct, true, "us"),
+			compareBenchMetric("audio.p99_us", baseline.Audio.P99Us, current.Audio.P99Us, maxRegressionPct, true, "us"),
+		)
+	}
+	if baseline.Wire.Skipped || current.Wire.Skipped {
+		cmp.SkippedSubsystems = append(cmp.SkippedSubsystems, "wire")
+	} else {
+		cmp.Metrics = append(cmp.Metrics,
+			compareBenchMetric("wire.q72f_ns_op", baseline.Wire.Q72FNsOp, current.Wire.Q72FNsOp, maxRegressionPct, true, "ns/op"),
+			compareBenchMetric("wire.q72a_ns_op", baseline.Wire.Q72ANsOp, current.Wire.Q72ANsOp, maxRegressionPct, true, "ns/op"),
+			compareBenchMetric("wire.q72i_ns_op", baseline.Wire.Q72INsOp, current.Wire.Q72INsOp, maxRegressionPct, true, "ns/op"),
+			compareBenchMetric("wire.q72h_ns_op", baseline.Wire.Q72HNsOp, current.Wire.Q72HNsOp, maxRegressionPct, true, "ns/op"),
+		)
+	}
+	for _, m := range cmp.Metrics {
+		if m.Regressed {
+			cmp.Passed = false
+			break
+		}
+	}
+	return cmp
+}
+
+func formatBenchComparison(c BenchComparison) string {
+	var b []byte
+	add := func(format string, args ...any) { b = fmt.Appendf(b, format, args...) }
+	verdict := "PASS"
+	if !c.Passed {
+		verdict = "FAIL"
+	}
+	add("Benchmark Regression vs Baseline (max allowed %.2f%%) [%s]\n", c.MaxRegressionPct, verdict)
+	if len(c.Metrics) == 0 {
+		add("  (no comparable metrics: all compared subsystems skipped or unsupported)\n")
+		return string(b)
+	}
+	add("  %-20s %14s %14s %10s  %s\n", "metric", "baseline", "current", "delta%", "status")
+	for _, m := range c.Metrics {
+		status := "ok"
+		if m.Regressed {
+			status = "REGRESSED"
+		}
+		add("  %-20s %14.2f %14.2f %+9.2f%%  %s\n", m.Name, m.Baseline, m.Current, m.DeltaPct, status)
+	}
+	add("  Overall: %s\n", verdict)
+	return string(b)
 }
 
 type benchOptions struct {
