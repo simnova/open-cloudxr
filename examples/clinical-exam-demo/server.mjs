@@ -662,7 +662,7 @@ export async function triggerLiveMotion(holder, actor, prompt, opts = {}) {
         prompt,
         role: actor === "nurse" ? "nurse" : "patient",
         duration: opts.duration ?? 3.2,
-        steps: opts.steps ?? 15,
+        steps: opts.steps ?? (Number(process.env.MOTION_STEPS) || 8),
       }),
       signal: AbortSignal.timeout(opts.timeoutMs ?? 8000),
     });
@@ -688,11 +688,33 @@ export async function applyUtterance(holder, role, text, opts = {}) {
     }
     const storedRole = role === "examinee" ? "examinee" : "clinician";
     appendTranscript(holder, storedRole, cleanText);
+    // Start optional resident kimodo-mlx motion generation BEFORE LLM inference
+    // using the routed actor so 8-step motion overlaps Qwen + Kokoro latency.
+    const hasMotionUrl = Boolean(opts?.motionUrl || process.env.MOTION_LOCAL_URL);
+    let preMotionActor = null;
+    if (hasMotionUrl) {
+      const gazeActor =
+        normalizeGazeActor(opts?.gazeActor ?? opts?.gaze) ||
+        normalizeGazeActor(state.gazeActor) ||
+        undefined;
+      const lastActor = normalizeGazeActor(opts?.lastActor) || undefined;
+      const predictedActor = routeActor(cleanText, state.examPhase, {
+        preferGaze: opts?.source === "voice-bridge" || opts?.updateLiveGaze === false,
+        gazeActor,
+        lastActor,
+      });
+      const preMotionPrompt = extractMotionPrompt(predictedActor, cleanText);
+      if (preMotionPrompt) {
+        preMotionActor = predictedActor;
+        void triggerLiveMotion(holder, predictedActor, preMotionPrompt, opts);
+      }
+    }
     const reply = await generateReply(holder, cleanText, opts);
-    // Fire optional resident kimodo-mlx motion generation in parallel with TTS.
-    const motionPrompt = extractMotionPrompt(reply.actor, cleanText);
-    if (motionPrompt && (opts?.motionUrl || process.env.MOTION_LOCAL_URL)) {
-      void triggerLiveMotion(holder, reply.actor, motionPrompt, opts);
+    if (hasMotionUrl && reply.actor !== preMotionActor) {
+      const motionPrompt = extractMotionPrompt(reply.actor, cleanText);
+      if (motionPrompt) {
+        void triggerLiveMotion(holder, reply.actor, motionPrompt, opts);
+      }
     }
     if (opts?.source !== "voice-bridge") {
       holder.pendingTts = holder.pendingTts || [];
