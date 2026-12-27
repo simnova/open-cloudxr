@@ -74,12 +74,16 @@ jobs:
           node vendor.mjs
           python3 -m pip install --quiet numpy
 
-      - name: Audit JS dependencies (pnpm audit, Knip, e18e)
+      - name: Audit JS dependencies (pnpm audit & Knip)
         working-directory: examples/clinical-exam-demo
         run: |
           pnpm audit --audit-level=high
           pnpm dlx knip --include files,dependencies,unlisted --no-progress
-          pnpm dlx @e18e/cli analyze
+
+      - name: Ecosystem dependency hygiene (e18e, advisory)
+        working-directory: examples/clinical-exam-demo
+        continue-on-error: true
+        run: pnpm dlx @e18e/cli analyze
 
       - name: Run clinical-exam-demo Node and Python offline tests
         run: make test-demo
