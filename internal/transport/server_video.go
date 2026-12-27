@@ -29,6 +29,12 @@ func (s *Server) operatorCeilingLocked() uint32 {
 // generation bump lets an in-flight AIMD tick detect that its computed
 // value was superseded before it notifies the encoder.
 func (s *Server) applyOperatorBitrateLocked(bps uint32) {
+	// Match SetTargetBitrate before publishing the operator ceiling.
+	if bps < uint32(controller.BFloorCongested) {
+		bps = uint32(controller.BFloorCongested)
+	} else if bps > uint32(controller.BCeilOperatorMax) {
+		bps = uint32(controller.BCeilOperatorMax)
+	}
 	s.bitrateCeilBps = bps
 	s.bitrateGen++
 	if s.ctrl != nil {
@@ -51,6 +57,9 @@ func (s *Server) applyOperatorBitrate(bps uint32) {
 	defer s.bitrateNotifyMu.Unlock()
 	s.mu.Lock()
 	s.applyOperatorBitrateLocked(bps)
+	// Notify the encoder with the sanitized ceiling that was stored, so a
+	// direct out-of-range caller cannot publish a value the state rejected.
+	bps = s.bitrateCeilBps
 	s.mu.Unlock()
 	if s.cfg.OnBitrateUpdate != nil {
 		s.cfg.OnBitrateUpdate(bps)
@@ -205,9 +214,8 @@ func (s *Server) aimdTick(st *aimdState, nowMs float64) (uint32, bool, bool) {
 		s.lastCtrlState = s.ctrl.State().String()
 		nextBps = uint32(s.ctrl.BEye())
 		if ceilBps > 0 && nextBps > ceilBps {
-			// The controller's own ceiling only grows (SetTargetBitrate
-			// never lowers BCeilMax), so pull its current back down to
-			// the operator ceiling and publish the capped value.
+			// SetTargetBitrate sets BCeilMax when raising or lowering.
+			// Keep the controller and published value at the operator ceiling.
 			s.ctrl.SetTargetBitrate(float64(ceilBps))
 			nextBps = ceilBps
 		}

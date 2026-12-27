@@ -194,9 +194,8 @@ func TestBitrateHTTPPostLoweringPersistsAcrossNoFeedbackTicks(t *testing.T) {
 }
 
 // TestBitrateHTTPPostLoweringPersistsAcrossFeedbackTicks covers the
-// feedback path: the controller's BCeilMax only ever grows in
-// SetTargetBitrate, so transport must cap recovery at the operator
-// ceiling even though the controller would climb back toward 15 Mbps.
+// feedback path: SetTargetBitrate lowers BCeilMax to the sanitized
+// operator value, and recovery must respect that active ceiling.
 func TestBitrateHTTPPostLoweringPersistsAcrossFeedbackTicks(t *testing.T) {
 	var lastCB atomic.Uint32
 	srv := bcNewServer(t, 15, func(bps uint32) { lastCB.Store(bps) })
@@ -220,7 +219,7 @@ func TestBitrateHTTPPostLoweringPersistsAcrossFeedbackTicks(t *testing.T) {
 		t.Fatalf("controller BEye=%g, want 6e6 immediately after POST", got)
 	}
 
-	// Clean recovery in the controller heads for its old 15 Mbps ceiling;
+	// Clean recovery in the controller respects the new 6 Mbps ceiling;
 	// every published value must stay capped at 6 Mbps.
 	for i := 0; i < 60; i++ {
 		if bps := tr.mustTick(t); bps > 6_000_000 {
@@ -746,5 +745,35 @@ func TestBitrateConcurrentPostCallbackOrdering(t *testing.T) {
 	}
 	if got := bcBEyeOf(srv); got != float64(bBps) {
 		t.Fatalf("final BEye=%g, want %g", got, float64(bBps))
+	}
+}
+
+func TestApplyOperatorBitrateLockedSanitizesCeiling(t *testing.T) {
+	for _, input := range []uint32{0, 1, uint32(controller.BFloorCongested), 6_000_000, uint32(controller.BCeilOperatorMax), ^uint32(0)} {
+		t.Run(fmt.Sprint(input), func(t *testing.T) {
+			for _, withController := range []bool{false, true} {
+				srv := bcNewServer(t, 15, nil)
+				if !withController {
+					srv.ctrl = nil
+				}
+				want := input
+				if want < uint32(controller.BFloorCongested) {
+					want = uint32(controller.BFloorCongested)
+				}
+				if want > uint32(controller.BCeilOperatorMax) {
+					want = uint32(controller.BCeilOperatorMax)
+				}
+				srv.mu.Lock()
+				srv.applyOperatorBitrateLocked(input)
+				ceiling := srv.operatorCeilingLocked()
+				srv.mu.Unlock()
+				if ceiling != want || srv.targetBitrateBps.Load() != want {
+					t.Fatalf("controller=%v: ceiling=%d target=%d, want %d", withController, ceiling, srv.targetBitrateBps.Load(), want)
+				}
+				if withController && bcBEyeOf(srv) != float64(want) {
+					t.Fatalf("controller target=%g, want %d", bcBEyeOf(srv), want)
+				}
+			}
+		})
 	}
 }
