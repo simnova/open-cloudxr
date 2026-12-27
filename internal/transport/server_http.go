@@ -416,10 +416,35 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	_ = json.NewEncoder(w).Encode(s.Status())
 }
 
+// healthTierMetricCode maps an aggregated health tier to its numeric
+// Prometheus code: 0 healthy, 1 degraded, 2 critical. Empty and
+// unrecognized tiers normalize exactly like FormatHealthSummary (empty
+// healthy, unrecognized degraded) via formatHealthTier.
+func healthTierMetricCode(t HealthTier) int {
+	switch formatHealthTier(t) {
+	case HealthTierCritical:
+		return 2
+	case HealthTierDegraded:
+		return 1
+	default:
+		return 0
+	}
+}
+
 // handleMetrics exposes live server, controller, audio, and DRS telemetry in
 // standard Prometheus text exposition format (zero external dependencies).
+// It also folds the transport HealthSummary (LTR recovery counters, frame
+// drop rate, aggregated tier) into the exposition. Every value emitted is a
+// counter, rate, or tier code: the endpoint is strictly credential-free and
+// never includes tokens, URLs, IPs, or session IDs.
 func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	st := s.Status()
+	health := ComputeHealthSummaryFromStatus(st, LTRCounters{
+		Recovery: s.ltrRecovery.Load(),
+		Ack:      s.ltrAck.Load(),
+		Fallback: s.ltrFallback.Load(),
+	})
+	tierCode := healthTierMetricCode(health.Tier)
 	conn := 0
 	if st.Connected {
 		conn = 1
@@ -451,11 +476,23 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 			"# HELP opencloudxr_host_fps Sliding 1s host GPU render FPS in --url mode.\n"+
 			"# TYPE opencloudxr_host_fps gauge\nopencloudxr_host_fps %.2f\n"+
 			"# HELP opencloudxr_foveation_k Active analytical Mobius foveation strength k.\n"+
-			"# TYPE opencloudxr_foveation_k gauge\nopencloudxr_foveation_k %.3f\n",
+			"# TYPE opencloudxr_foveation_k gauge\nopencloudxr_foveation_k %.3f\n"+
+			"# HELP opencloudxr_ltr_recoveries_total Total accepted single-eye LTR recoveries.\n"+
+			"# TYPE opencloudxr_ltr_recoveries_total counter\nopencloudxr_ltr_recoveries_total %d\n"+
+			"# HELP opencloudxr_ltr_acks_total Total viewer Q72L LTR acknowledgements received.\n"+
+			"# TYPE opencloudxr_ltr_acks_total counter\nopencloudxr_ltr_acks_total %d\n"+
+			"# HELP opencloudxr_ltr_fallbacks_total Total LTR recovery fallbacks to full IDR.\n"+
+			"# TYPE opencloudxr_ltr_fallbacks_total counter\nopencloudxr_ltr_fallbacks_total %d\n"+
+			"# HELP opencloudxr_frame_drop_rate Frame drop rate dropped/(sent+dropped) across both eyes.\n"+
+			"# TYPE opencloudxr_frame_drop_rate gauge\nopencloudxr_frame_drop_rate %.6f\n"+
+			"# HELP opencloudxr_health_tier Aggregated transport health tier (0 healthy, 1 degraded, 2 critical).\n"+
+			"# TYPE opencloudxr_health_tier gauge\nopencloudxr_health_tier %d\n",
 		conn, st.PosesReceived, st.InputsReceived, st.FeedbackPackets,
 		st.FramesSent[0], st.FramesSent[1], st.FramesDropped[0], st.FramesDropped[1],
 		st.AudioDownPackets, st.AudioMicPackets, st.HapticsSent,
 		st.TargetBitrateBps, st.RenderScalePct, st.HostFPS, st.FoveationK,
+		health.LTRRecovery, health.LTRAck, health.LTRFallback,
+		health.FrameDropRate, tierCode,
 	)
 }
 

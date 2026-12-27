@@ -15,6 +15,8 @@
   .pill.good { background: rgba(63, 185, 80, 0.16); color: var(--green); border: 1px solid rgba(63, 185, 80, 0.4); }
   .pill.warn { background: rgba(210, 153, 34, 0.18); color: var(--amber); border: 1px solid rgba(210, 153, 34, 0.45); }
   .pill.bad { background: rgba(248, 81, 73, 0.16); color: #f85149; border: 1px solid rgba(248, 81, 73, 0.4); }
+  .pill.ok { background: rgba(63, 185, 80, 0.16); color: var(--green); border: 1px solid rgba(63, 185, 80, 0.4); }
+  .pill.muted { background: #1e2636; color: var(--muted); border: 1px solid var(--border); }
   button.danger { background: #5a1e1e; border-color: #f85149; color: #ffdcd7; }
   button:disabled { opacity: 0.45; cursor: not-allowed; }
   button:disabled:hover { border-color: var(--border); }
@@ -70,6 +72,7 @@
     <span id="wifiPill" class="pill good" title="Wi-Fi health from AIMD bitrate state (read-only)">Wi-Fi: Healthy</span>
     <span id="ltrPill" class="pill warn" title="LTR health (read-only)">LTR: Unknown</span>
     <span id="streamPill" class="pill warn" title="Transport stream health (read-only)">Stream: Unknown</span>
+    <span id="healthTierPill" class="pill muted" title="Live transport HealthSummary tier (read-only)">Health: Unknown</span>
   </h1>
   <div class="row">
     <button id="kickBtn" type="button" disabled title="Disconnect the active headset (2 s undo)">Disconnect Headset</button>
@@ -84,6 +87,7 @@
   </div>
   <div id="kickMsg" class="msg" style="flex-basis:100%;"></div>
   <div id="pairMsg" class="msg" style="flex-basis:100%;"></div>
+  <div id="healthSummaryText" class="sub" style="flex-basis:100%;" title="Live transport HealthSummary reasons (read-only)">Health: Unknown — transport health unknown</div>
 </header>
 
 <div class="grid">
@@ -185,7 +189,7 @@
 
 <script type="module">
 import { renderQRSVG } from './qr-svg.mjs';
-import { authBadgeText, formatUptime, ltrBadge, streamHealthBadge, wifiBadge } from './dashboard-helpers.mjs';
+import { authBadgeText, formatHealthTierBadge, formatUptime, ltrBadge, streamHealthBadge, wifiBadge } from './dashboard-helpers.mjs';
 const $ = (id) => document.getElementById(id);
 const authToken = new URLSearchParams(location.search).get('token') || '';
 const authHeaders = (extra = {}) => (authToken ? { ...extra, 'X-OpenCloudXR-Token': authToken } : extra);
@@ -347,6 +351,10 @@ async function poll() {
     const transport = streamHealthBadge(s);
     $('streamPill').textContent = transport.text;
     $('streamPill').className = 'pill ' + transport.level;
+    const healthTier = formatHealthTierBadge(s);
+    $('healthTierPill').textContent = healthTier.label;
+    $('healthTierPill').className = 'pill ' + healthTier.tone;
+    $('healthSummaryText').textContent = healthTier.summaryText;
     reconcileKickButton(s.connected === true);
 
     $('fpsVal').textContent = fps.toFixed(1) + ' FPS';

@@ -54,6 +54,69 @@ function healthCounter(value) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
+// Clinician-friendly labels for the fixed Go HealthReason* codes
+// (internal/transport/health_summary.go). Codes not in this map -- which
+// only a hand-built or hostile summary could carry -- are never echoed
+// back; they fall back to the generic safe label below instead.
+export const HEALTH_REASON_LABELS = Object.freeze({
+  wifi_congested: 'Wi-Fi congested',
+  wifi_unknown: 'Wi-Fi status unknown',
+  frame_drop_degraded: 'Frame drops degraded',
+  frame_drop_critical: 'Frame drops critical',
+  ltr_fallback_degraded: 'LTR fallback degraded',
+  ltr_fallback_critical: 'LTR fallback critical',
+  ltr_recovery_unacknowledged: 'LTR recovery unacknowledged',
+});
+
+const HEALTH_UNKNOWN_REASON_LABEL = 'Transport warning';
+
+// formatHealthTierBadge maps the nested Go healthSummary (Cycle 2B) to a
+// display-ready tier badge: { tier, label, tone, reasons, summaryText }.
+// Tier is normalized like Go's formatHealthTier (trim/lowercase, and
+// separator-insensitive via normalizeHealth) but an absent/unrecognized
+// tier is 'unknown'/'muted', never a false green -- mirroring ltrBadge.
+// reasons are clinician labels (see HEALTH_REASON_LABELS) in server
+// order, de-duplicated; unknown codes collapse to one generic
+// 'Transport warning' so arbitrary untrusted strings are never echoed.
+export function formatHealthTierBadge(status) {
+  const s = badgeStatus(status);
+  const summary = healthSummaryOf(s);
+  const rawTier = summary ? normalizeHealth(summary.tier) : '';
+  const tier =
+    rawTier === 'healthy' || rawTier === 'degraded' || rawTier === 'critical' ? rawTier : 'unknown';
+  const label =
+    tier === 'healthy'
+      ? 'Health: Healthy'
+      : tier === 'degraded'
+        ? 'Health: Degraded'
+        : tier === 'critical'
+          ? 'Health: Critical'
+          : 'Health: Unknown';
+  const tone = tier === 'healthy' ? 'ok' : tier === 'degraded' ? 'warn' : tier === 'critical' ? 'bad' : 'muted';
+  const reasons = [];
+  if (summary && Array.isArray(summary.reasons)) {
+    for (const reason of summary.reasons) {
+      if (typeof reason !== 'string') continue;
+      const code = reason.trim().toLowerCase();
+      if (!code) continue;
+      const text = Object.hasOwn(HEALTH_REASON_LABELS, code)
+        ? HEALTH_REASON_LABELS[code]
+        : HEALTH_UNKNOWN_REASON_LABEL;
+      if (!reasons.includes(text)) reasons.push(text);
+    }
+  }
+  const detail = reasons.length
+    ? reasons.join('; ')
+    : tier === 'healthy'
+      ? 'no transport warnings'
+      : tier === 'degraded'
+        ? 'transport warning'
+        : tier === 'critical'
+          ? 'critical transport warning'
+          : 'transport health unknown';
+  return { tier, label, tone, reasons, summaryText: `${label} — ${detail}` };
+}
+
 // healthReasonSet collects the summary's reason codes normalized the way
 // Go's normalizeHealthReason does (trim + lowercase); non-string entries
 // and a missing/non-array reasons field simply yield an empty set.
