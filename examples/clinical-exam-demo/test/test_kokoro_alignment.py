@@ -215,7 +215,10 @@ class TestSyntheticResults(unittest.TestCase):
 
 
 def _get_pipeline():
-    from kokoro import KPipeline
+    try:
+        from kokoro import KPipeline
+    except ModuleNotFoundError as exc:
+        raise unittest.SkipTest("kokoro not installed") from exc
 
     return KPipeline(lang_code="a")
 

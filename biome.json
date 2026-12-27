@@ -1,14 +1,14 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.0.0/schema.json",
+  "$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
   "files": {
     "includes": [
       "internal/viewer/web/**/*.mjs",
       "internal/viewer/test/**/*.mjs",
       "examples/**/*.mjs",
       "docs/site/assets/**/*.js",
-      "!examples/**/.venv*/**",
-      "!examples/**/node_modules/**",
-      "!examples/**/public/vendor/**"
+      "!examples/**/.venv*",
+      "!examples/**/node_modules",
+      "!examples/**/public/vendor"
     ]
   },
   "formatter": {
@@ -20,7 +20,7 @@
   "linter": {
     "enabled": true,
     "rules": {
-      "recommended": true,
+      "preset": "recommended",
       "complexity": {
         "noForEach": "off",
         "useOptionalChain": "off"
@@ -34,7 +34,8 @@
         "useTemplate": "off"
       },
       "suspicious": {
-        "noAssignInExpressions": "off"
+        "noAssignInExpressions": "off",
+        "useIterableCallbackReturn": "off"
       }
     }
   }

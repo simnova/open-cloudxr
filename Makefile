@@ -5,7 +5,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
 NODE ?= node
 STRICT_LINT ?= 0
 
-.PHONY: all build test test-go test-js lint lint-go lint-metal lint-js bench-go docs probe encode-check serve bench clean clinic-gate cross-build
+.PHONY: all build test test-go test-js test-demo test-all lint lint-go lint-metal lint-js bench-go docs probe encode-check serve bench clean clinic-gate cross-build
 
 all: build test
 
@@ -16,6 +16,14 @@ build:
 
 test: test-go test-js
 	@echo "ALL opencloudxr TESTS PASSED"
+
+test-demo:
+	cd examples/clinical-exam-demo && npm test
+	python3 -m unittest discover -s examples/clinical-exam-demo/test -p 'test_*.py'
+	@echo "ALL clinical-exam-demo TESTS PASSED"
+
+test-all: test test-demo
+	@echo "ALL REPO TESTS PASSED"
 
 # Offline, Quest-free clinical gate: full test suite + build + linux/windows
 # cross-builds + init-clinic provisioning + live HTTPS
