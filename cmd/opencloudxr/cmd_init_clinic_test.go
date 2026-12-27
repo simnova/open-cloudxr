@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/simnova/open-cloudxr/internal/transport"
 )
 
 var clinicTokenRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -310,9 +312,16 @@ func TestInitClinicGeneratesValidChainFilesAndSummary(t *testing.T) {
 		t.Fatalf("summary missing exact serve command %q:\n%s", serveCmd, stdout)
 	}
 
-	// Generated files pass doctor's TLS & auth checks (and serve's resolve).
+	// Generated files pass doctor's TLS & auth checks (and serve's resolve),
+	// unless an auto-discovered LAN IP is uncovered by the leaf's IP SANs:
+	// DNS SANs cannot validate the IP-literal URL, so that case WARNs.
+	// PASS when no (uncovered) LAN IP is discovered.
 	tlsCheck := checkTLS(doctorOptions{CertFile: certPath, KeyFile: keyPath})
-	if tlsCheck.Status != doctorPass {
+	if autoIP, _ := effectiveAdvertiseIPForCert(""); autoIP != nil && !certHasIP(leaf.IPAddresses, autoIP) {
+		if tlsCheck.Status != doctorWarn {
+			t.Fatalf("doctor TLS check = %s (%s), want WARN for uncovered auto LAN IP %s", tlsCheck.Status, tlsCheck.Detail, autoIP)
+		}
+	} else if tlsCheck.Status != doctorPass {
 		t.Fatalf("doctor TLS check = %s (%s), want PASS", tlsCheck.Status, tlsCheck.Detail)
 	}
 	tok, origin, mode, known, err := inspectSessionToken("", sessionPath)
@@ -479,7 +488,13 @@ func TestInitClinicForceRotatesAllFiles(t *testing.T) {
 		CertFile: filepath.Join(dir, "server.crt"),
 		KeyFile:  filepath.Join(dir, "server.key"),
 	})
-	if tlsCheck.Status != doctorPass {
+	// As above: WARN when an auto-discovered LAN IP is uncovered by the
+	// leaf (DNS cannot validate an IP literal), else PASS.
+	if autoIP, _ := effectiveAdvertiseIPForCert(""); autoIP != nil && !certHasIP(leaf.IPAddresses, autoIP) {
+		if tlsCheck.Status != doctorWarn {
+			t.Fatalf("doctor TLS check after rotation = %s (%s), want WARN for uncovered auto LAN IP %s", tlsCheck.Status, tlsCheck.Detail, autoIP)
+		}
+	} else if tlsCheck.Status != doctorPass {
 		t.Fatalf("doctor TLS check after rotation = %s (%s), want PASS", tlsCheck.Status, tlsCheck.Detail)
 	}
 }
@@ -640,5 +655,200 @@ func TestInitClinicConcurrentRunsCreateExactlyOneConsistentSet(t *testing.T) {
 	}
 	if len(seen) != len(clinicFileNames) {
 		t.Fatalf("unexpected files after concurrent runs: %v", entries)
+	}
+}
+
+func clinicCertIPCount(cert *x509.Certificate, want string) int {
+	ip := net.ParseIP(want)
+	n := 0
+	for _, san := range cert.IPAddresses {
+		if san.Equal(ip) {
+			n++
+		}
+	}
+	return n
+}
+
+// parseClinicAdvertiseIP is the intersection of transport.ParseAdvertiseIP
+// (rejects invalid/loopback/link-local) and the private-LAN invariant
+// behind --ip (rejects publicly routable addresses).
+func TestParseClinicAdvertiseIP(t *testing.T) {
+	if ip, err := parseClinicAdvertiseIP(""); ip != nil || err != nil {
+		t.Fatalf("parseClinicAdvertiseIP(empty) = (%v, %v), want (nil, nil)", ip, err)
+	}
+	allowed := map[string]string{
+		"192.168.99.10": "192.168.99.10",
+		"10.99.0.5":     "10.99.0.5",
+		"172.31.0.5":    "172.31.0.5",
+		"100.99.0.5":    "100.99.0.5", // RFC6598 CGNAT, as --ip allows
+		"fd00::99":      "fd00::99",   // IPv6 ULA
+		"[fd00::98]":    "fd00::98",   // bracketed IPv6, as ParseAdvertiseIP allows
+	}
+	for raw, want := range allowed {
+		ip, err := parseClinicAdvertiseIP(raw)
+		if err != nil || ip == nil || ip.String() != want {
+			t.Fatalf("parseClinicAdvertiseIP(%q) = (%v, %v), want (%s, nil)", raw, ip, err, want)
+		}
+	}
+	rejected := []struct {
+		raw     string
+		wantErr string
+	}{
+		{"8.8.8.8", "public"},
+		{"1.1.1.1", "public"},
+		{"203.0.113.10", "public"},
+		{"2606:4700:4700::1111", "public"},
+		{"127.0.0.1", "loopback"},
+		{"::1", "loopback"},
+		{"169.254.1.1", "link-local"},
+		{"fe80::1", "link-local"}, // link-local is fine for --ip, never for --advertise-ip
+		{"0.0.0.0", "unicast"},
+		{"224.0.0.1", "unicast"},
+		{"not-an-ip", "invalid advertise IP"},
+		{"192.168.1.1:443", "invalid advertise IP"},
+		{"clinic.local", "invalid advertise IP"},
+	}
+	for _, tc := range rejected {
+		ip, err := parseClinicAdvertiseIP(tc.raw)
+		if err == nil || ip != nil {
+			t.Fatalf("parseClinicAdvertiseIP(%q) = (%v, %v), want (nil, error)", tc.raw, ip, err)
+		}
+		if !strings.Contains(err.Error(), tc.wantErr) {
+			t.Fatalf("parseClinicAdvertiseIP(%q) err = %v, want substring %q", tc.raw, err, tc.wantErr)
+		}
+		if !strings.Contains(err.Error(), "--advertise-ip") {
+			t.Fatalf("parseClinicAdvertiseIP(%q) err = %v, want it to name --advertise-ip", tc.raw, err)
+		}
+	}
+}
+
+func TestInitClinicAdvertiseIPFlagEnvAndSAN(t *testing.T) {
+	// Explicit --advertise-ip joins the leaf IP SANs.
+	t.Run("flag", func(t *testing.T) {
+		t.Setenv(transport.AdvertiseIPEnv, "")
+		dir := clinicDir(t)
+		stdout, stderr, err := runInitClinicCapture("--dir", dir, "--advertise-ip", "192.168.99.10")
+		if err != nil {
+			t.Fatalf("init-clinic --advertise-ip: %v (stderr: %s)", err, stderr)
+		}
+		leaf := parseClinicCert(t, filepath.Join(dir, "server.crt"))
+		if !clinicCertHasIP(leaf, "192.168.99.10") {
+			t.Fatalf("leaf IP SANs %v missing --advertise-ip 192.168.99.10", leaf.IPAddresses)
+		}
+		if !strings.Contains(stdout, "192.168.99.10") {
+			t.Fatalf("summary missing advertised IP SAN:\n%s", stdout)
+		}
+	})
+
+	// With no flag, OPENCLOUDXR_ADVERTISE_IP supplies the default.
+	t.Run("env default", func(t *testing.T) {
+		t.Setenv(transport.AdvertiseIPEnv, "192.168.99.9")
+		dir := clinicDir(t)
+		_, stderr, err := runInitClinicCapture("--dir", dir)
+		if err != nil {
+			t.Fatalf("init-clinic with env advertise IP: %v (stderr: %s)", err, stderr)
+		}
+		leaf := parseClinicCert(t, filepath.Join(dir, "server.crt"))
+		if !clinicCertHasIP(leaf, "192.168.99.9") {
+			t.Fatalf("leaf IP SANs %v missing env --advertise-ip 192.168.99.9", leaf.IPAddresses)
+		}
+	})
+
+	// IPv6 ULA advertise IPs are included (bracketed form also accepted).
+	t.Run("ipv6 ula", func(t *testing.T) {
+		t.Setenv(transport.AdvertiseIPEnv, "")
+		dir := clinicDir(t)
+		_, stderr, err := runInitClinicCapture("--dir", dir, "--advertise-ip", "[fd00::99]")
+		if err != nil {
+			t.Fatalf("init-clinic --advertise-ip [fd00::99]: %v (stderr: %s)", err, stderr)
+		}
+		leaf := parseClinicCert(t, filepath.Join(dir, "server.crt"))
+		if !clinicCertHasIP(leaf, "fd00::99") {
+			t.Fatalf("leaf IP SANs %v missing fd00::99", leaf.IPAddresses)
+		}
+	})
+
+	// The advertised IP is deduplicated against --ip entries.
+	t.Run("dedup with --ip", func(t *testing.T) {
+		t.Setenv(transport.AdvertiseIPEnv, "")
+		dir := clinicDir(t)
+		_, stderr, err := runInitClinicCapture("--dir", dir,
+			"--advertise-ip", "192.168.99.7",
+			"--ip", "192.168.99.7,192.168.99.7,10.99.0.5")
+		if err != nil {
+			t.Fatalf("init-clinic dedup: %v (stderr: %s)", err, stderr)
+		}
+		leaf := parseClinicCert(t, filepath.Join(dir, "server.crt"))
+		if got := clinicCertIPCount(leaf, "192.168.99.7"); got != 1 {
+			t.Fatalf("leaf has %d SANs for 192.168.99.7, want exactly 1 (IPAddresses=%v)", got, leaf.IPAddresses)
+		}
+		if got := clinicCertIPCount(leaf, "10.99.0.5"); got != 1 {
+			t.Fatalf("leaf has %d SANs for 10.99.0.5, want exactly 1", got)
+		}
+	})
+
+	// ... and against auto-detected LAN IPs already in the SAN set.
+	t.Run("dedup with detected", func(t *testing.T) {
+		t.Setenv(transport.AdvertiseIPEnv, "")
+		eps := transport.RankLANEndpoints(transport.DiscoverLANEndpoints())
+		if len(eps) == 0 {
+			t.Skip("no LAN endpoint on this host to deduplicate against")
+		}
+		detected := eps[0].IP.String()
+		dir := clinicDir(t)
+		_, stderr, err := runInitClinicCapture("--dir", dir, "--advertise-ip", detected, "--ip", detected)
+		if err != nil {
+			t.Fatalf("init-clinic detected dedup: %v (stderr: %s)", err, stderr)
+		}
+		leaf := parseClinicCert(t, filepath.Join(dir, "server.crt"))
+		if got := clinicCertIPCount(leaf, detected); got != 1 {
+			t.Fatalf("leaf has %d SANs for detected %s, want exactly 1 (IPAddresses=%v)", got, detected, leaf.IPAddresses)
+		}
+	})
+}
+
+func TestInitClinicRejectsInvalidAdvertiseIPWithoutWritingFiles(t *testing.T) {
+	rejected := []struct {
+		name    string
+		args    []string
+		env     string
+		wantErr string
+	}{
+		{"public ipv4 flag", []string{"--advertise-ip", "8.8.8.8"}, "", "public"},
+		{"public ipv6 flag", []string{"--advertise-ip", "2606:4700:4700::1111"}, "", "public"},
+		{"loopback flag", []string{"--advertise-ip", "127.0.0.1"}, "", "loopback"},
+		{"ipv6 loopback flag", []string{"--advertise-ip", "::1"}, "", "loopback"},
+		{"link-local ipv4 flag", []string{"--advertise-ip", "169.254.1.1"}, "", "link-local"},
+		{"link-local ipv6 flag", []string{"--advertise-ip", "fe80::1"}, "", "link-local"},
+		{"invalid flag", []string{"--advertise-ip", "not-an-ip"}, "", "invalid advertise IP"},
+		{"public env default", nil, "8.8.8.8", "public"},
+		{"invalid env default", nil, "bogus", "invalid advertise IP"},
+		{"loopback env default", nil, "127.0.0.1", "loopback"},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(transport.AdvertiseIPEnv, tc.env)
+			dir := clinicDir(t)
+			args := append([]string{"--dir", dir}, tc.args...)
+			stdout, stderr, err := runInitClinicCapture(args...)
+			if err == nil {
+				t.Fatalf("%s: must be rejected", tc.name)
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantErr)) {
+				t.Fatalf("%s error = %v, want substring %q", tc.name, err, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), "--advertise-ip") {
+				t.Fatalf("%s error = %v, want it to name --advertise-ip", tc.name, err)
+			}
+			if stdout != "" {
+				t.Fatalf("%s: rejected run printed summary to stdout: %q", tc.name, stdout)
+			}
+			if strings.Contains(stderr, "BEGIN PRIVATE KEY") {
+				t.Fatal("rejected run leaked key material to stderr")
+			}
+			if _, serr := os.Stat(dir); !os.IsNotExist(serr) {
+				t.Fatalf("%s rejection created %s (stat err=%v); no files may be written", tc.name, dir, serr)
+			}
+		})
 	}
 }

@@ -2,7 +2,7 @@
 // uptime formatting, auth/TLS summary, and Wi-Fi health tone mapping.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { authBadgeText, formatUptime, wifiBadge } from '../web/dashboard-helpers.mjs';
+import { authBadgeText, formatMicStreamStatus, formatUptime, wifiBadge } from '../web/dashboard-helpers.mjs';
 
 test('formatUptime renders MM:SS, H:MM:SS, and clamps junk to 00:00', () => {
   assert.equal(formatUptime(0), '00:00');
@@ -21,6 +21,53 @@ test('authBadgeText pairs TLS trust with the credential source', () => {
   assert.equal(authBadgeText({ caTrusted: false, authMode: 'flag' }), 'Self-signed + flag');
   assert.equal(authBadgeText({ caTrusted: false, authMode: 'none' }), 'Self-signed + open');
   assert.equal(authBadgeText({}), 'Self-signed + open');
+});
+
+test('formatMicStreamStatus maps subscribers and drops to a compact pill', () => {
+  // Absent/zero subscribers: idle and muted (older servers included).
+  assert.deepEqual(formatMicStreamStatus({}), { text: 'Idle', level: 'muted' });
+  assert.deepEqual(formatMicStreamStatus(null), { text: 'Idle', level: 'muted' });
+  assert.deepEqual(formatMicStreamStatus(undefined), { text: 'Idle', level: 'muted' });
+  assert.deepEqual(formatMicStreamStatus({ micStreamSubscribers: 0 }), { text: 'Idle', level: 'muted' });
+  assert.deepEqual(
+    formatMicStreamStatus({ micStreamSubscribers: 0, micStreamDroppedChunks: 0 }),
+    { text: 'Idle', level: 'muted' },
+  );
+  // One STT client is singular and green; more are plural.
+  assert.deepEqual(
+    formatMicStreamStatus({ micStreamSubscribers: 1 }),
+    { text: '1 STT client', level: 'ok' },
+  );
+  assert.deepEqual(
+    formatMicStreamStatus({ micStreamSubscribers: 2 }),
+    { text: '2 STT clients', level: 'ok' },
+  );
+  // Positive drops append ' (N drops)' and warn.
+  assert.deepEqual(
+    formatMicStreamStatus({ micStreamSubscribers: 1, micStreamDroppedChunks: 3 }),
+    { text: '1 STT client (3 drops)', level: 'warn' },
+  );
+  assert.deepEqual(
+    formatMicStreamStatus({ micStreamSubscribers: 2, micStreamDroppedChunks: 1 }),
+    { text: '2 STT clients (1 drops)', level: 'warn' },
+  );
+  assert.deepEqual(
+    formatMicStreamStatus({ micStreamSubscribers: 2, micStreamDroppedChunks: 3 }),
+    { text: '2 STT clients (3 drops)', level: 'warn' },
+  );
+  assert.deepEqual(
+    formatMicStreamStatus({ micStreamSubscribers: 0, micStreamDroppedChunks: 7 }),
+    { text: 'Idle (7 drops)', level: 'warn' },
+  );
+  // Junk counters degrade to idle, never a false green.
+  assert.deepEqual(
+    formatMicStreamStatus({ micStreamSubscribers: '2', micStreamDroppedChunks: 'x' }),
+    { text: 'Idle', level: 'muted' },
+  );
+  assert.deepEqual(
+    formatMicStreamStatus({ micStreamSubscribers: -1, micStreamDroppedChunks: NaN }),
+    { text: 'Idle', level: 'muted' },
+  );
 });
 
 test('wifiBadge maps healthy to green and congested to amber', () => {

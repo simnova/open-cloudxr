@@ -321,11 +321,25 @@ func checkTLS(opts doctorOptions) doctorCheck {
 	}
 
 	sans := formatCertSANs(leaf)
+	// Advertised-IP SAN coverage: when serve will advertise an IP in the
+	// pairing URL/QR, the leaf must carry that IP as a SAN or the Quest
+	// browser rejects the connection. A missing explicit --advertise-ip
+	// (flag value, already env-defaulted by runDoctor) is a FAIL; a
+	// missing auto-discovered top LAN IP is only a WARN -- even when DNS
+	// SANs are present, since a DNS SAN cannot validate an IP-literal URL
+	// (see certAdvertiseCoverage).
+	effectiveIP, explicit := effectiveAdvertiseIPForCert(opts.AdvertiseIP)
+	explicitCovered := explicit && effectiveIP != nil && certHasIP(leaf.IPAddresses, effectiveIP)
+	if effectiveIP != nil {
+		if coverage, applies := certAdvertiseCoverage(leaf, effectiveIP, explicit); applies {
+			return coverage
+		}
+	}
 	if len(leaf.DNSNames) == 0 && len(leaf.IPAddresses) == 0 {
 		return doctorCheck{ID: id, Name: name, Status: doctorWarn,
 			Detail: "certificate has no SAN entries (browsers reject CN-only certificates); add a DNS or IP SAN"}
 	}
-	if len(leaf.DNSNames) == 0 && !matchesLANIP(leaf.IPAddresses) {
+	if len(leaf.DNSNames) == 0 && !explicitCovered && !matchesLANIP(leaf.IPAddresses) {
 		return doctorCheck{ID: id, Name: name, Status: doctorWarn,
 			Detail: fmt.Sprintf("no DNS SAN and no IP SAN matches this host's LAN addresses (%s); Quest 3 will reject https://<mac-ip>", sans)}
 	}
@@ -389,6 +403,68 @@ func formatCertSANs(leaf *x509.Certificate) string {
 		return "no SANs"
 	}
 	return strings.Join(parts, "; ")
+}
+
+// effectiveAdvertiseIPForCert resolves the IP whose SAN coverage
+// checkTLS grades: the explicit --advertise-ip value when set (runDoctor
+// already defaults that flag from OPENCLOUDXR_ADVERTISE_IP, so an env pin
+// arrives here as explicit), otherwise the top-ranked auto-discovered LAN
+// endpoint -- the address serve would advertise first. An invalid
+// explicit value yields (nil, true): coverage is skipped here because
+// the LAN check already surfaces it as a WARN diagnostic.
+func effectiveAdvertiseIPForCert(raw string) (ip net.IP, explicit bool) {
+	if strings.TrimSpace(raw) != "" {
+		parsed, err := transport.ParseAdvertiseIP(raw)
+		if err != nil {
+			return nil, true
+		}
+		return parsed, true
+	}
+	ranked := transport.RankLANEndpoints(transport.DiscoverLANEndpoints())
+	if len(ranked) == 0 {
+		return nil, false
+	}
+	return ranked[0].IP, false
+}
+
+// certHasIP reports whether any IP SAN equals want.
+func certHasIP(sanIPs []net.IP, want net.IP) bool {
+	for _, san := range sanIPs {
+		if san.Equal(want) {
+			return true
+		}
+	}
+	return false
+}
+
+// certAdvertiseCoverage grades leaf IP SAN coverage of the effective
+// advertised IP, returning (check, true) only when coverage is missing
+// and gradeable:
+//
+//   - explicit --advertise-ip missing from the IP SANs: FAIL, whatever
+//     DNS SANs the leaf also carries -- the operator pinned this exact
+//     address as the pairing host and the browser verifies IP SANs for
+//     IP-literal URLs.
+//   - auto-discovered top LAN IP missing: WARN, even when the leaf
+//     carries DNS SANs -- a DNS SAN cannot validate an IP-literal
+//     pairing URL, so serve advertising the auto IP would still be
+//     rejected by the Quest browser.
+//
+// Covered (or ungradeable: nil leaf/IP) returns (zero, false) so
+// checkTLS continues with its existing SAN/expiry grading.
+func certAdvertiseCoverage(leaf *x509.Certificate, ip net.IP, explicit bool) (doctorCheck, bool) {
+	if leaf == nil || ip == nil || certHasIP(leaf.IPAddresses, ip) {
+		return doctorCheck{}, false
+	}
+	sans := formatCertSANs(leaf)
+	if explicit {
+		return doctorCheck{ID: "tls", Name: "TLS certificate", Status: doctorFail,
+			Detail: fmt.Sprintf("certificate IP SANs do not cover explicit --advertise-ip %s (%s); Quest 3 will reject https://%s — re-run init-clinic with --advertise-ip %s or --ip %s",
+				ip, sans, ip, ip, ip)}, true
+	}
+	return doctorCheck{ID: "tls", Name: "TLS certificate", Status: doctorWarn,
+		Detail: fmt.Sprintf("auto-discovered LAN IP %s is not in certificate IP SANs (%s); Quest 3 pairing via https://%s will fail certificate verification — re-run init-clinic with --advertise-ip %s or --ip %s",
+			ip, sans, ip, ip, ip)}, true
 }
 
 // matchesLANIP reports whether any certificate IP SAN equals a discovered

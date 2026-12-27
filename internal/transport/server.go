@@ -114,11 +114,15 @@ type StatusSnapshot struct {
 	AudioMicBytesWritten  uint64  `json:"audioMicBytesWritten"`
 	AudioMicMuted         bool    `json:"audioMicMuted"`
 	AudioMicRMS           float32 `json:"audioMicRms"`
-	HapticsSent           uint64  `json:"hapticsSent"`
-	TargetBitrateBps      uint32  `json:"targetBitrateBps"`
-	ControllerState       string  `json:"controllerState"`
-	FoveationTier         uint8   `json:"foveationTier"`
-	FoveationK            float64 `json:"foveationK"`
+	// Mic stream subscribers (GET /api/mic/stream) and chunks dropped for
+	// slow subscribers, read from the mic stream hub's atomics in Status.
+	MicStreamSubscribers   int     `json:"micStreamSubscribers"`
+	MicStreamDroppedChunks uint64  `json:"micStreamDroppedChunks"`
+	HapticsSent            uint64  `json:"hapticsSent"`
+	TargetBitrateBps       uint32  `json:"targetBitrateBps"`
+	ControllerState        string  `json:"controllerState"`
+	FoveationTier          uint8   `json:"foveationTier"`
+	FoveationK             float64 `json:"foveationK"`
 	// LTREnabled reports whether single-eye LTR recovery is configured
 	// (opt-in hooks installed); false renders as "Off", never Unknown.
 	LTREnabled bool `json:"ltrEnabled"`
@@ -783,6 +787,8 @@ func (s *Server) Status() StatusSnapshot {
 		AudioMicBytesWritten:   s.audioMicBytesWritten.Load(),
 		AudioMicMuted:          s.MicMuted(),
 		AudioMicRMS:            s.MicRMS(),
+		MicStreamSubscribers:   s.MicStreamSubscribers(),
+		MicStreamDroppedChunks: s.MicStreamDroppedChunks(),
 		HapticsSent:            s.hapticsSent.Load(),
 		TargetBitrateBps:       s.targetBitrateBps.Load(),
 		ControllerState:        ctrlState,

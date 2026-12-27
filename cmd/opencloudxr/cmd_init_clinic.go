@@ -45,12 +45,13 @@ var (
 
 // initClinicOptions is the resolved flag set for one provisioning run.
 type initClinicOptions struct {
-	Dir      string
-	DNSNames []string
-	ExtraIPs []string
-	CADays   int
-	LeafDays int
-	Force    bool
+	Dir         string
+	DNSNames    []string
+	ExtraIPs    []string
+	AdvertiseIP string
+	CADays      int
+	LeafDays    int
+	Force       bool
 }
 
 // initClinicFile is one generated artifact held in memory until the whole set
@@ -73,6 +74,7 @@ func initClinicMain(args []string, stdout, stderr io.Writer) error {
 	dir := fs.String("dir", initClinicDefaultDir, "Directory for the clinic CA, leaf certificate, and tokens")
 	dns := fs.String("dns", "", "Comma-separated extra DNS SANs (localhost is always included)")
 	ips := fs.String("ip", "", "Comma-separated extra private LAN IP SANs (auto-detected LAN IPs, 127.0.0.1, and ::1 are always included)")
+	advertiseIP := fs.String("advertise-ip", os.Getenv(transport.AdvertiseIPEnv), "Private LAN IP serve would advertise in the pairing URL/QR, included as a certificate IP SAN (default: "+transport.AdvertiseIPEnv+" env)")
 	caDays := fs.Int("ca-days", initClinicDefaultCADays, "Clinic CA certificate lifetime in days")
 	leafDays := fs.Int("leaf-days", initClinicDefaultLeafDays, "Server leaf certificate lifetime in days (must not exceed --ca-days)")
 	force := fs.Bool("force", false, "Overwrite/rotate existing files in --dir")
@@ -83,12 +85,13 @@ func initClinicMain(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("init-clinic: unexpected arguments: %s", strings.Join(fs.Args(), " "))
 	}
 	return initClinic(initClinicOptions{
-		Dir:      *dir,
-		DNSNames: splitCSV(*dns),
-		ExtraIPs: splitCSV(*ips),
-		CADays:   *caDays,
-		LeafDays: *leafDays,
-		Force:    *force,
+		Dir:         *dir,
+		DNSNames:    splitCSV(*dns),
+		ExtraIPs:    splitCSV(*ips),
+		AdvertiseIP: *advertiseIP,
+		CADays:      *caDays,
+		LeafDays:    *leafDays,
+		Force:       *force,
 	}, stdout, stderr)
 }
 
@@ -110,8 +113,14 @@ func initClinic(opts initClinicOptions, stdout, _ io.Writer) error {
 		return fmt.Errorf("init-clinic: --leaf-days (%d) must not exceed --ca-days (%d)", opts.LeafDays, opts.CADays)
 	}
 
-	// Validate addresses before creating anything on disk.
-	sanIPs, err := initClinicSANs(opts.ExtraIPs)
+	// Validate addresses before creating anything on disk. The
+	// advertised IP must pass the same private-LAN invariant as --ip so a
+	// clinic leaf can never carry a publicly routable SAN by accident.
+	advertiseIP, err := parseClinicAdvertiseIP(opts.AdvertiseIP)
+	if err != nil {
+		return err
+	}
+	sanIPs, err := initClinicSANs(opts.ExtraIPs, advertiseIP)
 	if err != nil {
 		return err
 	}
@@ -156,10 +165,11 @@ func initClinic(opts initClinicOptions, stdout, _ io.Writer) error {
 }
 
 // initClinicSANs always includes loopback, adds usable auto-detected LAN
-// addresses, then validates every operator-supplied --ip entry. Public
-// addresses are rejected so a clinic config can never advertise a globally
-// routable endpoint by accident.
-func initClinicSANs(extra []string) ([]net.IP, error) {
+// addresses, then the validated advertised IP (deduplicated against the
+// detected set), then validates every operator-supplied --ip entry
+// (likewise deduplicated). Public addresses are rejected so a clinic
+// config can never advertise a globally routable endpoint by accident.
+func initClinicSANs(extra []string, advertiseIP net.IP) ([]net.IP, error) {
 	var out []net.IP
 	seen := map[string]bool{}
 	add := func(ip net.IP) {
@@ -181,6 +191,9 @@ func initClinicSANs(extra []string) ([]net.IP, error) {
 			add(ep.IP)
 		}
 	}
+	// The advertised IP was already validated by parseClinicAdvertiseIP;
+	// add() deduplicates it against detected and --ip entries alike.
+	add(advertiseIP)
 	for _, raw := range extra {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
@@ -196,6 +209,28 @@ func initClinicSANs(extra []string) ([]net.IP, error) {
 		add(ip)
 	}
 	return out, nil
+}
+
+// parseClinicAdvertiseIP validates a --advertise-ip value (flag defaulting
+// to the OPENCLOUDXR_ADVERTISE_IP env var). Empty input means no advertised
+// IP (nil, nil). transport.ParseAdvertiseIP rejects invalid input,
+// loopback, and link-local addresses (serve fails fast on those too);
+// validateClinicIP then enforces the private-LAN invariant shared with
+// --ip, rejecting publicly routable addresses a clinic leaf must never
+// advertise. The intersection accepted here is therefore RFC1918/CGNAT
+// IPv4 and ULA IPv6 unicast addresses.
+func parseClinicAdvertiseIP(raw string) (net.IP, error) {
+	ip, err := transport.ParseAdvertiseIP(raw)
+	if err != nil {
+		return nil, fmt.Errorf("init-clinic: --advertise-ip: %w", err)
+	}
+	if ip == nil {
+		return nil, nil
+	}
+	if err := validateClinicIP(ip); err != nil {
+		return nil, fmt.Errorf("init-clinic: --advertise-ip %s: %w", ip, err)
+	}
+	return ip, nil
 }
 
 // validateClinicIP accepts only loopback, RFC1918, RFC6598 CGNAT, IPv6

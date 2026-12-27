@@ -272,3 +272,37 @@ export function streamHealthBadge(status) {
   }
   return { text: 'Stream: Unknown', level: 'warn' };
 }
+
+// formatMicStreamStatus maps the mic-stream fan-out counters
+// (micStreamSubscribers / micStreamDroppedChunks from /api/status) to a
+// compact pill: { text, level } with level 'muted' | 'ok' | 'warn'.
+// Absent/zero subscribers (older servers, or no STT client attached) is
+// the idle muted state; one subscriber is a singular STT client, more
+// are plural -- both green 'ok' while streaming. Positive dropped-chunk
+// counts append ' (N drops)' and warn regardless of subscriber count:
+// slow STT consumers shedding chunks is a live-streaming problem worth
+// surfacing even if the client has since disconnected. Junk
+// (non-numeric, negative, NaN/Infinity) degrades to idle via
+// healthCounter, never a false green.
+export function formatMicStreamStatus(status) {
+  const s = badgeStatus(status);
+  const subscribers = Math.floor(healthCounter(s.micStreamSubscribers));
+  const drops = Math.floor(healthCounter(s.micStreamDroppedChunks));
+  let text;
+  let level;
+  if (subscribers === 0) {
+    text = 'Idle';
+    level = 'muted';
+  } else if (subscribers === 1) {
+    text = '1 STT client';
+    level = 'ok';
+  } else {
+    text = `${subscribers} STT clients`;
+    level = 'ok';
+  }
+  if (drops > 0) {
+    text = `${text} (${drops} drops)`;
+    level = 'warn';
+  }
+  return { text, level };
+}

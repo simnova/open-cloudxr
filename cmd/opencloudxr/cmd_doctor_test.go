@@ -393,13 +393,25 @@ func TestCheckTLSEphemeralDefaultPasses(t *testing.T) {
 	}
 }
 
-func TestCheckTLSValidCACertPasses(t *testing.T) {
+func TestCheckTLSValidCACertPassesOnlyWithoutDiscoveredLANIP(t *testing.T) {
 	cert, key := writeDoctorTestCert(t,
 		time.Now().Add(-time.Hour), time.Now().Add(90*24*time.Hour),
 		[]string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
 	c := checkTLS(doctorOptions{CertFile: cert, KeyFile: key})
-	if c.Status != doctorPass {
-		t.Fatalf("valid CA cert = %s (%s)", c.Status, c.Detail)
+	// No explicit --advertise-ip: a DNS SAN cannot validate the
+	// auto-discovered IP-literal pairing URL, so a leaf that does not
+	// cover the top LAN IP WARNs when one is discovered; with no
+	// discovered (uncovered) LAN IP there is no IP to grade and the
+	// valid cert PASSes.
+	if autoIP, _ := effectiveAdvertiseIPForCert(""); autoIP != nil && !autoIP.Equal(net.ParseIP("127.0.0.1")) {
+		if c.Status != doctorWarn {
+			t.Fatalf("valid CA cert with uncovered auto LAN IP %s and DNS SANs = %s (%s), want WARN", autoIP, c.Status, c.Detail)
+		}
+		if !strings.Contains(c.Detail, "auto-discovered LAN IP "+autoIP.String()) {
+			t.Fatalf("valid CA auto-missing detail %q missing auto IP %s", c.Detail, autoIP)
+		}
+	} else if c.Status != doctorPass {
+		t.Fatalf("valid CA cert with no uncovered discovered LAN IP = %s (%s), want PASS", c.Status, c.Detail)
 	}
 	if !strings.Contains(c.Detail, "DNS: localhost") {
 		t.Fatalf("valid CA detail missing DNS SAN: %s", c.Detail)
@@ -433,11 +445,19 @@ func TestCheckTLSExpiringSoonWarns(t *testing.T) {
 		time.Now().Add(-time.Hour), time.Now().Add(3*24*time.Hour),
 		[]string{"localhost"}, nil)
 	c := checkTLS(doctorOptions{CertFile: cert, KeyFile: key})
+	// Severity is WARN either way: with a discovered LAN IP the
+	// auto-coverage WARN (DNS cannot validate the IP literal) is
+	// returned before expiry-soon grading; without one, the expiry
+	// WARN surfaces.
 	if c.Status != doctorWarn {
 		t.Fatalf("expiring CA cert = %s (%s), want WARN", c.Status, c.Detail)
 	}
-	if !strings.Contains(c.Detail, "7 days") {
-		t.Fatalf("expiring detail = %s", c.Detail)
+	if autoIP, _ := effectiveAdvertiseIPForCert(""); autoIP != nil {
+		if !strings.Contains(c.Detail, "auto-discovered LAN IP "+autoIP.String()) {
+			t.Fatalf("expiring detail = %s, want auto-coverage WARN naming %s", c.Detail, autoIP)
+		}
+	} else if !strings.Contains(c.Detail, "7 days") {
+		t.Fatalf("expiring detail = %s, want 7-day expiry WARN", c.Detail)
 	}
 }
 
@@ -541,5 +561,172 @@ func TestDoctorCheckADBAndMacOSVersionPaths(t *testing.T) {
 	c := checkADB(2 * time.Second)
 	if c.Status != doctorPass {
 		t.Fatalf("checkADB with stub = %s (%s), want PASS", c.Status, c.Detail)
+	}
+}
+
+func TestEffectiveAdvertiseIPForCert(t *testing.T) {
+	// Explicit values (flag, or env already folded into the flag default
+	// by runDoctor) win and count as explicit.
+	ip, explicit := effectiveAdvertiseIPForCert("192.168.99.10")
+	if !explicit || ip == nil || ip.String() != "192.168.99.10" {
+		t.Fatalf("explicit valid = (%v, %v), want (192.168.99.10, true)", ip, explicit)
+	}
+	// Invalid explicit: no IP to grade (the LAN check WARNs on it), but
+	// still explicit so it never silently becomes the auto address.
+	ip, explicit = effectiveAdvertiseIPForCert("bogus")
+	if !explicit || ip != nil {
+		t.Fatalf("explicit invalid = (%v, %v), want (nil, true)", ip, explicit)
+	}
+	// Empty/blank: the top-ranked auto-discovered LAN endpoint, if any.
+	ranked := transport.RankLANEndpoints(transport.DiscoverLANEndpoints())
+	for _, raw := range []string{"", "  "} {
+		ip, explicit = effectiveAdvertiseIPForCert(raw)
+		if explicit {
+			t.Fatalf("effectiveAdvertiseIPForCert(%q) explicit = true, want false", raw)
+		}
+		if len(ranked) == 0 {
+			if ip != nil {
+				t.Fatalf("effectiveAdvertiseIPForCert(%q) = %v with no LAN endpoints, want nil", raw, ip)
+			}
+		} else if ip == nil || !ip.Equal(ranked[0].IP) {
+			t.Fatalf("effectiveAdvertiseIPForCert(%q) = %v, want top LAN IP %s", raw, ip, ranked[0].IP)
+		}
+	}
+}
+
+func TestCertAdvertiseCoverageSeverities(t *testing.T) {
+	wantIP := net.ParseIP("192.168.99.10")
+	otherIP := net.ParseIP("127.0.0.1")
+	leafWith := func(dns []string, ips []net.IP) *x509.Certificate {
+		return &x509.Certificate{DNSNames: dns, IPAddresses: ips}
+	}
+
+	// Missing explicit IP: FAIL, even when DNS SANs are present.
+	cases := []struct {
+		name     string
+		leaf     *x509.Certificate
+		ip       net.IP
+		explicit bool
+		applies  bool
+		status   string
+		detail   string
+	}{
+		{"explicit missing dns+ip", leafWith([]string{"localhost"}, []net.IP{otherIP}), wantIP, true, true, doctorFail, "192.168.99.10"},
+		{"explicit missing dns only", leafWith([]string{"localhost"}, nil), wantIP, true, true, doctorFail, "explicit --advertise-ip"},
+		{"explicit missing ip only", leafWith(nil, []net.IP{otherIP}), wantIP, true, true, doctorFail, "IP SANs"},
+		{"explicit covered", leafWith([]string{"localhost"}, []net.IP{wantIP}), wantIP, true, false, "", ""},
+		{"explicit covered ip only", leafWith(nil, []net.IP{wantIP}), wantIP, true, false, "", ""},
+		{"auto missing ip only", leafWith(nil, []net.IP{otherIP}), wantIP, false, true, doctorWarn, "auto-discovered LAN IP 192.168.99.10"},
+		{"auto missing no sans", leafWith(nil, nil), wantIP, false, true, doctorWarn, "auto-discovered"},
+		// Auto + DNS SANs: still WARN -- a DNS SAN cannot validate an
+		// IP-literal pairing URL.
+		{"auto missing dns present", leafWith([]string{"localhost"}, []net.IP{otherIP}), wantIP, false, true, doctorWarn, "auto-discovered LAN IP 192.168.99.10"},
+		{"auto missing dns only", leafWith([]string{"localhost"}, nil), wantIP, false, true, doctorWarn, "auto-discovered LAN IP 192.168.99.10"},
+		{"auto covered", leafWith(nil, []net.IP{wantIP}), wantIP, false, false, "", ""},
+		{"nil ip", leafWith(nil, []net.IP{otherIP}), nil, true, false, "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			check, applies := certAdvertiseCoverage(tc.leaf, tc.ip, tc.explicit)
+			if applies != tc.applies {
+				t.Fatalf("applies = %v (%+v), want %v", applies, check, tc.applies)
+			}
+			if !tc.applies {
+				return
+			}
+			if check.ID != "tls" || check.Name != "TLS certificate" {
+				t.Fatalf("check identity = (%q, %q), want (tls, TLS certificate)", check.ID, check.Name)
+			}
+			if check.Status != tc.status {
+				t.Fatalf("status = %s (%s), want %s", check.Status, check.Detail, tc.status)
+			}
+			if tc.detail != "" && !strings.Contains(check.Detail, tc.detail) {
+				t.Fatalf("detail %q missing %q", check.Detail, tc.detail)
+			}
+		})
+	}
+	if _, applies := certAdvertiseCoverage(nil, wantIP, true); applies {
+		t.Fatal("nil leaf must not apply")
+	}
+}
+
+func TestCheckTLSAdvertiseSANCoverage(t *testing.T) {
+	notBefore := time.Now().Add(-time.Hour)
+	notAfter := time.Now().Add(90 * 24 * time.Hour)
+
+	// Explicit --advertise-ip not in the IP SANs: FAIL.
+	cert, key := writeDoctorTestCert(t, notBefore, notAfter,
+		[]string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	c := checkTLS(doctorOptions{CertFile: cert, KeyFile: key, AdvertiseIP: "192.168.99.10"})
+	if c.Status != doctorFail {
+		t.Fatalf("explicit advertise IP missing from SANs = %s (%s), want FAIL", c.Status, c.Detail)
+	}
+	for _, want := range []string{"192.168.99.10", "IP SAN"} {
+		if !strings.Contains(c.Detail, want) {
+			t.Fatalf("explicit-missing detail %q missing %q", c.Detail, want)
+		}
+	}
+
+	// Explicit --advertise-ip covered by an IP SAN: the existing DNS
+	// expectations are preserved and the cert passes.
+	cert, key = writeDoctorTestCert(t, notBefore, notAfter,
+		[]string{"localhost"}, []net.IP{net.ParseIP("192.168.99.10")})
+	c = checkTLS(doctorOptions{CertFile: cert, KeyFile: key, AdvertiseIP: "192.168.99.10"})
+	if c.Status != doctorPass {
+		t.Fatalf("explicit advertise IP covered = %s (%s), want PASS", c.Status, c.Detail)
+	}
+
+	// Explicit IP-only certificate covered by the explicit IP: PASS,
+	// even though the IP is not a host LAN address (the explicit pin,
+	// not LAN matching, is what serve will advertise).
+	cert, key = writeDoctorTestCert(t, notBefore, notAfter,
+		nil, []net.IP{net.ParseIP("192.168.99.10")})
+	c = checkTLS(doctorOptions{CertFile: cert, KeyFile: key, AdvertiseIP: "192.168.99.10"})
+	if c.Status != doctorPass {
+		t.Fatalf("explicit-covered IP-only cert = %s (%s), want PASS", c.Status, c.Detail)
+	}
+
+	// Auto (no --advertise-ip): an IP-only certificate whose IP SANs do
+	// not cover the advertised LAN address WARNs rather than FAILs.
+	// (Hosts with no LAN endpoint still WARN via the pre-existing
+	// no-DNS/no-LAN-IP grading, so the status assertion is hermetic.)
+	cert, key = writeDoctorTestCert(t, notBefore, notAfter,
+		nil, []net.IP{net.ParseIP("127.0.0.1")})
+	c = checkTLS(doctorOptions{CertFile: cert, KeyFile: key})
+	if c.Status != doctorWarn {
+		t.Fatalf("auto advertise IP uncovered IP-only cert = %s (%s), want WARN", c.Status, c.Detail)
+	}
+	if !strings.Contains(c.Detail, "IP SAN") {
+		t.Fatalf("auto-uncovered detail %q missing IP SAN guidance", c.Detail)
+	}
+
+	// Auto + DNS SANs present: still WARN when a LAN IP is discovered
+	// and not covered by an IP SAN -- DNS cannot validate the
+	// IP-literal pairing URL. PASS is allowed only when no (uncovered)
+	// LAN IP is discovered.
+	cert, key = writeDoctorTestCert(t, notBefore, notAfter,
+		[]string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	c = checkTLS(doctorOptions{CertFile: cert, KeyFile: key})
+	if autoIP, _ := effectiveAdvertiseIPForCert(""); autoIP != nil && !autoIP.Equal(net.ParseIP("127.0.0.1")) {
+		if c.Status != doctorWarn {
+			t.Fatalf("DNS-present auto advertise IP uncovered cert = %s (%s), want WARN", c.Status, c.Detail)
+		}
+		for _, want := range []string{"auto-discovered LAN IP " + autoIP.String(), "IP SAN"} {
+			if !strings.Contains(c.Detail, want) {
+				t.Fatalf("DNS-present auto-missing detail %q missing %q", c.Detail, want)
+			}
+		}
+	} else if c.Status != doctorPass {
+		t.Fatalf("DNS-present auto cert with no uncovered discovered LAN IP = %s (%s), want PASS", c.Status, c.Detail)
+	}
+
+	// Invalid explicit --advertise-ip: coverage is skipped here (the
+	// LAN check owns that diagnostic) and the otherwise-valid DNS cert
+	// keeps its PASS.
+	cert, key = writeDoctorTestCert(t, notBefore, notAfter,
+		[]string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	c = checkTLS(doctorOptions{CertFile: cert, KeyFile: key, AdvertiseIP: "bogus"})
+	if c.Status != doctorPass {
+		t.Fatalf("invalid explicit advertise IP = %s (%s), want PASS (LAN check WARNs separately)", c.Status, c.Detail)
 	}
 }

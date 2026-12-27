@@ -293,6 +293,16 @@ func (s *Server) MicStreamSubscribers() int {
 	return s.micStreamHub.SubscriberCount()
 }
 
+// MicStreamDroppedChunks returns how many mic-stream chunks were dropped
+// because a slow subscriber's bounded channel was full. Nil-safe: a server
+// without a hub reports zero.
+func (s *Server) MicStreamDroppedChunks() uint64 {
+	if s == nil || s.micStreamHub == nil {
+		return 0
+	}
+	return s.micStreamHub.DroppedChunks()
+}
+
 // publishQ72MToMicStream mirrors the host decode in cmd/opencloudxr's
 // OnMicAudio (PCM16 little-endian straight through, mu-law via the shared
 // tables) into the stream hub. It runs only when the hub has subscribers,

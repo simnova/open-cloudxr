@@ -169,6 +169,7 @@
     <div class="meter" role="img" aria-label="Live microphone RMS level"><div id="micLevelBar" class="meterFill"></div></div>
     <strong id="micRmsLabel" style="font-family:ui-monospace,monospace; min-width:56px; text-align:right;">0%</strong>
     <button id="micMuteBtn" type="button">Mute Mic</button>
+    <span id="micStreamStatus" class="pill muted" title="Mic stream subscribers (STT clients) and dropped chunks (read-only)">Idle</span>
   </div>
   <div class="sub" id="micSub" style="margin-top:8px;">0 mic packets · 0 voiced</div>
   <div id="micMsg" class="msg"></div>
@@ -189,7 +190,7 @@
 
 <script type="module">
 import { renderQRSVG } from './qr-svg.mjs';
-import { authBadgeText, formatHealthTierBadge, formatUptime, ltrBadge, streamHealthBadge, wifiBadge } from './dashboard-helpers.mjs';
+import { authBadgeText, formatHealthTierBadge, formatMicStreamStatus, formatUptime, ltrBadge, streamHealthBadge, wifiBadge } from './dashboard-helpers.mjs';
 const $ = (id) => document.getElementById(id);
 const authToken = new URLSearchParams(location.search).get('token') || '';
 const authHeaders = (extra = {}) => (authToken ? { ...extra, 'X-OpenCloudXR-Token': authToken } : extra);
@@ -373,6 +374,9 @@ async function poll() {
     const micMuted = s.audioMicMuted === true;
     $('micMuteBtn').textContent = micMuted ? 'Unmute Mic' : 'Mute Mic';
     $('micMuteBtn').classList.toggle('micMuted', micMuted);
+    const micStream = formatMicStreamStatus(s);
+    $('micStreamStatus').textContent = micStream.text;
+    $('micStreamStatus').className = 'pill ' + micStream.level;
     $('fovVal').textContent = `Tier ${s.foveationTier || 0}`;
     $('fovSub').textContent = `k = ${(s.foveationK || 0).toFixed(2)}`;
 

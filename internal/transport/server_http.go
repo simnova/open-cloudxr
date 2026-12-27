@@ -469,6 +469,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 			"# TYPE opencloudxr_audio_downlink_packets_total counter\nopencloudxr_audio_downlink_packets_total %d\n"+
 			"# HELP opencloudxr_audio_mic_packets_total Total 48 kHz Q72M microphone datagrams received.\n"+
 			"# TYPE opencloudxr_audio_mic_packets_total counter\nopencloudxr_audio_mic_packets_total %d\n"+
+			"# HELP opencloudxr_mic_stream_subscribers Current number of live GET /api/mic/stream subscribers.\n"+
+			"# TYPE opencloudxr_mic_stream_subscribers gauge\nopencloudxr_mic_stream_subscribers %d\n"+
+			"# HELP opencloudxr_mic_stream_dropped_chunks_total Total mic stream chunks dropped because a subscriber channel was full.\n"+
+			"# TYPE opencloudxr_mic_stream_dropped_chunks_total counter\nopencloudxr_mic_stream_dropped_chunks_total %d\n"+
 			"# HELP opencloudxr_haptics_sent_total Total Q72H controller haptic pulses sent.\n"+
 			"# TYPE opencloudxr_haptics_sent_total counter\nopencloudxr_haptics_sent_total %d\n"+
 			"# HELP opencloudxr_target_bitrate_bps Current AIMD target bitrate per eye in bits/sec.\n"+
@@ -491,7 +495,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 			"# TYPE opencloudxr_health_tier gauge\nopencloudxr_health_tier %d\n",
 		conn, st.PosesReceived, st.InputsReceived, st.FeedbackPackets,
 		st.FramesSent[0], st.FramesSent[1], st.FramesDropped[0], st.FramesDropped[1],
-		st.AudioDownPackets, st.AudioMicPackets, st.HapticsSent,
+		st.AudioDownPackets, st.AudioMicPackets, st.MicStreamSubscribers, st.MicStreamDroppedChunks, st.HapticsSent,
 		st.TargetBitrateBps, st.RenderScalePct, st.HostFPS, st.FoveationK,
 		ltrRecoveryTotal, ltrAckTotal, ltrFallbackTotal,
 		health.FrameDropRate, tierCode,
