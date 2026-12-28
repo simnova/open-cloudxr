@@ -306,12 +306,16 @@ func (s *Server) onDatagram(sess *webtransport.Session, sessGen uint64, dg []byt
 		}
 		s.audioMicPackets.Add(1)
 		s.audioMicLastCodec.Store(uint32(hdr.Codec))
-		if hdr.Flags&AudioFlagVAD != 0 {
-			s.audioMicVoicedPackets.Add(1)
-		}
-		s.audioMicBytesWritten.Add(uint64(len(payload)))
-		micCb := s.cfg.OnMicAudio
+		// Muted packets count as received (above) but never as voiced or
+		// written: their samples are dropped before any sink.
 		muted := s.audioMicMuted.Load()
+		if !muted {
+			if hdr.Flags&AudioFlagVAD != 0 {
+				s.audioMicVoicedPackets.Add(1)
+			}
+			s.audioMicBytesWritten.Add(uint64(len(payload)))
+		}
+		micCb := s.cfg.OnMicAudio
 		if muted {
 			// Phase 8 clinician mute: drop the samples before the mic-out
 			// sink, URL bridge, or spatial mixer can consume them, and zero

@@ -21,6 +21,10 @@ export const AUDIO_FLAG = Object.freeze({
   CHIME_MIX: 1 << 2,
 });
 
+// Upper bound on concealment frames synthesized for one downlink sequence gap
+// (50/100/200 ms at 5/10/20 ms framing) so a huge jump cannot flood the worklet.
+const MAX_PLC_FRAMES = 10;
+
 const MAGIC_Q72A = new Uint8Array([0x51, 0x37, 0x32, 0x41]); // 'Q72A'
 const MAGIC_Q72M = new Uint8Array([0x51, 0x37, 0x32, 0x4d]); // 'Q72M'
 
@@ -732,15 +736,18 @@ export class Q72AudioEngine {
     } catch {
       return;
     }
-    // Sequence guard: drop late/reordered datagrams and synthesize a smooth 10 ms
-    // decaying PLC fade on single-packet loss so audio never clicks or jumps backward.
+    // Sequence guard: drop late/reordered datagrams and synthesize one
+    // decaying PLC frame per missing packet (diff - 1, capped at MAX_PLC_FRAMES), each
+    // as long as the arriving frame (5/10/20 ms). The fade carries across frames so
+    // audio never clicks or jumps backward.
     if (this.lastRxSeq > 0) {
       const diff = (pkt.seq - this.lastRxSeq) | 0;
       if (diff <= 0 && diff > -1000) {
         this.rxReordered++;
         return;
       }
-      if ((diff === 2 || diff === 3) && pkt.samplesPerCh <= 480) {
+      const plcFrames = Math.min(diff - 1, MAX_PLC_FRAMES);
+      for (let f = 0; f < plcFrames; f++) {
         const plcL = new Float32Array(pkt.samplesPerCh);
         const plcR = new Float32Array(pkt.samplesPerCh);
         let vL = this.lastTailL;
@@ -925,8 +932,11 @@ export class Q72AudioEngine {
             timestamp: Math.round((this.micRtpTs * 1_000_000) / AUDIO_SAMPLE_RATE),
             data: mono,
           });
-          this.opusEnc.encode(ad);
-          ad.close();
+          try {
+            this.opusEnc.encode(ad);
+          } finally {
+            ad.close();
+          }
           return;
         } catch {
           this.useOpusMic = false;
