@@ -6,6 +6,7 @@ package transport
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"math"
@@ -121,6 +122,24 @@ func TestPhase8MicAPIAuthMuteUnmuteAndStatus(t *testing.T) {
 		t.Fatalf("/api/status missing audioMicMuted:true: %s", status)
 	}
 
+	// While muted a stale non-zero RMS publish must not override the muted
+	// zero (callback may race mute). RMS round-trip is verified after unmute.
+	srv.SetMicRMS(0.5)
+	if got := srv.MicRMS(); got != 0 {
+		t.Fatalf("MicRMS() while muted = %v, want 0", got)
+	}
+
+	// Unmute with the session token.
+	if code, body := phase8PostMic(t, base, secret, `{"muted":false}`); code != http.StatusOK {
+		t.Fatalf("POST /api/mic unmute = %d (%s), want 200", code, body)
+	}
+	if srv.MicMuted() {
+		t.Fatal("MicMuted() = true after unmute")
+	}
+	if srv.Status().AudioMicMuted {
+		t.Fatal("Status().AudioMicMuted = true after unmute")
+	}
+
 	// RMS round-trips through the atomic word and the status snapshot.
 	srv.SetMicRMS(0.5)
 	if got := srv.MicRMS(); got != 0.5 {
@@ -141,17 +160,6 @@ func TestPhase8MicAPIAuthMuteUnmuteAndStatus(t *testing.T) {
 		if got := srv.MicRMS(); got != tc.want {
 			t.Fatalf("SetMicRMS(%v) -> %v, want %v", tc.in, got, tc.want)
 		}
-	}
-
-	// Unmute with the session token.
-	if code, body := phase8PostMic(t, base, secret, `{"muted":false}`); code != http.StatusOK {
-		t.Fatalf("POST /api/mic unmute = %d (%s), want 200", code, body)
-	}
-	if srv.MicMuted() {
-		t.Fatal("MicMuted() = true after unmute")
-	}
-	if srv.Status().AudioMicMuted {
-		t.Fatal("Status().AudioMicMuted = true after unmute")
 	}
 }
 
@@ -234,5 +242,110 @@ func TestPhase8PCM16RMS(t *testing.T) {
 	}
 	if got := PCM16RMS([]int16{32767, -32768, 32767, -32768}); got < 0.99 || got > 1 {
 		t.Fatalf("PCM16RMS(full scale) = %v, want ~1", got)
+	}
+}
+
+// TestPhase8MuteRaceDuringCallbackDoesNotLeakToMicStream reproduces the
+// clinician-mute race: the Q72M receive path snapshots muted=false, the
+// OnMicAudio callback observes mute and drops (as cmd_serve.go does), but the
+// /api/mic/stream fan-out must NOT publish live PCM with the stale unmuted
+// snapshot. Deterministic: the callback flips mute during the window between
+// the snapshot and the fan-out publish.
+func TestPhase8MuteRaceDuringCallbackDoesNotLeakToMicStream(t *testing.T) {
+	var sinkCalls atomic.Int32
+	var srv *Server
+	var err error
+	srv, err = NewServer(ServerConfig{
+		HTTPAddr: "127.0.0.1:0",
+		WTAddr:   "127.0.0.1:0",
+		OnMicAudio: func(_ AudioHeader, _ []byte) {
+			// Simulate cmd_serve.go: mute turned on between the receive-path
+			// snapshot and this callback. The real callback drops the local
+			// sink and zeros RMS when it observes mute.
+			srv.SetMicMuted(true)
+			srv.SetMicRMS(0)
+			sinkCalls.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.mu.Lock()
+	srv.sessGen = 7
+	srv.mu.Unlock()
+
+	sub, err := srv.micStreamHub.Subscribe(48000)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer srv.micStreamHub.Unsubscribe(sub)
+
+	// A loud PCM16 frame so silence is unambiguous.
+	pcm := make([]int16, 240)
+	for i := range pcm {
+		pcm[i] = 12000
+	}
+	payload := make([]byte, 240*2)
+	for i, v := range pcm {
+		binary.LittleEndian.PutUint16(payload[i*2:], uint16(v))
+	}
+	var buf [1200]byte
+	n, err := EncodeQ72M(&buf, AudioHeader{Seq: 1, Codec: AudioCodecPCM16, SamplesPerCh: 240}, payload)
+	if err != nil {
+		t.Fatalf("EncodeQ72M: %v", err)
+	}
+
+	// Frame arrives with muted=false at snapshot time; the callback flips
+	// mute before publishQ72MToMicStream runs.
+	srv.onDatagram(nil, 7, buf[:n])
+
+	if sinkCalls.Load() != 1 {
+		t.Fatalf("OnMicAudio calls = %d, want 1", sinkCalls.Load())
+	}
+	if got := srv.MicRMS(); got != 0 {
+		t.Fatalf("MicRMS() after mute-race callback = %v, want 0", got)
+	}
+
+	select {
+	case chunk := <-sub.Chan():
+		got := make([]int16, len(chunk)/2)
+		for i := range got {
+			got[i] = int16(binary.LittleEndian.Uint16(chunk[i*2:]))
+		}
+		for i, v := range got {
+			if v != 0 {
+				t.Fatalf("mic stream leaked live PCM at sample %d: got %d, want 0 (mute-race must publish silence)", i, v)
+			}
+		}
+		if len(got) != len(pcm) {
+			t.Fatalf("silence chunk samples = %d, want %d", len(got), len(pcm))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for mic stream chunk")
+	}
+}
+
+// TestPhase8SetMicRMSIgnoredWhileMuted ensures a stale/non-zero RMS publish
+// cannot overwrite the clinician-muted zero level (the callback may compute
+// RMS before observing mute, then store it after mute zeroed the meter).
+func TestPhase8SetMicRMSIgnoredWhileMuted(t *testing.T) {
+	srv := startPhase8Server(t, ServerConfig{})
+	srv.SetMicMuted(true)
+	srv.SetMicRMS(0)
+	// Simulate a racing callback publishing a non-zero level after mute.
+	srv.SetMicRMS(0.8)
+	if got := srv.MicRMS(); got != 0 {
+		t.Fatalf("MicRMS() = %v while muted, want 0", got)
+	}
+	// Negative/NaN still clamp to 0 while muted.
+	srv.SetMicRMS(float32(math.NaN()))
+	if got := srv.MicRMS(); got != 0 {
+		t.Fatalf("MicRMS() = %v after NaN while muted, want 0", got)
+	}
+	// After unmute, normal RMS publishes work again.
+	srv.SetMicMuted(false)
+	srv.SetMicRMS(0.5)
+	if got := srv.MicRMS(); got != 0.5 {
+		t.Fatalf("MicRMS() after unmute = %v, want 0.5", got)
 	}
 }
