@@ -246,11 +246,105 @@ function truncateSpoken(text, maxWords = 35) {
   return words.slice(0, maxWords).join(" ").replace(/[,\s]+$/, "") + ".";
 }
 
+// Stage-direction rule for asterisk spans, applied before unwrapping
+// emphasis: a *...* / **...** span whose first word is a physical-action
+// verb the actor performs (nods, points, sighs, winces, shrugs, waves,
+// shakes/shook, gestures, smiles, laughs, coughs, touches/clutches his
+// chest, leans, tilts, raises, ...) is a stage direction and is dropped
+// whole. Every other span is Markdown emphasis: markers are stripped and
+// the words kept, so "*not* gone" stays "not gone" and "**left jaw**"
+// stays "left jaw". Spans containing a negation (not/no/never/n't) are
+// always kept as emphasis. A few everyday verbs (look/walk/sit/stand/step/
+// turn/clear/hold) are stage directions only with a directional/body-part
+// complement ("looks away", "steps back", "clears throat", "holds his
+// chest"), so emphasised speech such as "**walking** makes it worse" or
+// "**hold on**" is still kept.
+const STAGE_DIRECTION_LEADING_VERBS = new Set([
+  "nod", "nods", "nodding", "nodded",
+  "shake", "shakes", "shaking", "shook",
+  "point", "points", "pointing", "pointed",
+  "gesture", "gestures", "gesturing", "gestured",
+  "wave", "waves", "waving", "waved",
+  "shrug", "shrugs", "shrugging", "shrugged",
+  "sigh", "sighs", "sighing", "sighed",
+  "wince", "winces", "wincing", "winced",
+  "cough", "coughs", "coughing", "coughed",
+  "laugh", "laughs", "laughing", "laughed",
+  "smile", "smiles", "smiling", "smiled",
+  "frown", "frowns", "frowning", "frowned",
+  "grimace", "grimaces", "grimacing", "grimaced",
+  "flinch", "flinched", "flinching", "flinches",
+  "swallow", "swallowed", "swallowing", "swallows",
+  "gasp", "gasped", "gasping", "gasps",
+  "pant", "panted", "panting", "pants",
+  "sob", "sobbed", "sobbing", "sobs",
+  "groan", "groaned", "groaning", "groans",
+  "sniff", "sniffed", "sniffing", "sniffs",
+  "breathe", "breathed", "breathing", "breathes",
+  "touch", "touched", "touching", "touches",
+  "clutch", "clutched", "clutching", "clutches",
+  "grab", "grabbed", "grabbing", "grabs",
+  "clasp", "clasped", "clasping", "clasps",
+  "press", "pressed", "pressing", "presses",
+  "place", "placed", "placing", "places",
+  "pat", "patted", "patting", "pats",
+  "rub", "rubbed", "rubbing", "rubs",
+  "scratch", "scratched", "scratching", "scratches",
+  "lean", "leaned", "leaning", "leans",
+  "glance", "glanced", "glancing", "glances",
+  "tilt", "tilted", "tilting", "tilts",
+  "raise", "raised", "raising", "raises",
+  "lift", "lifted", "lifting", "lifts",
+  "lower", "lowered", "lowering", "lowers",
+  "bow", "bowed", "bowing", "bows",
+  "blink", "blinked", "blinking", "blinks",
+  "wipe", "wiped", "wiping", "wipes",
+  "shift", "shifted", "shifting", "shifts",
+  "reach", "reached", "reaching", "reaches",
+  "tremble", "trembled", "trembling", "trembles",
+  "shiver", "shivered", "shivering", "shivers",
+  "furrow", "furrowed", "furrowing", "furrows",
+  "cross", "crossed", "crossing", "crosses",
+  "fold", "folded", "folding", "folds",
+]);
+// Everyday verbs that are stage directions only with a directional or
+// body-part complement: first word -> allowed second words.
+const STAGE_DIRECTION_PHRASE_VERBS = {
+  look: ["away", "up", "down", "around", "at", "over", "back", "toward", "towards"],
+  looks: ["away", "up", "down", "around", "at", "over", "back", "toward", "towards"],
+  looking: ["away", "up", "down", "around", "at", "over", "back", "toward", "towards"],
+  walk: ["to", "back", "away", "around", "over", "toward", "towards"],
+  walks: ["to", "back", "away", "around", "over", "toward", "towards"],
+  walking: ["to", "back", "away", "around", "over", "toward", "towards"],
+  sit: ["down", "up"],
+  sits: ["down", "up"],
+  sitting: ["down", "up"],
+  stand: ["up", "back"],
+  stands: ["up", "back"],
+  standing: ["up", "back"],
+  step: ["back", "forward", "away", "aside"],
+  steps: ["back", "forward", "away", "aside"],
+  stepping: ["back", "forward", "away", "aside"],
+  clear: ["throat"],
+  clears: ["throat"],
+  clearing: ["throat"],
+  turn: ["to", "toward", "towards", "away", "back", "around"],
+  turns: ["to", "toward", "towards", "away", "back", "around"],
+  turning: ["to", "toward", "towards", "away", "back", "around"],
+  hold: ["his", "her", "their", "chest", "head", "hand", "hands"],
+  holds: ["his", "her", "their", "chest", "head", "hand", "hands"],
+  holding: ["his", "her", "their", "chest", "head", "hand", "hands"],
+};
+
 // Extract the animation from the raw LLM text, then remove EVERY
-// bracketed/asterisk stage direction so none is ever spoken. The live model
+// bracketed stage direction so none is ever spoken. The live model
 // emits bare tags like [point_chest] / [nod] (not just [anim:...]), so the
 // cleaner must be format-agnostic: any [...] token is a direction, never
-// speech. The last valid anim tag wins; otherwise the caller fallback holds.
+// speech. Asterisk spans follow the stage-direction rule above: real
+// directions (*nods*, **points to chest**) are dropped, emphasis
+// (*not*, **left jaw**, **Blood pressure**) is unwrapped with its words
+// kept, and no asterisk is ever spoken. The last valid anim tag wins;
+// otherwise the caller fallback holds.
 function extractAnimTag(text, fallbackAnim) {
   let anim = fallbackAnim;
   const tagRe = /\[\s*(?:anim\s*:\s*)?([A-Za-z_]+)\s*\]/g;
@@ -261,11 +355,38 @@ function extractAnimTag(text, fallbackAnim) {
   }
   const cleaned = String(text ?? "")
     .replace(tagRe, " ")
-    .replace(/\*\*?([^*]+)\*\*?/g, " ") // *nods*, **points**, etc.
+    .replace(
+      /\*\*\*([^*]+?)\*\*\*|\*\*([^*]+?)\*\*|\*([^*]+?)\*/g,
+      (match, triple, double, single, offset, full) => {
+        const inner = String(triple ?? double ?? single ?? "").trim();
+        const before = full[offset - 1] ?? "";
+        const after = full[offset + match.length] ?? "";
+        const wordChar = (c) => /[A-Za-z0-9]/.test(c ?? "");
+        // Pad only where the span abuts a word char, so "**left jaw**."
+        // unwraps to "left jaw." (no space before the period) while a
+        // dropped span between two words still separates them.
+        const dropped = wordChar(before) && wordChar(after) ? " " : "";
+        if (!inner) return dropped;
+        const pad = (wordChar(before) && wordChar(inner[0]) ? " " : "") +
+          inner +
+          (wordChar(inner[inner.length - 1]) && wordChar(after) ? " " : "");
+        if (/\b(?:not|no|never)\b|n't/i.test(inner)) return pad;
+        const words = inner.toLowerCase().match(/[a-z']+/g) ?? [];
+        const first = words[0] ?? "";
+        if (STAGE_DIRECTION_LEADING_VERBS.has(first)) return dropped;
+        const complements = STAGE_DIRECTION_PHRASE_VERBS[first];
+        if (Array.isArray(complements) && complements.includes(words[1] ?? "")) return dropped;
+        return pad;
+      },
+    ) // *...* / **...** emphasis kept, *nods* stage directions dropped
+    .replace(/\*/g, "") // stray/unbalanced asterisks are never spoken
     .replace(/\([^()]{0,80}\)/g, " ") // (sighs), (points at chest), mid-sentence too
     .replace(/\banim(ation)?\s*:\s*[a-z_]+\b/gi, " ") // Anim: nod leftovers
     .replace(/^["“”']+|["“”']+$/g, "")
     .replace(/\s+/g, " ")
+    .replace(/([.!?])(?:[ \t]+[.!?])+/g, "$1") // "Sentence. *winces*. Next" -> one stop
+    .replace(/\s+([.,?!;:])/g, "$1") // a dropped span before "." leaves no gap
+    .replace(/^[.,?!;:]\s*/, "") // "*nods*. Sentence" -> "Sentence"
     .trim();
   return { text: cleaned, anim };
 }
