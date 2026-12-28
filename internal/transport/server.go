@@ -524,13 +524,24 @@ func (s *Server) SetMicMuted(muted bool) { s.audioMicMuted.Store(muted) }
 
 // SetMicRMS publishes the smoothed microphone RMS level, clamped to 0..1.
 // Stores math.Float32bits in one atomic word so readers never tear.
+// A non-zero level is never published while clinician-muted: a mic callback
+// may compute RMS before observing mute and then attempt to store it after
+// handleMic/receive-path zeroed the meter.
 func (s *Server) SetMicRMS(rms float32) {
 	if rms < 0 || math.IsNaN(float64(rms)) { // NaN or negative
 		rms = 0
 	} else if rms > 1 {
 		rms = 1
 	}
+	if rms != 0 && s.audioMicMuted.Load() {
+		s.audioMicRmsBits.Store(0)
+		return
+	}
 	s.audioMicRmsBits.Store(math.Float32bits(rms))
+	// Close the window where mute landed between the check and the store.
+	if rms != 0 && s.audioMicMuted.Load() {
+		s.audioMicRmsBits.Store(0)
+	}
 }
 
 // MicRMS returns the last published 0..1 microphone RMS level.

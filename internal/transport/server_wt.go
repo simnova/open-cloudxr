@@ -332,7 +332,12 @@ func (s *Server) onDatagram(sess *webtransport.Session, sessGen uint64, dg []byt
 		// nil above, so MicSink/bridge/spatial remain untouched) and skips
 		// all work when nobody is subscribed. Runs after unlock, holds only
 		// the hub lock briefly, and never does HTTP I/O.
-		s.publishQ72MToMicStream(hdr, payload, muted)
+		//
+		// The mute decision is authoritative for fan-out: if mute was set
+		// after the receive-path snapshot but before publish (e.g. the
+		// OnMicAudio callback observed the mute and dropped the local sink),
+		// re-read so live PCM never reaches /api/mic/stream on that race.
+		s.publishQ72MToMicStream(hdr, payload, muted || s.audioMicMuted.Load())
 
 	case len(dg) == CombinedLen:
 		pose, in, err := DecodeCombined(dg)
