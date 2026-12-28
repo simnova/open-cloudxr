@@ -226,7 +226,7 @@ func (s *Server) aimdTick(st *aimdState, nowMs float64) (uint32, bool, bool) {
 			// published rate if QUIC drops had lowered it, instead of
 			// jumping up to the controller's untouched target.
 			st.pacedNoFb = false
-			s.ctrl.LowerBitrate(float64(st.curBps))
+			s.ctrl.LowerBitrate(float64(st.curBps), nowMs)
 			st.curBps = ceilBps
 		}
 		// Separate baseline Wi-Fi RTT from real queuing inflation (Copa/BBR style):

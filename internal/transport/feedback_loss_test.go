@@ -215,3 +215,25 @@ func flAssertSlope(t *testing.T, i int, prev, bps uint32) {
 		t.Fatalf("tick %d jumped %d -> %d, want at most %.0f", i, prev, bps, limit)
 	}
 }
+
+// The controller does not tick while a new session is paced without feedback.
+// Its first tick back must not apply that whole gap's recovery at once.
+func TestFirstFeedbackAfterReconnectKeepsRecoverySlope(t *testing.T) {
+	f := newFLSim(t)
+	f.warm()
+	f.srv.mu.Lock()
+	f.srv.sessGen++
+	f.srv.resetFeedbackLocked()
+	f.srv.mu.Unlock()
+	var prev uint32
+	for i := 0; i < 10; i++ {
+		f.srv.netDrops[0].Add(1)
+		prev, _ = f.tick()
+	}
+	for i := 0; i < 50; i++ {
+		f.feedback(10, 0)
+		bps, _ := f.tick()
+		flAssertSlope(t, i, prev, bps)
+		prev = bps
+	}
+}
