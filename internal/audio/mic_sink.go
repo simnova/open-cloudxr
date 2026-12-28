@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -116,6 +117,22 @@ func (m *MicSink) BytesWritten() int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.dataBytes
+}
+
+// SamplesWritten returns the number of PCM16 samples written so far (the WAV
+// header is never included).
+func (m *MicSink) SamplesWritten() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.dataBytes / 2
+}
+
+// Duration returns the playback duration of the PCM data written so far,
+// based on 48 kHz mono PCM16 samples (the WAV header is never included).
+func (m *MicSink) Duration() time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return time.Duration(m.dataBytes/2) * time.Second / MicSinkSampleRate
 }
 
 // Close patches the WAV sizes (when applicable), closes the file, and makes
