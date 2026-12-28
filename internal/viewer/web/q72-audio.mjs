@@ -605,6 +605,7 @@ export class Q72AudioEngine {
     this.micLevel = 0;
     this.lastDownlinkCodec = -1;
     this.workletUrl = null;
+    this._generation = 0;
     this._lastResumeTryMs = 0;
     // Raw Q72A packets held while AudioContext is not running (max 60 ms).
     this._preRoll = [];
@@ -622,6 +623,25 @@ export class Q72AudioEngine {
     const q = this._preRoll;
     this._preRoll = [];
     for (let i = 0; i < q.length; i++) this._playDownlink(q[i]);
+  }
+
+  // Stop every track of a stream obtained by one start attempt. Tolerates
+  // fakes/streams without getTracks and tracks whose stop() throws.
+  _stopStreamTracks(stream) {
+    if (!stream) return;
+    let tracks;
+    try {
+      tracks = typeof stream.getTracks === 'function' ? stream.getTracks() : [];
+    } catch {
+      return;
+    }
+    for (const tr of tracks || []) {
+      try { tr.stop(); } catch { /* already stopped */ }
+    }
+  }
+
+  _closeEncoder(encoder) {
+    try { encoder?.close?.(); } catch { /* noop */ }
   }
 
   // Call synchronously inside user click gesture so Quest Browser unlocks AudioContext.
@@ -643,9 +663,23 @@ export class Q72AudioEngine {
       return;
     }
     this.running = true;
+    const gen = ++this._generation;
     const blob = new Blob([WORKLET_SRC], { type: 'application/javascript' });
     this.workletUrl = URL.createObjectURL(blob);
     await this.ctx.audioWorklet.addModule(this.workletUrl);
+    if (gen !== this._generation || !this.ctx) {
+      // Stopped (or superseded by a newer start) while the worklet loaded:
+      // do not create nodes or start the mic on a torn-down context. If the
+      // caller already requested a mic stream, release it whenever it
+      // settles so a late permission grant cannot leave the mic live; the
+      // guard keeps a stream already claimed by a newer start untouched.
+      if (enableMic && micStreamPromise) {
+        Promise.resolve(micStreamPromise).then((s) => {
+          if (s && s !== this.micStream) this._stopStreamTracks(s);
+        }, () => {});
+      }
+      return;
+    }
 
     if (enableSpeaker) {
       this.playNode = new AudioWorkletNode(this.ctx, 'q72-playout', {
@@ -831,17 +865,37 @@ export class Q72AudioEngine {
 
   async startMic({ micStreamPromise = null, micCodec = null, aec = false } = {}) {
     if (this.micActive || !this.ctx) return;
+    // Generation for this attempt: stop()/stopMic() and any newer start
+    // bump it, so a start still awaiting the stream or encoder support when
+    // teardown/restart happens can tell it is stale, release what it
+    // obtained, and return instead of resurrecting a stopped mic. Gating on
+    // generation (not `running`) keeps direct startMic calls with a context
+    // but running=false working, as existing callers/tests rely on.
+    const gen = ++this._generation;
+    const isStale = () => gen !== this._generation || !this.ctx;
+    const discardStaleStream = (stream) => {
+      this._stopStreamTracks(stream);
+      if (this.micStream === stream) this.micStream = null;
+    };
+    // Keep the obtained stream in a local until every await has passed, so
+    // a stale attempt can release exactly its own stream and never stop or
+    // overwrite the stream of a newer start.
+    let stream = null;
     // The click handler may have already called getUserMedia inside the user
     // gesture (pre-XR, so Quest Browser applies the constraints). Await it here:
     // a null/denied stream must return cleanly and never disturb speaker audio
     // or the video pipeline.
     if (micStreamPromise) {
       try {
-        this.micStream = await micStreamPromise;
+        stream = await micStreamPromise;
       } catch {
-        this.micStream = null;
+        stream = null;
       }
-      if (!this.micStream) {
+      if (isStale()) {
+        discardStaleStream(stream);
+        return;
+      }
+      if (!stream) {
         this.onLog('audio mic: stream unavailable or permission denied');
         return;
       }
@@ -852,7 +906,7 @@ export class Q72AudioEngine {
         return;
       }
       try {
-        this.micStream = await mediaDevices.getUserMedia({
+        stream = await mediaDevices.getUserMedia({
           audio: {
             // AEC off by default: it adds latency and can notch the user's own
             // voice. ?aec=1 opts back in for speaker-heavy setups.
@@ -868,11 +922,16 @@ export class Q72AudioEngine {
         this.onLog(`audio mic denied/unavailable: ${e?.message || e}`);
         return;
       }
+      if (isStale()) {
+        discardStaleStream(stream);
+        return;
+      }
     }
 
     // Prefer Opus WebCodecs encoder if supported, otherwise fall back to zero-latency G.711 u-law.
     // The host advertises 'mulaw' when it has no Opus decoder (zero-CGO native Go path).
     this.useOpusMic = false;
+    let encoder = null;
     if (micCodec !== 'mulaw' && typeof globalThis.AudioEncoder === 'function') {
       try {
         const sup = await AudioEncoder.isConfigSupported({
@@ -881,8 +940,12 @@ export class Q72AudioEngine {
           numberOfChannels: 1,
           bitrate: 32000,
         });
+        if (isStale()) {
+          discardStaleStream(stream);
+          return;
+        }
         if (sup && sup.supported) {
-          this.opusEnc = new AudioEncoder({
+          encoder = new AudioEncoder({
             output: (chunk) => {
               const payload = new Uint8Array(chunk.byteLength);
               chunk.copyTo(payload);
@@ -893,7 +956,8 @@ export class Q72AudioEngine {
               this.useOpusMic = false;
             },
           });
-          this.opusEnc.configure({
+          this.opusEnc = encoder;
+          encoder.configure({
             codec: 'opus',
             sampleRate: AUDIO_SAMPLE_RATE,
             numberOfChannels: 1,
@@ -903,11 +967,21 @@ export class Q72AudioEngine {
           this.useOpusMic = true;
         }
       } catch {
-        this.useOpusMic = false;
+        if (!isStale()) this.useOpusMic = false;
       }
     }
 
-    this.micSource = this.ctx.createMediaStreamSource(this.micStream);
+    if (isStale()) {
+      // Covers isConfigSupported rejecting while stale, where the catch
+      // above falls through instead of returning at the in-try check.
+      this._closeEncoder(encoder);
+      if (encoder && this.opusEnc === encoder) this.opusEnc = null;
+      discardStaleStream(stream);
+      return;
+    }
+
+    this.micStream = stream;
+    this.micSource = this.ctx.createMediaStreamSource(stream);
     this.capNode = new AudioWorkletNode(this.ctx, 'q72-capture', {
       numberOfInputs: 1,
       numberOfOutputs: 0,
@@ -971,14 +1045,19 @@ export class Q72AudioEngine {
   }
 
   stopMic() {
+    // Invalidate any start/startMic still awaiting the mic stream or
+    // encoder support: when it resumes it must release what it obtained
+    // instead of resurrecting the mic. Stale-attempt cleanup deliberately
+    // does not call stopMic(), which would also tear down a newer start.
+    this._generation++;
     this.micActive = false;
     try { this.micSource?.disconnect(); } catch { /* noop */ }
     try { this.capNode?.disconnect(); } catch { /* noop */ }
     if (this.micStream) {
-      for (const tr of this.micStream.getTracks()) tr.stop();
+      this._stopStreamTracks(this.micStream);
       this.micStream = null;
     }
-    try { this.opusEnc?.close(); } catch { /* noop */ }
+    this._closeEncoder(this.opusEnc);
     this.opusEnc = null;
   }
 
