@@ -12,7 +12,7 @@ package encoder
 //
 // Backend priority (highest first): NVIDIA NVENC (hevc_nvenc) -> Linux
 // VA-API (hevc_vaapi) -> Intel QSV (hevc_qsv) -> software libx265 -> pure-Go
-// synthetic Annex-B test-double (used when ffmpeg is unavailable, or when a
+// synthetic test-double (used when ffmpeg is unavailable, or when a
 // detected hardware encoder fails to initialise at runtime).
 
 import (
@@ -35,9 +35,9 @@ var errSessionClosed = errors.New("encoder: session closed")
 type Backend int
 
 const (
-	// BackendSoftware is the pure-Go synthetic Annex-B test-double: it emits
-	// structurally valid HEVC access units (Annex-B start codes, VPS/SPS/PPS
-	// on key frames, HVCC) with deterministic filler payloads. It needs no
+	// BackendSoftware is the pure-Go synthetic test-double: it emits
+	// structurally valid length-prefixed HEVC access units (VPS/SPS/PPS in
+	// the key-frame HVCC) with deterministic filler payloads. It needs no
 	// ffmpeg and no GPU, which makes it the always-available fallback.
 	BackendSoftware Backend = iota
 	// BackendLibX265 encodes through an ffmpeg subprocess using libx265.
@@ -62,7 +62,7 @@ func (b Backend) String() string {
 	case BackendLibX265:
 		return "libx265 (ffmpeg software)"
 	default:
-		return "software (synthetic Annex-B test-double)"
+		return "software (synthetic test-double)"
 	}
 }
 
@@ -179,7 +179,7 @@ func (d backendDetector) detect() BackendInfo {
 	}
 	path, err := lookPath("ffmpeg")
 	if err != nil {
-		return BackendInfo{Backend: BackendSoftware, Detail: fmt.Sprintf("ffmpeg not found in PATH (%v); using synthetic Annex-B test-double", err)}
+		return BackendInfo{Backend: BackendSoftware, Detail: fmt.Sprintf("ffmpeg not found in PATH (%v); using synthetic test-double", err)}
 	}
 	list := d.listEncoders
 	if list == nil {
@@ -187,12 +187,12 @@ func (d backendDetector) detect() BackendInfo {
 	}
 	encs, err := list(path)
 	if err != nil {
-		return BackendInfo{Backend: BackendSoftware, FFmpegPath: path, Detail: fmt.Sprintf("ffmpeg present at %s but encoder enumeration failed (%v); using synthetic Annex-B test-double", path, err)}
+		return BackendInfo{Backend: BackendSoftware, FFmpegPath: path, Detail: fmt.Sprintf("ffmpeg present at %s but encoder enumeration failed (%v); using synthetic test-double", path, err)}
 	}
 	b := SelectBackend(encs)
 	detail := fmt.Sprintf("ffmpeg=%s backend=%s", path, b)
 	if b == BackendSoftware {
-		detail += " (no hevc_nvenc/hevc_vaapi/hevc_qsv/libx265 in ffmpeg build; using synthetic Annex-B test-double)"
+		detail += " (no hevc_nvenc/hevc_vaapi/hevc_qsv/libx265 in ffmpeg build; using synthetic test-double)"
 	}
 	return BackendInfo{Backend: b, FFmpegPath: path, Encoders: encs, Detail: detail}
 }
@@ -493,6 +493,7 @@ func syntheticSlicePayload(eye int, pairID uint64, pts int64, isKey bool, target
 		}
 		b[i] = v
 	}
+	b[len(b)-1] |= 0x80 // a NAL unit never ends in a zero byte
 	return b
 }
 
@@ -515,7 +516,7 @@ type pairEncoder interface {
 var _ pairEncoder = (*syntheticEncoder)(nil)
 var _ pairEncoder = (*ffmpegEncoder)(nil)
 
-// --- syntheticEncoder: pure-Go Annex-B test-double ---
+// --- syntheticEncoder: pure-Go test-double ---
 
 type syntheticEncoder struct {
 	cfg     Config
@@ -583,6 +584,8 @@ func (e *syntheticEncoder) sliceTargetBytes(eye int, isKey bool) int {
 	return perFrame
 }
 
+// buildAU returns the access unit in Annex-B form, parameter sets included;
+// submitPair converts it for delivery.
 func (e *syntheticEncoder) buildAU(eye int, pairID uint64, ptsMicros int64, isKey bool) []byte {
 	var buf []byte
 	if isKey {
@@ -621,11 +624,12 @@ func (e *syntheticEncoder) submitPair(pairID uint64, ptsMicros int64) error {
 		isKey := e.frames[eye] == 0 || forced || (e.gop > 0 && e.frames[eye]%uint64(e.gop) == 0)
 		f := EncodedFrame{
 			Eye: eye, PairID: pairID, PTSMicros: ptsMicros,
-			IsKey: isKey, CodecEpoch: epoch, AU: e.buildAU(eye, pairID, ptsMicros, isKey),
+			IsKey: isKey, CodecEpoch: epoch,
 		}
 		if isKey {
 			f.HVCC = append([]byte(nil), e.hvcc...)
 		}
+		f.AU = lengthPrefixedAU(e.buildAU(eye, pairID, ptsMicros, isKey), f.HVCC)
 		frames[eye] = f
 		e.frames[eye]++
 		e.counters.AdmittedEye[eye]++
@@ -719,7 +723,7 @@ func (e *syntheticEncoder) startupReport() string {
 	e.mu.Lock()
 	b0, b1 := e.bitrateBps[0], e.bitrateBps[1]
 	e.mu.Unlock()
-	return fmt.Sprintf("cross-platform synthetic encoder: backend=%s raster=%dx%d fps=%d bitrate_bps=[%d %d] gop=%d (Annex-B test-double; no GPU renderer on this platform)",
+	return fmt.Sprintf("cross-platform synthetic encoder: backend=%s raster=%dx%d fps=%d bitrate_bps=[%d %d] gop=%d (synthetic test-double; no GPU renderer on this platform)",
 		e.backend, e.width, e.height, e.cfg.FPS, b0, b1, e.gop)
 }
 

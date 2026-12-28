@@ -6,6 +6,7 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- The Linux/Windows encoder (ffmpeg and synthetic) now delivers access units with 4-byte length prefixes, as `EncodedFrame.AU` documents and the viewer's hvcC-configured decoder expects. It used to send Annex-B start codes. VPS/SPS/PPS are now only in the hvcC, not repeated in key access units.
 - The Linux/Windows ffmpeg HEVC path now attaches a valid hvcC to every key frame, not only the first. The access-unit splitter used to put a GOP key frame's VPS/SPS/PPS into the preceding delta frame. The hvcC now holds full NAL units and takes its profile, tier, level, chroma format and bit depths from the SPS.
 - The Metal scene loader rejects `.cxrscene` files whose header counts need more bytes than the file has, with `rc=-21` and both sizes in the log. A corrupt texture count (2^29 or more) used to kill the process with SIGTRAP.
 - The Metal scene loader rejects `.cxrscene` files with no vertices or no indices, and draws with `indexCount` 0, with `rc=-21` instead of aborting in zero-length buffer creation or in `drawIndexedPrimitives`.
