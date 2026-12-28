@@ -628,14 +628,9 @@ func (c *Cache) Get(rawURL string) (Entry, []byte, bool) {
 // loading it into memory. Blob files are content-addressed (their name is
 // the sha256), so a verified entry names immutable bytes.
 func (c *Cache) VerifyEntry(entry Entry) error {
-	if !isBlobFileName(entry.File) {
-		return fmt.Errorf("assetcache: invalid blob name %q for %q", entry.File, entry.URL)
-	}
-	p := filepath.Join(c.dir, entry.File)
-	// #nosec G304 -- path is our own content-addressed blob name (validated above).
-	f, err := os.Open(p)
-	if err != nil {
-		return err
+	f, ok := c.OpenBlob(entry)
+	if !ok {
+		return fmt.Errorf("assetcache: cannot open blob %q for %q", entry.File, entry.URL)
 	}
 	h := sha256.New()
 	n, copyErr := io.Copy(h, f)
@@ -802,13 +797,52 @@ func (c *Cache) BlobPath(entry Entry) (string, bool) {
 	return p, true
 }
 
+// OpenBlob opens entry's blob file confined to this cache's directory and
+// reports whether it did so. It applies exactly BlobPath's validation —
+// entry.File must be a well-formed content-addressed name (64 lower-case
+// hex chars, equal to the entry's sha256 when set) — then opens it with
+// os.OpenInRoot(c.dir, entry.File), so the open cannot escape the cache
+// dir even through a symlink component, and checks the opened file is
+// regular and its size matches entry.Bytes. On any failure it returns
+// (nil, false) with no file left open; on success the caller owns the
+// returned file and must close it. Serving paths must use OpenBlob
+// rather than os.Open on a resolved path so the confinement is enforced
+// by construction at the open itself.
+func (c *Cache) OpenBlob(entry Entry) (*os.File, bool) {
+	if c == nil || c.dir == "" {
+		return nil, false
+	}
+	if !isBlobFileName(entry.File) {
+		return nil, false
+	}
+	if entry.SHA256 != "" && !strings.EqualFold(entry.File, entry.SHA256) {
+		return nil, false
+	}
+	f, err := os.OpenInRoot(c.dir, entry.File)
+	if err != nil {
+		return nil, false
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() != entry.Bytes {
+		_ = f.Close()
+		return nil, false
+	}
+	return f, true
+}
+
 // readVerified reads a blob file and verifies its size and sha256.
 func (c *Cache) readVerified(entry Entry) ([]byte, error) {
-	p := filepath.Join(c.dir, entry.File)
-	// #nosec G304 -- path is our own content-addressed blob name from the index.
-	body, err := os.ReadFile(p)
+	f, ok := c.OpenBlob(entry)
+	if !ok {
+		return nil, fmt.Errorf("assetcache: cannot open blob %q for %q", entry.File, entry.URL)
+	}
+	body, err := io.ReadAll(f)
+	closeErr := f.Close()
 	if err != nil {
 		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
 	}
 	if int64(len(body)) != entry.Bytes {
 		return nil, fmt.Errorf("assetcache: size mismatch for %q: got %d, want %d", entry.URL, len(body), entry.Bytes)

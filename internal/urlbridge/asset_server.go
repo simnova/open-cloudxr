@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -72,9 +71,9 @@ import (
 //     server reconstructs the original URL (decoded origin + escaped
 //     path + query) and looks it up by that exact URL string — the
 //     cache index key, query included (see assetcache.EntryByURL) —
-//     then resolves the blob through assetcache.BlobPath
-//     (content-addressed name inside the cache dir, regular file,
-//     size matches the entry). Unknown token, invalid origin segment,
+//     then opens the blob through assetcache.OpenBlob
+//     (content-addressed name inside the cache dir via os.OpenInRoot,
+//     regular file, size matches the entry). Unknown token, invalid origin segment,
 //     path traversal (".." / "." segments, plain or percent-encoded,
 //     or a path path.Clean would change) or non-GET/HEAD/OPTIONS all
 //     fail closed (404/405) without touching the filesystem outside
@@ -83,7 +82,7 @@ import (
 //     is a single branch; nothing mints it any more.
 //   - A follow-up relative request for a URL that is not in the cache
 //     (e.g. an approach tier prefetch never reached), or whose indexed
-//     entry fails BlobPath/verification below, is obtained
+//     entry fails OpenBlob/verification below, is obtained
 //     through the cache exactly like the paused-request miss path
 //     (DownloadOnceEntry: singleflighted, stream-hashed/sha-verified,
 //     CacheableURL allowlist enforced so learner bundles, /api/, HTML
@@ -781,21 +780,20 @@ func (s *assetLoopbackServer) redirectToOrigin(w http.ResponseWriter, r *http.Re
 
 // serveBlob streams entry's blob for a GET/HEAD, replaying the
 // recorded headers and letting retry supply a fresh indexed entry
-// once if the snapshot's blob no longer resolves (eviction race).
+// once if the snapshot's blob no longer opens (eviction race). The
+// blob is opened through assetcache.OpenBlob, which confines the
+// open to the cache directory (os.OpenInRoot) after validating the
+// content-addressed name, so no request-derived path is ever passed
+// to os.Open.
 func (s *assetLoopbackServer) serveBlob(w http.ResponseWriter, r *http.Request, entry assetcache.Entry, retry func() (assetcache.Entry, bool)) {
-	blobPath, ok := s.cache.BlobPath(entry)
+	f, ok := s.cache.OpenBlob(entry)
 	if !ok && retry != nil {
 		if fresh, freshOK := retry(); freshOK {
 			entry = fresh
-			blobPath, ok = s.cache.BlobPath(entry)
+			f, ok = s.cache.OpenBlob(entry)
 		}
 	}
 	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	f, err := os.Open(blobPath) //nolint:gosec // own content-addressed cache blob (validated)
-	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -835,8 +833,10 @@ func (s *assetLoopbackServer) serveBlob(w http.ResponseWriter, r *http.Request, 
 	w.Header().Set("Cache-Control", "no-store")
 
 	// ServeContent provides Range, HEAD and conditional handling and
-	// streams from disk; the modtime is the blob's own.
-	http.ServeContent(w, r, path.Base(blobPath), fi.ModTime(), f)
+	// streams from disk; the modtime is the blob's own. entry.File is
+	// the validated content-addressed base name (OpenBlob rejected
+	// anything else), so it needs no path.Base.
+	http.ServeContent(w, r, entry.File, fi.ModTime(), f)
 }
 
 // parsedAssetRequest is a validated /ocx-asset/ path: either the

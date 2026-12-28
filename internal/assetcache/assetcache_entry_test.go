@@ -2,6 +2,7 @@ package assetcache
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -221,6 +222,71 @@ func TestEntryBySHA256AndBlobPath(t *testing.T) {
 	}
 	if _, ok := c.BlobPath(entry); ok {
 		t.Fatal("BlobPath(missing file): ok, want reject")
+	}
+}
+
+func TestOpenBlob(t *testing.T) {
+	body := []byte("openblob confined body")
+	srv, _, _ := assetServer(t, map[string][]byte{"/a.glb": body}, true)
+	c := openTestCache(t, srv.URL)
+	entry := seedViaDownload(t, c, srv.URL+"/a.glb")
+
+	// A valid entry opens and reads back byte-for-byte.
+	f, ok := c.OpenBlob(entry)
+	if !ok || f == nil {
+		t.Fatal("OpenBlob(valid entry): not ok, want open file")
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() != entry.Bytes {
+		t.Fatalf("OpenBlob(valid entry) Stat = %+v err=%v, want regular file of %d bytes", fi, err, entry.Bytes)
+	}
+	got, err := io.ReadAll(f)
+	if cerr := f.Close(); err != nil || cerr != nil {
+		t.Fatalf("OpenBlob(valid entry) read err=%v close err=%v", err, cerr)
+	}
+	if string(got) != string(body) {
+		t.Fatalf("OpenBlob(valid entry) body = %q, want %q", got, body)
+	}
+
+	// Name, name/sha and size validation reject without opening.
+	bads := []struct {
+		name   string
+		mutate func(*Entry)
+	}{
+		{"non-hex name", func(e *Entry) { e.File = strings.Repeat("z", 64) }},
+		{"traversal name", func(e *Entry) { e.File = "../index.json" }},
+		{"sha mismatch", func(e *Entry) { e.SHA256 = strings.Repeat("0", 64) }},
+		{"file mismatch", func(e *Entry) { e.File = strings.Repeat("0", 64) }},
+		{"size mismatch", func(e *Entry) { e.Bytes++ }},
+	}
+	for _, tc := range bads {
+		bad := entry
+		tc.mutate(&bad)
+		if f, ok := c.OpenBlob(bad); ok {
+			_ = f.Close()
+			t.Fatalf("OpenBlob(%s): ok, want reject", tc.name)
+		} else if f != nil {
+			t.Fatalf("OpenBlob(%s): file = %v on reject, want nil", tc.name, f)
+		}
+	}
+
+	// A symlink inside the cache dir pointing outside it is not
+	// followed, even when the outside target has exactly the right
+	// size (os.OpenInRoot refuses escaping symlinks).
+	outside := filepath.Join(t.TempDir(), "outside.bin")
+	if err := os.WriteFile(outside, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	blob := filepath.Join(c.Dir(), entry.File)
+	if err := os.Remove(blob); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, blob); err != nil {
+		t.Skipf("symlink unavailable in this environment: %v", err)
+	}
+	if f, ok := c.OpenBlob(entry); ok {
+		_ = f.Close()
+		t.Fatal("OpenBlob(symlink to outside cache dir): ok, want reject (symlink not followed)")
 	}
 }
 
