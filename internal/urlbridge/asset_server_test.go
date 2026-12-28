@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -108,8 +109,11 @@ func TestLoopbackServerServesBlobHeadersHead(t *testing.T) {
 	if headers.Get("Cache-Control") != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", headers.Get("Cache-Control"))
 	}
-	if headers.Get("ETag") != `"v1"` {
-		t.Fatalf("ETag = %q, want replayed origin ETag", headers.Get("ETag"))
+	if want := `"` + entry.SHA256 + `"`; headers.Get("ETag") != want {
+		t.Fatalf("ETag = %q, want SHA-derived ETag %q (origin ETag superseded)", headers.Get("ETag"), want)
+	}
+	if got := headers.Get("X-OpenCloudXR-Cache"); got != "HIT" {
+		t.Fatalf("X-OpenCloudXR-Cache = %q, want HIT for an indexed blob", got)
 	}
 	if _, ok := headers["Content-Encoding"]; ok {
 		t.Fatalf("identity blob carried Content-Encoding %q", headers.Get("Content-Encoding"))
@@ -702,8 +706,9 @@ func TestLoopbackStaleFollowUpUpdatedAfterOriginChange(t *testing.T) {
 	if status != http.StatusOK || string(got) != string(bodyV2) {
 		t.Fatalf("stale follow-up GET status=%d body=%q, want updated v2 bytes", status, got)
 	}
-	if headers.Get("ETag") != `"v2"` {
-		t.Fatalf("ETag = %q, want updated origin ETag", headers.Get("ETag"))
+	sumV2Early := sha256.Sum256(bodyV2)
+	if want := `"` + hex.EncodeToString(sumV2Early[:]) + `"`; headers.Get("ETag") != want {
+		t.Fatalf("ETag = %q, want new SHA-derived ETag %q", headers.Get("ETag"), want)
 	}
 	if reqs, _, _ := st.counts(); reqs != 1 {
 		t.Fatalf("origin requests = %d, want 1 (the revalidation)", reqs)
@@ -972,5 +977,677 @@ func TestAssetCacheOffHasNoLoopbackServer(t *testing.T) {
 	}
 	if got := b.AssetLoopbackBaseURL(); got != "" {
 		t.Fatalf("AssetLoopbackBaseURL with cache off = %q, want empty", got)
+	}
+	if got := b.AssetServerStats(); got != (AssetServerStats{}) {
+		t.Fatalf("AssetServerStats with cache off = %+v, want zeroes", got)
+	}
+}
+
+func TestAssetServerStatsNilAndETagHelpers(t *testing.T) {
+	var nilSrv *assetLoopbackServer
+	if got := nilSrv.Stats(); got != (AssetServerStats{}) {
+		t.Fatalf("nil server Stats = %+v, want zeroes", got)
+	}
+	var nilBridge *Bridge
+	if got := nilBridge.AssetServerStats(); got != (AssetServerStats{}) {
+		t.Fatalf("nil bridge AssetServerStats = %+v, want zeroes", got)
+	}
+	// AssetServerStats does not start a server just to read zeroes.
+	cache := openCacheFor(t, "https://example.com")
+	b := newBridgeWithCache(t, "https://example.com/", cache)
+	if got := b.AssetServerStats(); got != (AssetServerStats{}) {
+		t.Fatalf("unstarted bridge AssetServerStats = %+v, want zeroes", got)
+	}
+	if srv := b.assetServerIfStarted(); srv != nil {
+		t.Fatal("AssetServerStats started the asset server")
+	}
+
+	sha := strings.Repeat("ab", 32)
+	if got, want := etagForEntry(assetcache.Entry{SHA256: strings.ToUpper(sha), ETag: `"origin"`}), `"`+sha+`"`; got != want {
+		t.Fatalf("etagForEntry(sha) = %q, want %q", got, want)
+	}
+	if got := etagForEntry(assetcache.Entry{ETag: ` "origin" `}); got != `"origin"` {
+		t.Fatalf("etagForEntry(no sha) = %q, want recorded origin ETag", got)
+	}
+	if got := etagForEntry(assetcache.Entry{}); got != "" {
+		t.Fatalf("etagForEntry(empty) = %q, want empty", got)
+	}
+
+	entry := assetcache.Entry{SHA256: sha, ETag: `"v1"`}
+	matches := []string{
+		`"` + sha + `"`,
+		`W/"` + sha + `"`,
+		`w/"` + sha + `"`,
+		sha,
+		`"v1"`,
+		`W/"v1"`,
+		"*",
+		`"other", "` + sha + `"`,
+		` "other" , W/"v1" `,
+	}
+	for _, h := range matches {
+		if !ifNoneMatchMatches(h, entry) {
+			t.Errorf("If-None-Match %q: want match", h)
+		}
+	}
+	for _, h := range []string{"", " ", `"other"`, `W/"other"`, sha[:63], strings.Repeat("cd", 32)} {
+		if ifNoneMatchMatches(h, entry) {
+			t.Errorf("If-None-Match %q: want no match", h)
+		}
+	}
+
+	for _, tc := range []struct {
+		remote string
+		want   bool
+	}{
+		{"127.0.0.1:1234", true},
+		{"127.0.1.5:1234", true},
+		{"[::1]:1234", true},
+		{"192.0.2.1:1234", false},
+		{"203.0.113.9:443", false},
+		{"10.0.0.5:80", false},
+		{"", false},
+		{"not-an-address", false},
+	} {
+		if got := isLoopbackRemoteAddr(tc.remote); got != tc.want {
+			t.Errorf("isLoopbackRemoteAddr(%q) = %v, want %v", tc.remote, got, tc.want)
+		}
+	}
+}
+
+func TestLoopbackCacheHitStatsAndBytes(t *testing.T) {
+	body := []byte("0123456789abcdef-glbb")
+	srvOrigin := glbOrigin(t, body, nil)
+	cache := openCacheFor(t, srvOrigin.URL)
+	entry := seedCachedEntry(t, cache, srvOrigin.URL+"/a.glb")
+
+	b := newBridgeWithCache(t, srvOrigin.URL+"/", cache)
+	srv := startTestAssetServer(t, b)
+	location, ok := srv.URLForEntry(entry)
+	if !ok {
+		t.Fatal("URLForEntry refused")
+	}
+	if got := srv.Stats(); got != (AssetServerStats{}) {
+		t.Fatalf("Stats before serving = %+v, want zeroes", got)
+	}
+
+	got, headers, status := fetchLoopback(t, location, map[string]string{"Origin": "https://clinic.example"})
+	if status != http.StatusOK || !bytes.Equal(got, body) {
+		t.Fatalf("GET status=%d body=%q", status, got)
+	}
+	if h := headers.Get("X-OpenCloudXR-Cache"); h != "HIT" {
+		t.Fatalf("X-OpenCloudXR-Cache = %q, want HIT", h)
+	}
+	wantStats := AssetServerStats{CacheHits: 1, BytesServed: uint64(len(body))}
+	if stats := srv.Stats(); stats != wantStats {
+		t.Fatalf("Stats after GET = %+v, want %+v", stats, wantStats)
+	}
+	if stats := b.AssetServerStats(); stats != wantStats {
+		t.Fatalf("Bridge.AssetServerStats after GET = %+v, want %+v", stats, wantStats)
+	}
+
+	// HEAD is a hit but writes no body bytes.
+	req, err := http.NewRequest(http.MethodHead, location, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(headBody) != 0 {
+		t.Fatalf("HEAD status=%d bodyLen=%d, want 200/0", resp.StatusCode, len(headBody))
+	}
+	if h := resp.Header.Get("X-OpenCloudXR-Cache"); h != "HIT" {
+		t.Fatalf("HEAD X-OpenCloudXR-Cache = %q, want HIT", h)
+	}
+	wantStats.CacheHits++
+	if stats := srv.Stats(); stats != wantStats {
+		t.Fatalf("Stats after HEAD = %+v, want %+v (no bytes for HEAD)", stats, wantStats)
+	}
+
+	// A Range hit counts only the bytes actually written.
+	req, err = http.NewRequest(http.MethodGet, location, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Range", "bytes=2-5")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rangeBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent || string(rangeBody) != "2345" {
+		t.Fatalf("Range status=%d body=%q, want 206/2345", resp.StatusCode, rangeBody)
+	}
+	if h := resp.Header.Get("X-OpenCloudXR-Cache"); h != "HIT" {
+		t.Fatalf("Range X-OpenCloudXR-Cache = %q, want HIT", h)
+	}
+	wantStats.CacheHits++
+	wantStats.BytesServed += 4
+	if stats := srv.Stats(); stats != wantStats {
+		t.Fatalf("Stats after Range = %+v, want %+v", stats, wantStats)
+	}
+}
+
+func TestLoopbackFollowUpStatsAndHeader(t *testing.T) {
+	body := []byte("follow-up tier downloaded once")
+	srvOrigin, count := countingOrigin(t, body, 0, nil)
+	cache := openCacheFor(t, srvOrigin.URL)
+	seedCachedEntry(t, cache, srvOrigin.URL+"/generated-humanoids/lod/clinician/manifest.json")
+
+	b := newBridgeWithCache(t, srvOrigin.URL+"/", cache)
+	srv := startTestAssetServer(t, b)
+	atomic.StoreInt64(count, 0)
+
+	followUp := loopbackAssetURLFor(srv, srvOrigin.URL, "/generated-humanoids/lod/clinician/tiers/approach.glb")
+	got, headers, status := fetchLoopback(t, followUp, nil)
+	if status != http.StatusOK || !bytes.Equal(got, body) {
+		t.Fatalf("follow-up GET status=%d body=%q", status, got)
+	}
+	if h := headers.Get("X-OpenCloudXR-Cache"); h != "FOLLOWUP" {
+		t.Fatalf("X-OpenCloudXR-Cache = %q, want FOLLOWUP", h)
+	}
+	wantStats := AssetServerStats{FollowUpDownloads: 1, BytesServed: uint64(len(body))}
+	if stats := srv.Stats(); stats != wantStats {
+		t.Fatalf("Stats after follow-up = %+v, want %+v", stats, wantStats)
+	}
+	if n := atomic.LoadInt64(count); n != 1 {
+		t.Fatalf("origin requests = %d, want 1", n)
+	}
+
+	// The second request for the same tier is an ordinary cache hit.
+	got, headers, status = fetchLoopback(t, followUp, nil)
+	if status != http.StatusOK || !bytes.Equal(got, body) {
+		t.Fatalf("second GET status=%d body=%q", status, got)
+	}
+	if h := headers.Get("X-OpenCloudXR-Cache"); h != "HIT" {
+		t.Fatalf("second X-OpenCloudXR-Cache = %q, want HIT", h)
+	}
+	wantStats.CacheHits++
+	wantStats.BytesServed += uint64(len(body))
+	if stats := srv.Stats(); stats != wantStats {
+		t.Fatalf("Stats after second GET = %+v, want %+v", stats, wantStats)
+	}
+	if n := atomic.LoadInt64(count); n != 1 {
+		t.Fatalf("origin requests after second GET = %d, want still 1", n)
+	}
+}
+
+func TestLoopbackRedirectStatsAndHeader(t *testing.T) {
+	body := []byte("redirect stats body")
+	srvOrigin, count := countingOrigin(t, body, 0, nil)
+	cache := openCacheFor(t, srvOrigin.URL)
+	seedCachedEntry(t, cache, srvOrigin.URL+"/generated-humanoids/lod/clinician/manifest.json")
+
+	b := newBridgeWithCache(t, srvOrigin.URL+"/", cache)
+	srv := startTestAssetServer(t, b)
+	atomic.StoreInt64(count, 0)
+
+	// Non-cacheable follow-up: 302 to origin for GET and HEAD alike.
+	for i, method := range []string{http.MethodGet, http.MethodHead} {
+		rec := httptest.NewRecorder()
+		srv.serveHTTP(rec, httptest.NewRequest(method, loopbackAssetURLFor(srv, srvOrigin.URL, "/api/private.glb?v=3"), nil))
+		if rec.Code != http.StatusFound {
+			t.Fatalf("%s status = %d, want 302", method, rec.Code)
+		}
+		if h := rec.Header().Get("X-OpenCloudXR-Cache"); h != "REDIRECT" {
+			t.Fatalf("%s X-OpenCloudXR-Cache = %q, want REDIRECT", method, h)
+		}
+		if loc := rec.Header().Get("Location"); loc != srvOrigin.URL+"/api/private.glb?v=3" {
+			t.Fatalf("%s Location = %q, want origin URL", method, loc)
+		}
+		want := AssetServerStats{Redirects: uint64(i + 1)}
+		if stats := srv.Stats(); stats != want {
+			t.Fatalf("Stats after %s redirect = %+v, want %+v", method, stats, want)
+		}
+	}
+	if n := atomic.LoadInt64(count); n != 0 {
+		t.Fatalf("origin requests = %d, want 0 (never downloaded)", n)
+	}
+}
+
+func TestLoopbackDownloadFailureRedirectStats(t *testing.T) {
+	body := []byte("manifest only for redirect stats")
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/manifest.json") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(body)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(origin.Close)
+
+	cache := openCacheFor(t, origin.URL)
+	seedCachedEntry(t, cache, origin.URL+"/generated-humanoids/lod/clinician/manifest.json")
+	b := newBridgeWithCache(t, origin.URL+"/", cache)
+	srv := startTestAssetServer(t, b)
+
+	rec := httptest.NewRecorder()
+	srv.serveHTTP(rec, httptest.NewRequest(http.MethodGet, loopbackAssetURLFor(srv, origin.URL, "/generated-humanoids/lod/clinician/tiers/approach.glb"), nil))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302 after failed download", rec.Code)
+	}
+	if h := rec.Header().Get("X-OpenCloudXR-Cache"); h != "REDIRECT" {
+		t.Fatalf("X-OpenCloudXR-Cache = %q, want REDIRECT", h)
+	}
+	if stats, want := srv.Stats(), (AssetServerStats{Redirects: 1}); stats != want {
+		t.Fatalf("Stats = %+v, want %+v (failed download is a redirect, not a follow-up download or error)", stats, want)
+	}
+}
+
+func TestLoopbackIfNoneMatchRevalidated(t *testing.T) {
+	body := []byte("revalidated body bytes")
+	srvOrigin := glbOrigin(t, body, nil)
+	cache := openCacheFor(t, srvOrigin.URL)
+	entry := seedCachedEntry(t, cache, srvOrigin.URL+"/a.glb")
+
+	b := newBridgeWithCache(t, srvOrigin.URL+"/", cache)
+	srv := startTestAssetServer(t, b)
+	location, ok := srv.URLForEntry(entry)
+	if !ok {
+		t.Fatal("URLForEntry refused")
+	}
+
+	// Capture the SHA-derived ETag from a plain GET first.
+	_, headers, status := fetchLoopback(t, location, nil)
+	if status != http.StatusOK {
+		t.Fatalf("setup GET status = %d", status)
+	}
+	etag := headers.Get("ETag")
+	if want := `"` + entry.SHA256 + `"`; etag != want {
+		t.Fatalf("ETag = %q, want %q", etag, want)
+	}
+
+	cases304 := []struct {
+		name    string
+		headers map[string]string
+	}{
+		{"strong sha etag", map[string]string{"If-None-Match": etag, "Origin": "https://clinic.example"}},
+		{"weak sha etag", map[string]string{"If-None-Match": "W/" + etag}},
+		{"lowercase weak sha etag", map[string]string{"If-None-Match": "w/" + etag}},
+		{"bare sha", map[string]string{"If-None-Match": entry.SHA256}},
+		{"origin etag", map[string]string{"If-None-Match": `"v1"`}},
+		{"star", map[string]string{"If-None-Match": "*"}},
+		{"list", map[string]string{"If-None-Match": `"other", ` + etag}},
+		{"if-modified-since future", map[string]string{"If-Modified-Since": time.Now().Add(time.Hour).UTC().Format(http.TimeFormat)}},
+	}
+	for _, tc := range cases304 {
+		got, h, code := fetchLoopback(t, location, tc.headers)
+		if code != http.StatusNotModified {
+			t.Fatalf("%s: status = %d, want 304", tc.name, code)
+		}
+		if len(got) != 0 {
+			t.Fatalf("%s: body = %q, want empty 304 body", tc.name, got)
+		}
+		if got := h.Get("X-OpenCloudXR-Cache"); got != "REVALIDATED" {
+			t.Fatalf("%s: X-OpenCloudXR-Cache = %q, want REVALIDATED", tc.name, got)
+		}
+		if got := h.Get("ETag"); got != etag {
+			t.Fatalf("%s: 304 ETag = %q, want %q", tc.name, got, etag)
+		}
+		if got := h.Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("%s: 304 Cache-Control = %q, want no-store", tc.name, got)
+		}
+	}
+	// CORS headers survive the 304 (the Origin case above).
+	_, h, _ := fetchLoopback(t, location, map[string]string{"If-None-Match": etag, "Origin": "https://clinic.example"})
+	if h.Get("Access-Control-Allow-Origin") != "https://clinic.example" || h.Get("Access-Control-Allow-Credentials") != "true" {
+		t.Fatalf("304 CORS = %q/%q, want echoed origin with credentials", h.Get("Access-Control-Allow-Origin"), h.Get("Access-Control-Allow-Credentials"))
+	}
+
+	// Non-matching validators serve the body as a HIT.
+	for name, hdrs := range map[string]string{
+		"mismatched etag":      `"other"`,
+		"weak mismatched etag": `W/"other"`,
+	} {
+		got, h, code := fetchLoopback(t, location, map[string]string{"If-None-Match": hdrs})
+		if code != http.StatusOK || !bytes.Equal(got, body) {
+			t.Fatalf("%s: status=%d body=%q, want 200 body", name, code, got)
+		}
+		if got := h.Get("X-OpenCloudXR-Cache"); got != "HIT" {
+			t.Fatalf("%s: X-OpenCloudXR-Cache = %q, want HIT", name, got)
+		}
+	}
+	// A past If-Modified-Since also serves the body.
+	got, _, code := fetchLoopback(t, location, map[string]string{"If-Modified-Since": time.Unix(0, 0).UTC().Format(http.TimeFormat)})
+	if code != http.StatusOK || !bytes.Equal(got, body) {
+		t.Fatalf("past IMS: status=%d body=%q, want 200 body", code, got)
+	}
+
+	// HEAD with a matching validator: bodiless 304 REVALIDATED.
+	req, err := http.NewRequest(http.MethodHead, location, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("If-None-Match", etag)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotModified || len(headBody) != 0 {
+		t.Fatalf("HEAD INM status=%d bodyLen=%d, want 304/0", resp.StatusCode, len(headBody))
+	}
+	if got := resp.Header.Get("X-OpenCloudXR-Cache"); got != "REVALIDATED" {
+		t.Fatalf("HEAD INM X-OpenCloudXR-Cache = %q, want REVALIDATED", got)
+	}
+
+	// Tally: setup GET + CORS-recheck 304 + HEAD 304 are, respectively,
+	// 1 hit, 2 of the 304s and 1 more 304; 200s above add 3 hits.
+	// 304s: 8 table cases + CORS recheck + HEAD = 10. Hits: setup +
+	// 2 mismatches + past IMS = 4. Bytes: 4 full bodies.
+	want := AssetServerStats{
+		CacheHits:      4,
+		NotModified304: 10,
+		BytesServed:    4 * uint64(len(body)),
+	}
+	if stats := srv.Stats(); stats != want {
+		t.Fatalf("Stats = %+v, want %+v", stats, want)
+	}
+}
+
+func TestLoopbackStatsEndpoint(t *testing.T) {
+	body := []byte("stats endpoint body")
+	srvOrigin := glbOrigin(t, body, nil)
+	cache := openCacheFor(t, srvOrigin.URL)
+	entry := seedCachedEntry(t, cache, srvOrigin.URL+"/a.glb")
+
+	b := newBridgeWithCache(t, srvOrigin.URL+"/", cache)
+	srv := startTestAssetServer(t, b)
+	location, ok := srv.URLForEntry(entry)
+	if !ok {
+		t.Fatal("URLForEntry refused")
+	}
+	if _, _, status := fetchLoopback(t, location, nil); status != http.StatusOK {
+		t.Fatalf("setup GET status = %d", status)
+	}
+	before := srv.Stats()
+	if before.CacheHits != 1 || before.BytesServed != uint64(len(body)) {
+		t.Fatalf("setup Stats = %+v, want one hit of %d bytes", before, len(body))
+	}
+
+	// Real HTTP (loopback RemoteAddr): 200 JSON with the snapshot and
+	// no token, cache path or blob hash in the body.
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Get(srv.BaseURL() + assetStatsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stats status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("stats Content-Type = %q, want application/json", ct)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("stats Cache-Control = %q, want no-store", cc)
+	}
+	for _, secret := range []string{srv.token, cache.Dir(), entry.SHA256, srvOrigin.URL} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("stats body leaks %q: %s", secret, raw)
+		}
+	}
+	var decoded AssetServerStats
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("stats body not AssetServerStats JSON: %v (%s)", err, raw)
+	}
+	if decoded != before {
+		t.Fatalf("stats decoded = %+v, want %+v", decoded, before)
+	}
+	var keys map[string]any
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"cache_hits", "followup_downloads", "redirects", "not_modified_304", "errors", "bytes_served"} {
+		if _, ok := keys[k]; !ok {
+			t.Fatalf("stats JSON missing key %q (body %s)", k, raw)
+		}
+	}
+
+	// Direct handler calls: loopback RemoteAddr serves, anything else
+	// (including the empty synthetic RemoteAddr) is refused, and
+	// non-GET is a 405.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, assetStatsPath, nil)
+	req.RemoteAddr = "127.0.0.1:4321"
+	srv.serveHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("loopback recorder stats status = %d, want 200", rec.Code)
+	}
+	var recDecoded AssetServerStats
+	if err := json.Unmarshal(rec.Body.Bytes(), &recDecoded); err != nil || recDecoded != before {
+		t.Fatalf("recorder stats = %+v err=%v, want %+v", recDecoded, err, before)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, assetStatsPath, nil)
+	req.RemoteAddr = "127.0.0.1:4321"
+	srv.serveHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed || !strings.Contains(rec.Header().Get("Allow"), "GET") {
+		t.Fatalf("POST stats status=%d Allow=%q, want 405/GET", rec.Code, rec.Header().Get("Allow"))
+	}
+
+	for _, remote := range []string{"203.0.113.9:1234", "192.168.1.5:1234", ""} {
+		rec = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodGet, assetStatsPath, nil)
+		req.RemoteAddr = remote
+		srv.serveHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("stats RemoteAddr %q: status = %d, want 403", remote, rec.Code)
+		}
+	}
+
+	// Endpoint probes never move the counters they report.
+	if stats := srv.Stats(); stats != before {
+		t.Fatalf("Stats after endpoint probes = %+v, want unchanged %+v", stats, before)
+	}
+	if stats := b.AssetServerStats(); stats != before {
+		t.Fatalf("Bridge stats = %+v, want %+v", stats, before)
+	}
+}
+
+func TestLoopbackErrorsCounted(t *testing.T) {
+	body := []byte("error counting body")
+	srvOrigin := glbOrigin(t, body, nil)
+	cache := openCacheFor(t, srvOrigin.URL)
+	entry := seedCachedEntry(t, cache, srvOrigin.URL+"/a.glb")
+
+	b := newBridgeWithCache(t, srvOrigin.URL+"/", cache)
+	srv := startTestAssetServer(t, b)
+	location, ok := srv.URLForEntry(entry)
+	if !ok {
+		t.Fatal("URLForEntry refused")
+	}
+
+	// Unknown legacy SHA: 404, counted, with no cache-status header.
+	_, headers, status := fetchLoopback(t, srv.BaseURL()+"/ocx-asset/"+srv.token+"/"+strings.Repeat("0", 64), nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("unknown sha status = %d, want 404", status)
+	}
+	if h := headers.Get("X-OpenCloudXR-Cache"); h != "" {
+		t.Fatalf("404 X-OpenCloudXR-Cache = %q, want unset", h)
+	}
+	// Wrong token: 404.
+	wrongToken := srv.BaseURL() + "/ocx-asset/" + strings.Repeat("0", 64) + "/" + b64OriginSegment(srvOrigin.URL) + "/a.glb"
+	if _, _, status := fetchLoopback(t, wrongToken, nil); status != http.StatusNotFound {
+		t.Fatalf("wrong-token status = %d, want 404", status)
+	}
+	// Unsupported method on a valid blob URL: 405.
+	rec := httptest.NewRecorder()
+	srv.serveHTTP(rec, httptest.NewRequest(http.MethodPost, location, nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST status = %d, want 405", rec.Code)
+	}
+	// Unknown path and traversal path: 404 each.
+	for _, p := range []string{"/", "/ocx-asset/" + srv.token + "/" + b64OriginSegment(srvOrigin.URL) + "/generated-humanoids/../secret.glb"} {
+		rec = httptest.NewRecorder()
+		srv.serveHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("path %q status = %d, want 404", p, rec.Code)
+		}
+	}
+
+	want := AssetServerStats{Errors: 5}
+	if stats := srv.Stats(); stats != want {
+		t.Fatalf("Stats = %+v, want %+v", stats, want)
+	}
+}
+
+func TestLoopbackConcurrentStatsRace(t *testing.T) {
+	body := []byte("concurrent glb body bytes for race coverage")
+	srvOrigin := glbOrigin(t, body, nil)
+	cache := openCacheFor(t, srvOrigin.URL)
+	entry := seedCachedEntry(t, cache, srvOrigin.URL+"/a.glb")
+
+	b := newBridgeWithCache(t, srvOrigin.URL+"/", cache)
+	srv := startTestAssetServer(t, b)
+	location, ok := srv.URLForEntry(entry)
+	if !ok {
+		t.Fatal("URLForEntry refused")
+	}
+	etag := `"` + entry.SHA256 + `"`
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	const workers = 16
+	const perWorker = 8
+	errCh := make(chan string, workers*perWorker)
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = srv.Stats()
+					_ = b.AssetServerStats()
+				}
+			}
+		}()
+	}
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			conditional := worker%2 == 1
+			for i := 0; i < perWorker; i++ {
+				req, err := http.NewRequest(http.MethodGet, location, nil)
+				if err != nil {
+					errCh <- err.Error()
+					return
+				}
+				if conditional {
+					req.Header.Set("If-None-Match", etag)
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					errCh <- err.Error()
+					return
+				}
+				got, err := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if err != nil {
+					errCh <- err.Error()
+					return
+				}
+				if conditional {
+					if resp.StatusCode != http.StatusNotModified || len(got) != 0 || resp.Header.Get("X-OpenCloudXR-Cache") != "REVALIDATED" {
+						errCh <- fmt.Sprintf("conditional: status=%d bodyLen=%d cache=%q", resp.StatusCode, len(got), resp.Header.Get("X-OpenCloudXR-Cache"))
+						return
+					}
+				} else if resp.StatusCode != http.StatusOK || !bytes.Equal(got, body) || resp.Header.Get("X-OpenCloudXR-Cache") != "HIT" {
+					errCh <- fmt.Sprintf("hit: status=%d body=%q cache=%q", resp.StatusCode, got, resp.Header.Get("X-OpenCloudXR-Cache"))
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(stop)
+	readers.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Fatalf("concurrent request failed: %s", msg)
+	}
+
+	const half = workers / 2 * perWorker // 64 plain hits, 64 conditionals
+	want := AssetServerStats{
+		CacheHits:      half,
+		NotModified304: half,
+		BytesServed:    half * uint64(len(body)),
+	}
+	if stats := srv.Stats(); stats != want {
+		t.Fatalf("Stats after concurrent hits/304s = %+v, want %+v", stats, want)
+	}
+
+	// Concurrent follow-up misses for one uncached URL: the origin is
+	// hit once (singleflight / cache store) while every response is a
+	// 200 carrying either FOLLOWUP (obtained on demand by that
+	// request) or HIT (obtained by a racing twin just before).
+	body2 := []byte("concurrent follow-up body")
+	origin2, count2 := countingOrigin(t, body2, 0, nil)
+	cache2 := openCacheFor(t, origin2.URL)
+	b2 := newBridgeWithCache(t, origin2.URL+"/", cache2)
+	srv2 := startTestAssetServer(t, b2)
+	followUp := loopbackAssetURLFor(srv2, origin2.URL, "/generated-humanoids/lod/concurrent/tiers/approach.glb")
+
+	const missWorkers = 16
+	errCh2 := make(chan string, missWorkers)
+	var wg2 sync.WaitGroup
+	for w := 0; w < missWorkers; w++ {
+		wg2.Add(1)
+		go func() {
+			defer wg2.Done()
+			resp, err := client.Get(followUp)
+			if err != nil {
+				errCh2 <- err.Error()
+				return
+			}
+			got, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				errCh2 <- err.Error()
+				return
+			}
+			switch resp.Header.Get("X-OpenCloudXR-Cache") {
+			case "HIT", "FOLLOWUP":
+			default:
+				errCh2 <- fmt.Sprintf("follow-up cache header = %q, want HIT or FOLLOWUP", resp.Header.Get("X-OpenCloudXR-Cache"))
+				return
+			}
+			if resp.StatusCode != http.StatusOK || !bytes.Equal(got, body2) {
+				errCh2 <- fmt.Sprintf("follow-up: status=%d body=%q", resp.StatusCode, got)
+			}
+		}()
+	}
+	wg2.Wait()
+	close(errCh2)
+	for msg := range errCh2 {
+		t.Fatalf("concurrent follow-up failed: %s", msg)
+	}
+	stats2 := srv2.Stats()
+	if got := stats2.CacheHits + stats2.FollowUpDownloads; got != missWorkers {
+		t.Fatalf("follow-up serves = hits(%d)+followups(%d) = %d, want %d (%+v)", stats2.CacheHits, stats2.FollowUpDownloads, got, missWorkers, stats2)
+	}
+	if stats2.FollowUpDownloads == 0 {
+		t.Fatalf("follow-up downloads = 0, want at least the initial download (%+v)", stats2)
+	}
+	if stats2.BytesServed != missWorkers*uint64(len(body2)) || stats2.Errors != 0 || stats2.Redirects != 0 || stats2.NotModified304 != 0 {
+		t.Fatalf("follow-up Stats = %+v, want %d bytes and no errors/redirects/304s", stats2, missWorkers*len(body2))
+	}
+	if n := atomic.LoadInt64(count2); n != 1 {
+		t.Fatalf("origin requests for concurrent follow-up = %d, want exactly 1", n)
 	}
 }
