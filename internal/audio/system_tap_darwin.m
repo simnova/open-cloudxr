@@ -129,7 +129,6 @@ static void teardownLocked(void) {
     }
     gTap = kAudioObjectUnknown;
   }
-  ocxr_ring_reset(&gRing, 0);
   gFrac = 0.0;
   gPrevL = 0.0f;
   gPrevR = 0.0f;
@@ -202,7 +201,8 @@ int ocxr_sysaudio_open(char *errBuf, size_t errCap) {
         teardownLocked();
         goto done;
       }
-      ocxr_ring_reset(&gRing, 0); // before the IOProc can push
+      // Reset here, not in teardown, where a last read may still be running.
+      ocxr_ring_reset(&gRing, 0);
       s = AudioDeviceStart(gDev, gProc);
       if (s != noErr) {
         setErr(errBuf, errCap, "AudioDeviceStart failed", s);

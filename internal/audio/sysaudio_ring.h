@@ -7,7 +7,9 @@
 #include <stdatomic.h>
 #include <stdint.h>
 
-#define OCXR_RING_FRAMES 16384u // power of 2 (~341 ms @ 48 kHz)
+// Power of 2, ~1.4 s @ 48 kHz. Sized for the largest callbacks; the cap below,
+// not the ring size, bounds the delay.
+#define OCXR_RING_FRAMES 65536u
 #define OCXR_RING_MASK (OCXR_RING_FRAMES - 1u)
 #define OCXR_WANT_FRAMES 480u // 10 ms @ 48 kHz
 
@@ -23,7 +25,7 @@
 #define OCXR_RING_MIN_CAP 1920u
 #define OCXR_RING_TARGET_SLACK 96u
 #define OCXR_RING_CAP_SLACK 240u
-#define OCXR_RING_MAX_BURST 6144u // keeps cap below the ring size
+#define OCXR_RING_MAX_BURST 16384u // keeps cap near half the ring size
 #define OCXR_RING_FADE 96u        // 2 ms declick after a trim
 
 typedef struct {
@@ -46,7 +48,9 @@ static inline void ocxr_ring_begin_burst(ocxr_ring *q, uint32_t frames) {
 }
 
 // Producer: always keeps the newest audio, overwriting the oldest when full.
-// The consumer sees w - r > cap and skips past anything overwritten.
+// The consumer sees w - r > cap and skips past anything overwritten. Only a
+// consumer suspended mid-copy for over 600 ms could mix old and new frames in one
+// 10 ms block, and its next read trims.
 static inline void ocxr_ring_push(ocxr_ring *q, int16_t l, int16_t r) {
   uint32_t w = atomic_load_explicit(&q->w, memory_order_relaxed);
   uint32_t v = (uint32_t)(uint16_t)l | ((uint32_t)(uint16_t)r << 16);

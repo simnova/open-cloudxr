@@ -109,13 +109,14 @@ func TestSysAudioRingStallLeavesNoLastingDelay(t *testing.T) {
 // Runs 480-frame reads against each callback size at every relative phase,
 // starting from a trim, which leaves the least headroom on both sides.
 func TestSysAudioRingSteadyAndBurstyAreLossless(t *testing.T) {
-	for _, pattern := range [][]int{{480}, {512}, {1024}, {512, 1024}, {558}, {2048}, {4096}, {4459}} {
+	for _, pattern := range [][]int{{480}, {512}, {1024}, {512, 1024}, {558}, {2048}, {4096}, {4459}, {12288}} {
 		t.Run(fmt.Sprint(pattern), func(t *testing.T) {
+			t.Parallel()
 			biggest := 0
 			for _, b := range pattern {
 				biggest = max(biggest, b)
 			}
-			for phase := 0; phase <= pattern[0]; phase += 16 {
+			for phase := 0; phase <= pattern[0]; phase += max(16, biggest/64) {
 				g := newRingRig(t, 0)
 				for g.next < 48000 {
 					g.produce(biggest)
@@ -125,7 +126,7 @@ func TestSysAudioRingSteadyAndBurstyAreLossless(t *testing.T) {
 				}
 				want := g.frame(FrameSamples10ms-1) + 1
 				due, k := phase, 0 // time of the next callback, in frames
-				for now := FrameSamples10ms; now < 48000; now += FrameSamples10ms {
+				for now := FrameSamples10ms; now < 2*48000; now += FrameSamples10ms {
 					for due <= now {
 						g.produce(pattern[k%len(pattern)])
 						k++
