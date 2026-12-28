@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -158,10 +159,13 @@ func TestSceneLODSkipsUnsafeDraws(t *testing.T) {
 	} {
 		opts := SceneOptions{LODErrorPx: MaxLODErrorPx}
 		if err := sess.LoadSceneWithOptions(writeLODTestScene(t, v), opts); err != nil {
+			if v.badIndex && strings.Contains(err.Error(), "rc=-21") {
+				continue // out-of-range indices are rejected at load, before LOD build or the GPU
+			}
 			t.Fatalf("%s: %v", name, err)
 		}
 		if v.badIndex {
-			continue // building LODs must not crash; do not send bad indices to the GPU
+			t.Fatalf("%s: LoadScene accepted an index past the vertex buffer", name)
 		}
 		renderLuma(t, sess, pitchLevel, 0)
 		if got, want := sceneStats(t, sess).MeanTrisPerPair(), float64(2*(4*lodSphereRings*lodSphereRings+2)); got != want {
