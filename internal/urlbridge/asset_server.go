@@ -6,7 +6,9 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"mime"
 	"net"
@@ -129,6 +131,21 @@ import (
 //     handler then continues that origin request, so no loop). The
 //     legacy sha form gets the same when-stale verification (no origin
 //     fallback: a corrupt/unknown blob is a 404).
+//   - Observability + client revalidation: asset responses carry
+//     X-OpenCloudXR-Cache — HIT (indexed blob served from disk),
+//     FOLLOWUP (downloaded on demand through the cache and served),
+//     REVALIDATED (304) or REDIRECT (302 to the origin) — and the
+//     server keeps atomic counters (AssetServerStats: CacheHits,
+//     FollowUpDownloads, Redirects, NotModified304, Errors,
+//     BytesServed) exposed via Stats(), Bridge.AssetServerStats() and
+//     GET /__opencloudxr/stats (loopback RemoteAddr only, counters
+//     only — no token, URLs or filesystem paths). Blob responses
+//     carry a strong ETag derived from the entry's verified SHA-256
+//     (`"<sha256>"`; the origin ETag is still used upstream for cache
+//     revalidation against the origin), and a matching If-None-Match
+//     (weak comparison, "*" or a list included; the recorded origin
+//     ETag and a bare unquoted SHA are also accepted) short-circuits
+//     to a bodiless 304 REVALIDATED without streaming the body.
 //   - Mixed content: an https page redirecting to http://127.0.0.1 is
 //     NOT blocked by Chromium's mixed-content checker in the way a
 //     plain-http origin would be, because loopback (127.0.0.1 /
@@ -155,15 +172,61 @@ import (
 
 const assetServerPathPrefix = "/ocx-asset/"
 
+// assetStatsPath is the loopback-only telemetry endpoint served by
+// assetLoopbackServer (GET only, loopback RemoteAddr only).
+const assetStatsPath = "/__opencloudxr/stats"
+
+// assetCacheHeader reports how a response was satisfied (see the file
+// comment). Values are the assetCacheStatus constants below.
+const assetCacheHeader = "X-OpenCloudXR-Cache"
+
+// assetCacheStatus is the X-OpenCloudXR-Cache response value.
+type assetCacheStatus string
+
+const (
+	assetCacheHit         assetCacheStatus = "HIT"
+	assetCacheFollowUp    assetCacheStatus = "FOLLOWUP"
+	assetCacheRevalidated assetCacheStatus = "REVALIDATED"
+	assetCacheRedirect    assetCacheStatus = "REDIRECT"
+)
+
+// AssetServerStats is a snapshot of the loopback asset server's
+// cumulative telemetry counters. It contains counts only — never
+// secrets, URLs or filesystem paths — so it is safe to expose on the
+// loopback stats endpoint. Counters are cumulative for the server's
+// lifetime (per Bridge run).
+type AssetServerStats struct {
+	CacheHits         uint64 `json:"cache_hits"`         // indexed blobs served (200/206, GET or HEAD)
+	FollowUpDownloads uint64 `json:"followup_downloads"` // uncached cacheable URLs downloaded on demand and returned for serving
+	Redirects         uint64 `json:"redirects"`          // 302 fallbacks to the reconstructed origin URL
+	NotModified304    uint64 `json:"not_modified_304"`   // conditional requests answered 304 (no body)
+	Errors            uint64 `json:"errors"`             // 404/405 and other failed asset responses (redirects are not errors)
+	BytesServed       uint64 `json:"bytes_served"`       // blob body bytes actually written (HEAD/304 contribute 0)
+}
+
+// assetServerCounters holds the atomic counters backing
+// AssetServerStats. Loads in Stats() are per-field atomic, so a
+// snapshot taken under load may mix instants across fields; once
+// serving quiesces the snapshot is exact.
+type assetServerCounters struct {
+	cacheHits         atomic.Uint64
+	followUpDownloads atomic.Uint64
+	redirects         atomic.Uint64
+	notModified304    atomic.Uint64
+	errors            atomic.Uint64
+	bytesServed       atomic.Uint64
+}
+
 // assetLoopbackServer is the loopback-only HTTP server streaming cached
 // blobs to host Chromium after a 302 fulfilment.
 type assetLoopbackServer struct {
-	cache   *assetcache.Cache
-	log     *slog.Logger
-	token   string // 64 hex chars (32 random bytes), per server run
-	baseURL string // http://127.0.0.1:<ephemeral port>
-	srv     *http.Server
-	closed  atomic.Bool
+	cache    *assetcache.Cache
+	log      *slog.Logger
+	token    string // 64 hex chars (32 random bytes), per server run
+	baseURL  string // http://127.0.0.1:<ephemeral port>
+	srv      *http.Server
+	closed   atomic.Bool
+	counters assetServerCounters
 
 	// freshnessWindow bounds how long a stored/revalidated + verified
 	// indexed hit is served without re-verifying or revalidating (see
@@ -232,6 +295,22 @@ func (s *assetLoopbackServer) BaseURL() string {
 		return ""
 	}
 	return s.baseURL
+}
+
+// Stats returns a snapshot of the server's telemetry counters. Safe
+// for concurrent use with serving; a nil server reports zeroes.
+func (s *assetLoopbackServer) Stats() AssetServerStats {
+	if s == nil {
+		return AssetServerStats{}
+	}
+	return AssetServerStats{
+		CacheHits:         s.counters.cacheHits.Load(),
+		FollowUpDownloads: s.counters.followUpDownloads.Load(),
+		Redirects:         s.counters.redirects.Load(),
+		NotModified304:    s.counters.notModified304.Load(),
+		Errors:            s.counters.errors.Load(),
+		BytesServed:       s.counters.bytesServed.Load(),
+	}
 }
 
 // URLForEntry registers entry's metadata snapshot and returns its
@@ -486,6 +565,21 @@ func (b *Bridge) AssetLoopbackBaseURL() string {
 	return ""
 }
 
+// AssetServerStats returns a snapshot of the bridge's loopback asset
+// server telemetry (see AssetServerStats). It reports zeroes when no
+// asset server has been started (asset cache disabled, startup failed,
+// or the server has been shut down); it never starts a server — Start
+// starts one eagerly before Fetch.enable when the cache is enabled.
+func (b *Bridge) AssetServerStats() AssetServerStats {
+	if b == nil {
+		return AssetServerStats{}
+	}
+	if srv := b.assetServerIfStarted(); srv != nil {
+		return srv.Stats()
+	}
+	return AssetServerStats{}
+}
+
 // resolveEntry returns the entry to serve for sha (legacy form): the
 // snapshot issued for a redirect when one exists (it carries the exact
 // Content-Type / replay headers of the URL the page asked for),
@@ -540,8 +634,13 @@ func (s *assetLoopbackServer) resolveEntryByURL(reconstructedURL string) (assetc
 }
 
 func (s *assetLoopbackServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == assetStatsPath {
+		s.serveStats(w, r)
+		return
+	}
 	parsed, ok := s.parseAssetPath(r.URL.EscapedPath(), r.URL.RawQuery)
 	if !ok {
+		s.counters.errors.Add(1)
 		http.NotFound(w, r)
 		return
 	}
@@ -549,6 +648,7 @@ func (s *assetLoopbackServer) serveHTTP(w http.ResponseWriter, r *http.Request) 
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		// handled below
 	default:
+		s.counters.errors.Add(1)
 		w.Header().Set("Allow", "GET, HEAD, OPTIONS")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -558,6 +658,7 @@ func (s *assetLoopbackServer) serveHTTP(w http.ResponseWriter, r *http.Request) 
 	if parsed.oldSHA != "" {
 		entry, ok := s.resolveEntry(parsed.oldSHA)
 		if !ok {
+			s.counters.errors.Add(1)
 			http.NotFound(w, r)
 			return
 		}
@@ -573,6 +674,7 @@ func (s *assetLoopbackServer) serveHTTP(w http.ResponseWriter, r *http.Request) 
 		if !s.cache.RecentlyVerified(entry.URL, entry.SHA256, s.freshness()) {
 			verified, verifiedOK := s.cache.VerifiedEntry(entry.URL)
 			if !verifiedOK {
+				s.counters.errors.Add(1)
 				http.NotFound(w, r)
 				return
 			}
@@ -601,6 +703,7 @@ func (s *assetLoopbackServer) serveHTTP(w http.ResponseWriter, r *http.Request) 
 	}
 
 	entry, found := s.resolveEntryByURL(parsed.reconstructed)
+	status := assetCacheHit
 	if !found {
 		// Follow-up relative request (or a blob whose entry was
 		// evicted/corrupted since issue): obtain it through the
@@ -611,6 +714,7 @@ func (s *assetLoopbackServer) serveHTTP(w http.ResponseWriter, r *http.Request) 
 		if !found {
 			return
 		}
+		status = assetCacheFollowUp
 	} else {
 		// Indexed hit reached directly (the fetched blob URL itself,
 		// or a relative follow-up resolved against it) bypassing the
@@ -627,11 +731,12 @@ func (s *assetLoopbackServer) serveHTTP(w http.ResponseWriter, r *http.Request) 
 			if !found {
 				return
 			}
+			status = assetCacheFollowUp
 		}
 	}
-	s.serveBlob(w, r, entry, func() (assetcache.Entry, bool) {
+	s.serveBlobWithStatus(w, r, entry, func() (assetcache.Entry, bool) {
 		return s.resolveEntryByURL(parsed.reconstructed)
-	})
+	}, status)
 }
 
 // freshness returns the effective freshness window (test override or
@@ -761,6 +866,7 @@ func (s *assetLoopbackServer) downloadFollowUp(w http.ResponseWriter, r *http.Re
 		return assetcache.Entry{}, false
 	}
 	s.registerEntry(reconstructed, entry)
+	s.counters.followUpDownloads.Add(1)
 	return entry, true
 }
 
@@ -772,20 +878,38 @@ func (s *assetLoopbackServer) downloadFollowUp(w http.ResponseWriter, r *http.Re
 // "*" with credentials) so CORS-mode fetches accept the redirect, and
 // no-store keeps the browser from caching the loopback->origin hop.
 func (s *assetLoopbackServer) redirectToOrigin(w http.ResponseWriter, r *http.Request, reconstructed string) {
+	s.counters.redirects.Add(1)
 	s.setCORSHeaders(w, r, nil)
+	w.Header().Set(assetCacheHeader, string(assetCacheRedirect))
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Location", reconstructed)
 	w.WriteHeader(http.StatusFound)
 }
 
-// serveBlob streams entry's blob for a GET/HEAD, replaying the
-// recorded headers and letting retry supply a fresh indexed entry
+// serveBlob streams entry's blob for a GET/HEAD as an indexed cache
+// hit (HIT); serveBlobWithStatus is the status-aware form.
+func (s *assetLoopbackServer) serveBlob(w http.ResponseWriter, r *http.Request, entry assetcache.Entry, retry func() (assetcache.Entry, bool)) {
+	s.serveBlobWithStatus(w, r, entry, retry, assetCacheHit)
+}
+
+// serveBlobWithStatus streams entry's blob for a GET/HEAD, replaying
+// the recorded headers and letting retry supply a fresh indexed entry
 // once if the snapshot's blob no longer opens (eviction race). The
 // blob is opened through assetcache.OpenBlob, which confines the
 // open to the cache directory (os.OpenInRoot) after validating the
 // content-addressed name, so no request-derived path is ever passed
 // to os.Open.
-func (s *assetLoopbackServer) serveBlob(w http.ResponseWriter, r *http.Request, entry assetcache.Entry, retry func() (assetcache.Entry, bool)) {
+//
+// status (HIT or FOLLOWUP) is reported in X-OpenCloudXR-Cache and
+// drives telemetry: a served HIT increments CacheHits here (a
+// FOLLOWUP was already counted by downloadFollowUp when the blob was
+// obtained), BytesServed grows by the body bytes actually written,
+// and a conditional request answered 304 increments NotModified304
+// instead. The ETag is derived from the entry's verified SHA-256
+// (etagForEntry); a matching If-None-Match (or If-Modified-Since when
+// no If-None-Match is present) short-circuits to a bodiless 304 with
+// CORS headers intact before ServeContent sees the request.
+func (s *assetLoopbackServer) serveBlobWithStatus(w http.ResponseWriter, r *http.Request, entry assetcache.Entry, retry func() (assetcache.Entry, bool), status assetCacheStatus) {
 	f, ok := s.cache.OpenBlob(entry)
 	if !ok && retry != nil {
 		if fresh, freshOK := retry(); freshOK {
@@ -794,12 +918,14 @@ func (s *assetLoopbackServer) serveBlob(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 	if !ok {
+		s.counters.errors.Add(1)
 		http.NotFound(w, r)
 		return
 	}
 	defer func() { _ = f.Close() }()
 	fi, err := f.Stat()
 	if err != nil || !fi.Mode().IsRegular() {
+		s.counters.errors.Add(1)
 		http.NotFound(w, r)
 		return
 	}
@@ -812,14 +938,12 @@ func (s *assetLoopbackServer) serveBlob(w http.ResponseWriter, r *http.Request, 
 	if entry.ContentEncoding != "" {
 		w.Header().Set("Content-Encoding", entry.ContentEncoding)
 	}
-	if entry.ETag != "" {
-		w.Header().Set("ETag", entry.ETag)
-	}
 	// Replay the recorded CORS allowlist (minus the headers this server
-	// owns: ACAO/ACAC are recomputed per request, CORP is forced below).
+	// owns: ACAO/ACAC are recomputed per request, CORP is forced below,
+	// ETag and X-OpenCloudXR-Cache are set by this server afterwards).
 	for name, value := range entry.Headers {
 		switch strings.ToLower(name) {
-		case "access-control-allow-origin", "access-control-allow-credentials", "cross-origin-resource-policy", "vary":
+		case "access-control-allow-origin", "access-control-allow-credentials", "cross-origin-resource-policy", "vary", "etag", "x-opencloudxr-cache":
 			continue
 		}
 		w.Header().Set(name, value)
@@ -831,12 +955,232 @@ func (s *assetLoopbackServer) serveBlob(w http.ResponseWriter, r *http.Request, 
 	// The Go cache is authoritative; never let the browser HTTP cache
 	// store (or revalidate) a loopback blob URL.
 	w.Header().Set("Cache-Control", "no-store")
+	if etag := etagForEntry(entry); etag != "" {
+		w.Header().Set("ETag", etag)
+	}
 
-	// ServeContent provides Range, HEAD and conditional handling and
-	// streams from disk; the modtime is the blob's own. entry.File is
-	// the validated content-addressed base name (OpenBlob rejected
-	// anything else), so it needs no path.Base.
-	http.ServeContent(w, r, entry.File, fi.ModTime(), f)
+	// Conditional fast-path: a matching If-None-Match (weak
+	// comparison) needs no body bytes from disk at all. Handling it
+	// here (rather than relying on ServeContent) also covers the
+	// recorded origin ETag and a bare SHA, and lets the 304 carry the
+	// REVALIDATED marker. CORS / ETag / Cache-Control above are
+	// already in place, as a 304 response requires.
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && notModifiedForRequest(r, entry, fi.ModTime()) {
+		s.counters.notModified304.Add(1)
+		w.Header().Set(assetCacheHeader, string(assetCacheRevalidated))
+		w.Header().Del("Content-Length")
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	w.Header().Set(assetCacheHeader, string(status))
+	cw := &countingResponseWriter{ResponseWriter: w}
+	// ServeContent provides Range, HEAD and any remaining conditional
+	// handling and streams from disk; the modtime is the blob's own.
+	// entry.File is the validated content-addressed base name
+	// (OpenBlob rejected anything else), so it needs no path.Base.
+	// The counting wrapper implements io.ReaderFrom by delegating to
+	// the underlying writer when it has one, so ServeContent keeps
+	// its sendfile path for large blobs while bytes stay counted.
+	http.ServeContent(cw, r, entry.File, fi.ModTime(), f)
+	code := cw.status
+	if code == 0 {
+		code = http.StatusOK
+	}
+	switch code {
+	case http.StatusOK, http.StatusPartialContent:
+		if status == assetCacheHit {
+			s.counters.cacheHits.Add(1)
+		}
+		if cw.bytes > 0 {
+			s.counters.bytesServed.Add(uint64(cw.bytes))
+		}
+	case http.StatusNotModified:
+		// ServeContent answered a conditional form we did not
+		// pre-empt above.
+		s.counters.notModified304.Add(1)
+	default:
+		s.counters.errors.Add(1)
+	}
+}
+
+// etagForEntry derives the loopback response ETag from the entry's
+// verified SHA-256: a strong validator `"<sha256>"`. The origin ETag
+// recorded at store time is deliberately not replayed here — the
+// SHA-256 is a validator for the exact bytes this server serves, so
+// it changes iff the blob changes — it falls back to the recorded
+// origin ETag only for an entry without a well-formed SHA-256.
+func etagForEntry(entry assetcache.Entry) string {
+	if sha := strings.ToLower(strings.TrimSpace(entry.SHA256)); isSHA256Hex(sha) {
+		return `"` + sha + `"`
+	}
+	return strings.TrimSpace(entry.ETag)
+}
+
+// normalizeETag strips surrounding whitespace and any "W/" weak
+// prefix for weak comparison (RFC 9110 §8.8.3.2).
+func normalizeETag(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) >= 2 && (v[:2] == "W/" || v[:2] == "w/") {
+		v = strings.TrimSpace(v[2:])
+	}
+	return v
+}
+
+// ifNoneMatchMatches reports whether an If-None-Match header value
+// matches entry's current validator under weak comparison. The
+// value may be "*" (matches any current representation), a single
+// entity-tag, or a comma-separated list. Besides the server's
+// SHA-derived ETag, the recorded origin ETag is accepted (clients
+// that conditionalised against the origin response keep working),
+// as is the bare unquoted SHA-256.
+func ifNoneMatchMatches(header string, entry assetcache.Entry) bool {
+	if strings.TrimSpace(header) == "" {
+		return false
+	}
+	sha := strings.ToLower(strings.TrimSpace(entry.SHA256))
+	current := normalizeETag(etagForEntry(entry))
+	origin := normalizeETag(entry.ETag)
+	for _, part := range strings.Split(header, ",") {
+		cand := normalizeETag(part)
+		if cand == "" {
+			continue
+		}
+		if cand == "*" {
+			return true
+		}
+		if current != "" && cand == current {
+			return true
+		}
+		if origin != "" && cand == origin {
+			return true
+		}
+		if bare := strings.Trim(cand, `"`); bare != "" {
+			if sha != "" && bare == sha {
+				return true
+			}
+			if origin != "" && bare == strings.Trim(origin, `"`) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// notModifiedForRequest reports whether r's conditional headers are
+// satisfied by the blob as of modtime: a matching If-None-Match, or
+// (only when no If-None-Match is present, per RFC 9110 §13.2.2) an
+// If-Modified-Since at or after the blob's modtime truncated to
+// seconds, mirroring http.ServeContent.
+func notModifiedForRequest(r *http.Request, entry assetcache.Entry, modtime time.Time) bool {
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), entry) {
+		return true
+	}
+	if r.Header.Get("If-None-Match") != "" {
+		return false
+	}
+	ims := strings.TrimSpace(r.Header.Get("If-Modified-Since"))
+	if ims == "" {
+		return false
+	}
+	t, err := http.ParseTime(ims)
+	if err != nil {
+		return false
+	}
+	return !modtime.Truncate(time.Second).After(t)
+}
+
+// countingResponseWriter records the status code and body byte count
+// written through it, for telemetry. It is used only by the serving
+// goroutine for one request, so no synchronisation is needed.
+type countingResponseWriter struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+}
+
+func (w *countingResponseWriter) WriteHeader(code int) {
+	if w.status != 0 {
+		return
+	}
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *countingResponseWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.bytes += int64(n)
+	return n, err
+}
+
+// ReadFrom delegates to the underlying writer's ReaderFrom when it
+// has one (the real server's sendfile path for large blobs),
+// counting the bytes either way. The generic fallback copies
+// through Write, which counts.
+func (w *countingResponseWriter) ReadFrom(r io.Reader) (int64, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		n, err := rf.ReadFrom(r)
+		w.bytes += n
+		return n, err
+	}
+	var written int64
+	var buf [32 * 1024]byte
+	for {
+		nr, readErr := r.Read(buf[:])
+		if nr > 0 {
+			nw, writeErr := w.Write(buf[:nr])
+			written += int64(nw)
+			if writeErr != nil {
+				return written, writeErr
+			}
+			if nw != nr {
+				return written, io.ErrShortWrite
+			}
+		}
+		if readErr == io.EOF {
+			return written, nil
+		}
+		if readErr != nil {
+			return written, readErr
+		}
+	}
+}
+
+// serveStats answers GET /__opencloudxr/stats with the counters
+// snapshot as JSON. Loopback-only is enforced per request (loopback
+// RemoteAddr) on top of the listener being bound to 127.0.0.1, no
+// token is required, and the body contains counts only. Requests to
+// this endpoint never move the counters they report.
+func (s *assetLoopbackServer) serveStats(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRemoteAddr(r.RemoteAddr) {
+		http.Error(w, "stats endpoint is loopback-only", http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(s.Stats())
+}
+
+// isLoopbackRemoteAddr reports whether remote ("host:port") belongs
+// to a loopback IP (127.0.0.0/8 or ::1).
+func isLoopbackRemoteAddr(remote string) bool {
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		host = remote
+	}
+	ip := net.ParseIP(strings.Trim(strings.TrimSpace(host), "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 // parsedAssetRequest is a validated /ocx-asset/ path: either the
