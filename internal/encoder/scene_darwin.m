@@ -525,7 +525,8 @@ int cloudxr_scene_create_ex(int raster, int encW, int encH,
                 free(sc->draws);
                 sc->draws = sorted;
             } else {
-                sc->numOpaqueDraws = sc->numDraws;
+                free(vData); free(iData); fclose(fp); cloudxr_scene_destroy(sc);
+                return -20;
             }
         } else {
             sc->numOpaqueDraws = sc->numDraws;
@@ -546,11 +547,14 @@ int cloudxr_scene_create_ex(int raster, int encW, int encH,
             }
             lodBuildMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
             sc->lodLevel = (uint8_t *)calloc(MAX(sc->numOpaqueDraws, 1u), 1);
-            if (sc->lodLevel) {
-                sc->lodErrorPx = lod_error_px;
-                sc->lods = lodSet.draws; // owned by the scene from here on
-                lodSet.draws = NULL;
+            if (!sc->lodLevel) {
+                cxr_lods_free(&lodSet);
+                free(vData); free(iData); fclose(fp); cloudxr_scene_destroy(sc);
+                return -18;
             }
+            sc->lodErrorPx = lod_error_px;
+            sc->lods = lodSet.draws; // owned by the scene from here on
+            lodSet.draws = NULL;
         }
 
         // Stage vertex & index buffers into GPU-private Apple Silicon memory for peak vertex throughput
@@ -966,7 +970,8 @@ static void scene_record_frame(struct cloudxr_scene *sc, uint32_t idx,
                                id<MTLCommandBuffer> cb0, id<MTLCommandBuffer> cb1,
                                uint64_t submittedTris) {
     double ms0 = gpu_duration_ms(cb0), ms1 = gpu_duration_ms(cb1);
-    double wall = (MAX(cb0.GPUEndTime, cb1.GPUEndTime) - MIN(cb0.GPUStartTime, cb1.GPUStartTime)) * 1000.0;
+    double wall = 0.0;
+    if (ms0 > 0.0 && ms1 > 0.0) wall = (MAX(cb0.GPUEndTime, cb1.GPUEndTime) - MIN(cb0.GPUStartTime, cb1.GPUStartTime)) * 1000.0;
     double stage[4];
     read_stage_ms(sc, stage);
     os_unfair_lock_lock(&sc->statsLock);
@@ -1306,6 +1311,7 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
         // As soon as Eye 0 GPU finishes (~4 ms), Eye 0 immediately kicks hevc.rtvc
         // on Media Engine 0 while Metal simultaneously renders Eye 1 (cb[1]).
         if (encode_eye_resolve(sc, cb[1], 1, pbR, scene, invVPs[1], lightVP, camPositions[1], sunDir) != 0) {
+            [cb[0] waitUntilCompleted]; // eye 0 still writes this slot's pixels and timestamps
             return -3;
         }
         [cb[1] commit];

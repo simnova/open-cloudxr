@@ -3,7 +3,8 @@
 // Every vertex moves to the mean position of its grid cell, so nothing moves
 // farther than the cell diagonal. That bound lets the renderer pick a level by
 // projected pixel error. All vertices in a cell share one position, so UV and
-// normal seams cannot open cracks.
+// normal seams inside a draw cannot open cracks. Two draws that share an edge
+// are clustered separately, so a gap of up to twice the error can open there.
 #include "scene_lod.h"
 #include <dispatch/dispatch.h>
 #include <math.h>
@@ -14,6 +15,7 @@
 #define LOD_KEEP_TRIS  64u     // stop before a mesh collapses to nothing
 #define LOD_FIRST_CELL 0.0005f // meters; doubles per step
 #define LOD_STEPS      8
+#define LOD_MAX_INDICES (1u << 28) // per draw; keeps all 32-bit size math below from wrapping
 #define NO_SLOT        UINT32_MAX
 
 typedef struct {
@@ -69,6 +71,7 @@ static void build_draw(const float *verts, uint32_t numVerts,
                        const uint32_t *indices, uint32_t numIndices,
                        const cxr_draw_t *dr, draw_out_t *out, cxr_draw_lods_t *lods) {
     if (dr->indexCount / 3 < LOD_MIN_TRIS || dr->indexCount % 3 != 0 ||
+        dr->indexCount > LOD_MAX_INDICES ||
         (uint64_t)dr->firstIndex + dr->indexCount > numIndices) return;
     const uint32_t *idx = indices + dr->firstIndex;
     uint32_t lo = UINT32_MAX, hi = 0;
@@ -79,6 +82,15 @@ static void build_draw(const float *verts, uint32_t numVerts,
     if (hi >= numVerts || hi - lo >= dr->indexCount) return;
     const uint32_t n = hi - lo + 1;
     const float *base = verts + (size_t)lo * CXR_VERTEX_FLOATS;
+    // The error bound and the distance test both rely on the box, so a draw
+    // whose vertices leave it (or are not finite) keeps full detail.
+    for (uint32_t v = 0; v < n; v++) {
+        const float *p = base + (size_t)v * CXR_VERTEX_FLOATS;
+        for (int k = 0; k < 3; k++) {
+            if (!(p[k] >= dr->aabbMin[k] - 1e-4f && p[k] <= dr->aabbMax[k] + 1e-4f)) return;
+        }
+        if (!(fabsf(p[6]) < 1e6f && fabsf(p[7]) < 1e6f)) return;
+    }
 
     uint32_t cap = 16;
     while (cap < n * 2) cap *= 2;

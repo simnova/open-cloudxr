@@ -4,11 +4,15 @@
 //
 // clang -fobjc-arc -O2 -mmacosx-version-min=14.0 -framework Foundation \
 //   -framework Metal -framework MetalFX bench/metalfx_scaler_bench.m -o build/metalfx_scaler_bench
+// ./build/metalfx_scaler_bench spatial|temporal <input size> <pairs>   (paced at 90 Hz)
+//
+// The GPU clock drops under light load, so compare modes with bench/gpu_cycles.c
+// running alongside rather than by the printed milliseconds.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 
-enum { OUT = 1792, WARMUP = 30, PAIRS = 180 };
+enum { OUT = 1792, WARMUP = 30, MAX_PAIRS = 5000 };
 
 static id<MTLTexture> make_tex(id<MTLDevice> dev, MTLPixelFormat fmt, int size, MTLTextureUsage usage) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
@@ -39,7 +43,7 @@ static int cmp_double(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-static int run_case(id<MTLDevice> dev, id<MTLCommandQueue> q, BOOL temporal, int in, BOOL paced) {
+static int run_case(id<MTLDevice> dev, id<MTLCommandQueue> q, BOOL temporal, int in, int pairs) {
     id<MTLFXSpatialScaler> sp[2];
     id<MTLFXTemporalScaler> tp[2];
     id<MTLCommandBuffer> init = [q commandBuffer];
@@ -76,11 +80,15 @@ static int run_case(id<MTLDevice> dev, id<MTLCommandQueue> q, BOOL temporal, int
     [init commit];
     [init waitUntilCompleted];
 
-    static double ms[PAIRS];
+    static double ms[MAX_PAIRS];
+    int missed = 0;
     double next = CFAbsoluteTimeGetCurrent();
-    for (int i = 0; i < WARMUP + PAIRS; i++) {
+    double start = next;
+    for (int i = 0; i < WARMUP + pairs; i++) {
+        if (i == WARMUP) start = CFAbsoluteTimeGetCurrent();
         @autoreleasepool {
             double sum = 0;
+            id<MTLCommandBuffer> cbs[2];
             for (int e = 0; e < 2; e++) {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 if (temporal) {
@@ -92,41 +100,47 @@ static int run_case(id<MTLDevice> dev, id<MTLCommandQueue> q, BOOL temporal, int
                     [sp[e] encodeToCommandBuffer:cb];
                 }
                 [cb commit];
+                cbs[e] = cb;
+            }
+            for (int e = 0; e < 2; e++) {
+                id<MTLCommandBuffer> cb = cbs[e];
                 [cb waitUntilCompleted];
                 if (cb.status != MTLCommandBufferStatusCompleted) return -2;
                 sum += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
             }
             if (i >= WARMUP) ms[i - WARMUP] = sum;
         }
-        if (paced) {
-            next += 1.0 / 90.0;
-            double wait = next - CFAbsoluteTimeGetCurrent();
-            if (wait > 0) [NSThread sleepForTimeInterval:wait];
+        next += 1.0 / 90.0;
+        double wait = next - CFAbsoluteTimeGetCurrent();
+        if (wait > 0) {
+            [NSThread sleepForTimeInterval:wait];
+        } else {
+            next -= wait; // resync instead of rushing the following pairs
+            missed += (i >= WARMUP);
         }
     }
-    qsort(ms, PAIRS, sizeof(ms[0]), cmp_double);
-    printf("%-8s %4d->%d paced=%d  GPU ms/pair: min=%.2f p50=%.2f p95=%.2f\n",
-           temporal ? "temporal" : "spatial", in, OUT, paced, ms[0], ms[PAIRS / 2], ms[PAIRS * 95 / 100]);
+    double rate = pairs / (CFAbsoluteTimeGetCurrent() - start);
+    qsort(ms, (size_t)pairs, sizeof(ms[0]), cmp_double);
+    printf("%-8s %4d->%d GPU ms/pair: min=%.2f p50=%.2f p95=%.2f  %.1f pairs/s, missed 90 Hz deadlines: %d/%d\n",
+           temporal ? "temporal" : "spatial", in, OUT, ms[0], ms[pairs / 2], ms[pairs * 95 / 100], rate, missed, pairs);
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     @autoreleasepool {
+        BOOL temporal = argc > 1 && strcmp(argv[1], "temporal") == 0;
+        int in = argc > 2 ? atoi(argv[2]) : 0, pairs = argc > 3 ? atoi(argv[3]) : 0;
+        if (argc != 4 || (!temporal && strcmp(argv[1], "spatial") != 0) ||
+            in < 896 || in > OUT || pairs < 1 || pairs > MAX_PAIRS) {
+            fprintf(stderr, "usage: metalfx_scaler_bench spatial|temporal <896..1792> <1..%d pairs>\n", MAX_PAIRS);
+            return 2;
+        }
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev || ![MTLFXTemporalScalerDescriptor supportsDevice:dev] || ![MTLFXSpatialScalerDescriptor supportsDevice:dev]) {
             fprintf(stderr, "MetalFX unavailable\n");
             return 1;
         }
         id<MTLCommandQueue> q = [dev newCommandQueue];
-        printf("device: %s\n", dev.name.UTF8String);
-        const int inputs[2] = { 1202, 896 };
-        for (int paced = 1; paced >= 0; paced--)
-            for (int i = 0; i < 2; i++)
-                for (int temporal = 0; temporal < 2; temporal++)
-                    if (run_case(dev, q, temporal, inputs[i], paced) != 0) {
-                        fprintf(stderr, "case failed: temporal=%d input=%d\n", temporal, inputs[i]);
-                        return 1;
-                    }
+        return run_case(dev, q, temporal, in, pairs) == 0 ? 0 : 1;
     }
-    return 0;
 }
