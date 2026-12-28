@@ -362,6 +362,20 @@ export function deriveHevcCodec(hvcc) {
   return `hvc1.${spaceStr}${profile}.${hex}.L${level}.${tier ? "H" : "B"}0`;
 }
 
+// Byte-exact hvcC comparison. The codec string above carries only profile,
+// compatibility, tier and level, so two hvcC blobs with different SPS/PPS
+// (e.g. another raster at the same level from a restarted encoder) derive
+// the same string; the decoder must still be reconfigured with the new
+// description when the bytes differ.
+export function hvccBytesEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 // ---- Buffered chunk handling: retain remainder, never silently discard ----
 function streamToReader(stream) {
   // Browser WebTransportReceiveStream is itself a ReadableStream.
@@ -775,6 +789,7 @@ export class Q72Viewer {
     this._workerRingIdx = new Map(); // "poseSeq:eye" -> ring row index (bounded, see _setWorkerRingIdx)
     this.configured = [false, false];
     this.configCodec = [null, null]; // derived codec string per eye
+    this.configHvcc = [null, null]; // hvcC bytes last configured per eye (copy)
     this.pendingDecode = [new Map(), new Map()]; // ts(us poseSeq) -> header, bounded
     this.inflight = 0;
     this.rtts = [];
@@ -1172,6 +1187,7 @@ export class Q72Viewer {
     this.decoders = [null, null];
     this.configured = [false, false];
     this.configCodec = [null, null];
+    this.configHvcc = [null, null];
     this.pendingDecode[0].clear();
     this.pendingDecode[1].clear();
     this.keyHvcc[0].clear();
@@ -1288,6 +1304,8 @@ export class Q72Viewer {
     });
     this.decoders[eye] = dec;
     this.configured[eye] = false;
+    this.configCodec[eye] = null;
+    this.configHvcc[eye] = null;
   }
 
   onDecoderError(eye, e) {
@@ -1296,6 +1314,8 @@ export class Q72Viewer {
     // (error callback != closed); reset clears queues deterministically.
     this.pendingDecode[eye].clear();
     this.configured[eye] = false;
+    this.configCodec[eye] = null;
+    this.configHvcc[eye] = null;
     try {
       this.asm._setNeedKey(performance.now());
     } catch {
@@ -1752,6 +1772,7 @@ export class Q72Viewer {
     // fresh paired-key configuration on the fallback path.
     this.configured = [false, false];
     this.configCodec = [null, null];
+    this.configHvcc = [null, null];
     for (const d of this.decoders) {
       try {
         d?.reset?.();
@@ -2021,7 +2042,11 @@ export class Q72Viewer {
         return true;
       }
       try {
-        if (!this.configured[h.eye] || this.configCodec[h.eye] !== codec) {
+        if (
+          !this.configured[h.eye] ||
+          this.configCodec[h.eye] !== codec ||
+          !hvccBytesEqual(this.configHvcc[h.eye], hvcc)
+        ) {
           this.decoders[h.eye].configure({
             codec,
             description: hvcc,
@@ -2031,6 +2056,7 @@ export class Q72Viewer {
           });
           this.configured[h.eye] = true;
           this.configCodec[h.eye] = codec;
+          this.configHvcc[h.eye] = hvcc.slice();
           this.reconfigs++;
         }
       } catch (_e) {
@@ -2045,6 +2071,8 @@ export class Q72Viewer {
           }
         }
         this.configured[h.eye] = false;
+        this.configCodec[h.eye] = null;
+        this.configHvcc[h.eye] = null;
         return true;
       }
       this.keyHvcc[h.eye].delete(h.poseSeq);
