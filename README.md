@@ -198,6 +198,24 @@ uv run --with numpy --with pillow python3 tools/bake_scene.py --chess-copies 3 -
 ./bench/quest-openxr-bench/build.sh && adb install -r bench/quest-openxr-bench/build/openxr-bench.apk
 ```
 
+#### Optional geometry LOD and MetalFX
+
+Both are off by default, so the numbers above are for full geometry at native resolution.
+
+- `--lod-error-px 1` (recommended value to try) simplifies dense opaque meshes while no vertex moves more than about one render pixel. Flat textured surfaces such as charts are never simplified.
+- `--upscale spatial` renders fewer pixels and upscales with MetalFX. It did not reduce GPU cost meaningfully on M1 Max and it degrades small text.
+
+Medians of 3 interleaved 450-frame runs on a shared M1 Max (`sponza_chess.cxrscene`, `--raster 1792 --bitrate 18 --fov-k 0.35`):
+
+| Mode | Triangles/pair | GPU Mcycles/pair | GPU wall ms/pair | PSNR vs. native |
+|---|---:|---:|---:|---:|
+| Native | 9.38M | 5.23 | 6.45 | – |
+| `--lod-error-px 1` | 4.69M | 4.15 (−21%) | 6.31 | 54.7 dB |
+| `--lod-error-px 2` | 2.61M | 4.16 (−20%) | 6.11 | 50.6 dB |
+| `--upscale spatial` (0.67×) | 9.38M | 5.06 (−3%) | 6.52 | 32.2 dB |
+
+Milliseconds barely move because macOS lowers the GPU clock when there is less work at a fixed 90 Hz, so compare cycles. Cycles are active GPU time × clock from IOReport, minus an idle-desktop baseline; without that subtraction LOD at 1 px saves 14%. MetalFX *temporal* upscaling is not offered: its scaler alone takes about 6.6 ms/pair here (`bench/metalfx_scaler_bench.m`), more than the whole native fragment stage (about 3.9 ms).
+
 ### 2. Stream Any External WebXR URL on Your Mac GPU (`--url`)
 
 Point `opencloudxr serve --url <https://...>` at **any unmodified public WebXR URL** (Three.js, SparkJS 3D Gaussian Splats, raymarched shaders, Babylon.js, A-Frame). `opencloudxr` launches headless Chromium on your Mac's Metal GPU, injects a zero-dependency **Virtual WebXR 1.0 runtime** (`navigator.xr`) before page scripts execute, hardware-encodes dual `1792×1792` HEVC eyes directly via Apple Silicon VideoToolbox (`WebCodecs`, **zero macOS Screen Recording permissions**), and streams them to Meta Quest 3 with 90 Hz rotational homography reprojection and live 6-DoF controllers:

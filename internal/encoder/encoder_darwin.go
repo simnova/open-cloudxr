@@ -254,15 +254,17 @@ func packDemoSceneParams(cscene *C.cloudxr_demo_scene_params_t, scene DemoSceneP
 // LoadScene loads a baked .cxrscene binary PBR world onto the Apple Silicon GPU
 // with native (non-upscaled) rendering.
 func (s *Session) LoadScene(scenePath string) error {
-	return s.LoadSceneWithOptions(scenePath, SceneUpscaleConfig{Mode: UpscaleOff})
+	return s.LoadSceneWithOptions(scenePath, SceneOptions{Upscale: SceneUpscaleConfig{Mode: UpscaleOff}})
 }
 
-// LoadSceneWithOptions is LoadScene with optional MetalFX spatial upscaling. If
+// LoadSceneWithOptions is LoadScene with optional geometry LOD and MetalFX spatial
+// upscaling. If
 // MetalFX is unavailable the scene renders natively; see SceneStats.
-func (s *Session) LoadSceneWithOptions(scenePath string, upscale SceneUpscaleConfig) error {
-	if err := upscale.Validate(); err != nil {
+func (s *Session) LoadSceneWithOptions(scenePath string, opts SceneOptions) error {
+	if err := opts.Validate(); err != nil {
 		return err
 	}
+	upscale := opts.Upscale
 	ccfg := C.cloudxr_scene_upscale_cfg_t{
 		mode:         C.CLOUDXR_UPSCALE_OFF,
 		render_scale: C.float(upscale.RenderScale),
@@ -287,7 +289,7 @@ func (s *Session) LoadSceneWithOptions(scenePath string, upscale SceneUpscaleCon
 	defer C.free(unsafe.Pointer(cPath))
 	defer C.free(unsafe.Pointer(cSrc))
 	var sc C.cloudxr_scene_t
-	if rc := C.cloudxr_scene_create_ex(C.int(s.raster), C.int(s.encW), C.int(s.encH), cPath, cSrc, &ccfg, &sc); rc != 0 || sc == nil {
+	if rc := C.cloudxr_scene_create_ex(C.int(s.raster), C.int(s.encW), C.int(s.encH), cPath, cSrc, &ccfg, C.float(opts.LODErrorPx), &sc); rc != 0 || sc == nil {
 		return fmt.Errorf("encoder: load Metal PBR scene %s failed (rc=%d)", scenePath, int(rc))
 	}
 	s.scene = sc
@@ -324,7 +326,32 @@ func (s *Session) SceneStats() (SceneStats, bool) {
 		GPUEye1LastMs: float64(cs.gpu_eye1_last_ms),
 		GPUEye0SumMs:  float64(cs.gpu_eye0_sum_ms),
 		GPUEye1SumMs:  float64(cs.gpu_eye1_sum_ms),
+
+		GPUPairWallSumMs:   float64(cs.gpu_pair_wall_sum_ms),
+		StageTiming:        cs.stage_timing != 0,
+		StageVertexSumMs:   float64(cs.stage_vertex_sum_ms),
+		StageFragmentSumMs: float64(cs.stage_fragment_sum_ms),
+		StageUpscaleSumMs:  float64(cs.stage_upscale_sum_ms),
+		StageResolveSumMs:  float64(cs.stage_resolve_sum_ms),
+
+		LODErrorPx:    float64(cs.lod_error_px),
+		LODBuildMs:    float64(cs.lod_build_ms),
+		SubmittedTris: uint64(cs.submitted_tris),
 	}, true
+}
+
+// EnableSceneStageTiming turns on per-stage GPU timestamps for the loaded scene.
+// Call it before the first SubmitScenePair.
+func (s *Session) EnableSceneStageTiming() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.scene == nil {
+		return errors.New("encoder: no .cxrscene loaded")
+	}
+	if rc := C.cloudxr_scene_enable_stage_timing(s.scene); rc != 0 {
+		return fmt.Errorf("encoder: GPU stage timing unavailable (rc=%d)", int(rc))
+	}
+	return nil
 }
 
 // CopyLastSceneLuma copies one eye's last rendered luma plane (video-range

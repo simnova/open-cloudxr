@@ -872,6 +872,10 @@ func TestRunBenchSceneFlagValidation(t *testing.T) {
 		{"scale NaN", []string{"--scene", "x", "--upscale", "spatial", "--render-scale", "NaN"}, "--render-scale"},
 		{"spatial without scene", []string{"--upscale", "spatial"}, "requires --scene"},
 		{"scale without spatial", []string{"--scene", "x", "--render-scale", "0.67"}, "requires --upscale spatial"},
+		{"lod without scene", []string{"--lod-error-px", "1"}, "requires --scene"},
+		{"lod negative", []string{"--scene", "x", "--lod-error-px", "-1"}, "--lod-error-px"},
+		{"lod too large", []string{"--scene", "x", "--lod-error-px", "9"}, "--lod-error-px"},
+		{"lod NaN", []string{"--scene", "x", "--lod-error-px", "NaN"}, "--lod-error-px"},
 		{"fov-k NaN", []string{"--fov-k", "NaN"}, "--fov-k"},
 		{"fov-k negative", []string{"--fov-k", "-0.3"}, "--fov-k"},
 	} {
@@ -929,6 +933,9 @@ func testMetalFXReport() BenchReport {
 	r.Video.GPUEye0MeanMs = 2.25
 	r.Video.GPUEye1MeanMs = 2.5
 	r.Video.GPUPairMeanMs = 4.75
+	r.Video.GPUPairWallMs = 3.125
+	r.Video.LODErrorPx = 1.5
+	r.Video.TrisPerPair = 1.25e6
 	return r
 }
 
@@ -936,7 +943,7 @@ func TestBenchMetalFXReportRendering(t *testing.T) {
 	r := testMetalFXReport()
 	tbl, md := formatBenchTable(r), formatBenchMarkdown(r)
 	for _, out := range []string{tbl, md} {
-		for _, want := range []string{"sponza.cxrscene", "spatial (MetalFX)", "1202x1202 -> 1792x1792", "1536x1536", "0.35", "2.25", "2.50", "4.75"} {
+		for _, want := range []string{"sponza.cxrscene", "spatial (MetalFX)", "1202x1202 -> 1792x1792", "1536x1536", "0.35", "2.25", "2.50", "4.75", "3.12", "1.25M tris/pair", "1.5 px"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("output missing %q:\n%s", want, out)
 			}
@@ -958,7 +965,7 @@ func TestBenchLegacyReportOmitsMetalFXFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"scene", "upscale_mode", "upscale_active", "fallback_used", "internal_res", "output_res", "encode_res", "fov_k", "gpu_eye0_mean_ms", "gpu_eye1_mean_ms", "gpu_pair_mean_ms"} {
+	for _, key := range []string{"scene", "upscale_mode", "upscale_active", "fallback_used", "internal_res", "output_res", "encode_res", "fov_k", "gpu_eye0_mean_ms", "gpu_eye1_mean_ms", "gpu_pair_mean_ms", "gpu_pair_wall_ms", "lod_error_px", "tris_per_pair"} {
 		if strings.Contains(string(raw), `"`+key+`"`) {
 			t.Errorf("legacy JSON must omit %q: %s", key, raw)
 		}
@@ -975,7 +982,8 @@ func TestAggregateBenchRunsMetalFX(t *testing.T) {
 	agg := aggregateBenchRuns([]BenchReport{a, b, c})
 	v := agg.Video
 	if v.Scene != a.Video.Scene || !v.UpscaleActive || v.InternalRes != a.Video.InternalRes ||
-		v.EncodeRes != a.Video.EncodeRes || v.FovK != a.Video.FovK || v.GPUPairMeanMs != 5 {
+		v.EncodeRes != a.Video.EncodeRes || v.FovK != a.Video.FovK || v.GPUPairMeanMs != 5 ||
+		v.GPUPairWallMs != 3.125 || v.LODErrorPx != 1.5 || v.TrisPerPair != 1.25e6 {
 		t.Fatalf("scene fields not aggregated: %+v", v)
 	}
 	found := false

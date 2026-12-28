@@ -209,6 +209,19 @@ typedef struct cloudxr_scene_stats {
   double   gpu_eye1_last_ms;
   double   gpu_eye0_sum_ms;
   double   gpu_eye1_sum_ms;
+  // First GPU start to last GPU end of a pair. Below eye0 + eye1 when the GPU
+  // overlaps eye 1's vertex work with eye 0's fragment work.
+  double   gpu_pair_wall_sum_ms;
+  // Per-stage sums over both eyes; only filled with stage timing enabled.
+  int      stage_timing;
+  double   stage_vertex_sum_ms;   // vertex + tiling
+  double   stage_fragment_sum_ms; // fragment + MSAA resolve
+  double   stage_upscale_sum_ms;  // fragment end to NV12 resolve start
+  double   stage_resolve_sum_ms;  // NV12 resolve compute
+  // Geometry LOD.
+  float    lod_error_px;     // 0 = off
+  double   lod_build_ms;     // load-time cost
+  uint64_t submitted_tris;   // scene triangles submitted, summed over eyes and pairs
 } cloudxr_scene_stats_t;
 
 // enc_w/enc_h 0 = NV12 pool matches the raster. Nonzero keeps the 4x MSAA HDR
@@ -216,12 +229,18 @@ typedef struct cloudxr_scene_stats {
 int cloudxr_scene_create(int raster, int enc_w, int enc_h, const char *scene_path, const char *metal_src, cloudxr_scene_t *out);
 // upscale NULL = native rendering (same as cloudxr_scene_create). If MetalFX is
 // unavailable, the scene falls back to native rendering at the full raster.
+// lod_error_px > 0 enables geometry LOD for dense opaque meshes: each uses the
+// coarsest level whose vertices move at most that many render pixels. 0 = off.
 int cloudxr_scene_create_ex(int raster, int enc_w, int enc_h,
                             const char *scene_path, const char *metal_src,
                             const cloudxr_scene_upscale_cfg_t *upscale,
+                            float lod_error_px,
                             cloudxr_scene_t *out);
 // Thread-safe telemetry snapshot. Returns 0 on success, -1 on bad args.
 int cloudxr_scene_get_stats(cloudxr_scene_t sc, cloudxr_scene_stats_t *out);
+// Enables per-stage GPU timestamps (diagnostics). Call before the first render.
+// Returns 0 on success, -1 on bad args, -2 if the GPU cannot sample timestamps.
+int cloudxr_scene_enable_stage_timing(cloudxr_scene_t sc);
 // Copies the last rendered NV12 luma plane tightly packed (enc_w * enc_h bytes).
 // Do not call while another thread is in cloudxr_scene_render_submit.
 // Returns 0 on success, -1 bad args, -2 no frame rendered yet, -3 dst_cap too
