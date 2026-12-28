@@ -6,6 +6,7 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- `POST /api/trace/save` accepts only a plain `.jsonl`/`.jsonl.gz` file name inside the snapshot directory (400 otherwise, 409 if it exists) and enforces the viewer Origin check (403), so API callers can no longer choose an arbitrary host path to overwrite; malformed JSON is 400.
 - The Metal scene loader rejects `.cxrscene` files whose header counts need more bytes than the file has, with `rc=-21` and both sizes in the log. A corrupt texture count (2^29 or more) used to kill the process with SIGTRAP.
 - The Metal scene loader rejects `.cxrscene` files with no vertices or no indices, and draws with `indexCount` 0, with `rc=-21` instead of aborting in zero-length buffer creation or in `drawIndexedPrimitives`.
 - The Metal scene loader rejects `.cxrscene` textures wider or taller than Metal's 16384 limit with `rc=-21` instead of aborting the process in texture creation.

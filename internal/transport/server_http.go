@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -683,29 +684,60 @@ func (s *Server) handleTraceSave(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "trace recorder unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if !s.checkViewerOrigin(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
 	var req struct {
 		Path string `json:"path"`
 	}
 	if r.Body != nil {
-		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil && err != io.EOF {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
 	}
-	outPath := req.Path
-	if outPath == "" {
-		dir := s.cfg.TraceSnapshotDir
-		if dir == "" {
-			// Private per-snapshot temp dir (0700): never a predictable path in
-			// the shared temp directory.
-			tmpDir, err := os.MkdirTemp("", "opencloudxr-traces-*")
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			dir = tmpDir
-		} else if err := os.MkdirAll(dir, 0o700); err != nil {
+	// The caller may name only a plain file inside the snapshot directory;
+	// never a path elsewhere on the host. Validate before touching the
+	// filesystem so a rejected request creates no file or directory.
+	name := req.Path
+	if name != "" {
+		suffix := ".jsonl"
+		if strings.HasSuffix(name, ".jsonl.gz") {
+			suffix = ".jsonl.gz"
+		}
+		if !strings.HasSuffix(name, ".jsonl") && !strings.HasSuffix(name, ".jsonl.gz") ||
+			len(name) <= len(suffix) ||
+			name == "." || name == ".." ||
+			strings.ContainsAny(name, "/\\") || strings.ContainsRune(name, '\x00') ||
+			filepath.IsAbs(name) || filepath.Base(name) != name {
+			http.Error(w, "invalid path", http.StatusBadRequest)
+			return
+		}
+	} else {
+		name = fmt.Sprintf("motion-trace-%s.jsonl.gz", time.Now().Format("20060102-150405"))
+	}
+	dir := s.cfg.TraceSnapshotDir
+	if dir == "" {
+		// Private per-snapshot temp dir (0700): never a predictable path in
+		// the shared temp directory.
+		tmpDir, err := os.MkdirTemp("", "opencloudxr-traces-*")
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		outPath = filepath.Join(dir, fmt.Sprintf("motion-trace-%s.jsonl.gz", time.Now().Format("20060102-150405")))
+		dir = tmpDir
+	} else if err := os.MkdirAll(dir, 0o700); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	outPath := filepath.Join(dir, name)
+	if _, err := os.Lstat(outPath); err == nil {
+		http.Error(w, "file already exists", http.StatusConflict)
+		return
+	} else if !os.IsNotExist(err) {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
 	n, dur, err := s.trace.SaveSnapshot(outPath)
 	if err != nil {
