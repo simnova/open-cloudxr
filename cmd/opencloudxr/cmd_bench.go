@@ -31,6 +31,24 @@ type BenchReport struct {
 	OK         bool             `json:"ok"`
 	Notes      []string         `json:"notes,omitempty"`
 	Comparison *BenchComparison `json:"comparison,omitempty"`
+	RunStats   *BenchRunStats   `json:"run_stats,omitempty"`
+}
+
+// BenchRunMetricStats summarizes one metric across multiple benchmark runs.
+type BenchRunMetricStats struct {
+	Name   string  `json:"name"`
+	Unit   string  `json:"unit,omitempty"`
+	Runs   int     `json:"runs"`
+	Min    float64 `json:"min"`
+	Median float64 `json:"median"`
+	P95    float64 `json:"p95"`
+	Max    float64 `json:"max"`
+}
+
+// BenchRunStats is attached to BenchReport when --runs > 1.
+type BenchRunStats struct {
+	Runs    int                   `json:"runs"`
+	Metrics []BenchRunMetricStats `json:"metrics"`
 }
 
 // BenchMetricComparison describes the baseline-vs-current delta for one metric.
@@ -117,6 +135,8 @@ func runBench(args []string) error {
 	outPath := fs.String("out", "", "Write deterministic JSON BenchReport to <path>")
 	comparePath := fs.String("compare", "", "Load previously saved JSON BenchReport baseline and compare against it")
 	maxRegressionPct := fs.Float64("max-regression-pct", 15.0, "Maximum allowed regression percent before --compare fails (must be > 0 and finite)")
+	runsOpt := fs.Int("runs", 1, "Execute N benchmark runs and aggregate metrics (median reported; 1-20)")
+	formatOpt := fs.String("format", "table", "Output format: table, json, or markdown (legacy --json/--markdown take precedence)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -126,14 +146,29 @@ func runBench(args []string) error {
 		return fmt.Errorf("bench: --max-regression-pct must be > 0 and finite, got %v", *maxRegressionPct)
 	}
 
+	runs, err := parseBenchRuns(*runsOpt)
+	if err != nil {
+		return err
+	}
+
+	format, err := parseBenchFormat(*formatOpt)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		format = benchFormatJSON
+	} else if *asMarkdown {
+		format = benchFormatMarkdown
+	}
+
 	// Load the baseline early so a missing/corrupt file fails fast.
 	var baseline *BenchReport
 	if *comparePath != "" {
-		b, err := loadBenchBaseline(*comparePath)
-		if err != nil {
-			return err
+		loaded, loadErr := loadBenchBaseline(*comparePath)
+		if loadErr != nil {
+			return loadErr
 		}
-		baseline = b
+		baseline = loaded
 	}
 
 	if *frames < 30 {
@@ -150,31 +185,31 @@ func runBench(args []string) error {
 		return err
 	}
 
-	report := executeBench(benchOptions{
+	report := executeBenchRuns(benchOptions{
 		Raster:    raster,
 		Bitrate:   *bitrate,
 		Frames:    *frames,
 		SkipVideo: *skipVideo,
 		SkipAudio: *skipAudio,
 		SkipWire:  *skipWire,
-	})
+	}, runs)
 
 	if baseline != nil {
 		cmp := compareBenchReports(*baseline, report, *maxRegressionPct)
 		report.Comparison = &cmp
 	}
 
-	switch {
-	case *asJSON:
+	switch format {
+	case benchFormatJSON:
 		b, err := json.MarshalIndent(report, "", "  ")
 		if err != nil {
 			return err
 		}
 		fmt.Println(string(b))
-	case *asMarkdown:
+	case benchFormatMarkdown:
 		out := formatBenchMarkdown(report)
 		if report.Comparison != nil {
-			out += "\n" + formatBenchComparison(*report.Comparison) + "\n"
+			out += "\n" + formatBenchComparisonMarkdown(*report.Comparison) + "\n"
 		}
 		fmt.Print(out)
 	default:
@@ -213,6 +248,34 @@ func runBench(args []string) error {
 		return errors.New("hardware benchmark did not meet real-time budget")
 	}
 	return nil
+}
+
+func parseBenchRuns(v int) (int, error) {
+	if v < 1 || v > 20 {
+		return 0, fmt.Errorf("bench: --runs must be in [1, 20], got %d", v)
+	}
+	return v, nil
+}
+
+type benchFormat int
+
+const (
+	benchFormatTable benchFormat = iota
+	benchFormatJSON
+	benchFormatMarkdown
+)
+
+func parseBenchFormat(v string) (benchFormat, error) {
+	switch v {
+	case "table":
+		return benchFormatTable, nil
+	case "json":
+		return benchFormatJSON, nil
+	case "markdown":
+		return benchFormatMarkdown, nil
+	default:
+		return 0, fmt.Errorf("bench: unsupported --format %q (expected table, json, or markdown)", v)
+	}
 }
 
 func loadBenchBaseline(path string) (*BenchReport, error) {
@@ -336,6 +399,42 @@ func formatBenchComparison(c BenchComparison) string {
 	return string(b)
 }
 
+// formatBenchComparisonMarkdown renders the regression comparison as a
+// GitHub-flavored Markdown table with pass/regression indicators.
+func formatBenchComparisonMarkdown(c BenchComparison) string {
+	var b []byte
+	add := func(format string, args ...any) { b = fmt.Appendf(b, format, args...) }
+	verdict := "PASS"
+	if !c.Passed {
+		verdict = "FAIL"
+	}
+	add("#### Benchmark Regression vs Baseline (max allowed %.2f%%) - %s\n\n", c.MaxRegressionPct, verdict)
+	if len(c.Metrics) == 0 {
+		add("_(no comparable metrics: all compared subsystems skipped or unsupported)_\n\n")
+		add("**Overall: %s**\n", verdict)
+		return string(b)
+	}
+	add("| Metric | Baseline | Current | Delta %% | Status |\n")
+	add("| :--- | ---: | ---: | ---: | :--- |\n")
+	for _, m := range c.Metrics {
+		status := "PASS"
+		if m.Regressed {
+			status = "REGRESSED"
+		}
+		baseline := fmt.Sprintf("%.2f", m.Baseline)
+		if m.Unit != "" {
+			baseline += " " + m.Unit
+		}
+		current := fmt.Sprintf("%.2f", m.Current)
+		if m.Unit != "" {
+			current += " " + m.Unit
+		}
+		add("| `%s` | %s | %s | %+.2f%% | %s |\n", m.Name, baseline, current, m.DeltaPct, status)
+	}
+	add("\n**Overall: %s**\n", verdict)
+	return string(b)
+}
+
 type benchOptions struct {
 	Raster    encoder.Raster
 	Bitrate   int
@@ -358,6 +457,214 @@ func parseBenchRaster(v int) (encoder.Raster, error) {
 	default:
 		return 0, fmt.Errorf("bench: unsupported --raster %d (expected 1680, 1792, 2048, or 2176)", v)
 	}
+}
+
+// finalizeBenchVerdict derives Notes and OK from the report's own values,
+// mirroring the single-run verdict logic exactly.
+func finalizeBenchVerdict(rep *BenchReport) {
+	if !rep.Video.Skipped && rep.Video.Supported {
+		if !rep.Video.Budget90HzOK {
+			rep.Notes = append(rep.Notes, fmt.Sprintf("Video p95 (%.2f ms) or FPS (%.1f) exceeded 90 Hz budget (11.11 ms); try --raster 1680 or check thermals.", rep.Video.P95Ms, rep.Video.StereoFPS))
+		}
+		if rep.Video.P50Ms > 0 && rep.Video.P99Ms > 2.0*rep.Video.P50Ms {
+			rep.Notes = append(rep.Notes, fmt.Sprintf("High tail latency ratio p99/p50 = %.2fx (possible thermal throttling or background GPU load).", rep.Video.P99Ms/rep.Video.P50Ms))
+		}
+	}
+	if !rep.Audio.Skipped && !rep.Audio.RealtimeOK {
+		rep.OK = false
+		rep.Notes = append(rep.Notes, "Spatial audio p99 exceeded 10 ms real-time budget.")
+	}
+}
+
+func median(sorted []float64) float64 {
+	n := len(sorted)
+	if n == 0 {
+		return 0
+	}
+	if n%2 == 1 {
+		return sorted[n/2]
+	}
+	return (sorted[n/2-1] + sorted[n/2]) / 2.0
+}
+
+func collectRunValues(reps []BenchReport, get func(BenchReport) float64) []float64 {
+	vals := make([]float64, len(reps))
+	for i, r := range reps {
+		vals[i] = get(r)
+	}
+	return vals
+}
+
+func runMetricStats(name, unit string, vals []float64) BenchRunMetricStats {
+	sorted := append([]float64(nil), vals...)
+	sort.Float64s(sorted)
+	return BenchRunMetricStats{
+		Name:   name,
+		Unit:   unit,
+		Runs:   len(sorted),
+		Min:    sorted[0],
+		Median: median(sorted),
+		P95:    percentile(sorted, 0.95),
+		Max:    sorted[len(sorted)-1],
+	}
+}
+
+func benchNsToMops(ns float64) float64 {
+	if ns <= 0 {
+		return 0
+	}
+	return 1000.0 / ns
+}
+
+func executeBenchRuns(opts benchOptions, runs int) BenchReport {
+	if runs <= 1 {
+		return executeBench(opts)
+	}
+	reps := make([]BenchReport, 0, runs)
+	for i := 0; i < runs; i++ {
+		reps = append(reps, executeBench(opts))
+	}
+	return aggregateBenchRuns(reps)
+}
+
+// aggregateBenchRuns folds N single-run reports into one report whose numeric
+// metrics are medians across runs; derived booleans/percentages are recomputed
+// from the medians, and RunStats carries per-metric min/median/p95/max.
+func aggregateBenchRuns(reps []BenchReport) BenchReport {
+	if len(reps) == 0 {
+		return BenchReport{}
+	}
+	if len(reps) == 1 {
+		return reps[0]
+	}
+	agg := BenchReport{
+		Version:   reps[0].Version,
+		Timestamp: time.Now().UTC().Format(time.RFC3339),
+		Host:      reps[0].Host,
+		OK:        true,
+	}
+	stats := BenchRunStats{Runs: len(reps)}
+
+	// VIDEO
+	videoUnsupported := false
+	for _, r := range reps {
+		if !r.Video.Supported {
+			videoUnsupported = true
+			break
+		}
+	}
+	switch {
+	case reps[0].Video.Skipped:
+		agg.Video = BenchVideo{Skipped: true}
+	case videoUnsupported:
+		agg.Video = reps[0].Video
+	default:
+		fpsVals := collectRunValues(reps, func(r BenchReport) float64 { return r.Video.StereoFPS })
+		p50Vals := collectRunValues(reps, func(r BenchReport) float64 { return r.Video.P50Ms })
+		p95Vals := collectRunValues(reps, func(r BenchReport) float64 { return r.Video.P95Ms })
+		p99Vals := collectRunValues(reps, func(r BenchReport) float64 { return r.Video.P99Ms })
+		elapsedVals := collectRunValues(reps, func(r BenchReport) float64 { return r.Video.ElapsedMs })
+		mbpsVals := collectRunValues(reps, func(r BenchReport) float64 { return r.Video.ActualMbps })
+		pairsVals := collectRunValues(reps, func(r BenchReport) float64 { return float64(r.Video.Pairs) })
+		medPairs := median(sortedCopy(pairsVals))
+		medFPS := median(sortedCopy(fpsVals))
+		medP50 := median(sortedCopy(p50Vals))
+		medP95 := median(sortedCopy(p95Vals))
+		medP99 := median(sortedCopy(p99Vals))
+		medElapsed := median(sortedCopy(elapsedVals))
+		medMbps := median(sortedCopy(mbpsVals))
+		agg.Video = BenchVideo{
+			Supported:    true,
+			Raster:       reps[0].Video.Raster,
+			TargetMbps:   reps[0].Video.TargetMbps,
+			WarmupPairs:  reps[0].Video.WarmupPairs,
+			Pairs:        int(math.Round(medPairs)),
+			ElapsedMs:    medElapsed,
+			StereoFPS:    medFPS,
+			P50Ms:        medP50,
+			P95Ms:        medP95,
+			P99Ms:        medP99,
+			ActualMbps:   medMbps,
+			Budget90HzOK: medFPS >= 85.0 && medP95 <= 20.0,
+		}
+		stats.Metrics = append(stats.Metrics,
+			runMetricStats("video.stereo_fps", "fps", fpsVals),
+			runMetricStats("video.p50_ms", "ms", p50Vals),
+			runMetricStats("video.p95_ms", "ms", p95Vals),
+			runMetricStats("video.p99_ms", "ms", p99Vals),
+			runMetricStats("video.actual_mbps_per_eye", "mbps", mbpsVals),
+		)
+	}
+
+	// AUDIO
+	if reps[0].Audio.Skipped {
+		agg.Audio = BenchAudio{Skipped: true}
+	} else {
+		meanVals := collectRunValues(reps, func(r BenchReport) float64 { return r.Audio.MeanUs })
+		p95Vals := collectRunValues(reps, func(r BenchReport) float64 { return r.Audio.P95Us })
+		p99Vals := collectRunValues(reps, func(r BenchReport) float64 { return r.Audio.P99Us })
+		medMean := median(sortedCopy(meanVals))
+		medP95 := median(sortedCopy(p95Vals))
+		medP99 := median(sortedCopy(p99Vals))
+		headroom := (10_000.0 - medP99) / 100.0
+		if headroom < 0 {
+			headroom = 0
+		}
+		agg.Audio = BenchAudio{
+			Blocks:      reps[0].Audio.Blocks,
+			BudgetUs:    reps[0].Audio.BudgetUs,
+			MeanUs:      medMean,
+			P95Us:       medP95,
+			P99Us:       medP99,
+			HeadroomPct: headroom,
+			RealtimeOK:  medP99 < 10_000.0,
+		}
+		stats.Metrics = append(stats.Metrics,
+			runMetricStats("audio.mean_us", "us", meanVals),
+			runMetricStats("audio.p95_us", "us", p95Vals),
+			runMetricStats("audio.p99_us", "us", p99Vals),
+		)
+	}
+
+	// WIRE
+	if reps[0].Wire.Skipped {
+		agg.Wire = BenchWire{Skipped: true}
+	} else {
+		fVals := collectRunValues(reps, func(r BenchReport) float64 { return r.Wire.Q72FNsOp })
+		aVals := collectRunValues(reps, func(r BenchReport) float64 { return r.Wire.Q72ANsOp })
+		iVals := collectRunValues(reps, func(r BenchReport) float64 { return r.Wire.Q72INsOp })
+		hVals := collectRunValues(reps, func(r BenchReport) float64 { return r.Wire.Q72HNsOp })
+		medF := median(sortedCopy(fVals))
+		medA := median(sortedCopy(aVals))
+		medI := median(sortedCopy(iVals))
+		medH := median(sortedCopy(hVals))
+		agg.Wire = BenchWire{
+			Q72FNsOp: medF,
+			Q72ANsOp: medA,
+			Q72INsOp: medI,
+			Q72HNsOp: medH,
+			Q72FMops: benchNsToMops(medF),
+			Q72AMops: benchNsToMops(medA),
+			Q72IMops: benchNsToMops(medI),
+			Q72HMops: benchNsToMops(medH),
+		}
+		stats.Metrics = append(stats.Metrics,
+			runMetricStats("wire.q72f_ns_op", "ns/op", fVals),
+			runMetricStats("wire.q72a_ns_op", "ns/op", aVals),
+			runMetricStats("wire.q72i_ns_op", "ns/op", iVals),
+			runMetricStats("wire.q72h_ns_op", "ns/op", hVals),
+		)
+	}
+
+	finalizeBenchVerdict(&agg)
+	agg.RunStats = &stats
+	return agg
+}
+
+func sortedCopy(vals []float64) []float64 {
+	s := append([]float64(nil), vals...)
+	sort.Float64s(s)
+	return s
 }
 
 func executeBench(opts benchOptions) BenchReport {
@@ -395,24 +702,12 @@ func executeBench(opts benchOptions) BenchReport {
 		rep.Video = BenchVideo{Skipped: true}
 	} else {
 		rep.Video = runVideoBench(opts.Raster, opts.Bitrate, opts.Frames)
-		if rep.Video.Supported {
-			if !rep.Video.Budget90HzOK {
-				rep.Notes = append(rep.Notes, fmt.Sprintf("Video p95 (%.2f ms) or FPS (%.1f) exceeded 90 Hz budget (11.11 ms); try --raster 1680 or check thermals.", rep.Video.P95Ms, rep.Video.StereoFPS))
-			}
-			if rep.Video.P50Ms > 0 && rep.Video.P99Ms > 2.0*rep.Video.P50Ms {
-				rep.Notes = append(rep.Notes, fmt.Sprintf("High tail latency ratio p99/p50 = %.2fx (possible thermal throttling or background GPU load).", rep.Video.P99Ms/rep.Video.P50Ms))
-			}
-		}
 	}
 
 	if opts.SkipAudio {
 		rep.Audio = BenchAudio{Skipped: true}
 	} else {
 		rep.Audio = runAudioBench(500)
-		if !rep.Audio.RealtimeOK {
-			rep.OK = false
-			rep.Notes = append(rep.Notes, "Spatial audio p99 exceeded 10 ms real-time budget.")
-		}
 	}
 
 	if opts.SkipWire {
@@ -420,6 +715,8 @@ func executeBench(opts benchOptions) BenchReport {
 	} else {
 		rep.Wire = runWireBench(50_000)
 	}
+
+	finalizeBenchVerdict(&rep)
 
 	return rep
 }
@@ -664,21 +961,15 @@ func runWireBench(iters int) BenchWire {
 	}
 	q72hNs := float64(time.Since(t0).Nanoseconds()) / float64(iters)
 
-	toMops := func(ns float64) float64 {
-		if ns <= 0 {
-			return 0
-		}
-		return 1000.0 / ns
-	}
 	return BenchWire{
 		Q72FNsOp: q72fNs,
 		Q72ANsOp: q72aNs,
 		Q72INsOp: q72iNs,
 		Q72HNsOp: q72hNs,
-		Q72FMops: toMops(q72fNs),
-		Q72AMops: toMops(q72aNs),
-		Q72IMops: toMops(q72iNs),
-		Q72HMops: toMops(q72hNs),
+		Q72FMops: benchNsToMops(q72fNs),
+		Q72AMops: benchNsToMops(q72aNs),
+		Q72IMops: benchNsToMops(q72iNs),
+		Q72HMops: benchNsToMops(q72hNs),
 	}
 }
 
@@ -782,6 +1073,9 @@ func formatBenchMarkdown(r BenchReport) string {
 		add(", %s %d-core GPU", r.Host.GPU, r.Host.GPUCores)
 	}
 	add(")\n\n")
+	if r.RunStats != nil {
+		add("- **Runs:** %d (reported values are medians across runs)\n\n", r.RunStats.Runs)
+	}
 	add("| Subsystem | Metric | Result | Budget / Notes |\n")
 	add("| :--- | :--- | :--- | :--- |\n")
 	if !r.Video.Skipped && r.Video.Supported {
