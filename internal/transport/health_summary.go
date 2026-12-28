@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 )
 
 // HealthTier is the aggregated transport health tier.
@@ -44,6 +45,24 @@ const (
 	// HealthLTRFallbackRateCritical is the LTR fallback rate at or above
 	// which recovery is critical.
 	HealthLTRFallbackRateCritical = 0.50
+)
+
+// StreamHealthReport reason codes added by the stream grading layer. Like
+// the HealthSummary codes below they are fixed strings only: caller input
+// is never echoed into a reason.
+const (
+	HealthReasonHealthTierDegraded = "health_tier_degraded"
+	HealthReasonHealthTierCritical = "health_tier_critical"
+	HealthReasonFrameDropElevated  = "frame_drop_elevated"
+	HealthReasonRTTCritical        = "rtt_critical"
+	HealthReasonRTTDegraded        = "rtt_degraded"
+	HealthReasonRTTElevated        = "rtt_elevated"
+	HealthReasonRTTUnknown         = "rtt_unknown"
+	HealthReasonBitrateCritical    = "bitrate_critical"
+	HealthReasonBitrateDegraded    = "bitrate_degraded"
+	HealthReasonBitrateReduced     = "bitrate_reduced"
+	HealthReasonBitrateUnknown     = "bitrate_unknown"
+	HealthReasonNoActiveSession    = "no_active_session"
 )
 
 // Reason codes attached to a summary, in deterministic evaluation order.
@@ -200,6 +219,331 @@ func ComputeHealthSummaryFromStatus(st StatusSnapshot, ltr LTRCounters) HealthSu
 		LTRAck:        ltr.Ack,
 		LTRFallback:   ltr.Fallback,
 	})
+}
+
+// StreamQualityGrade is the deterministic quality grade of one stream,
+// derived from a HealthSummary plus bitrate, RTT, and session signals.
+// Unlike HealthTier (healthy/degraded/critical) it has four levels: a
+// healthy tier with slightly elevated RTT or reduced bitrate is GOOD
+// rather than EXCELLENT, without being degraded.
+type StreamQualityGrade string
+
+const (
+	StreamQualityExcellent StreamQualityGrade = "EXCELLENT"
+	StreamQualityGood      StreamQualityGrade = "GOOD"
+	StreamQualityDegraded  StreamQualityGrade = "DEGRADED"
+	StreamQualityCritical  StreamQualityGrade = "CRITICAL"
+)
+
+// Stream grading thresholds. All boundaries are inclusive (>= for the
+// drop-rate and RTT ladders, < for the bitrate ladder): a value landing
+// exactly on a threshold takes the worse grade. The drop-rate thresholds
+// mirror HealthFrameDropRateDegraded/Critical; the bitrate thresholds
+// mirror the 4 Mbps API floor (POST /api/bitrate) and the 8 Mbps/eye
+// Wi-Fi congestion boundary in wifi_health.go.
+const (
+	// StreamDropRatePctElevated is the drop percentage at or above which
+	// a stream can no longer be EXCELLENT.
+	StreamDropRatePctElevated = 0.5
+	// StreamDropRatePctDegraded is the drop percentage at or above which
+	// a stream is DEGRADED (mirrors the 1% health threshold).
+	StreamDropRatePctDegraded = 1.0
+	// StreamDropRatePctCritical is the drop percentage at or above which
+	// a stream is CRITICAL (mirrors the 5% health threshold).
+	StreamDropRatePctCritical = 5.0
+	// StreamRTTMsElevated is the RTT in ms at or above which a stream
+	// can no longer be EXCELLENT.
+	StreamRTTMsElevated = 50.0
+	// StreamRTTMsDegraded is the RTT in ms at or above which a stream
+	// is DEGRADED.
+	StreamRTTMsDegraded = 100.0
+	// StreamRTTMsCritical is the RTT in ms at or above which a stream
+	// is CRITICAL.
+	StreamRTTMsCritical = 150.0
+	// StreamBitrateMbpsCriticalBelow is the per-eye bitrate in Mbps
+	// below which a stream is CRITICAL (the POST /api/bitrate floor).
+	StreamBitrateMbpsCriticalBelow = 4.0
+	// StreamBitrateMbpsDegradedBelow is the per-eye bitrate in Mbps
+	// below which a stream is DEGRADED (the Wi-Fi congestion boundary).
+	StreamBitrateMbpsDegradedBelow = 8.0
+	// StreamBitrateMbpsExcellent is the per-eye bitrate in Mbps at or
+	// above which a stream is eligible for EXCELLENT.
+	StreamBitrateMbpsExcellent = 12.0
+)
+
+// StreamHealthReportInput is the value input to ComputeStreamHealthReport.
+type StreamHealthReportInput struct {
+	// Summary is the existing transport health summary the grade is
+	// computed from (see ComputeHealthSummary).
+	Summary HealthSummary
+	// ActiveSessions is the number of active headset sessions. Negative
+	// values are treated as 0.
+	ActiveSessions int
+	// BitrateMbps is the current per-eye target bitrate in Mbps. 0
+	// (including NaN/Inf/negative input, sanitized to 0) means unknown:
+	// with an active session it caps the grade at GOOD.
+	BitrateMbps float64
+	// RttMs is the latest measured round-trip time in ms. 0 (including
+	// NaN/Inf/negative input, sanitized to 0) means unknown: with an
+	// active session it caps the grade at GOOD.
+	RttMs float64
+	// GeneratedAt stamps the report. The zero value is replaced with
+	// the current UTC time; a supplied value is preserved verbatim.
+	GeneratedAt time.Time
+}
+
+// StreamHealthReport is the structured, credential-free stream quality
+// report served at GET /api/health/stream. It carries only a grade,
+// fixed-string reasons, and sanitized numeric signals: no credentials,
+// URLs, session identifiers, or filesystem paths. It is a plain value,
+// safe to copy and read concurrently as long as a shared copy's Reasons
+// slice is not mutated while being read.
+type StreamHealthReport struct {
+	Grade          StreamQualityGrade `json:"grade"`
+	Reasons        []string           `json:"reasons"`
+	ActiveSessions int                `json:"activeSessions"`
+	BitrateMbps    float64            `json:"bitrateMbps"`
+	RttMs          float64            `json:"rttMs"`
+	// DropRatePct is the summary frame drop rate as a percentage in
+	// [0,100]; 0 when no frames have been observed.
+	DropRatePct float64   `json:"dropRatePct"`
+	GeneratedAt time.Time `json:"generatedAt"`
+}
+
+// Internal severity ranks so the grade is the maximum signal severity:
+// EXCELLENT < GOOD < DEGRADED < CRITICAL.
+const (
+	streamSeverityExcellent = iota
+	streamSeverityGood
+	streamSeverityDegraded
+	streamSeverityCritical
+)
+
+// ComputeStreamHealthReport grades one stream from a HealthSummary plus
+// session, bitrate, and RTT signals. The grade is the worst signal
+// (every boundary inclusive):
+//
+//   - tier/reasons: a critical health tier (or a *_critical reason) ->
+//     CRITICAL; a degraded tier (or degraded reason) -> at least
+//     DEGRADED. An unrecognized tier normalizes like FormatHealthSummary
+//     (empty healthy, unrecognized degraded).
+//   - drop rate: >= 5% -> CRITICAL; >= 1% -> DEGRADED; >= 0.5% -> at
+//     least GOOD. The rate is re-derived from the summary's FrameDropRate
+//     even for a hand-built summary whose tier disagrees with it.
+//   - RTT: >= 150 ms -> CRITICAL; >= 100 ms -> DEGRADED; >= 50 ms -> at
+//     least GOOD; 0 (unknown) with a session -> at least GOOD.
+//   - bitrate (Mbps/eye): >0 and < 4 -> CRITICAL; < 8 -> DEGRADED;
+//     < 12 -> at least GOOD; 0 (unknown) with a session -> at least GOOD.
+//   - sessions: 0 -> at least GOOD ("no_active_session"): an idle server
+//     is not alarming, but with nothing streaming no stream can be
+//     certified EXCELLENT.
+//
+// Reasons are the summary's known fixed codes (arbitrary hand-built
+// values are dropped, never echoed), de-duplicated in evaluation order,
+// followed by the stream-layer codes above. The result's Reasons slice
+// is freshly allocated (non-nil) on every call. Pure and safe for
+// concurrent use.
+func ComputeStreamHealthReport(in StreamHealthReportInput) StreamHealthReport {
+	severity := streamSeverityExcellent
+	reasons := filteredHealthReasons(in.Summary.Reasons)
+	raise := func(level int, reason string) {
+		if level > severity {
+			severity = level
+		}
+		if reason != "" && !slicesContainsString(reasons, reason) {
+			reasons = append(reasons, reason)
+		}
+	}
+
+	// Reasons carried by a hand-built summary still floor the grade
+	// even when its tier disagrees.
+	for _, reason := range reasons {
+		switch reason {
+		case HealthReasonFrameDropCritical, HealthReasonLTRFallbackCritical:
+			raise(streamSeverityCritical, "")
+		case HealthReasonWiFiCongested, HealthReasonWiFiUnknown,
+			HealthReasonFrameDropDegraded, HealthReasonLTRFallbackDegraded,
+			HealthReasonLTRRecoveryUnacknowledged:
+			raise(streamSeverityDegraded, "")
+		}
+	}
+
+	switch formatHealthTier(in.Summary.Tier) {
+	case HealthTierCritical:
+		fallback := ""
+		if !hasCriticalHealthReason(reasons) {
+			fallback = HealthReasonHealthTierCritical
+		}
+		raise(streamSeverityCritical, fallback)
+	case HealthTierDegraded:
+		fallback := ""
+		if len(reasons) == 0 {
+			fallback = HealthReasonHealthTierDegraded
+		}
+		raise(streamSeverityDegraded, fallback)
+	}
+
+	dropRatePct := clampRate(in.Summary.FrameDropRate) * 100
+	switch {
+	case dropRatePct >= StreamDropRatePctCritical:
+		raise(streamSeverityCritical, HealthReasonFrameDropCritical)
+	case dropRatePct >= StreamDropRatePctDegraded:
+		raise(streamSeverityDegraded, HealthReasonFrameDropDegraded)
+	case dropRatePct >= StreamDropRatePctElevated:
+		raise(streamSeverityGood, HealthReasonFrameDropElevated)
+	}
+
+	sessions := in.ActiveSessions
+	if sessions < 0 {
+		sessions = 0
+	}
+	rttMs := sanitizeStreamMetric(in.RttMs)
+	bitrateMbps := sanitizeStreamMetric(in.BitrateMbps)
+
+	switch {
+	case rttMs == 0:
+		// Unknown RTT: handled below, only meaningful with a session.
+	case rttMs >= StreamRTTMsCritical:
+		raise(streamSeverityCritical, HealthReasonRTTCritical)
+	case rttMs >= StreamRTTMsDegraded:
+		raise(streamSeverityDegraded, HealthReasonRTTDegraded)
+	case rttMs >= StreamRTTMsElevated:
+		raise(streamSeverityGood, HealthReasonRTTElevated)
+	}
+
+	switch {
+	case bitrateMbps == 0:
+		// Unknown bitrate: handled below, only meaningful with a session.
+	case bitrateMbps < StreamBitrateMbpsCriticalBelow:
+		raise(streamSeverityCritical, HealthReasonBitrateCritical)
+	case bitrateMbps < StreamBitrateMbpsDegradedBelow:
+		raise(streamSeverityDegraded, HealthReasonBitrateDegraded)
+	case bitrateMbps < StreamBitrateMbpsExcellent:
+		raise(streamSeverityGood, HealthReasonBitrateReduced)
+	}
+
+	if sessions == 0 {
+		raise(streamSeverityGood, HealthReasonNoActiveSession)
+	} else {
+		if rttMs == 0 {
+			raise(streamSeverityGood, HealthReasonRTTUnknown)
+		}
+		if bitrateMbps == 0 {
+			raise(streamSeverityGood, HealthReasonBitrateUnknown)
+		}
+	}
+
+	if reasons == nil {
+		reasons = []string{}
+	}
+	generatedAt := in.GeneratedAt
+	if generatedAt.IsZero() {
+		generatedAt = time.Now().UTC()
+	}
+
+	return StreamHealthReport{
+		Grade:          streamGradeForSeverity(severity),
+		Reasons:        reasons,
+		ActiveSessions: sessions,
+		BitrateMbps:    bitrateMbps,
+		RttMs:          rttMs,
+		DropRatePct:    dropRatePct,
+		GeneratedAt:    generatedAt,
+	}
+}
+
+// ComputeStreamHealthReportFromStatus adapts a StatusSnapshot (as served
+// by /api/status) plus the latest feedback RTT into a StreamHealthReport.
+// ActiveSessions is 1 when the snapshot is connected, else 0, and
+// BitrateMbps is the snapshot's per-eye TargetBitrateBps in Mbps. The
+// health summary is recomputed from the snapshot's own Wi-Fi badge, frame
+// totals, and LTR counters (taken from the snapshot's HealthSummary), so
+// a snapshot produced by Status() grades identically to grading its
+// HealthSummary directly, while a hand-built snapshot carrying only the
+// top-level fields still grades from them. Only those numeric/badge
+// fields are read; URLs and other snapshot data never reach the report.
+func ComputeStreamHealthReportFromStatus(st StatusSnapshot, rttMs float64, generatedAt time.Time) StreamHealthReport {
+	sessions := 0
+	if st.Connected {
+		sessions = 1
+	}
+	wifi := st.WiFiHealth
+	if strings.TrimSpace(wifi) == "" {
+		wifi = st.HealthSummary.WiFiHealth
+	}
+	sent := saturatingAdd(st.FramesSent[0], st.FramesSent[1])
+	dropped := saturatingAdd(st.FramesDropped[0], st.FramesDropped[1])
+	if sent == 0 && dropped == 0 {
+		sent = st.HealthSummary.FramesSent
+		dropped = st.HealthSummary.FramesDropped
+	}
+	summary := ComputeHealthSummary(HealthSummaryInput{
+		WiFiHealth:    wifi,
+		FramesSent:    sent,
+		FramesDropped: dropped,
+		LTRRecovery:   st.HealthSummary.LTRRecovery,
+		LTRAck:        st.HealthSummary.LTRAck,
+		LTRFallback:   st.HealthSummary.LTRFallback,
+	})
+	return ComputeStreamHealthReport(StreamHealthReportInput{
+		Summary:        summary,
+		ActiveSessions: sessions,
+		BitrateMbps:    float64(st.TargetBitrateBps) / 1e6,
+		RttMs:          rttMs,
+		GeneratedAt:    generatedAt,
+	})
+}
+
+func streamGradeForSeverity(severity int) StreamQualityGrade {
+	switch severity {
+	case streamSeverityCritical:
+		return StreamQualityCritical
+	case streamSeverityDegraded:
+		return StreamQualityDegraded
+	case streamSeverityGood:
+		return StreamQualityGood
+	default:
+		return StreamQualityExcellent
+	}
+}
+
+// filteredHealthReasons maps reasons to their canonical known codes,
+// dropping anything else, preserving order without duplicates.
+func filteredHealthReasons(reasons []string) []string {
+	var out []string
+	for _, reason := range reasons {
+		if code, ok := normalizeHealthReason(reason); ok && !slicesContainsString(out, code) {
+			out = append(out, code)
+		}
+	}
+	return out
+}
+
+func hasCriticalHealthReason(reasons []string) bool {
+	for _, reason := range reasons {
+		if reason == HealthReasonFrameDropCritical || reason == HealthReasonLTRFallbackCritical {
+			return true
+		}
+	}
+	return false
+}
+
+func slicesContainsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeStreamMetric maps NaN, +/-Inf, and negative metrics to 0
+// (unknown); finite non-negative values pass through verbatim.
+func sanitizeStreamMetric(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	return v
 }
 
 // FormatHealthSummary renders s as one deterministic line, e.g.

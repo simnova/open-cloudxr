@@ -431,6 +431,36 @@ func healthTierMetricCode(t HealthTier) int {
 	}
 }
 
+// handleStreamHealth serves GET /api/health/stream: the deterministic
+// StreamQualityGrade report (EXCELLENT/GOOD/DEGRADED/CRITICAL) computed
+// from the live Status snapshot, the latest feedback RTT, and the target
+// bitrate via ComputeStreamHealthReportFromStatus. The route is wrapped
+// in requireToken exactly like /api/status (session token / Bearer /
+// ?token= / ocx_session cookie; the metrics token is rejected; open
+// when no token is configured). The report carries only grades, fixed
+// reason codes, and sanitized numbers -- never credentials, URLs, or
+// filesystem paths -- and is always served Cache-Control: no-store,
+// including in open dev mode where withSecurityHeaders is a no-op.
+func (s *Server) handleStreamHealth(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	st := s.Status()
+	// lastFb/hasLastFb are written under s.mu.Lock on the feedback path;
+	// copy the RTT out under the read lock so this handler is race-free
+	// against concurrent feedback and session resets.
+	s.mu.RLock()
+	rttMs := 0.0
+	if s.hasLastFb {
+		rttMs = s.lastFb.RttMs()
+	}
+	s.mu.RUnlock()
+	writeJSON(w, http.StatusOK, ComputeStreamHealthReportFromStatus(st, rttMs, time.Now().UTC()))
+}
+
 // handleMetrics exposes live server, controller, audio, and DRS telemetry in
 // standard Prometheus text exposition format (zero external dependencies).
 // It also folds the transport HealthSummary (LTR recovery counters, frame
@@ -791,6 +821,9 @@ func (s *Server) buildHTTPServer() {
 	// the metrics token is never accepted here.
 	httpMux.Handle("/api/pair/mint", s.requireToken(http.HandlerFunc(s.handlePairMint)))
 	httpMux.Handle("/api/status", s.requireToken(http.HandlerFunc(s.handleStatus)))
+	// Stream health grading shares /api/status's exact policy: the
+	// session token (or cookie), never the metrics token.
+	httpMux.Handle("/api/health/stream", s.requireToken(http.HandlerFunc(s.handleStreamHealth)))
 	// /api/metrics uses the dedicated read-only metrics token when set; the
 	// session token is NOT accepted there in that case.
 	httpMux.Handle("/api/metrics", s.requireMetricsToken(http.HandlerFunc(s.handleMetrics)))

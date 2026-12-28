@@ -2,13 +2,19 @@ package transport
 
 import (
 	"encoding/json"
+	"io"
 	"math"
+	"net/http"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/simnova/open-cloudxr/internal/controller"
 )
 
 func TestComputeHealthSummary(t *testing.T) {
@@ -762,4 +768,807 @@ func TestServerStatusHealthSummaryTracksLiveLTRCounters(t *testing.T) {
 	if got := srv.Status().HealthSummary.LTRAck; got != 1 {
 		t.Errorf("after stale ack HealthSummary.LTRAck = %d, want 1", got)
 	}
+}
+
+// --- StreamQualityGrade / StreamHealthReport ---
+
+var streamHealthTestTime = time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+func TestComputeStreamHealthReport(t *testing.T) {
+	healthy := ComputeHealthSummary(HealthSummaryInput{WiFiHealth: "healthy", FramesSent: 10000})
+	congested := ComputeHealthSummary(HealthSummaryInput{WiFiHealth: "congested", FramesSent: 1000})
+	dropJustBelowElevated := ComputeHealthSummary(HealthSummaryInput{WiFiHealth: "healthy", FramesSent: 9951, FramesDropped: 49}) // 0.49%
+	dropElevated := ComputeHealthSummary(HealthSummaryInput{WiFiHealth: "healthy", FramesSent: 199, FramesDropped: 1})            // 0.5%
+	dropJustBelowDegraded := ComputeHealthSummary(HealthSummaryInput{WiFiHealth: "healthy", FramesSent: 9901, FramesDropped: 99})
+	dropDegraded := ComputeHealthSummary(HealthSummaryInput{WiFiHealth: "healthy", FramesSent: 99, FramesDropped: 1}) // 1%
+	dropJustBelowCritical := ComputeHealthSummary(HealthSummaryInput{WiFiHealth: "healthy", FramesSent: 951, FramesDropped: 49})
+	dropCritical := ComputeHealthSummary(HealthSummaryInput{WiFiHealth: "healthy", FramesSent: 95, FramesDropped: 5}) // 5%
+	multiSignal := ComputeHealthSummary(HealthSummaryInput{
+		WiFiHealth: "congested", FramesSent: 199, FramesDropped: 1,
+		LTRRecovery: 3, LTRAck: 0, LTRFallback: 1,
+	})
+
+	tests := []struct {
+		name         string
+		in           StreamHealthReportInput
+		wantGrade    StreamQualityGrade
+		wantReasons  []string
+		wantDropPct  float64
+		wantSessions int
+	}{
+		{
+			name:         "excellent clean stream",
+			in:           StreamHealthReportInput{Summary: healthy, ActiveSessions: 1, BitrateMbps: 15, RttMs: 20, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityExcellent,
+			wantSessions: 1,
+		},
+		{
+			name:         "excellent at every favourable boundary",
+			in:           StreamHealthReportInput{Summary: dropJustBelowElevated, ActiveSessions: 1, BitrateMbps: StreamBitrateMbpsExcellent, RttMs: 49.9, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityExcellent,
+			wantDropPct:  0.49,
+			wantSessions: 1,
+		},
+		{
+			// 0.99% is below the 1% degraded tier but at/above the 0.5% elevated floor.
+			name:         "good drop rate just below degraded tier",
+			in:           StreamHealthReportInput{Summary: dropJustBelowDegraded, ActiveSessions: 1, BitrateMbps: 15, RttMs: 20, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityGood,
+			wantReasons:  []string{HealthReasonFrameDropElevated},
+			wantDropPct:  0.99,
+			wantSessions: 1,
+		},
+		{
+			name:         "good drop rate exactly at elevated boundary",
+			in:           StreamHealthReportInput{Summary: dropElevated, ActiveSessions: 1, BitrateMbps: 15, RttMs: 20, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityGood,
+			wantReasons:  []string{HealthReasonFrameDropElevated},
+			wantDropPct:  0.5,
+			wantSessions: 1,
+		},
+		{
+			name:         "good rtt exactly at elevated boundary",
+			in:           StreamHealthReportInput{Summary: healthy, ActiveSessions: 1, BitrateMbps: 15, RttMs: StreamRTTMsElevated, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityGood,
+			wantReasons:  []string{HealthReasonRTTElevated},
+			wantSessions: 1,
+		},
+		{
+			name:         "good bitrate exactly at degraded boundary",
+			in:           StreamHealthReportInput{Summary: healthy, ActiveSessions: 1, BitrateMbps: StreamBitrateMbpsDegradedBelow, RttMs: 20, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityGood,
+			wantReasons:  []string{HealthReasonBitrateReduced},
+			wantSessions: 1,
+		},
+		{
+			name:         "good bitrate just below excellent floor",
+			in:           StreamHealthReportInput{Summary: healthy, ActiveSessions: 1, BitrateMbps: 11.9, RttMs: 20, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityGood,
+			wantReasons:  []string{HealthReasonBitrateReduced},
+			wantSessions: 1,
+		},
+		{
+			name:         "good when rtt unknown with a session",
+			in:           StreamHealthReportInput{Summary: healthy, ActiveSessions: 1, BitrateMbps: 15, RttMs: 0, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityGood,
+			wantReasons:  []string{HealthReasonRTTUnknown},
+			wantSessions: 1,
+		},
+		{
+			name:         "good when bitrate unknown with a session",
+			in:           StreamHealthReportInput{Summary: healthy, ActiveSessions: 1, BitrateMbps: 0, RttMs: 20, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityGood,
+			wantReasons:  []string{HealthReasonBitrateUnknown},
+			wantSessions: 1,
+		},
+		{
+			name:        "good with no active session",
+			in:          StreamHealthReportInput{Summary: healthy, ActiveSessions: 0, BitrateMbps: 15, RttMs: 0, GeneratedAt: streamHealthTestTime},
+			wantGrade:   StreamQualityGood,
+			wantReasons: []string{HealthReasonNoActiveSession},
+		},
+		{
+			name:        "zero input is good idle, not excellent",
+			in:          StreamHealthReportInput{GeneratedAt: streamHealthTestTime},
+			wantGrade:   StreamQualityGood,
+			wantReasons: []string{HealthReasonNoActiveSession},
+		},
+		{
+			name:         "degraded congested wifi alone",
+			in:           StreamHealthReportInput{Summary: congested, ActiveSessions: 1, BitrateMbps: 15, RttMs: 20, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityDegraded,
+			wantReasons:  []string{HealthReasonWiFiCongested},
+			wantSessions: 1,
+		},
+		{
+			name:         "degraded drop rate exactly at boundary",
+			in:           StreamHealthReportInput{Summary: dropDegraded, ActiveSessions: 1, BitrateMbps: 15, RttMs: 20, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityDegraded,
+			wantReasons:  []string{HealthReasonFrameDropDegraded},
+			wantDropPct:  1.0,
+			wantSessions: 1,
+		},
+		{
+			name:         "degraded rtt exactly at boundary",
+			in:           StreamHealthReportInput{Summary: healthy, ActiveSessions: 1, BitrateMbps: 15, RttMs: StreamRTTMsDegraded, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityDegraded,
+			wantReasons:  []string{HealthReasonRTTDegraded},
+			wantSessions: 1,
+		},
+		{
+			name:         "degraded bitrate exactly at critical floor",
+			in:           StreamHealthReportInput{Summary: healthy, ActiveSessions: 1, BitrateMbps: StreamBitrateMbpsCriticalBelow, RttMs: 20, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityDegraded,
+			wantReasons:  []string{HealthReasonBitrateDegraded},
+			wantSessions: 1,
+		},
+		{
+			name:         "degraded drop rate just below critical",
+			in:           StreamHealthReportInput{Summary: dropJustBelowCritical, ActiveSessions: 1, BitrateMbps: 15, RttMs: 20, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityDegraded,
+			wantReasons:  []string{HealthReasonFrameDropDegraded},
+			wantDropPct:  4.9,
+			wantSessions: 1,
+		},
+		{
+			name:         "degraded rtt just below critical",
+			in:           StreamHealthReportInput{Summary: healthy, ActiveSessions: 1, BitrateMbps: 15, RttMs: 149.9, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityDegraded,
+			wantReasons:  []string{HealthReasonRTTDegraded},
+			wantSessions: 1,
+		},
+		{
+			name:         "critical drop rate exactly at boundary",
+			in:           StreamHealthReportInput{Summary: dropCritical, ActiveSessions: 1, BitrateMbps: 15, RttMs: 20, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityCritical,
+			wantReasons:  []string{HealthReasonFrameDropCritical},
+			wantDropPct:  5.0,
+			wantSessions: 1,
+		},
+		{
+			name:         "critical rtt exactly at boundary",
+			in:           StreamHealthReportInput{Summary: healthy, ActiveSessions: 1, BitrateMbps: 15, RttMs: StreamRTTMsCritical, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityCritical,
+			wantReasons:  []string{HealthReasonRTTCritical},
+			wantSessions: 1,
+		},
+		{
+			name:         "critical bitrate below floor",
+			in:           StreamHealthReportInput{Summary: healthy, ActiveSessions: 1, BitrateMbps: 3.9, RttMs: 20, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityCritical,
+			wantReasons:  []string{HealthReasonBitrateCritical},
+			wantSessions: 1,
+		},
+		{
+			name:         "worst signal wins critical over degraded wifi",
+			in:           StreamHealthReportInput{Summary: congested, ActiveSessions: 1, BitrateMbps: 15, RttMs: StreamRTTMsCritical, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityCritical,
+			wantReasons:  []string{HealthReasonWiFiCongested, HealthReasonRTTCritical},
+			wantSessions: 1,
+		},
+		{
+			name:      "multiple degraded signals keep deterministic order",
+			in:        StreamHealthReportInput{Summary: multiSignal, ActiveSessions: 1, BitrateMbps: 15, RttMs: 120, GeneratedAt: streamHealthTestTime},
+			wantGrade: StreamQualityDegraded,
+			// Summary drop is 1/200 = 0.5%: no frame_drop reason at the
+			// health layer, so the stream layer adds frame_drop_elevated.
+			wantReasons:  []string{HealthReasonWiFiCongested, HealthReasonLTRFallbackDegraded, HealthReasonLTRRecoveryUnacknowledged, HealthReasonFrameDropElevated, HealthReasonRTTDegraded},
+			wantDropPct:  0.5,
+			wantSessions: 1,
+		},
+		{
+			name:         "hand-built healthy tier with critical drop rate is critical",
+			in:           StreamHealthReportInput{Summary: HealthSummary{Tier: HealthTierHealthy, WiFiHealth: "healthy", FrameDropRate: 0.10}, ActiveSessions: 1, BitrateMbps: 15, RttMs: 20, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityCritical,
+			wantReasons:  []string{HealthReasonFrameDropCritical},
+			wantDropPct:  10.0,
+			wantSessions: 1,
+		},
+		{
+			name:         "hand-built critical tier without reasons",
+			in:           StreamHealthReportInput{Summary: HealthSummary{Tier: HealthTierCritical, WiFiHealth: "healthy"}, ActiveSessions: 1, BitrateMbps: 15, RttMs: 20, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityCritical,
+			wantReasons:  []string{HealthReasonHealthTierCritical},
+			wantSessions: 1,
+		},
+		{
+			name:         "hand-built unknown tier degrades",
+			in:           StreamHealthReportInput{Summary: HealthSummary{Tier: "bogus", WiFiHealth: "healthy"}, ActiveSessions: 1, BitrateMbps: 15, RttMs: 20, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityDegraded,
+			wantReasons:  []string{HealthReasonHealthTierDegraded},
+			wantSessions: 1,
+		},
+		{
+			name:         "critical reason floors grade even under healthy tier",
+			in:           StreamHealthReportInput{Summary: HealthSummary{Tier: HealthTierHealthy, WiFiHealth: "healthy", Reasons: []string{HealthReasonLTRFallbackCritical}}, ActiveSessions: 1, BitrateMbps: 15, RttMs: 20, GeneratedAt: streamHealthTestTime},
+			wantGrade:    StreamQualityCritical,
+			wantReasons:  []string{HealthReasonLTRFallbackCritical},
+			wantSessions: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ComputeStreamHealthReport(tc.in)
+			if got.Grade != tc.wantGrade {
+				t.Errorf("Grade = %q, want %q (report %+v)", got.Grade, tc.wantGrade, got)
+			}
+			if !slices.Equal(got.Reasons, tc.wantReasons) {
+				t.Errorf("Reasons = %v, want %v", got.Reasons, tc.wantReasons)
+			}
+			if got.Reasons == nil {
+				t.Errorf("Reasons must be non-nil (fresh empty slice), got nil")
+			}
+			if !approxRate(got.DropRatePct, tc.wantDropPct) {
+				t.Errorf("DropRatePct = %v, want %v", got.DropRatePct, tc.wantDropPct)
+			}
+			if got.ActiveSessions != tc.wantSessions {
+				t.Errorf("ActiveSessions = %d, want %d", got.ActiveSessions, tc.wantSessions)
+			}
+			if !got.GeneratedAt.Equal(streamHealthTestTime) {
+				t.Errorf("GeneratedAt = %v, want preserved %v", got.GeneratedAt, streamHealthTestTime)
+			}
+			if math.IsNaN(got.BitrateMbps) || math.IsNaN(got.RttMs) || math.IsNaN(got.DropRatePct) {
+				t.Errorf("report metrics must never be NaN: %+v", got)
+			}
+		})
+	}
+}
+
+func TestComputeStreamHealthReportSanitizesInputs(t *testing.T) {
+	// NaN rate, negative sessions, NaN bitrate, negative RTT all sanitize
+	// to the idle/unknown state rather than poisoning the grade or JSON.
+	got := ComputeStreamHealthReport(StreamHealthReportInput{
+		Summary:        HealthSummary{Tier: HealthTierHealthy, WiFiHealth: "healthy", FrameDropRate: math.NaN()},
+		ActiveSessions: -3,
+		BitrateMbps:    math.NaN(),
+		RttMs:          -5,
+		GeneratedAt:    streamHealthTestTime,
+	})
+	if got.Grade != StreamQualityGood || !slices.Equal(got.Reasons, []string{HealthReasonNoActiveSession}) {
+		t.Errorf("sanitized idle report = %+v, want GOOD [no_active_session]", got)
+	}
+	if got.ActiveSessions != 0 || got.BitrateMbps != 0 || got.RttMs != 0 || got.DropRatePct != 0 {
+		t.Errorf("sanitized report metrics = %+v, want all zero", got)
+	}
+	if raw, err := json.Marshal(got); err != nil || strings.Contains(string(raw), "NaN") {
+		t.Errorf("sanitized report must marshal without NaN: %s (%v)", raw, err)
+	}
+
+	// +Inf bitrate is unknown (GOOD cap), not excellent; a >1 hand-built
+	// drop rate clamps to 100% and is critical.
+	inf := ComputeStreamHealthReport(StreamHealthReportInput{
+		Summary:        HealthSummary{Tier: HealthTierHealthy, WiFiHealth: "healthy"},
+		ActiveSessions: 1, BitrateMbps: math.Inf(1), RttMs: 20, GeneratedAt: streamHealthTestTime,
+	})
+	if inf.Grade != StreamQualityGood || !slices.Equal(inf.Reasons, []string{HealthReasonBitrateUnknown}) {
+		t.Errorf("Inf bitrate report = %+v, want GOOD [bitrate_unknown]", inf)
+	}
+	clamped := ComputeStreamHealthReport(StreamHealthReportInput{
+		Summary:        HealthSummary{Tier: HealthTierHealthy, WiFiHealth: "healthy", FrameDropRate: 1.5},
+		ActiveSessions: 1, BitrateMbps: 15, RttMs: 20, GeneratedAt: streamHealthTestTime,
+	})
+	if clamped.Grade != StreamQualityCritical || clamped.DropRatePct != 100 {
+		t.Errorf("clamped drop report = %+v, want CRITICAL with DropRatePct 100", clamped)
+	}
+
+	// Finite metrics pass through verbatim.
+	verbatim := ComputeStreamHealthReport(StreamHealthReportInput{
+		Summary:        HealthSummary{Tier: HealthTierHealthy, WiFiHealth: "healthy", FrameDropRate: 0.001},
+		ActiveSessions: 2, BitrateMbps: 15.5, RttMs: 33.3, GeneratedAt: streamHealthTestTime,
+	})
+	if verbatim.BitrateMbps != 15.5 || verbatim.RttMs != 33.3 || verbatim.ActiveSessions != 2 {
+		t.Errorf("finite metrics not preserved verbatim: %+v", verbatim)
+	}
+	if verbatim.Grade != StreamQualityExcellent {
+		t.Errorf("verbatim report grade = %q, want EXCELLENT", verbatim.Grade)
+	}
+
+	// Zero GeneratedAt is stamped with a non-zero current time.
+	stamped := ComputeStreamHealthReport(StreamHealthReportInput{ActiveSessions: 1, BitrateMbps: 15, RttMs: 20})
+	if stamped.GeneratedAt.IsZero() {
+		t.Errorf("zero GeneratedAt must be stamped, got %+v", stamped)
+	}
+}
+
+func TestComputeStreamHealthReportFromStatus(t *testing.T) {
+	const canary = "CANARY-SECRET-VALUE-1234"
+
+	t.Run("connected snapshot with computed summary is excellent", func(t *testing.T) {
+		st := StatusSnapshot{
+			Connected:        true,
+			WiFiHealth:       "healthy",
+			FramesSent:       [2]uint64{5000, 5000},
+			TargetBitrateBps: 15_000_000,
+			PairingURLs:      []string{"https://viewer.invalid/?token=" + canary},
+			WebTransportURL:  "https://viewer.invalid/q72b?token=" + canary,
+			HealthSummary:    ComputeHealthSummary(HealthSummaryInput{WiFiHealth: "healthy", FramesSent: 10000}),
+		}
+		got := ComputeStreamHealthReportFromStatus(st, 20, streamHealthTestTime)
+		if got.Grade != StreamQualityExcellent || len(got.Reasons) != 0 {
+			t.Errorf("report = %+v, want EXCELLENT with no reasons", got)
+		}
+		if got.ActiveSessions != 1 || got.BitrateMbps != 15 || got.RttMs != 20 || got.DropRatePct != 0 {
+			t.Errorf("report metrics = %+v, want sessions=1 bitrate=15 rtt=20 drop=0", got)
+		}
+		raw, err := json.Marshal(got)
+		if err != nil {
+			t.Fatalf("Marshal: %v", err)
+		}
+		if strings.Contains(string(raw), canary) || strings.Contains(strings.ToLower(string(raw)), "token") {
+			t.Errorf("report JSON leaks snapshot data: %s", raw)
+		}
+	})
+
+	t.Run("hand-built snapshot frames alone grade critical", func(t *testing.T) {
+		st := StatusSnapshot{
+			Connected:        true,
+			WiFiHealth:       "congested",
+			FramesSent:       [2]uint64{95, 0},
+			FramesDropped:    [2]uint64{5, 0}, // 5/100 = 5%
+			TargetBitrateBps: 20_000_000,
+			// HealthSummary intentionally zero: the adapter recomputes
+			// it from the snapshot's top-level fields.
+		}
+		got := ComputeStreamHealthReportFromStatus(st, 10, streamHealthTestTime)
+		if got.Grade != StreamQualityCritical {
+			t.Errorf("Grade = %q, want CRITICAL (%+v)", got.Grade, got)
+		}
+		wantReasons := []string{HealthReasonWiFiCongested, HealthReasonFrameDropCritical}
+		if !slices.Equal(got.Reasons, wantReasons) {
+			t.Errorf("Reasons = %v, want %v", got.Reasons, wantReasons)
+		}
+		if got.DropRatePct != 5 || got.BitrateMbps != 20 || got.ActiveSessions != 1 {
+			t.Errorf("report metrics = %+v, want drop=5 bitrate=20 sessions=1", got)
+		}
+	})
+
+	t.Run("disconnected snapshot converts bps and caps at good", func(t *testing.T) {
+		st := StatusSnapshot{
+			Connected:        false,
+			WiFiHealth:       "healthy",
+			FramesSent:       [2]uint64{100, 100},
+			TargetBitrateBps: 8_500_000, // 8.5 Mbps: reduced, plus no session
+		}
+		got := ComputeStreamHealthReportFromStatus(st, 0, streamHealthTestTime)
+		if got.Grade != StreamQualityGood {
+			t.Errorf("Grade = %q, want GOOD (%+v)", got.Grade, got)
+		}
+		wantReasons := []string{HealthReasonBitrateReduced, HealthReasonNoActiveSession}
+		if !slices.Equal(got.Reasons, wantReasons) {
+			t.Errorf("Reasons = %v, want %v", got.Reasons, wantReasons)
+		}
+		if got.ActiveSessions != 0 || got.BitrateMbps != 8.5 {
+			t.Errorf("report metrics = %+v, want sessions=0 bitrate=8.5", got)
+		}
+	})
+}
+
+func TestStreamHealthReportJSONShapeAndNoSecrets(t *testing.T) {
+	forbidden := []string{"token", "credential", "password", "passwd", "secret", "cookie", "bearer", "auth", "url", "path"}
+	for _, typ := range []reflect.Type{
+		reflect.TypeOf(StreamHealthReport{}),
+		reflect.TypeOf(StreamHealthReportInput{}),
+	} {
+		for i := 0; i < typ.NumField(); i++ {
+			f := typ.Field(i)
+			haystack := strings.ToLower(f.Name + " " + string(f.Tag))
+			for _, bad := range forbidden {
+				if strings.Contains(haystack, bad) {
+					t.Errorf("%s field %q carries forbidden %q", typ.Name(), f.Name, bad)
+				}
+			}
+		}
+	}
+
+	report := ComputeStreamHealthReport(StreamHealthReportInput{
+		Summary:        ComputeHealthSummary(HealthSummaryInput{}),
+		ActiveSessions: 1, BitrateMbps: 15, RttMs: 20, GeneratedAt: streamHealthTestTime,
+	})
+	raw, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	for _, want := range []string{
+		`"grade":"EXCELLENT"`, `"reasons":[]`, `"activeSessions":1`,
+		`"bitrateMbps":15`, `"rttMs":20`, `"dropRatePct":0`,
+		`"generatedAt":"2026-12-28T12:00:00Z"`,
+	} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("report JSON %s missing %s", raw, want)
+		}
+	}
+	var decoded StreamHealthReport
+	if err = json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("Unmarshal: %v (%s)", err, raw)
+	}
+	if !reflect.DeepEqual(decoded, report) {
+		t.Errorf("JSON round-trip = %+v, want %+v", decoded, report)
+	}
+
+	// Hand-built reasons carrying secrets/newlines are dropped, never echoed.
+	const canary = "CANARY-SECRET-VALUE-1234"
+	tainted := ComputeStreamHealthReport(StreamHealthReportInput{
+		Summary: HealthSummary{
+			Tier: HealthTierDegraded, WiFiHealth: "congested",
+			Reasons: []string{"token=" + canary, "wifi_congested\ntier=healthy", "Bearer " + canary},
+		},
+		ActiveSessions: 1, BitrateMbps: 15, RttMs: 20, GeneratedAt: streamHealthTestTime,
+	})
+	if tainted.Grade != StreamQualityDegraded || !slices.Equal(tainted.Reasons, []string{HealthReasonHealthTierDegraded}) {
+		t.Errorf("tainted report = %+v, want DEGRADED [health_tier_degraded]", tainted)
+	}
+	raw, err = json.Marshal(tainted)
+	if err != nil {
+		t.Fatalf("Marshal tainted: %v", err)
+	}
+	for _, bad := range []string{canary, "token", "Bearer", "\n"} {
+		if strings.Contains(string(raw), bad) {
+			t.Errorf("report JSON echoes forbidden %q: %s", bad, raw)
+		}
+	}
+}
+
+func TestComputeStreamHealthReportIsDeterministicAndFresh(t *testing.T) {
+	in := StreamHealthReportInput{
+		Summary:        ComputeHealthSummary(HealthSummaryInput{WiFiHealth: "congested", FramesSent: 99, FramesDropped: 1}),
+		ActiveSessions: 1, BitrateMbps: 15, RttMs: 120, GeneratedAt: streamHealthTestTime,
+	}
+	first := ComputeStreamHealthReport(in)
+	second := ComputeStreamHealthReport(in)
+	if !reflect.DeepEqual(first, second) {
+		t.Fatalf("ComputeStreamHealthReport not deterministic:\n%+v\n%+v", first, second)
+	}
+	first.Reasons[0] = "mutated"
+	if got := ComputeStreamHealthReport(in).Reasons[0]; got != HealthReasonWiFiCongested {
+		t.Errorf("later call Reasons[0] = %q, want %q (slices must be fresh)", got, HealthReasonWiFiCongested)
+	}
+	// The report must not alias the input summary's Reasons either.
+	if got := in.Summary.Reasons[0]; got != HealthReasonWiFiCongested {
+		t.Errorf("input Summary.Reasons[0] = %q, want %q (report aliased input slice)", got, HealthReasonWiFiCongested)
+	}
+}
+
+func TestStreamHealthReportConcurrentUse(t *testing.T) {
+	in := StreamHealthReportInput{
+		Summary:        ComputeHealthSummary(HealthSummaryInput{WiFiHealth: "congested", FramesSent: 900, FramesDropped: 100, LTRRecovery: 3, LTRAck: 0, LTRFallback: 1}),
+		ActiveSessions: 1, BitrateMbps: 6, RttMs: 120, GeneratedAt: streamHealthTestTime,
+	}
+	want := ComputeStreamHealthReport(in)
+	wantJSON, err := json.Marshal(want)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+
+	const workers = 12
+	const iterations = 100
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				got := ComputeStreamHealthReport(in)
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("concurrent Compute mismatch: %+v, want %+v", got, want)
+					return
+				}
+				raw, err := json.Marshal(want)
+				if err != nil || string(raw) != string(wantJSON) {
+					t.Errorf("concurrent Marshal mismatch: %s (%v)", raw, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// streamHealthHTTPGet performs a GET with an optional single header.
+func streamHealthHTTPGet(t *testing.T, rawURL, headerName, headerValue string) (int, http.Header, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if headerName != "" {
+		req.Header.Set(headerName, headerValue)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", rawURL, err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	return resp.StatusCode, resp.Header, string(body)
+}
+
+func decodeStreamHealthReport(t *testing.T, body string) StreamHealthReport {
+	t.Helper()
+	var report StreamHealthReport
+	if err := json.Unmarshal([]byte(body), &report); err != nil {
+		t.Fatalf("decode StreamHealthReport %q: %v", body, err)
+	}
+	return report
+}
+
+// TestStreamHealthEndpointAuthAndShape pins GET /api/health/stream to the
+// exact /api/status policy (requireToken): session token/Bearer/cookie
+// accepted, metrics token rejected, 401 before any report data, and
+// Cache-Control: no-store on success.
+func TestStreamHealthEndpointAuthAndShape(t *testing.T) {
+	const sessionSecret = "stream-health-session-secret-0123456789"
+	const metricsSecret = "stream-health-metrics-secret-0123456789"
+	srv := startPhase6Server(t, ServerConfig{Token: sessionSecret, MetricsToken: metricsSecret})
+	base := "http://" + srv.HTTPAddr()
+	url := base + "/api/health/stream"
+
+	// Unauthenticated and metrics-token requests are rejected before
+	// any report data is served, exactly like /api/status.
+	for name, hv := range map[string][2]string{
+		"no credentials": {"", ""},
+		"metrics token":  {"X-OpenCloudXR-Token", metricsSecret},
+		"wrong token":    {"X-OpenCloudXR-Token", "not-the-session-secret"},
+	} {
+		headerName, headerValue := hv[0], hv[1]
+		code, _, body := streamHealthHTTPGet(t, url, headerName, headerValue)
+		if code != http.StatusUnauthorized {
+			t.Errorf("%s: GET /api/health/stream = %d, want 401", name, code)
+		}
+		if strings.Contains(body, "EXCELLENT") || strings.Contains(body, "grade") {
+			t.Errorf("%s: 401 body must not carry a report: %q", name, body)
+		}
+	}
+	// Parity with /api/status on this same server.
+	if resp, _ := phase6Get(t, base+"/api/status", metricsSecret); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("/api/status with metrics token = %d, want 401 (policy parity)", resp.StatusCode)
+	}
+	if resp, _ := phase6Get(t, base+"/api/status", sessionSecret); resp.StatusCode != http.StatusOK {
+		t.Errorf("/api/status with session token = %d, want 200 (policy parity)", resp.StatusCode)
+	}
+
+	checkReport := func(name string, code int, header http.Header, body string) {
+		t.Helper()
+		if code != http.StatusOK {
+			t.Fatalf("%s: GET /api/health/stream = %d, want 200 (body=%q)", name, code, body)
+		}
+		if cc := header.Get("Cache-Control"); cc != "no-store" {
+			t.Errorf("%s: Cache-Control = %q, want no-store", name, cc)
+		}
+		if ct := header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			t.Errorf("%s: Content-Type = %q, want application/json", name, ct)
+		}
+		report := decodeStreamHealthReport(t, body)
+		// Fresh server: no headset session, default 15 Mbps/eye target,
+		// no feedback RTT yet, healthy idle tier.
+		if report.Grade != StreamQualityGood || !slices.Equal(report.Reasons, []string{HealthReasonNoActiveSession}) {
+			t.Errorf("%s: report = %+v, want GOOD [no_active_session]", name, report)
+		}
+		if report.ActiveSessions != 0 || report.BitrateMbps != 15 || report.RttMs != 0 || report.DropRatePct != 0 {
+			t.Errorf("%s: report metrics = %+v, want sessions=0 bitrate=15 rtt=0 drop=0", name, report)
+		}
+		if report.GeneratedAt.IsZero() {
+			t.Errorf("%s: GeneratedAt must be stamped: %+v", name, report)
+		}
+		for _, bad := range []string{sessionSecret, metricsSecret, "token", "://"} {
+			if strings.Contains(body, bad) {
+				t.Errorf("%s: report body leaks %q: %s", name, bad, body)
+			}
+		}
+	}
+
+	before := time.Now().UTC()
+	code, header, body := streamHealthHTTPGet(t, url, "X-OpenCloudXR-Token", sessionSecret)
+	checkReport("session token header", code, header, body)
+	if got := decodeStreamHealthReport(t, body).GeneratedAt; got.Before(before) || time.Since(got) > time.Minute {
+		t.Errorf("GeneratedAt = %v, want within [%v, now]", got, before)
+	}
+
+	code, header, body = streamHealthHTTPGet(t, url, "Authorization", "Bearer "+sessionSecret)
+	checkReport("bearer token", code, header, body)
+
+	// ocx_session cookie (the dashboard's unlock credential) authorizes.
+	id := srv.sessions.Create()
+	if id == "" {
+		t.Fatalf("sessions.Create returned empty id")
+	}
+	var cookieReport string
+	{
+		req, err := http.NewRequest(http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: id})
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET with cookie: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		cookieReport = string(b)
+		checkReport("session cookie", resp.StatusCode, resp.Header, cookieReport)
+	}
+
+	// Only GET is served.
+	req, err := http.NewRequest(http.MethodPost, url, nil)
+	if err != nil {
+		t.Fatalf("NewRequest POST: %v", err)
+	}
+	req.Header.Set("X-OpenCloudXR-Token", sessionSecret)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/health/stream: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("POST /api/health/stream = %d, want 405", resp.StatusCode)
+	}
+	if allow := resp.Header.Get("Allow"); allow != http.MethodGet {
+		t.Errorf("POST Allow = %q, want GET", allow)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("POST Cache-Control = %q, want no-store", cc)
+	}
+}
+
+// TestStreamHealthEndpointOpenDevMode verifies that with no token
+// configured the endpoint is open exactly like /api/status (backward
+// compatible checkToken), yet still sends Cache-Control: no-store even
+// though withSecurityHeaders is a no-op in that mode.
+func TestStreamHealthEndpointOpenDevMode(t *testing.T) {
+	srv := startPhase6Server(t, ServerConfig{})
+	code, header, body := streamHealthHTTPGet(t, "http://"+srv.HTTPAddr()+"/api/health/stream", "", "")
+	if code != http.StatusOK {
+		t.Fatalf("open-mode GET /api/health/stream = %d, want 200 (body=%q)", code, body)
+	}
+	if cc := header.Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("open-mode Cache-Control = %q, want no-store", cc)
+	}
+	report := decodeStreamHealthReport(t, body)
+	if report.Grade != StreamQualityGood || !slices.Equal(report.Reasons, []string{HealthReasonNoActiveSession}) {
+		t.Errorf("open-mode report = %+v, want GOOD [no_active_session]", report)
+	}
+}
+
+// TestStreamHealthEndpointReflectsLiveState verifies the endpoint folds
+// the server's live counters, Wi-Fi badge, target bitrate, and latest
+// feedback RTT into the grade.
+func TestStreamHealthEndpointReflectsLiveState(t *testing.T) {
+	const secret = "stream-health-live-secret-0123456789"
+	srv := startPhase6Server(t, ServerConfig{Token: secret})
+
+	for eye := 0; eye < 2; eye++ {
+		srv.framesSent[eye].Store([2]uint64{60, 35}[eye])
+		srv.framesDropped[eye].Store([2]uint64{3, 2}[eye]) // 5/100 = 5% critical
+	}
+	srv.wifiHealth.observe(time.Now(), 1_000_000, true) // backoff -> congested
+	if got := srv.wifiHealth.get(); got != wifiHealthCongested {
+		t.Fatalf("precondition: WiFiHealth = %q, want congested", got)
+	}
+	srv.targetBitrateBps.Store(15_000_000)
+	srv.mu.Lock()
+	srv.lastFb = controller.Feedback{Version: controller.FeedbackVersion, RttMsX10: 2000} // 200 ms
+	srv.hasLastFb = true
+	srv.mu.Unlock()
+
+	code, header, body := streamHealthHTTPGet(t, "http://"+srv.HTTPAddr()+"/api/health/stream", "X-OpenCloudXR-Token", secret)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/health/stream = %d, want 200 (body=%q)", code, body)
+	}
+	if cc := header.Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", cc)
+	}
+	report := decodeStreamHealthReport(t, body)
+	wantReasons := []string{
+		HealthReasonWiFiCongested, HealthReasonFrameDropCritical,
+		HealthReasonRTTCritical, HealthReasonNoActiveSession,
+	}
+	if report.Grade != StreamQualityCritical || !slices.Equal(report.Reasons, wantReasons) {
+		t.Errorf("report = %+v, want CRITICAL %v", report, wantReasons)
+	}
+	if report.DropRatePct != 5 || report.RttMs != 200 || report.BitrateMbps != 15 || report.ActiveSessions != 0 {
+		t.Errorf("report metrics = %+v, want drop=5 rtt=200 bitrate=15 sessions=0", report)
+	}
+	for _, bad := range []string{secret, "token", "://", "/"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("report body leaks %q (secrets/URLs/paths forbidden): %s", bad, body)
+		}
+	}
+}
+
+// TestStreamHealthEndpointConcurrentAccess hammers the endpoint while a
+// mutator goroutine flips the live feedback RTT under the server lock
+// and bumps frame counters atomically. Under -race this proves the
+// handler's RTT copy and Status() snapshot reads are data-race free and
+// every response is a well-formed report.
+func TestStreamHealthEndpointConcurrentAccess(t *testing.T) {
+	const secret = "stream-health-race-secret-0123456789"
+	srv := startPhase6Server(t, ServerConfig{Token: secret})
+	for eye := 0; eye < 2; eye++ {
+		srv.framesSent[eye].Store(5000)
+	}
+	url := "http://" + srv.HTTPAddr() + "/api/health/stream"
+
+	var stop atomic.Bool
+	var mutatorWg sync.WaitGroup
+	mutatorWg.Add(1)
+	go func() {
+		defer mutatorWg.Done()
+		rttX10 := uint16(200)
+		for !stop.Load() {
+			srv.mu.Lock()
+			srv.lastFb = controller.Feedback{Version: controller.FeedbackVersion, RttMsX10: rttX10}
+			srv.hasLastFb = true
+			srv.mu.Unlock()
+			srv.framesSent[0].Add(1)
+			if rttX10 == 200 {
+				rttX10 = 1200
+			} else {
+				rttX10 = 200
+			}
+			runtime.Gosched()
+		}
+	}()
+
+	validGrades := map[StreamQualityGrade]bool{
+		StreamQualityExcellent: true, StreamQualityGood: true,
+		StreamQualityDegraded: true, StreamQualityCritical: true,
+	}
+	const workers = 8
+	const iterations = 25
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				req, err := http.NewRequest(http.MethodGet, url, nil)
+				if err != nil {
+					t.Errorf("NewRequest: %v", err)
+					return
+				}
+				req.Header.Set("X-OpenCloudXR-Token", secret)
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Errorf("concurrent GET: %v", err)
+					return
+				}
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Errorf("concurrent GET = %d, want 200 (body=%q)", resp.StatusCode, body)
+					return
+				}
+				if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+					t.Errorf("concurrent Cache-Control = %q, want no-store", cc)
+					return
+				}
+				var report StreamHealthReport
+				if err := json.Unmarshal(body, &report); err != nil {
+					t.Errorf("concurrent decode %q: %v", body, err)
+					return
+				}
+				if !validGrades[report.Grade] {
+					t.Errorf("concurrent grade = %q, want one of the four grades", report.Grade)
+					return
+				}
+				if report.Reasons == nil {
+					t.Errorf("concurrent Reasons must be non-nil: %s", body)
+					return
+				}
+				if report.DropRatePct < 0 || report.DropRatePct > 100 || report.GeneratedAt.IsZero() {
+					t.Errorf("concurrent report out of range: %+v", report)
+					return
+				}
+				if strings.Contains(string(body), secret) {
+					t.Errorf("concurrent body leaks secret: %s", body)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	stop.Store(true)
+	mutatorWg.Wait()
 }
