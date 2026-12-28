@@ -6,6 +6,7 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- The Metal scene loader rejects `.cxrscene` files with no vertices or no indices, and draws with `indexCount` 0, with `rc=-21` instead of aborting in zero-length buffer creation or in `drawIndexedPrimitives`.
 - The Metal scene loader rejects `.cxrscene` textures wider or taller than Metal's 16384 limit with `rc=-21` instead of aborting the process in texture creation.
 - Metal scene rendering keeps a grabbed prop when the grab lift (up to 0.22 m) moves it into view: frustum culling tests the lifted box instead of the stored, unlifted box.
 - `--lod-error-px` for `serve --scene` and `bench --scene`: opt-in geometry LOD for dense meshes,

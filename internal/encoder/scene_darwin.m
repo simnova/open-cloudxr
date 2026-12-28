@@ -394,8 +394,21 @@ static id<MTLTexture> make_solid_tex(id<MTLDevice> dev, uint8_t r, uint8_t g, ui
 // indices to the GPU. Returns 0 when every reference is in range.
 static int validate_scene_refs(const cxr_header_t *hdr, const uint32_t *indices,
                                const cxr_draw_t *draws, const cxr_mat_t *mats) {
+    // Metal cannot create a zero-length buffer: with Metal API validation
+    // enabled, newBufferWithLength:0 aborts the process.
+    if (hdr->numVertices == 0 || hdr->numIndices == 0) {
+        fprintf(stderr, "cloudxr_scene: scene has %u vertices and %u indices; Metal buffers cannot be empty\n",
+                hdr->numVertices, hdr->numIndices);
+        return -21;
+    }
     for (uint32_t d = 0; d < hdr->numDraws; d++) {
         const cxr_draw_t *dr = &draws[d];
+        // drawIndexedPrimitives with indexCount 0 aborts the process when
+        // Metal API validation is enabled.
+        if (dr->indexCount == 0) {
+            fprintf(stderr, "cloudxr_scene: draw %u has indexCount 0\n", d);
+            return -21;
+        }
         if (dr->materialIndex < 0 || (uint32_t)dr->materialIndex >= hdr->numMaterials) {
             fprintf(stderr, "cloudxr_scene: draw %u material index %d out of range (%u materials)\n",
                     d, dr->materialIndex, hdr->numMaterials);
