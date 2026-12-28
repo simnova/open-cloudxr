@@ -50,7 +50,7 @@ jobs:
           fi
 
       - name: Snyk Open Source (Go module)
-        run: snyk test --org="${SNYK_ORG}" --severity-threshold=high
+        run: snyk test --org="${SNYK_ORG}" --severity-threshold=medium
 
       - name: Snyk Monitor snapshot (main push)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -59,9 +59,9 @@ jobs:
 
       - name: Snyk Code SAST (cmd & internal)
         run: |
-          snyk code test --org="${SNYK_ORG}" --severity-threshold=high cmd
-          snyk code test --org="${SNYK_ORG}" --severity-threshold=high internal
+          snyk code test --org="${SNYK_ORG}" --severity-threshold=medium cmd
+          snyk code test --org="${SNYK_ORG}" --severity-threshold=medium internal
 
       - name: Snyk Open Source (clinical-exam-demo, advisory)
         continue-on-error: true
-        run: snyk test --org="${SNYK_ORG}" --file=examples/clinical-exam-demo/pnpm-lock.yaml --severity-threshold=high
+        run: snyk test --org="${SNYK_ORG}" --file=examples/clinical-exam-demo/pnpm-lock.yaml --severity-threshold=medium
