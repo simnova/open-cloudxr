@@ -110,7 +110,10 @@ type BenchVideo struct {
 	FovK          float64 `json:"fov_k,omitempty"`
 	GPUEye0MeanMs float64 `json:"gpu_eye0_mean_ms,omitempty"`
 	GPUEye1MeanMs float64 `json:"gpu_eye1_mean_ms,omitempty"`
-	GPUPairMeanMs float64 `json:"gpu_pair_mean_ms,omitempty"`
+	GPUPairMeanMs float64 `json:"gpu_pair_mean_ms,omitempty"` // sum of both eyes
+	GPUPairWallMs float64 `json:"gpu_pair_wall_ms,omitempty"` // first start to last end; eyes overlap
+	LODErrorPx    float64 `json:"lod_error_px,omitempty"`
+	TrisPerPair   float64 `json:"tris_per_pair,omitempty"` // submitted, both eyes
 }
 
 type BenchAudio struct {
@@ -154,12 +157,13 @@ func runBench(args []string) error {
 	scenePath := fs.String("scene", "", "Benchmark a baked .cxrscene PBR world instead of the built-in demo room")
 	upscaleOpt := fs.String("upscale", string(encoder.UpscaleOff), "Upscaler for --scene: off (native) or spatial (Apple MetalFX, falls back to native)")
 	renderScale := fs.Float64("render-scale", 0, "Per-axis render scale for --upscale spatial, 0.5..1.0 (0 = mode default: 0.67 spatial, 1.0 off)")
+	lodErrorPx := fs.Float64("lod-error-px", 0, "Geometry LOD for --scene: simplify dense meshes while vertices move at most this many render pixels, 0..8 (0 = full geometry)")
 	fovK := fs.Float64("fov-k", -1, "Foveation strength >= 0 (-1 = default: 0.30 demo, 0.0 scene); scene + fov-k > 0 at --raster 1792 encodes 1536x1536 like serve")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	upscale, err := resolveSceneUpscale(*upscaleOpt, *renderScale, *scenePath)
+	sceneOpts, err := resolveSceneOptions(*upscaleOpt, *renderScale, *lodErrorPx, *scenePath)
 	if err != nil {
 		return fmt.Errorf("bench: %w", err)
 	}
@@ -224,7 +228,7 @@ func runBench(args []string) error {
 		SkipAudio: *skipAudio,
 		SkipWire:  *skipWire,
 		ScenePath: *scenePath,
-		Upscale:   upscale,
+		SceneOpts: sceneOpts,
 		FovK:      *fovK,
 	}, runs)
 
@@ -477,7 +481,7 @@ type benchOptions struct {
 	SkipAudio bool
 	SkipWire  bool
 	ScenePath string // empty = built-in demo room
-	Upscale   encoder.SceneUpscaleConfig
+	SceneOpts encoder.SceneOptions
 	FovK      float64 // negative = default for the content; the zero value is explicit 0
 }
 
@@ -651,6 +655,8 @@ func aggregateBenchRuns(reps []BenchReport) BenchReport {
 			OutputRes:     reps[0].Video.OutputRes,
 			EncodeRes:     reps[0].Video.EncodeRes,
 			FovK:          reps[0].Video.FovK,
+			LODErrorPx:    reps[0].Video.LODErrorPx,
+			TrisPerPair:   reps[0].Video.TrisPerPair,
 		}
 		stats.Metrics = append(stats.Metrics,
 			runMetricStats("video.stereo_fps", "fps", fpsVals),
@@ -666,10 +672,13 @@ func aggregateBenchRuns(reps []BenchReport) BenchReport {
 			agg.Video.GPUEye0MeanMs = median(sortedCopy(eye0Vals))
 			agg.Video.GPUEye1MeanMs = median(sortedCopy(eye1Vals))
 			agg.Video.GPUPairMeanMs = median(sortedCopy(pairVals))
+			wallVals := collectRunValues(reps, func(r BenchReport) float64 { return r.Video.GPUPairWallMs })
+			agg.Video.GPUPairWallMs = median(sortedCopy(wallVals))
 			stats.Metrics = append(stats.Metrics,
 				runMetricStats("video.gpu_eye0_mean_ms", "ms", eye0Vals),
 				runMetricStats("video.gpu_eye1_mean_ms", "ms", eye1Vals),
 				runMetricStats("video.gpu_pair_mean_ms", "ms", pairVals),
+				runMetricStats("video.gpu_pair_wall_ms", "ms", wallVals),
 			)
 		}
 	}
@@ -813,7 +822,8 @@ func runVideoBench(opts benchOptions) BenchVideo {
 	if useScene {
 		// Base name only: reports are shared, and paths can identify the user.
 		out.Scene = filepath.Base(opts.ScenePath)
-		out.UpscaleMode = string(opts.Upscale.Mode)
+		out.UpscaleMode = string(opts.SceneOpts.Upscale.Mode)
+		out.LODErrorPx = opts.SceneOpts.LODErrorPx
 	}
 	if useScene || opts.FovK >= 0 {
 		out.FovK = fovK
@@ -874,7 +884,7 @@ func runVideoBench(opts benchOptions) BenchVideo {
 	}
 	defer func() { _ = sess.Close() }()
 	if useScene {
-		if loadErr := sess.LoadSceneWithOptions(opts.ScenePath, opts.Upscale); loadErr != nil {
+		if loadErr := sess.LoadSceneWithOptions(opts.ScenePath, opts.SceneOpts); loadErr != nil {
 			out.Reason = loadErr.Error()
 			return out
 		}
@@ -975,6 +985,8 @@ doneDrain:
 		out.GPUEye0MeanMs = measured.MeanGPUEye0Ms()
 		out.GPUEye1MeanMs = measured.MeanGPUEye1Ms()
 		out.GPUPairMeanMs = measured.MeanGPUPairMs()
+		out.GPUPairWallMs = measured.MeanGPUPairWallMs()
+		out.TrisPerPair = measured.MeanTrisPerPair()
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -1140,6 +1152,13 @@ func benchUpscaleLabel(v BenchVideo) string {
 	}
 }
 
+func benchLODLabel(v BenchVideo) string {
+	if v.LODErrorPx > 0 {
+		return fmt.Sprintf("LOD up to %g px error", v.LODErrorPx)
+	}
+	return "full geometry"
+}
+
 func formatBenchTable(r BenchReport) string {
 	var b []byte
 	add := func(format string, args ...any) { b = fmt.Appendf(b, format, args...) }
@@ -1170,8 +1189,9 @@ func formatBenchTable(r BenchReport) string {
 					r.Video.Scene, benchUpscaleLabel(r.Video), r.Video.InternalRes, r.Video.OutputRes, r.Video.EncodeRes, r.Video.FovK)
 			}
 			if r.Video.GPUPairMeanMs > 0 {
-				add("           GPU time:   eye0=%.2f ms  eye1=%.2f ms  pair=%.2f ms (mean)\n",
-					r.Video.GPUEye0MeanMs, r.Video.GPUEye1MeanMs, r.Video.GPUPairMeanMs)
+				add("           GPU time:   eye0=%.2f ms  eye1=%.2f ms  sum=%.2f  wall=%.2f ms (mean)\n",
+					r.Video.GPUEye0MeanMs, r.Video.GPUEye1MeanMs, r.Video.GPUPairMeanMs, r.Video.GPUPairWallMs)
+				add("           Geometry:   %.2fM tris/pair  %s\n", r.Video.TrisPerPair/1e6, benchLODLabel(r.Video))
 			}
 		} else {
 			add("  [Video]  SKIPPED (%s)\n", r.Video.Reason)
@@ -1227,8 +1247,9 @@ func formatBenchMarkdown(r BenchReport) string {
 				r.Video.Scene, benchUpscaleLabel(r.Video), r.Video.InternalRes, r.Video.OutputRes, r.Video.EncodeRes, r.Video.FovK)
 		}
 		if r.Video.GPUPairMeanMs > 0 {
-			add("| **Scene GPU Time** | Mean eye 0 / eye 1 / pair | **%.2f / %.2f / %.2f ms** | Render + upscale + NV12 resolve |\n",
-				r.Video.GPUEye0MeanMs, r.Video.GPUEye1MeanMs, r.Video.GPUPairMeanMs)
+			add("| **Scene GPU Time** | Mean eye 0 / eye 1 / sum / wall | **%.2f / %.2f / %.2f / %.2f ms** | Render + upscale + NV12 resolve; eyes overlap, so wall < sum |\n",
+				r.Video.GPUEye0MeanMs, r.Video.GPUEye1MeanMs, r.Video.GPUPairMeanMs, r.Video.GPUPairWallMs)
+			add("| **Scene Geometry** | Submitted for both eyes | **%.2fM tris/pair** | %s |\n", r.Video.TrisPerPair/1e6, benchLODLabel(r.Video))
 		}
 	}
 	if !r.Audio.Skipped {

@@ -141,6 +141,22 @@ func resolveSceneUpscale(mode string, renderScale float64, scenePath string) (en
 	return cfg, nil
 }
 
+// resolveSceneOptions is resolveSceneUpscale plus --lod-error-px.
+func resolveSceneOptions(mode string, renderScale, lodErrorPx float64, scenePath string) (encoder.SceneOptions, error) {
+	upscale, err := resolveSceneUpscale(mode, renderScale, scenePath)
+	if err != nil {
+		return encoder.SceneOptions{}, err
+	}
+	opts := encoder.SceneOptions{Upscale: upscale, LODErrorPx: lodErrorPx}
+	if err := opts.Validate(); err != nil {
+		return encoder.SceneOptions{}, fmt.Errorf("--lod-error-px: %w", err)
+	}
+	if lodErrorPx > 0 && scenePath == "" {
+		return encoder.SceneOptions{}, fmt.Errorf("--lod-error-px requires --scene")
+	}
+	return opts, nil
+}
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	httpAddr := fs.String("http", ":8080", "TCP address for embedded WebXR viewer and /api/status")
@@ -153,6 +169,7 @@ func runServe(args []string) error {
 	scenePath := fs.String("scene", "", "Path to a baked .cxrscene PBR world (e.g. Sponza + ABeautifulGame) rendered on Metal 4x MSAA HDR")
 	upscaleFlag := fs.String("upscale", string(encoder.UpscaleOff), "Upscaler for --scene: off (native) or spatial (Apple MetalFX, falls back to native)")
 	renderScale := fs.Float64("render-scale", 0, "Per-axis render scale for --upscale spatial, 0.5..1.0 (0 = mode default: 0.67 spatial, 1.0 off)")
+	lodErrorPx := fs.Float64("lod-error-px", 0, "Geometry LOD for --scene: simplify dense meshes while vertices move at most this many render pixels, 0..8 (0 = full geometry)")
 	targetURL := fs.String("url", "", "External WebXR URL rendered on host GPU via Chromium and reprojected to Quest 3")
 	chromeBin := fs.String("chrome-bin", "", "Optional explicit path to Chrome/Chromium binary for --url mode")
 	visibleChrome := fs.Bool("visible", false, "Show host Chromium window in --url mode (default: headless)")
@@ -179,7 +196,7 @@ func runServe(args []string) error {
 	if *assetCacheMaxMB < 0 {
 		return fmt.Errorf("--asset-cache-max-mb must be >= 0")
 	}
-	sceneUpscale, err := resolveSceneUpscale(*upscaleFlag, *renderScale, *scenePath)
+	sceneOpts, err := resolveSceneOptions(*upscaleFlag, *renderScale, *lodErrorPx, *scenePath)
 	if err != nil {
 		return err
 	}
@@ -561,7 +578,7 @@ func runServe(args []string) error {
 
 		useScene := false
 		if *scenePath != "" {
-			if loadErr := enc.LoadSceneWithOptions(*scenePath, sceneUpscale); loadErr != nil {
+			if loadErr := enc.LoadSceneWithOptions(*scenePath, sceneOpts); loadErr != nil {
 				_ = srv.Shutdown(context.Background())
 				return fmt.Errorf("load Metal PBR scene: %w", loadErr)
 			}
@@ -670,6 +687,9 @@ func runServe(args []string) error {
 				state = "unavailable, native fallback"
 			}
 			fmt.Printf("  MetalFX spatial:   %s, render %dx%d -> %dx%d\n", state, st.InternalW, st.InternalH, st.OutputW, st.OutputH)
+		}
+		if sceneOpts.LODErrorPx > 0 {
+			fmt.Printf("  Geometry LOD:      up to %g px error\n", sceneOpts.LODErrorPx)
 		}
 	case *testPattern:
 		fmt.Printf("  VideoToolbox:      live 6-DoF 3D Metal stereo demo %dx%d @ 90 Hz (%d Mbps/eye)\n", encW, encH, *bitrate)

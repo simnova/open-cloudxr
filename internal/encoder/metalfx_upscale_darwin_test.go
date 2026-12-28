@@ -28,7 +28,7 @@ func openMetalFXTestSession(t *testing.T) *Session {
 
 func loadMetalFXTestScene(t *testing.T, sess *Session, cfg SceneUpscaleConfig) {
 	t.Helper()
-	if err := sess.LoadSceneWithOptions(metalFXTestScene, cfg); err != nil {
+	if err := sess.LoadSceneWithOptions(metalFXTestScene, SceneOptions{Upscale: cfg}); err != nil {
 		t.Fatalf("LoadSceneWithOptions(%+v): %v", cfg, err)
 	}
 }

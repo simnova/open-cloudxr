@@ -89,11 +89,16 @@ func (s *Session) LoadScene(scenePath string) error {
 }
 
 // LoadSceneWithOptions is unsupported on !darwin for the same reason as LoadScene.
-func (s *Session) LoadSceneWithOptions(scenePath string, upscale SceneUpscaleConfig) error {
-	if err := upscale.Validate(); err != nil {
+func (s *Session) LoadSceneWithOptions(scenePath string, opts SceneOptions) error {
+	if err := opts.Validate(); err != nil {
 		return err
 	}
 	return s.LoadScene(scenePath)
+}
+
+// EnableSceneStageTiming is unsupported on !darwin (no scene renderer).
+func (s *Session) EnableSceneStageTiming() error {
+	return ErrUnsupportedPlatform
 }
 
 // SceneStats always reports false on !darwin (no scene renderer).

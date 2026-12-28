@@ -4,6 +4,13 @@ All notable changes to `opencloudxr` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- `--lod-error-px` for `serve --scene` and `bench --scene`: opt-in geometry LOD for dense meshes,
+  bounded by projected pixel error and shared by both eyes. Off by default.
+- `bench --scene` reports GPU wall time per pair (the two eyes overlap) and submitted triangles.
+- Per-stage GPU timestamps for scene profiling (`TestSceneStageProfile`).
+
 ## [0.2.0] - 2026-12-14
 
 ### 90 Hz Pareto-Frontier Streaming
