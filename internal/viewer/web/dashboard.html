@@ -208,8 +208,19 @@ if (metricsLink && authToken) metricsLink.href = withToken('/api/metrics');
 // browser holds a valid session cookie or token.
 let polling = true;
 let pollTimer = null;
+// Incremented whenever polling stops or (re)starts, so a /api/status
+// response that was already in flight can be recognised as stale and
+// must not repaint the page once polling has been stopped.
+let pollGeneration = 0;
+function stopPolling() {
+  polling = false;
+  pollGeneration += 1;
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
 function startPolling() {
   if (pollTimer) return;
+  polling = true;
+  pollGeneration += 1;
   poll();
   pollTimer = setInterval(poll, 1000);
 }
@@ -287,8 +298,7 @@ $('logoutBtn').onclick = async () => {
       body: '{}',
     });
   } catch { /* clear the client side anyway */ }
-  polling = false;
-  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  stopPolling();
   // Drop any ?token= so the reload really shows the unlock shell.
   location.href = '/dashboard.html';
 };
@@ -319,8 +329,73 @@ function drawSpark() {
 
 async function poll() {
   if (!polling) return;
+  const gen = typeof pollGeneration !== 'undefined' ? pollGeneration : 0;
+  const stopped = () => !polling || gen !== (typeof pollGeneration !== 'undefined' ? pollGeneration : 0);
+  // Replace every live value with a clear non-green state so a lost
+  // server/session can never leave stale "connected / healthy" pills,
+  // FPS or mic level on screen. One successful poll re-renders all of
+  // these fields, restoring normal display.
+  const renderUnavailable = () => {
+    const setText = (id, text, cls) => {
+      const el = $(id);
+      if (!el) return;
+      el.textContent = text;
+      if (cls !== undefined) el.className = cls;
+    };
+    setText('connPill', 'Server unreachable', 'pill bad');
+    setText('ctrlPill', 'OFFLINE');
+    setText('uptimePill', 'Offline');
+    setText('authPill', '—');
+    setText('wifiPill', 'Wi-Fi: Unknown', 'pill warn');
+    setText('ltrPill', 'LTR: Unknown', 'pill warn');
+    setText('streamPill', 'Stream: Down', 'pill bad');
+    setText('healthTierPill', 'Health: Unknown', 'pill muted');
+    setText('healthSummaryText', 'Health: Unknown — server unreachable');
+    setText('fpsVal', '— FPS');
+    setText('framesSub', 'L: — · R: —');
+    setText('bpsVal', '—');
+    setText('dropSub', 'Drops L: — · R: —');
+    setText('poseVal', '—');
+    setText('inputSub', 'Inputs: — · FB: — · Haptics: —');
+    setText('audioVal', '—');
+    setText('fovVal', '—');
+    setText('fovSub', 'k = —');
+    const micBar = $('micLevelBar');
+    if (micBar) micBar.style.width = '0%';
+    setText('micRmsLabel', '—');
+    setText('micSub', '— mic packets · — voiced');
+    setText('micStreamStatus', 'Unknown', 'pill muted');
+    try { reconcileKickButton(false); } catch { $('kickBtn').disabled = true; }
+  };
+  // 401 (expired/dead session): stop polling at once so the 1 Hz retries
+  // cannot burn the per-IP failed-auth limiter and lock the clinician
+  // out of unlocking, show the unlock overlay, and clear live values.
+  // Clearing pollTimer lets a later successful unlock's startPolling()
+  // resume (it returns early while a timer is still set).
+  const stopForSessionExpiry = () => {
+    renderUnavailable();
+    polling = false;
+    if (typeof pollGeneration !== 'undefined') pollGeneration += 1;
+    if (typeof pollTimer !== 'undefined' && pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    const overlay = $('unlockOverlay');
+    if (overlay) overlay.hidden = false;
+    const msg = $('unlockMsg');
+    if (msg) msg.textContent = 'Session expired. Enter the session token to unlock again.';
+  };
+  let gotStatus = false;
   try {
-    const s = await (await fetch('/api/status', { headers: authHeaders() })).json();
+    const r = await fetch('/api/status', { headers: authHeaders() });
+    if (stopped()) return;
+    const httpStatus = r && typeof r.status === 'number' ? r.status : null;
+    const responseOk = r && r.ok !== undefined
+      ? !!r.ok
+      : (httpStatus === null || (httpStatus >= 200 && httpStatus < 300));
+    if (httpStatus === 401) { stopForSessionExpiry(); return; }
+    if (!r || !responseOk) { renderUnavailable(); return; }
+    const s = await r.json();
+    if (stopped()) return;
+    if (!s || typeof s !== 'object') { renderUnavailable(); return; }
+    gotStatus = true;
     lastStatusSnap = s;
     const now = performance.now();
     const dt = Math.max(0.1, (now - prevTime) / 1000);
@@ -401,7 +476,16 @@ async function poll() {
       latestPairingURLs = s.pairingURLs;
       renderPairing();
     }
-  } catch { /* retry next tick */ }
+  } catch {
+    // Network error or invalid JSON: keep retrying next tick, but never
+    // leave the last live values on screen. A response landing after
+    // polling was stopped must not repaint the page at all.
+    if (stopped()) return;
+    // Only a fetch/status/parse failure means "no live status": a valid
+    // payload that throws part-way through rendering has already been
+    // (partially) painted and keeps the legacy swallow behaviour.
+    if (!gotStatus) renderUnavailable();
+  }
 }
 
 function renderPairing() {
