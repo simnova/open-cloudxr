@@ -866,12 +866,6 @@ func TestRunBenchSceneFlagValidation(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"unknown upscale", []string{"--upscale", "temporal"}, "--upscale"},
-		{"scale too small", []string{"--scene", "x", "--upscale", "spatial", "--render-scale", "0.4"}, "--render-scale"},
-		{"scale too large", []string{"--scene", "x", "--upscale", "spatial", "--render-scale", "1.1"}, "--render-scale"},
-		{"scale NaN", []string{"--scene", "x", "--upscale", "spatial", "--render-scale", "NaN"}, "--render-scale"},
-		{"spatial without scene", []string{"--upscale", "spatial"}, "requires --scene"},
-		{"scale without spatial", []string{"--scene", "x", "--render-scale", "0.67"}, "requires --upscale spatial"},
 		{"lod without scene", []string{"--lod-error-px", "1"}, "requires --scene"},
 		{"lod negative", []string{"--scene", "x", "--lod-error-px", "-1"}, "--lod-error-px"},
 		{"lod too large", []string{"--scene", "x", "--lod-error-px", "9"}, "--lod-error-px"},
@@ -892,21 +886,6 @@ func TestRunBenchSceneFlagValidation(t *testing.T) {
 	}
 }
 
-func TestResolveSceneUpscaleAccepts(t *testing.T) {
-	for _, tc := range []struct {
-		mode  string
-		scale float64
-		scene string
-	}{
-		{"off", 0, ""}, {"off", 1, ""}, {"off", 0, "s"}, {"spatial", 0, "s"}, {"spatial", 0.5, "s"}, {"spatial", 1, "s"},
-	} {
-		cfg, err := resolveSceneUpscale(tc.mode, tc.scale, tc.scene)
-		if err != nil || string(cfg.Mode) != tc.mode || cfg.RenderScale != tc.scale || cfg.ForceFallback {
-			t.Errorf("resolveSceneUpscale(%q, %v, %q) = (%+v, %v)", tc.mode, tc.scale, tc.scene, cfg, err)
-		}
-	}
-}
-
 func TestResolveBenchFovK(t *testing.T) {
 	for _, tc := range []struct {
 		flag  float64
@@ -921,12 +900,10 @@ func TestResolveBenchFovK(t *testing.T) {
 	}
 }
 
-func testMetalFXReport() BenchReport {
+func testSceneReport() BenchReport {
 	r := testBaselineReport()
 	r.Video.Scene = "sponza.cxrscene"
-	r.Video.UpscaleMode = "spatial"
-	r.Video.UpscaleActive = true
-	r.Video.InternalRes = "1202x1202"
+	r.Video.InternalRes = "1792x1792"
 	r.Video.OutputRes = "1792x1792"
 	r.Video.EncodeRes = "1536x1536"
 	r.Video.FovK = 0.35
@@ -939,33 +916,25 @@ func testMetalFXReport() BenchReport {
 	return r
 }
 
-func TestBenchMetalFXReportRendering(t *testing.T) {
-	r := testMetalFXReport()
+func TestBenchSceneReportRendering(t *testing.T) {
+	r := testSceneReport()
 	tbl, md := formatBenchTable(r), formatBenchMarkdown(r)
 	for _, out := range []string{tbl, md} {
-		for _, want := range []string{"sponza.cxrscene", "spatial (MetalFX)", "1202x1202 -> 1792x1792", "1536x1536", "0.35", "2.25", "2.50", "4.75", "3.12", "1.25M tris/pair", "1.5 px"} {
+		for _, want := range []string{"sponza.cxrscene", "1792x1792", "1536x1536", "0.35", "2.25", "2.50", "4.75", "3.12", "1.25M tris/pair", "1.5 px"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("output missing %q:\n%s", want, out)
 			}
 		}
 	}
-	r.Video.UpscaleActive, r.Video.FallbackUsed = false, true
-	if out := formatBenchTable(r); !strings.Contains(out, "native fallback") {
-		t.Errorf("fallback not reported:\n%s", out)
-	}
-	finalizeBenchVerdict(&r)
-	if len(r.Notes) == 0 || !strings.Contains(strings.Join(r.Notes, "\n"), "native rendering") {
-		t.Errorf("fallback note missing: %v", r.Notes)
-	}
 }
 
-func TestBenchLegacyReportOmitsMetalFXFields(t *testing.T) {
+func TestBenchLegacyReportOmitsSceneFields(t *testing.T) {
 	r := testBaselineReport()
 	raw, err := json.Marshal(r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"scene", "upscale_mode", "upscale_active", "fallback_used", "internal_res", "output_res", "encode_res", "fov_k", "gpu_eye0_mean_ms", "gpu_eye1_mean_ms", "gpu_pair_mean_ms", "gpu_pair_wall_ms", "lod_error_px", "tris_per_pair"} {
+	for _, key := range []string{"scene", "internal_res", "output_res", "encode_res", "fov_k", "gpu_eye0_mean_ms", "gpu_eye1_mean_ms", "gpu_pair_mean_ms", "gpu_pair_wall_ms", "lod_error_px", "tris_per_pair"} {
 		if strings.Contains(string(raw), `"`+key+`"`) {
 			t.Errorf("legacy JSON must omit %q: %s", key, raw)
 		}
@@ -975,13 +944,13 @@ func TestBenchLegacyReportOmitsMetalFXFields(t *testing.T) {
 	}
 }
 
-func TestAggregateBenchRunsMetalFX(t *testing.T) {
-	a, b, c := testMetalFXReport(), testMetalFXReport(), testMetalFXReport()
+func TestAggregateBenchRunsScene(t *testing.T) {
+	a, b, c := testSceneReport(), testSceneReport(), testSceneReport()
 	b.Video.GPUPairMeanMs = 6
 	c.Video.GPUPairMeanMs = 5
 	agg := aggregateBenchRuns([]BenchReport{a, b, c})
 	v := agg.Video
-	if v.Scene != a.Video.Scene || !v.UpscaleActive || v.InternalRes != a.Video.InternalRes ||
+	if v.Scene != a.Video.Scene || v.InternalRes != a.Video.InternalRes ||
 		v.EncodeRes != a.Video.EncodeRes || v.FovK != a.Video.FovK || v.GPUPairMeanMs != 5 ||
 		v.GPUPairWallMs != 3.125 || v.LODErrorPx != 1.5 || v.TrisPerPair != 1.25e6 {
 		t.Fatalf("scene fields not aggregated: %+v", v)

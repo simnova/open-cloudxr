@@ -182,20 +182,7 @@ int cloudxr_demo_render_submit(cloudxr_demo_t d, q72e_t e, uint64_t pair_id,
 // PBR, 6 dynamic torch lights, 3D IWSDK hands/lasers, and foveated NV12 resolve).
 typedef struct cloudxr_scene *cloudxr_scene_t;
 
-// Optional Apple MetalFX spatial upscaling (one MTLFXSpatialScaler per eye).
-#define CLOUDXR_UPSCALE_OFF     0
-#define CLOUDXR_UPSCALE_SPATIAL 1
-
-typedef struct cloudxr_scene_upscale_cfg {
-  int   mode;           // CLOUDXR_UPSCALE_OFF or CLOUDXR_UPSCALE_SPATIAL
-  float render_scale;   // 0.5..1.0 (<= 0 uses default: 1.0 for off, 0.67 for spatial)
-  int   force_fallback; // non-zero forces native fallback (for deterministic fallback testing)
-} cloudxr_scene_upscale_cfg_t;
-
 typedef struct cloudxr_scene_stats {
-  int      upscale_mode;     // requested CLOUDXR_UPSCALE_*
-  int      upscale_active;   // 1 = MetalFX runs every frame
-  int      fallback_used;    // 1 = spatial requested but rendering natively
   int      internal_w;       // 4x MSAA HDR render size
   int      internal_h;
   int      output_w;         // full raster size fed to the resolve
@@ -203,7 +190,7 @@ typedef struct cloudxr_scene_stats {
   int      enc_w;            // NV12 / HEVC size
   int      enc_h;
   uint64_t rendered_pairs;
-  // Per-eye command buffer GPU durations (render + optional upscale + resolve).
+  // Per-eye command buffer GPU durations (render + resolve).
   // Eye 0 of the first pair also includes the one-time shadow map build.
   double   gpu_eye0_last_ms;
   double   gpu_eye1_last_ms;
@@ -227,13 +214,10 @@ typedef struct cloudxr_scene_stats {
 // enc_w/enc_h 0 = NV12 pool matches the raster. Nonzero keeps the 4x MSAA HDR
 // render target at the raster and writes NV12 at enc_w x enc_h.
 int cloudxr_scene_create(int raster, int enc_w, int enc_h, const char *scene_path, const char *metal_src, cloudxr_scene_t *out);
-// upscale NULL = native rendering (same as cloudxr_scene_create). If MetalFX is
-// unavailable, the scene falls back to native rendering at the full raster.
 // lod_error_px > 0 enables geometry LOD for dense opaque meshes: each uses the
 // coarsest level whose vertices move at most that many render pixels. 0 = off.
 int cloudxr_scene_create_ex(int raster, int enc_w, int enc_h,
                             const char *scene_path, const char *metal_src,
-                            const cloudxr_scene_upscale_cfg_t *upscale,
                             float lod_error_px,
                             cloudxr_scene_t *out);
 // Thread-safe telemetry snapshot. Returns 0 on success, -1 on bad args.

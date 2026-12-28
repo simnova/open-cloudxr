@@ -28,11 +28,10 @@ func TestSceneStageProfile(t *testing.T) {
 		name string
 		opts SceneOptions
 	}{
-		{"native", SceneOptions{Upscale: SceneUpscaleConfig{Mode: UpscaleOff}}},
-		{"lod-0.5px", SceneOptions{Upscale: SceneUpscaleConfig{Mode: UpscaleOff}, LODErrorPx: 0.5}},
-		{"lod-1px", SceneOptions{Upscale: SceneUpscaleConfig{Mode: UpscaleOff}, LODErrorPx: 1}},
-		{"lod-2px", SceneOptions{Upscale: SceneUpscaleConfig{Mode: UpscaleOff}, LODErrorPx: 2}},
-		{"spatial-0.67", SceneOptions{Upscale: SceneUpscaleConfig{Mode: UpscaleSpatial, RenderScale: 0.67}}},
+		{"native", SceneOptions{}},
+		{"lod-0.5px", SceneOptions{LODErrorPx: 0.5}},
+		{"lod-1px", SceneOptions{LODErrorPx: 1}},
+		{"lod-2px", SceneOptions{LODErrorPx: 2}},
 	}
 	// Interleave the cases so drifting machine load does not favor one of them.
 	for round := 1; round <= rounds; round++ {

@@ -4,7 +4,7 @@ package encoder
 
 /*
 #cgo darwin CFLAGS: -x objective-c -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0
-#cgo darwin LDFLAGS: -framework Foundation -framework VideoToolbox -framework CoreVideo -framework CoreMedia -framework IOSurface -framework Metal -framework MetalFX -framework IOKit
+#cgo darwin LDFLAGS: -framework Foundation -framework VideoToolbox -framework CoreVideo -framework CoreMedia -framework IOSurface -framework Metal -framework IOKit
 #include <stdlib.h>
 #include "dualvt.h"
 */
@@ -254,26 +254,14 @@ func packDemoSceneParams(cscene *C.cloudxr_demo_scene_params_t, scene DemoSceneP
 // LoadScene loads a baked .cxrscene binary PBR world onto the Apple Silicon GPU
 // with native (non-upscaled) rendering.
 func (s *Session) LoadScene(scenePath string) error {
-	return s.LoadSceneWithOptions(scenePath, SceneOptions{Upscale: SceneUpscaleConfig{Mode: UpscaleOff}})
+	return s.LoadSceneWithOptions(scenePath, SceneOptions{})
 }
 
-// LoadSceneWithOptions is LoadScene with optional geometry LOD and MetalFX spatial
-// upscaling. If
-// MetalFX is unavailable the scene renders natively; see SceneStats.
+// LoadSceneWithOptions is LoadScene with optional geometry LOD. Rendering stays
+// at the native raster; see SceneStats.
 func (s *Session) LoadSceneWithOptions(scenePath string, opts SceneOptions) error {
 	if err := opts.Validate(); err != nil {
 		return err
-	}
-	upscale := opts.Upscale
-	ccfg := C.cloudxr_scene_upscale_cfg_t{
-		mode:         C.CLOUDXR_UPSCALE_OFF,
-		render_scale: C.float(upscale.RenderScale),
-	}
-	if upscale.Mode == UpscaleSpatial {
-		ccfg.mode = C.CLOUDXR_UPSCALE_SPATIAL
-	}
-	if upscale.ForceFallback {
-		ccfg.force_fallback = 1
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -289,7 +277,7 @@ func (s *Session) LoadSceneWithOptions(scenePath string, opts SceneOptions) erro
 	defer C.free(unsafe.Pointer(cPath))
 	defer C.free(unsafe.Pointer(cSrc))
 	var sc C.cloudxr_scene_t
-	if rc := C.cloudxr_scene_create_ex(C.int(s.raster), C.int(s.encW), C.int(s.encH), cPath, cSrc, &ccfg, C.float(opts.LODErrorPx), &sc); rc != 0 || sc == nil {
+	if rc := C.cloudxr_scene_create_ex(C.int(s.raster), C.int(s.encW), C.int(s.encH), cPath, cSrc, C.float(opts.LODErrorPx), &sc); rc != 0 || sc == nil {
 		return fmt.Errorf("encoder: load Metal PBR scene %s failed (rc=%d)", scenePath, int(rc))
 	}
 	s.scene = sc
@@ -307,14 +295,7 @@ func (s *Session) SceneStats() (SceneStats, bool) {
 	if C.cloudxr_scene_get_stats(s.scene, &cs) != 0 {
 		return SceneStats{}, false
 	}
-	mode := UpscaleOff
-	if cs.upscale_mode == C.CLOUDXR_UPSCALE_SPATIAL {
-		mode = UpscaleSpatial
-	}
 	return SceneStats{
-		UpscaleMode:   mode,
-		UpscaleActive: cs.upscale_active != 0,
-		FallbackUsed:  cs.fallback_used != 0,
 		InternalW:     int(cs.internal_w),
 		InternalH:     int(cs.internal_h),
 		OutputW:       int(cs.output_w),

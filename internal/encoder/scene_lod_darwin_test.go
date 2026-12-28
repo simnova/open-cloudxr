@@ -110,7 +110,7 @@ func TestSceneLODReducesTrianglesWithinError(t *testing.T) {
 	path := writeLODTestScene(t, lodSceneVariant{})
 	render := func(lodPx float64) (lumaPair, SceneStats) {
 		t.Helper()
-		if err := sess.LoadSceneWithOptions(path, SceneOptions{Upscale: SceneUpscaleConfig{Mode: UpscaleOff}, LODErrorPx: lodPx}); err != nil {
+		if err := sess.LoadSceneWithOptions(path, SceneOptions{LODErrorPx: lodPx}); err != nil {
 			t.Fatalf("LoadSceneWithOptions(lod %v): %v", lodPx, err)
 		}
 		luma := renderLuma(t, sess, pitchLevel, 0)
@@ -156,7 +156,7 @@ func TestSceneLODSkipsUnsafeDraws(t *testing.T) {
 	for name, v := range map[string]lodSceneVariant{
 		"masked": {masked: true}, "vertices outside box": {badBox: true}, "index out of range": {badIndex: true},
 	} {
-		opts := SceneOptions{Upscale: SceneUpscaleConfig{Mode: UpscaleOff}, LODErrorPx: MaxLODErrorPx}
+		opts := SceneOptions{LODErrorPx: MaxLODErrorPx}
 		if err := sess.LoadSceneWithOptions(writeLODTestScene(t, v), opts); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -180,7 +180,7 @@ func TestSceneLODKeepsFlatSurfaces(t *testing.T) {
 	path := writeLODTestScene(t, lodSceneVariant{})
 	var full lumaPair
 	for _, px := range []float64{0, MaxLODErrorPx} {
-		if err := sess.LoadSceneWithOptions(path, SceneOptions{Upscale: SceneUpscaleConfig{Mode: UpscaleOff}, LODErrorPx: px}); err != nil {
+		if err := sess.LoadSceneWithOptions(path, SceneOptions{LODErrorPx: px}); err != nil {
 			t.Fatalf("LoadSceneWithOptions(lod %v): %v", px, err)
 		}
 		// Looking down, only the floor is in view.
@@ -202,18 +202,18 @@ func TestSceneLODKeepsFlatSurfaces(t *testing.T) {
 
 func TestSceneOptionsValidateLOD(t *testing.T) {
 	for _, px := range []float64{0, 1, MaxLODErrorPx} {
-		if err := (SceneOptions{Upscale: SceneUpscaleConfig{Mode: UpscaleOff}, LODErrorPx: px}).Validate(); err != nil {
+		if err := (SceneOptions{LODErrorPx: px}).Validate(); err != nil {
 			t.Errorf("Validate(%v) = %v", px, err)
 		}
 	}
 	for _, px := range []float64{-1, MaxLODErrorPx + 1, math.NaN(), math.Inf(1)} {
-		if err := (SceneOptions{Upscale: SceneUpscaleConfig{Mode: UpscaleOff}, LODErrorPx: px}).Validate(); err == nil {
+		if err := (SceneOptions{LODErrorPx: px}).Validate(); err == nil {
 			t.Errorf("Validate(%v) accepted", px)
 		}
 	}
 }
 
-// TestSceneLODQuality compares LOD and spatial upscaling with native frames of
+// TestSceneLODQuality compares LOD with native frames of
 // the full 4.76M-triangle scene. Measurement only; set OPENCLOUDXR_PROFILE_SCENE
 // to run it and OPENCLOUDXR_PROFILE_OUT to a directory to also save crops.
 func TestSceneLODQuality(t *testing.T) {
@@ -226,18 +226,16 @@ func TestSceneLODQuality(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer func() { _ = sess.Close() }()
-	off := SceneUpscaleConfig{Mode: UpscaleOff}
 	var native lumaPair
 	for _, tc := range []struct {
 		name string
 		opts SceneOptions
 	}{
-		{"native", SceneOptions{Upscale: off}},
-		{"native-repeat", SceneOptions{Upscale: off}},
-		{"lod-0.5px", SceneOptions{Upscale: off, LODErrorPx: 0.5}},
-		{"lod-1px", SceneOptions{Upscale: off, LODErrorPx: 1}},
-		{"lod-2px", SceneOptions{Upscale: off, LODErrorPx: 2}},
-		{"spatial-0.67", SceneOptions{Upscale: SceneUpscaleConfig{Mode: UpscaleSpatial, RenderScale: 0.67}}},
+		{"native", SceneOptions{}},
+		{"native-repeat", SceneOptions{}},
+		{"lod-0.5px", SceneOptions{LODErrorPx: 0.5}},
+		{"lod-1px", SceneOptions{LODErrorPx: 1}},
+		{"lod-2px", SceneOptions{LODErrorPx: 2}},
 	} {
 		if err := sess.LoadSceneWithOptions(path, tc.opts); err != nil {
 			t.Fatalf("%s: %v", tc.name, err)

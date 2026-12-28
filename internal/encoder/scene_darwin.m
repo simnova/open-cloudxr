@@ -12,7 +12,6 @@
 //      CVPixelBuffers overlapped with VideoToolbox hevc.rtvc encoding.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
-#import <MetalFX/MetalFX.h>
 #import <CoreVideo/CoreVideo.h>
 #import <CoreVideo/CVMetalTextureCache.h>
 #import <simd/simd.h>
@@ -111,7 +110,7 @@ typedef struct {
 
 struct cloudxr_scene {
     int encW, encH;
-    int renderW, renderH; // internal 4x MSAA HDR size (== output size when not upscaling)
+    int renderW, renderH; // 4x MSAA HDR render size (the full raster)
     int outputW, outputH; // full raster size sampled by the resolve
     uint32_t numDraws;
     uint32_t numOpaqueDraws;
@@ -157,11 +156,6 @@ struct cloudxr_scene {
     id<MTLTexture> resolvedHDR[2];
     id<MTLTexture> msaaDepth[2];
     id<MTLTexture> resolvedDepth[2];
-
-    // Optional MetalFX spatial upscaling: one independent scaler per eye.
-    int                    upscaleMode, upscaleActive, fallbackUsed;
-    id<MTLFXSpatialScaler> spatialScaler[2];
-    id<MTLTexture>         upscaledHDR[2];
 
     // Optional per-stage timestamps, STAGE_SAMPLES per eye. A pair completes
     // before the next one is encoded, so one set of samples is enough.
@@ -372,70 +366,17 @@ static id<MTLTexture> make_solid_tex(id<MTLDevice> dev, uint8_t r, uint8_t g, ui
     return t;
 }
 
-// Creates both per-eye MetalFX spatial scalers and their output textures, then
-// switches the scene to the reduced internal size. On any failure the scene is
-// left untouched at the native raster with fallbackUsed set.
-static void scene_setup_upscale(struct cloudxr_scene *sc, const cloudxr_scene_upscale_cfg_t *cfg) {
-    if (!cfg || cfg->mode != CLOUDXR_UPSCALE_SPATIAL) return;
-    sc->upscaleMode = CLOUDXR_UPSCALE_SPATIAL;
-    float scale = cfg->render_scale;
-    if (!(scale > 0.0f)) scale = 0.67f;
-    if (scale < 0.5f) scale = 0.5f;
-    if (scale > 1.0f) scale = 1.0f;
-    if (scale >= 0.999f) return; // nothing to upscale: native by request, not a fallback
-
-    int iw = ((int)lroundf((float)sc->outputW * scale) + 1) & ~1;
-    int ih = ((int)lroundf((float)sc->outputH * scale) + 1) & ~1;
-    iw = MIN(MAX(iw, 64), sc->outputW);
-    ih = MIN(MAX(ih, 64), sc->outputH);
-
-    if (!cfg->force_fallback && [MTLFXSpatialScalerDescriptor supportsDevice:sc->dev]) {
-        MTLFXSpatialScalerDescriptor *desc = [[MTLFXSpatialScalerDescriptor alloc] init];
-        desc.colorTextureFormat = MTLPixelFormatRGBA16Float;
-        desc.outputTextureFormat = MTLPixelFormatRGBA16Float;
-        desc.inputWidth = (NSUInteger)iw;
-        desc.inputHeight = (NSUInteger)ih;
-        desc.outputWidth = (NSUInteger)sc->outputW;
-        desc.outputHeight = (NSUInteger)sc->outputH;
-        desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
-        int ok = 1;
-        for (int eye = 0; eye < 2 && ok; eye++) {
-            sc->spatialScaler[eye] = [desc newSpatialScalerWithDevice:sc->dev];
-            if (!sc->spatialScaler[eye]) { ok = 0; break; }
-            MTLTextureDescriptor *ud = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
-                                                                                          width:(NSUInteger)sc->outputW height:(NSUInteger)sc->outputH mipmapped:NO];
-            ud.storageMode = MTLStorageModePrivate;
-            ud.usage = MTLTextureUsageShaderRead | sc->spatialScaler[eye].outputTextureUsage;
-            sc->upscaledHDR[eye] = [sc->dev newTextureWithDescriptor:ud];
-            if (!sc->upscaledHDR[eye]) ok = 0;
-        }
-        if (ok) {
-            sc->upscaleActive = 1;
-            sc->renderW = iw;
-            sc->renderH = ih;
-            return;
-        }
-        for (int eye = 0; eye < 2; eye++) {
-            sc->spatialScaler[eye] = nil;
-            sc->upscaledHDR[eye] = nil;
-        }
-    }
-    sc->fallbackUsed = 1;
-}
-
 int cloudxr_scene_create(int raster, int encW, int encH, const char *scene_path, const char *metal_src, cloudxr_scene_t *out) {
-    return cloudxr_scene_create_ex(raster, encW, encH, scene_path, metal_src, NULL, 0.0f, out);
+    return cloudxr_scene_create_ex(raster, encW, encH, scene_path, metal_src, 0.0f, out);
 }
 
 int cloudxr_scene_create_ex(int raster, int encW, int encH,
                             const char *scene_path, const char *metal_src,
-                            const cloudxr_scene_upscale_cfg_t *upscale,
                             float lod_error_px,
                             cloudxr_scene_t *out) {
     if (!out || !scene_path || !metal_src) return -1;
     *out = NULL;
     if (!(lod_error_px >= 0.0f) || isinf(lod_error_px)) return -1;
-    if (upscale && upscale->mode != CLOUDXR_UPSCALE_OFF && upscale->mode != CLOUDXR_UPSCALE_SPATIAL) return -1;
     int renderW = 0, renderH = 0;
     if (q72e_raster_dims(raster, &renderW, &renderH) != 0) return -1;
     // 0,0 keeps NV12 matched to the raster (foveation off / other sizes).
@@ -496,7 +437,6 @@ int cloudxr_scene_create_ex(int raster, int encW, int encH,
         sc->encH = encH;
         // 4x MSAA HDR stays at the full raster (1792x1792 when foveated encode
         // is 1536x1536). Memoryless TBDR attachments; Möbius resolve writes NV12.
-        // MetalFX spatial upscaling (opt-in) shrinks renderW/H below outputW/H.
         sc->renderW = sc->outputW = renderW;
         sc->renderH = sc->outputH = renderH;
         sc->numDraws = hdr.numDraws;
@@ -697,8 +637,6 @@ int cloudxr_scene_create_ex(int raster, int encW, int encH,
         shTD.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         sc->shadowDepth = [dev newTextureWithDescriptor:shTD];
 
-        scene_setup_upscale(sc, upscale);
-
         // Stereo 4x MSAA HDR color + resolved HDR + 4x MSAA depth textures (memoryless MSAA on Apple TBDR!)
         for (int eye = 0; eye < 2; eye++) {
             MTLTextureDescriptor *mc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
@@ -721,7 +659,6 @@ int cloudxr_scene_create_ex(int raster, int encW, int encH,
                                                                                           width:(NSUInteger)sc->renderW height:(NSUInteger)sc->renderH mipmapped:NO];
             rc.storageMode = MTLStorageModePrivate;
             rc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-            if (sc->upscaleActive) rc.usage |= sc->spatialScaler[eye].colorTextureUsage;
             sc->resolvedHDR[eye] = [dev newTextureWithDescriptor:rc];
 
             MTLTextureDescriptor *rd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
@@ -743,16 +680,6 @@ int cloudxr_scene_create_ex(int raster, int encW, int encH,
         fprintf(stderr, "cloudxr_scene: loaded %s (%u tris, %u draws, %u mats, %u tex) -> %dx%d 4xMSAA HDR -> %dx%d NV12\n",
                 scene_path, sc->numTris, sc->numDraws, sc->numMaterials, sc->numTextures,
                 sc->renderW, sc->renderH, sc->encW, sc->encH);
-        if (sc->upscaleActive) {
-            fprintf(stderr, "cloudxr_scene: MetalFX spatial %dx%d->%dx%d (independent scaler per eye)\n",
-                    sc->renderW, sc->renderH, sc->outputW, sc->outputH);
-        } else {
-            fprintf(stderr, "cloudxr_scene: native rendering %dx%d (%s)\n", sc->outputW, sc->outputH,
-                    sc->fallbackUsed ? "MetalFX spatial requested but unavailable; using native fallback" : "MetalFX off");
-        }
-        sc->stats.upscale_mode   = sc->upscaleMode;
-        sc->stats.upscale_active = sc->upscaleActive;
-        sc->stats.fallback_used  = sc->fallbackUsed;
         sc->stats.internal_w = sc->renderW;
         sc->stats.internal_h = sc->renderH;
         sc->stats.output_w = sc->outputW;
@@ -777,8 +704,6 @@ void cloudxr_scene_destroy(cloudxr_scene_t sc) {
             sc->msaaDepth[eye] = nil;
             sc->resolvedHDR[eye] = nil;
             sc->resolvedDepth[eye] = nil;
-            sc->spatialScaler[eye] = nil;
-            sc->upscaledHDR[eye] = nil;
         }
         if (sc->texCache) { CVMetalTextureCacheFlush(sc->texCache, 0); CFRelease(sc->texCache); sc->texCache = NULL; }
         sc->stageSamples = nil;
@@ -893,10 +818,7 @@ static int encode_eye_resolve(struct cloudxr_scene *sc, id<MTLCommandBuffer> cb,
     }
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDescriptor:cp];
     [ce setComputePipelineState:sc->resolvePSO];
-    // The resolve samples with normalized UVs, so color may be upscaled while
-    // depth stays at the internal size.
-    id<MTLTexture> hdrTex = sc->upscaleActive ? sc->upscaledHDR[eye] : sc->resolvedHDR[eye];
-    [ce setTexture:hdrTex atIndex:0];
+    [ce setTexture:sc->resolvedHDR[eye] atIndex:0];
     [ce setTexture:texY atIndex:1];
     [ce setTexture:texUV atIndex:2];
     [ce setTexture:sc->resolvedDepth[eye] atIndex:3];
@@ -1287,12 +1209,6 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
             [re setDepthStencilState:sc->depthWriteState];
             encode_hands(sc, re, VP, sunDir, scene);
             [re endEncoding];
-
-            if (sc->upscaleActive) {
-                sc->spatialScaler[eye].colorTexture = sc->resolvedHDR[eye];
-                sc->spatialScaler[eye].outputTexture = sc->upscaledHDR[eye];
-                [sc->spatialScaler[eye] encodeToCommandBuffer:cb[eye]];
-            }
 
             // Ratchet #43: commit Eye 0 immediately after its render pass +
             // resolve finish, before encoding Eye 1 into cb[1], so the GPU

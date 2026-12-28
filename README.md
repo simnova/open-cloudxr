@@ -198,12 +198,12 @@ uv run --with numpy --with pillow python3 tools/bake_scene.py --chess-copies 3 -
 ./bench/quest-openxr-bench/build.sh && adb install -r bench/quest-openxr-bench/build/openxr-bench.apk
 ```
 
-#### Optional geometry LOD and MetalFX
+#### Optional geometry LOD
 
-Both are off by default, so the numbers above are for full geometry at native resolution.
+LOD is off by default, so the numbers above are for full geometry at native resolution.
 
 - `--lod-error-px 1` simplifies dense opaque meshes while the estimated vertex movement stays within one render pixel. Meshes under 512 triangles, such as flat textured charts, and alpha-tested meshes are never simplified.
-- `--upscale spatial` renders fewer pixels and upscales with MetalFX. It did not clearly reduce GPU cost on M1 Max, and it degrades small text.
+- MetalFX spatial upscaling was evaluated on a branch and is not offered: it did not clearly reduce GPU cost on M1 Max, and it degrades small text.
 
 Medians of 3 interleaved runs of `bench --scene sponza_chess.cxrscene --raster 1792 --bitrate 18 --fov-k 0.35 --frames 450` on an M1 Max that was also running other jobs:
 
@@ -212,7 +212,7 @@ Medians of 3 interleaved runs of `bench --scene sponza_chess.cxrscene --raster 1
 | Native | 9.38M | 5.23 | 6.45 | – |
 | `--lod-error-px 1` | 4.69M | 4.15 | 6.31 | 54.7 dB |
 | `--lod-error-px 2` | 2.61M | 4.16 | 6.11 | 50.6 dB |
-| `--upscale spatial` (0.67×) | 9.38M | 5.06 | 6.52 | 32.2 dB |
+| MetalFX spatial, not offered (0.67×) | 9.38M | 5.06 | 6.52 | 32.2 dB |
 
 LOD at 1 px saved 21% of GPU cycles in this run and 10% in a repeat under heavier background load. Frame latency barely changes: with less work at a fixed 90 Hz, the GPU spends more time at lower clocks. Cycles come from P-state sampling as in `bench/gpu_cycles.c`, minus an idle-desktop baseline (without subtracting it, the savings are 14% and 10%).
 

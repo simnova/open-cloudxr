@@ -160,49 +160,9 @@ type DemoSceneParams struct {
 	Hands      [2]HandState // 0 = left, 1 = right
 }
 
-// UpscaleMode selects the optional .cxrscene render upscaler.
-type UpscaleMode string
-
-const (
-	// UpscaleOff renders natively at the full raster (default).
-	UpscaleOff UpscaleMode = "off"
-	// UpscaleSpatial renders at a reduced size and upscales with Apple MetalFX.
-	UpscaleSpatial UpscaleMode = "spatial"
-)
-
-// ParseUpscaleMode parses an --upscale value ("off" or "spatial").
-func ParseUpscaleMode(s string) (UpscaleMode, error) {
-	switch m := UpscaleMode(s); m {
-	case UpscaleOff, UpscaleSpatial:
-		return m, nil
-	default:
-		return "", fmt.Errorf("encoder: unknown upscale mode %q (expected off or spatial)", s)
-	}
-}
-
-// SceneUpscaleConfig configures optional MetalFX upscaling for a .cxrscene.
-type SceneUpscaleConfig struct {
-	Mode          UpscaleMode
-	RenderScale   float64 // 0 = mode default (1.0 off, 0.67 spatial), else [0.5, 1.0]; ignored when off
-	ForceFallback bool    // force the native fallback path (tests)
-}
-
-// Validate checks the upscale mode and render scale.
-func (c SceneUpscaleConfig) Validate() error {
-	if _, err := ParseUpscaleMode(string(c.Mode)); err != nil {
-		return err
-	}
-	// Written as a negated range so NaN is rejected too.
-	if c.RenderScale != 0 && !(c.RenderScale >= 0.5 && c.RenderScale <= 1.0) {
-		return fmt.Errorf("encoder: render scale must be 0 (default) or in [0.5, 1.0], got %v", c.RenderScale)
-	}
-	return nil
-}
-
 // SceneOptions configures how a .cxrscene is rendered. The zero value is native
 // resolution with full geometry.
 type SceneOptions struct {
-	Upscale SceneUpscaleConfig
 	// LODErrorPx > 0 lets dense opaque meshes use simplified geometry whose
 	// vertices move at most about this many render pixels. 0 = full geometry.
 	LODErrorPx float64
@@ -211,11 +171,8 @@ type SceneOptions struct {
 // MaxLODErrorPx bounds SceneOptions.LODErrorPx; more is visibly wrong.
 const MaxLODErrorPx = 8
 
-// Validate checks the upscaling config and the LOD error.
+// Validate checks the LOD error.
 func (o SceneOptions) Validate() error {
-	if err := o.Upscale.Validate(); err != nil {
-		return err
-	}
 	// Written as a negated range so NaN is rejected too.
 	if !(o.LODErrorPx >= 0 && o.LODErrorPx <= MaxLODErrorPx) {
 		return fmt.Errorf("encoder: LOD error must be in [0, %d] pixels, got %v", MaxLODErrorPx, o.LODErrorPx)
@@ -223,24 +180,21 @@ func (o SceneOptions) Validate() error {
 	return nil
 }
 
-// SceneStats snapshots .cxrscene renderer dimensions, upscaling state, and
-// per-eye GPU timing. Each eye's GPU time covers render, optional upscale, and
+// SceneStats snapshots .cxrscene renderer dimensions and
+// per-eye GPU timing. Each eye's GPU time covers render and
 // NV12 resolve; eye 0 of the first pair also includes the shadow map build.
 type SceneStats struct {
-	UpscaleMode   UpscaleMode `json:"upscale_mode"`
-	UpscaleActive bool        `json:"upscale_active"`
-	FallbackUsed  bool        `json:"fallback_used"`
-	InternalW     int         `json:"internal_w"`
-	InternalH     int         `json:"internal_h"`
-	OutputW       int         `json:"output_w"`
-	OutputH       int         `json:"output_h"`
-	EncW          int         `json:"enc_w"`
-	EncH          int         `json:"enc_h"`
-	RenderedPairs uint64      `json:"rendered_pairs"`
-	GPUEye0LastMs float64     `json:"gpu_eye0_last_ms"`
-	GPUEye1LastMs float64     `json:"gpu_eye1_last_ms"`
-	GPUEye0SumMs  float64     `json:"gpu_eye0_sum_ms"`
-	GPUEye1SumMs  float64     `json:"gpu_eye1_sum_ms"`
+	InternalW     int     `json:"internal_w"`
+	InternalH     int     `json:"internal_h"`
+	OutputW       int     `json:"output_w"`
+	OutputH       int     `json:"output_h"`
+	EncW          int     `json:"enc_w"`
+	EncH          int     `json:"enc_h"`
+	RenderedPairs uint64  `json:"rendered_pairs"`
+	GPUEye0LastMs float64 `json:"gpu_eye0_last_ms"`
+	GPUEye1LastMs float64 `json:"gpu_eye1_last_ms"`
+	GPUEye0SumMs  float64 `json:"gpu_eye0_sum_ms"`
+	GPUEye1SumMs  float64 `json:"gpu_eye1_sum_ms"`
 
 	// First GPU start to last GPU end; less than eye0+eye1 when the eyes overlap.
 	GPUPairWallSumMs float64 `json:"gpu_pair_wall_sum_ms"`

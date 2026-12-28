@@ -101,9 +101,6 @@ type BenchVideo struct {
 
 	// Set only for --scene runs (FovK also for an explicit --fov-k).
 	Scene         string  `json:"scene,omitempty"`
-	UpscaleMode   string  `json:"upscale_mode,omitempty"`
-	UpscaleActive bool    `json:"upscale_active,omitempty"`
-	FallbackUsed  bool    `json:"fallback_used,omitempty"`
 	InternalRes   string  `json:"internal_res,omitempty"`
 	OutputRes     string  `json:"output_res,omitempty"`
 	EncodeRes     string  `json:"encode_res,omitempty"`
@@ -155,15 +152,13 @@ func runBench(args []string) error {
 	runsOpt := fs.Int("runs", 1, "Execute N benchmark runs and aggregate metrics (median reported; 1-20)")
 	formatOpt := fs.String("format", "table", "Output format: table, json, or markdown (legacy --json/--markdown take precedence)")
 	scenePath := fs.String("scene", "", "Benchmark a baked .cxrscene PBR world instead of the built-in demo room")
-	upscaleOpt := fs.String("upscale", string(encoder.UpscaleOff), "Upscaler for --scene: off (native) or spatial (Apple MetalFX, falls back to native)")
-	renderScale := fs.Float64("render-scale", 0, "Per-axis render scale for --upscale spatial, 0.5..1.0 (0 = mode default: 0.67 spatial, 1.0 off)")
 	lodErrorPx := fs.Float64("lod-error-px", 0, "Geometry LOD for --scene: simplify dense meshes while vertices move at most this many render pixels, 0..8 (0 = full geometry)")
 	fovK := fs.Float64("fov-k", -1, "Foveation strength >= 0 (-1 = default: 0.30 demo, 0.0 scene); scene + fov-k > 0 at --raster 1792 encodes 1536x1536 like serve")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	sceneOpts, err := resolveSceneOptions(*upscaleOpt, *renderScale, *lodErrorPx, *scenePath)
+	sceneOpts, err := resolveSceneOptions(*lodErrorPx, *scenePath)
 	if err != nil {
 		return fmt.Errorf("bench: %w", err)
 	}
@@ -519,9 +514,6 @@ func finalizeBenchVerdict(rep *BenchReport) {
 		rep.OK = false
 		rep.Notes = append(rep.Notes, fmt.Sprintf("Requested --scene benchmark did not run: %s", rep.Video.Reason))
 	}
-	if rep.Video.FallbackUsed {
-		rep.Notes = append(rep.Notes, "MetalFX spatial was requested but unavailable; results are for native rendering.")
-	}
 	if !rep.Video.Skipped && rep.Video.Supported {
 		if !rep.Video.Budget90HzOK {
 			rep.Notes = append(rep.Notes, fmt.Sprintf("Video p95 (%.2f ms) or FPS (%.1f) exceeded 90 Hz budget (11.11 ms); try --raster 1680 or check thermals.", rep.Video.P95Ms, rep.Video.StereoFPS))
@@ -647,16 +639,13 @@ func aggregateBenchRuns(reps []BenchReport) BenchReport {
 			ActualMbps:   medMbps,
 			Budget90HzOK: medFPS >= 85.0 && medP95 <= 20.0,
 
-			Scene:         reps[0].Video.Scene,
-			UpscaleMode:   reps[0].Video.UpscaleMode,
-			UpscaleActive: reps[0].Video.UpscaleActive,
-			FallbackUsed:  reps[0].Video.FallbackUsed,
-			InternalRes:   reps[0].Video.InternalRes,
-			OutputRes:     reps[0].Video.OutputRes,
-			EncodeRes:     reps[0].Video.EncodeRes,
-			FovK:          reps[0].Video.FovK,
-			LODErrorPx:    reps[0].Video.LODErrorPx,
-			TrisPerPair:   reps[0].Video.TrisPerPair,
+			Scene:       reps[0].Video.Scene,
+			InternalRes: reps[0].Video.InternalRes,
+			OutputRes:   reps[0].Video.OutputRes,
+			EncodeRes:   reps[0].Video.EncodeRes,
+			FovK:        reps[0].Video.FovK,
+			LODErrorPx:  reps[0].Video.LODErrorPx,
+			TrisPerPair: reps[0].Video.TrisPerPair,
 		}
 		stats.Metrics = append(stats.Metrics,
 			runMetricStats("video.stereo_fps", "fps", fpsVals),
@@ -822,7 +811,6 @@ func runVideoBench(opts benchOptions) BenchVideo {
 	if useScene {
 		// Base name only: reports are shared, and paths can identify the user.
 		out.Scene = filepath.Base(opts.ScenePath)
-		out.UpscaleMode = string(opts.SceneOpts.Upscale.Mode)
 		out.LODErrorPx = opts.SceneOpts.LODErrorPx
 	}
 	if useScene || opts.FovK >= 0 {
@@ -889,8 +877,6 @@ func runVideoBench(opts benchOptions) BenchVideo {
 			return out
 		}
 		if st, ok := sess.SceneStats(); ok {
-			out.UpscaleActive = st.UpscaleActive
-			out.FallbackUsed = st.FallbackUsed
 			out.InternalRes = fmt.Sprintf("%dx%d", st.InternalW, st.InternalH)
 			out.OutputRes = fmt.Sprintf("%dx%d", st.OutputW, st.OutputH)
 			out.EncodeRes = fmt.Sprintf("%dx%d", st.EncW, st.EncH)
@@ -1138,20 +1124,6 @@ func percentile(sorted []float64, p float64) float64 {
 	return sorted[idx]
 }
 
-// benchUpscaleLabel describes what actually ran, not just what was requested.
-func benchUpscaleLabel(v BenchVideo) string {
-	switch {
-	case v.UpscaleActive:
-		return v.UpscaleMode + " (MetalFX)"
-	case v.FallbackUsed:
-		return v.UpscaleMode + " (native fallback)"
-	case v.UpscaleMode == string(encoder.UpscaleSpatial):
-		return v.UpscaleMode + " (inactive at 1.0x)"
-	default:
-		return v.UpscaleMode
-	}
-}
-
 func benchLODLabel(v BenchVideo) string {
 	if v.LODErrorPx > 0 {
 		return fmt.Sprintf("LOD up to %g px error", v.LODErrorPx)
@@ -1185,8 +1157,8 @@ func formatBenchTable(r BenchReport) string {
 			add("           Latency:    p50=%.2f ms  p95=%.2f ms  p99=%.2f ms  (pipelined @ 90 Hz = 11.11 ms/pair)\n",
 				r.Video.P50Ms, r.Video.P95Ms, r.Video.P99Ms)
 			if r.Video.Scene != "" {
-				add("           Scene:      %s  upscale=%s  render %s -> %s  encode %s  fovK=%.2f\n",
-					r.Video.Scene, benchUpscaleLabel(r.Video), r.Video.InternalRes, r.Video.OutputRes, r.Video.EncodeRes, r.Video.FovK)
+				add("           Scene:      %s  render %s  encode %s  fovK=%.2f\n",
+					r.Video.Scene, r.Video.InternalRes, r.Video.EncodeRes, r.Video.FovK)
 			}
 			if r.Video.GPUPairMeanMs > 0 {
 				add("           GPU time:   eye0=%.2f ms  eye1=%.2f ms  sum=%.2f  wall=%.2f ms (mean)\n",
@@ -1243,11 +1215,11 @@ func formatBenchMarkdown(r BenchReport) string {
 		add("| **Dual-Eye Pipeline Latency** | p50 / p95 / p99 | **%.2f / %.2f / %.2f ms** | Render + HEVC encode (90 Hz pipelined) |\n",
 			r.Video.P50Ms, r.Video.P95Ms, r.Video.P99Ms)
 		if r.Video.Scene != "" {
-			add("| **Scene Render** | `%s`, upscale %s | **%s -> %s** | Encode %s, fovK %.2f |\n",
-				r.Video.Scene, benchUpscaleLabel(r.Video), r.Video.InternalRes, r.Video.OutputRes, r.Video.EncodeRes, r.Video.FovK)
+			add("| **Scene Render** | `%s` | **%s** | Encode %s, fovK %.2f |\n",
+				r.Video.Scene, r.Video.InternalRes, r.Video.EncodeRes, r.Video.FovK)
 		}
 		if r.Video.GPUPairMeanMs > 0 {
-			add("| **Scene GPU Time** | Mean eye 0 / eye 1 / sum / wall | **%.2f / %.2f / %.2f / %.2f ms** | Render + upscale + NV12 resolve; eyes overlap, so wall < sum |\n",
+			add("| **Scene GPU Time** | Mean eye 0 / eye 1 / sum / wall | **%.2f / %.2f / %.2f / %.2f ms** | Render + NV12 resolve; eyes overlap, so wall < sum |\n",
 				r.Video.GPUEye0MeanMs, r.Video.GPUEye1MeanMs, r.Video.GPUPairMeanMs, r.Video.GPUPairWallMs)
 			add("| **Scene Geometry** | Submitted for both eyes | **%.2fM tris/pair** | %s |\n", r.Video.TrisPerPair/1e6, benchLODLabel(r.Video))
 		}
