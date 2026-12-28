@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"sort"
@@ -97,6 +98,19 @@ type BenchVideo struct {
 	P99Ms        float64 `json:"p99_ms,omitempty"`
 	ActualMbps   float64 `json:"actual_mbps_per_eye,omitempty"`
 	Budget90HzOK bool    `json:"budget_90hz_ok,omitempty"`
+
+	// Set only for --scene runs (FovK also for an explicit --fov-k).
+	Scene         string  `json:"scene,omitempty"`
+	UpscaleMode   string  `json:"upscale_mode,omitempty"`
+	UpscaleActive bool    `json:"upscale_active,omitempty"`
+	FallbackUsed  bool    `json:"fallback_used,omitempty"`
+	InternalRes   string  `json:"internal_res,omitempty"`
+	OutputRes     string  `json:"output_res,omitempty"`
+	EncodeRes     string  `json:"encode_res,omitempty"`
+	FovK          float64 `json:"fov_k,omitempty"`
+	GPUEye0MeanMs float64 `json:"gpu_eye0_mean_ms,omitempty"`
+	GPUEye1MeanMs float64 `json:"gpu_eye1_mean_ms,omitempty"`
+	GPUPairMeanMs float64 `json:"gpu_pair_mean_ms,omitempty"`
 }
 
 type BenchAudio struct {
@@ -137,8 +151,25 @@ func runBench(args []string) error {
 	maxRegressionPct := fs.Float64("max-regression-pct", 15.0, "Maximum allowed regression percent before --compare fails (must be > 0 and finite)")
 	runsOpt := fs.Int("runs", 1, "Execute N benchmark runs and aggregate metrics (median reported; 1-20)")
 	formatOpt := fs.String("format", "table", "Output format: table, json, or markdown (legacy --json/--markdown take precedence)")
+	scenePath := fs.String("scene", "", "Benchmark a baked .cxrscene PBR world instead of the built-in demo room")
+	upscaleOpt := fs.String("upscale", string(encoder.UpscaleOff), "Upscaler for --scene: off (native) or spatial (Apple MetalFX, falls back to native)")
+	renderScale := fs.Float64("render-scale", 0, "Per-axis render scale for --upscale spatial, 0.5..1.0 (0 = mode default: 0.67 spatial, 1.0 off)")
+	fovK := fs.Float64("fov-k", -1, "Foveation strength >= 0 (-1 = default: 0.30 demo, 0.0 scene); scene + fov-k > 0 at --raster 1792 encodes 1536x1536 like serve")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	upscale, err := resolveSceneUpscale(*upscaleOpt, *renderScale, *scenePath)
+	if err != nil {
+		return fmt.Errorf("bench: %w", err)
+	}
+	if math.IsNaN(*fovK) || math.IsInf(*fovK, 0) || (*fovK < 0 && *fovK != -1) {
+		return fmt.Errorf("bench: --fov-k must be >= 0 and finite, or -1 for the default, got %v", *fovK)
+	}
+	if *scenePath != "" && !*skipVideo {
+		if _, statErr := os.Stat(*scenePath); statErr != nil {
+			return fmt.Errorf("bench: --scene: %w", statErr)
+		}
 	}
 
 	// Validate the regression threshold early, before any expensive benchmark work.
@@ -192,6 +223,9 @@ func runBench(args []string) error {
 		SkipVideo: *skipVideo,
 		SkipAudio: *skipAudio,
 		SkipWire:  *skipWire,
+		ScenePath: *scenePath,
+		Upscale:   upscale,
+		FovK:      *fovK,
 	}, runs)
 
 	if baseline != nil {
@@ -442,6 +476,21 @@ type benchOptions struct {
 	SkipVideo bool
 	SkipAudio bool
 	SkipWire  bool
+	ScenePath string // empty = built-in demo room
+	Upscale   encoder.SceneUpscaleConfig
+	FovK      float64 // negative = default for the content; the zero value is explicit 0
+}
+
+// resolveBenchFovK maps the --fov-k flag to the foveation strength to render.
+func resolveBenchFovK(flagValue float64, useScene bool) float64 {
+	switch {
+	case flagValue >= 0:
+		return flagValue
+	case useScene:
+		return 0
+	default:
+		return 0.30
+	}
 }
 
 func parseBenchRaster(v int) (encoder.Raster, error) {
@@ -462,6 +511,13 @@ func parseBenchRaster(v int) (encoder.Raster, error) {
 // finalizeBenchVerdict derives Notes and OK from the report's own values,
 // mirroring the single-run verdict logic exactly.
 func finalizeBenchVerdict(rep *BenchReport) {
+	if rep.Video.Scene != "" && !rep.Video.Supported {
+		rep.OK = false
+		rep.Notes = append(rep.Notes, fmt.Sprintf("Requested --scene benchmark did not run: %s", rep.Video.Reason))
+	}
+	if rep.Video.FallbackUsed {
+		rep.Notes = append(rep.Notes, "MetalFX spatial was requested but unavailable; results are for native rendering.")
+	}
 	if !rep.Video.Skipped && rep.Video.Supported {
 		if !rep.Video.Budget90HzOK {
 			rep.Notes = append(rep.Notes, fmt.Sprintf("Video p95 (%.2f ms) or FPS (%.1f) exceeded 90 Hz budget (11.11 ms); try --raster 1680 or check thermals.", rep.Video.P95Ms, rep.Video.StereoFPS))
@@ -586,6 +642,15 @@ func aggregateBenchRuns(reps []BenchReport) BenchReport {
 			P99Ms:        medP99,
 			ActualMbps:   medMbps,
 			Budget90HzOK: medFPS >= 85.0 && medP95 <= 20.0,
+
+			Scene:         reps[0].Video.Scene,
+			UpscaleMode:   reps[0].Video.UpscaleMode,
+			UpscaleActive: reps[0].Video.UpscaleActive,
+			FallbackUsed:  reps[0].Video.FallbackUsed,
+			InternalRes:   reps[0].Video.InternalRes,
+			OutputRes:     reps[0].Video.OutputRes,
+			EncodeRes:     reps[0].Video.EncodeRes,
+			FovK:          reps[0].Video.FovK,
 		}
 		stats.Metrics = append(stats.Metrics,
 			runMetricStats("video.stereo_fps", "fps", fpsVals),
@@ -594,6 +659,19 @@ func aggregateBenchRuns(reps []BenchReport) BenchReport {
 			runMetricStats("video.p99_ms", "ms", p99Vals),
 			runMetricStats("video.actual_mbps_per_eye", "mbps", mbpsVals),
 		)
+		if reps[0].Video.Scene != "" {
+			eye0Vals := collectRunValues(reps, func(r BenchReport) float64 { return r.Video.GPUEye0MeanMs })
+			eye1Vals := collectRunValues(reps, func(r BenchReport) float64 { return r.Video.GPUEye1MeanMs })
+			pairVals := collectRunValues(reps, func(r BenchReport) float64 { return r.Video.GPUPairMeanMs })
+			agg.Video.GPUEye0MeanMs = median(sortedCopy(eye0Vals))
+			agg.Video.GPUEye1MeanMs = median(sortedCopy(eye1Vals))
+			agg.Video.GPUPairMeanMs = median(sortedCopy(pairVals))
+			stats.Metrics = append(stats.Metrics,
+				runMetricStats("video.gpu_eye0_mean_ms", "ms", eye0Vals),
+				runMetricStats("video.gpu_eye1_mean_ms", "ms", eye1Vals),
+				runMetricStats("video.gpu_pair_mean_ms", "ms", pairVals),
+			)
+		}
 	}
 
 	// AUDIO
@@ -701,7 +779,7 @@ func executeBench(opts benchOptions) BenchReport {
 	if opts.SkipVideo {
 		rep.Video = BenchVideo{Skipped: true}
 	} else {
-		rep.Video = runVideoBench(opts.Raster, opts.Bitrate, opts.Frames)
+		rep.Video = runVideoBench(opts)
 	}
 
 	if opts.SkipAudio {
@@ -721,13 +799,24 @@ func executeBench(opts benchOptions) BenchReport {
 	return rep
 }
 
-func runVideoBench(raster encoder.Raster, bitrateMbps, measuredPairs int) BenchVideo {
-	w, h, _ := raster.Dimensions()
+func runVideoBench(opts benchOptions) BenchVideo {
+	measuredPairs := opts.Frames
+	useScene := opts.ScenePath != ""
+	fovK := resolveBenchFovK(opts.FovK, useScene)
+	w, h, _ := opts.Raster.Dimensions()
 	out := BenchVideo{
 		Raster:      fmt.Sprintf("%dx%d", w, h),
-		TargetMbps:  bitrateMbps,
+		TargetMbps:  opts.Bitrate,
 		WarmupPairs: 30,
 		Pairs:       measuredPairs,
+	}
+	if useScene {
+		// Base name only: reports are shared, and paths can identify the user.
+		out.Scene = filepath.Base(opts.ScenePath)
+		out.UpscaleMode = string(opts.Upscale.Mode)
+	}
+	if useScene || opts.FovK >= 0 {
+		out.FovK = fovK
 	}
 
 	const warmup = 30
@@ -741,8 +830,10 @@ func runVideoBench(raster encoder.Raster, bitrateMbps, measuredPairs int) BenchV
 	var measuredBytes uint64
 
 	cfg := encoder.DefaultConfig()
-	cfg.Raster = raster
-	cfg.BitrateMbpsPerEye = bitrateMbps
+	cfg.Raster = opts.Raster
+	cfg.BitrateMbpsPerEye = opts.Bitrate
+	// Same policy as serve; only 1792x1792 has a smaller foveated encode size.
+	cfg.FoveatedEncode = useScene && fovK > 0
 
 	sess, err := encoder.Open(cfg, func(f encoder.EncodedFrame) {
 		if f.Status != 0 || f.Eye < 0 || f.Eye > 1 {
@@ -782,6 +873,19 @@ func runVideoBench(raster encoder.Raster, bitrateMbps, measuredPairs int) BenchV
 		return out
 	}
 	defer func() { _ = sess.Close() }()
+	if useScene {
+		if loadErr := sess.LoadSceneWithOptions(opts.ScenePath, opts.Upscale); loadErr != nil {
+			out.Reason = loadErr.Error()
+			return out
+		}
+		if st, ok := sess.SceneStats(); ok {
+			out.UpscaleActive = st.UpscaleActive
+			out.FallbackUsed = st.FallbackUsed
+			out.InternalRes = fmt.Sprintf("%dx%d", st.InternalW, st.InternalH)
+			out.OutputRes = fmt.Sprintf("%dx%d", st.OutputW, st.OutputH)
+			out.EncodeRes = fmt.Sprintf("%dx%d", st.EncW, st.EncH)
+		}
+	}
 	out.Supported = true
 
 	// Reduce GC pauses during the hot encode timing window.
@@ -792,6 +896,11 @@ func runVideoBench(raster encoder.Raster, bitrateMbps, measuredPairs int) BenchV
 	leftProj := benchPerspective(1.0, 0.1, 100.0)
 	rightProj := leftProj
 
+	submit := sess.SubmitDemoPair
+	if useScene {
+		submit = sess.SubmitScenePair
+	}
+	var warmupStats encoder.SceneStats
 	var measureStart time.Time
 	var busyDrops int
 	const pairInterval = time.Second / 90 // 11.111 ms real 90 Hz streaming cadence
@@ -809,7 +918,7 @@ func runVideoBench(raster encoder.Raster, bitrateMbps, measuredPairs int) BenchV
 		rightC2W := benchEyeMat(0.032, 1.6, 0.0, yaw)
 		scene := encoder.DemoSceneParams{
 			TimeSec: tSec,
-			FovK:    0.30,
+			FovK:    float32(fovK),
 			FovCx:   0.5,
 			FovCy:   0.5,
 		}
@@ -818,6 +927,7 @@ func runVideoBench(raster encoder.Raster, bitrateMbps, measuredPairs int) BenchV
 
 		if i == warmup+1 {
 			sess.RequestKeyframe()
+			warmupStats, _ = sess.SceneStats()
 			measureStart = time.Now()
 			nextTick = measureStart.Add(pairInterval)
 		}
@@ -826,7 +936,7 @@ func runVideoBench(raster encoder.Raster, bitrateMbps, measuredPairs int) BenchV
 		mu.Unlock()
 
 		ptsUs := int64(i) * 11111
-		err := sess.SubmitDemoPair(pairID, ptsUs, scene, leftC2W, leftProj, rightC2W, rightProj)
+		err := submit(pairID, ptsUs, scene, leftC2W, leftProj, rightC2W, rightProj)
 		if errors.Is(err, encoder.ErrBusy) {
 			if i > warmup {
 				busyDrops++
@@ -859,6 +969,13 @@ doneDrain:
 
 	elapsed := time.Since(measureStart)
 	out.ElapsedMs = float64(elapsed.Microseconds()) / 1000.0
+	if st, ok := sess.SceneStats(); ok {
+		// Excludes warmup, which contains the one-time shadow map build.
+		measured := st.Since(warmupStats)
+		out.GPUEye0MeanMs = measured.MeanGPUEye0Ms()
+		out.GPUEye1MeanMs = measured.MeanGPUEye1Ms()
+		out.GPUPairMeanMs = measured.MeanGPUPairMs()
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if len(latMs) > 0 && elapsed > 0 {
@@ -1009,6 +1126,20 @@ func percentile(sorted []float64, p float64) float64 {
 	return sorted[idx]
 }
 
+// benchUpscaleLabel describes what actually ran, not just what was requested.
+func benchUpscaleLabel(v BenchVideo) string {
+	switch {
+	case v.UpscaleActive:
+		return v.UpscaleMode + " (MetalFX)"
+	case v.FallbackUsed:
+		return v.UpscaleMode + " (native fallback)"
+	case v.UpscaleMode == string(encoder.UpscaleSpatial):
+		return v.UpscaleMode + " (inactive at 1.0x)"
+	default:
+		return v.UpscaleMode
+	}
+}
+
 func formatBenchTable(r BenchReport) string {
 	var b []byte
 	add := func(format string, args ...any) { b = fmt.Appendf(b, format, args...) }
@@ -1034,6 +1165,14 @@ func formatBenchTable(r BenchReport) string {
 				r.Video.StereoFPS, r.Video.Pairs, r.Video.ElapsedMs, r.Video.ActualMbps)
 			add("           Latency:    p50=%.2f ms  p95=%.2f ms  p99=%.2f ms  (pipelined @ 90 Hz = 11.11 ms/pair)\n",
 				r.Video.P50Ms, r.Video.P95Ms, r.Video.P99Ms)
+			if r.Video.Scene != "" {
+				add("           Scene:      %s  upscale=%s  render %s -> %s  encode %s  fovK=%.2f\n",
+					r.Video.Scene, benchUpscaleLabel(r.Video), r.Video.InternalRes, r.Video.OutputRes, r.Video.EncodeRes, r.Video.FovK)
+			}
+			if r.Video.GPUPairMeanMs > 0 {
+				add("           GPU time:   eye0=%.2f ms  eye1=%.2f ms  pair=%.2f ms (mean)\n",
+					r.Video.GPUEye0MeanMs, r.Video.GPUEye1MeanMs, r.Video.GPUPairMeanMs)
+			}
 		} else {
 			add("  [Video]  SKIPPED (%s)\n", r.Video.Reason)
 		}
@@ -1083,6 +1222,14 @@ func formatBenchMarkdown(r BenchReport) string {
 			r.Video.Raster, r.Video.StereoFPS, r.Video.ActualMbps, r.Video.TargetMbps)
 		add("| **Dual-Eye Pipeline Latency** | p50 / p95 / p99 | **%.2f / %.2f / %.2f ms** | Render + HEVC encode (90 Hz pipelined) |\n",
 			r.Video.P50Ms, r.Video.P95Ms, r.Video.P99Ms)
+		if r.Video.Scene != "" {
+			add("| **Scene Render** | `%s`, upscale %s | **%s -> %s** | Encode %s, fovK %.2f |\n",
+				r.Video.Scene, benchUpscaleLabel(r.Video), r.Video.InternalRes, r.Video.OutputRes, r.Video.EncodeRes, r.Video.FovK)
+		}
+		if r.Video.GPUPairMeanMs > 0 {
+			add("| **Scene GPU Time** | Mean eye 0 / eye 1 / pair | **%.2f / %.2f / %.2f ms** | Render + upscale + NV12 resolve |\n",
+				r.Video.GPUEye0MeanMs, r.Video.GPUEye1MeanMs, r.Video.GPUPairMeanMs)
+		}
 	}
 	if !r.Audio.Skipped {
 		add("| **48 kHz Binaural Spatial Audio** | Mean / p99 block time | **%.1f / %.1f us** | %.1f%% headroom vs 10,000 us |\n",

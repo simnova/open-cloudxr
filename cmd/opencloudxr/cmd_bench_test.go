@@ -858,3 +858,139 @@ func TestRunBenchMarkdownCompare(t *testing.T) {
 		t.Fatalf("multi-run markdown missing Runs line:\n%s", multiOut)
 	}
 }
+
+func TestRunBenchSceneFlagValidation(t *testing.T) {
+	skip := []string{"--skip-video", "--skip-audio", "--skip-wire"}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"unknown upscale", []string{"--upscale", "temporal"}, "--upscale"},
+		{"scale too small", []string{"--scene", "x", "--upscale", "spatial", "--render-scale", "0.4"}, "--render-scale"},
+		{"scale too large", []string{"--scene", "x", "--upscale", "spatial", "--render-scale", "1.1"}, "--render-scale"},
+		{"scale NaN", []string{"--scene", "x", "--upscale", "spatial", "--render-scale", "NaN"}, "--render-scale"},
+		{"spatial without scene", []string{"--upscale", "spatial"}, "requires --scene"},
+		{"scale without spatial", []string{"--scene", "x", "--render-scale", "0.67"}, "requires --upscale spatial"},
+		{"fov-k NaN", []string{"--fov-k", "NaN"}, "--fov-k"},
+		{"fov-k negative", []string{"--fov-k", "-0.3"}, "--fov-k"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := runBench(append(tc.args, skip...))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+	missing := filepath.Join(t.TempDir(), "missing.cxrscene")
+	if err := runBench([]string{"--scene", missing, "--skip-audio", "--skip-wire"}); err == nil || !strings.Contains(err.Error(), "--scene") {
+		t.Fatalf("missing scene file: err = %v", err)
+	}
+}
+
+func TestResolveSceneUpscaleAccepts(t *testing.T) {
+	for _, tc := range []struct {
+		mode  string
+		scale float64
+		scene string
+	}{
+		{"off", 0, ""}, {"off", 1, ""}, {"off", 0, "s"}, {"spatial", 0, "s"}, {"spatial", 0.5, "s"}, {"spatial", 1, "s"},
+	} {
+		cfg, err := resolveSceneUpscale(tc.mode, tc.scale, tc.scene)
+		if err != nil || string(cfg.Mode) != tc.mode || cfg.RenderScale != tc.scale || cfg.ForceFallback {
+			t.Errorf("resolveSceneUpscale(%q, %v, %q) = (%+v, %v)", tc.mode, tc.scale, tc.scene, cfg, err)
+		}
+	}
+}
+
+func TestResolveBenchFovK(t *testing.T) {
+	for _, tc := range []struct {
+		flag  float64
+		scene bool
+		want  float64
+	}{
+		{-1, false, 0.30}, {-1, true, 0}, {0, false, 0}, {0.35, true, 0.35}, {0.2, false, 0.2},
+	} {
+		if got := resolveBenchFovK(tc.flag, tc.scene); got != tc.want {
+			t.Errorf("resolveBenchFovK(%v, %v) = %v, want %v", tc.flag, tc.scene, got, tc.want)
+		}
+	}
+}
+
+func testMetalFXReport() BenchReport {
+	r := testBaselineReport()
+	r.Video.Scene = "sponza.cxrscene"
+	r.Video.UpscaleMode = "spatial"
+	r.Video.UpscaleActive = true
+	r.Video.InternalRes = "1202x1202"
+	r.Video.OutputRes = "1792x1792"
+	r.Video.EncodeRes = "1536x1536"
+	r.Video.FovK = 0.35
+	r.Video.GPUEye0MeanMs = 2.25
+	r.Video.GPUEye1MeanMs = 2.5
+	r.Video.GPUPairMeanMs = 4.75
+	return r
+}
+
+func TestBenchMetalFXReportRendering(t *testing.T) {
+	r := testMetalFXReport()
+	tbl, md := formatBenchTable(r), formatBenchMarkdown(r)
+	for _, out := range []string{tbl, md} {
+		for _, want := range []string{"sponza.cxrscene", "spatial (MetalFX)", "1202x1202 -> 1792x1792", "1536x1536", "0.35", "2.25", "2.50", "4.75"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("output missing %q:\n%s", want, out)
+			}
+		}
+	}
+	r.Video.UpscaleActive, r.Video.FallbackUsed = false, true
+	if out := formatBenchTable(r); !strings.Contains(out, "native fallback") {
+		t.Errorf("fallback not reported:\n%s", out)
+	}
+	finalizeBenchVerdict(&r)
+	if len(r.Notes) == 0 || !strings.Contains(strings.Join(r.Notes, "\n"), "native rendering") {
+		t.Errorf("fallback note missing: %v", r.Notes)
+	}
+}
+
+func TestBenchLegacyReportOmitsMetalFXFields(t *testing.T) {
+	r := testBaselineReport()
+	raw, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"scene", "upscale_mode", "upscale_active", "fallback_used", "internal_res", "output_res", "encode_res", "fov_k", "gpu_eye0_mean_ms", "gpu_eye1_mean_ms", "gpu_pair_mean_ms"} {
+		if strings.Contains(string(raw), `"`+key+`"`) {
+			t.Errorf("legacy JSON must omit %q: %s", key, raw)
+		}
+	}
+	if out := formatBenchTable(r) + formatBenchMarkdown(r); strings.Contains(out, "GPU time") || strings.Contains(out, "Scene") {
+		t.Errorf("legacy output must not contain scene rows:\n%s", out)
+	}
+}
+
+func TestAggregateBenchRunsMetalFX(t *testing.T) {
+	a, b, c := testMetalFXReport(), testMetalFXReport(), testMetalFXReport()
+	b.Video.GPUPairMeanMs = 6
+	c.Video.GPUPairMeanMs = 5
+	agg := aggregateBenchRuns([]BenchReport{a, b, c})
+	v := agg.Video
+	if v.Scene != a.Video.Scene || !v.UpscaleActive || v.InternalRes != a.Video.InternalRes ||
+		v.EncodeRes != a.Video.EncodeRes || v.FovK != a.Video.FovK || v.GPUPairMeanMs != 5 {
+		t.Fatalf("scene fields not aggregated: %+v", v)
+	}
+	found := false
+	for _, m := range agg.RunStats.Metrics {
+		found = found || m.Name == "video.gpu_pair_mean_ms"
+	}
+	if !found {
+		t.Fatal("run stats missing video.gpu_pair_mean_ms")
+	}
+}
+
+func TestBenchVerdictFailsWhenSceneDidNotRun(t *testing.T) {
+	r := BenchReport{OK: true, Video: BenchVideo{Scene: "s.cxrscene", Reason: "boom"}, Audio: BenchAudio{Skipped: true}}
+	finalizeBenchVerdict(&r)
+	if r.OK || len(r.Notes) != 1 || !strings.Contains(r.Notes[0], "boom") {
+		t.Fatalf("expected failed verdict with reason, got OK=%v notes=%v", r.OK, r.Notes)
+	}
+}

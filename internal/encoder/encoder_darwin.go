@@ -4,7 +4,7 @@ package encoder
 
 /*
 #cgo darwin CFLAGS: -x objective-c -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0
-#cgo darwin LDFLAGS: -framework Foundation -framework VideoToolbox -framework CoreVideo -framework CoreMedia -framework IOSurface -framework Metal -framework IOKit
+#cgo darwin LDFLAGS: -framework Foundation -framework VideoToolbox -framework CoreVideo -framework CoreMedia -framework IOSurface -framework Metal -framework MetalFX -framework IOKit
 #include <stdlib.h>
 #include "dualvt.h"
 */
@@ -251,8 +251,28 @@ func packDemoSceneParams(cscene *C.cloudxr_demo_scene_params_t, scene DemoSceneP
 	}
 }
 
-// LoadScene loads a baked .cxrscene binary PBR world onto the Apple Silicon GPU.
+// LoadScene loads a baked .cxrscene binary PBR world onto the Apple Silicon GPU
+// with native (non-upscaled) rendering.
 func (s *Session) LoadScene(scenePath string) error {
+	return s.LoadSceneWithOptions(scenePath, SceneUpscaleConfig{Mode: UpscaleOff})
+}
+
+// LoadSceneWithOptions is LoadScene with optional MetalFX spatial upscaling. If
+// MetalFX is unavailable the scene renders natively; see SceneStats.
+func (s *Session) LoadSceneWithOptions(scenePath string, upscale SceneUpscaleConfig) error {
+	if err := upscale.Validate(); err != nil {
+		return err
+	}
+	ccfg := C.cloudxr_scene_upscale_cfg_t{
+		mode:         C.CLOUDXR_UPSCALE_OFF,
+		render_scale: C.float(upscale.RenderScale),
+	}
+	if upscale.Mode == UpscaleSpatial {
+		ccfg.mode = C.CLOUDXR_UPSCALE_SPATIAL
+	}
+	if upscale.ForceFallback {
+		ccfg.force_fallback = 1
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.handle == nil {
@@ -267,11 +287,66 @@ func (s *Session) LoadScene(scenePath string) error {
 	defer C.free(unsafe.Pointer(cPath))
 	defer C.free(unsafe.Pointer(cSrc))
 	var sc C.cloudxr_scene_t
-	if rc := C.cloudxr_scene_create(C.int(s.raster), C.int(s.encW), C.int(s.encH), cPath, cSrc, &sc); rc != 0 || sc == nil {
+	if rc := C.cloudxr_scene_create_ex(C.int(s.raster), C.int(s.encW), C.int(s.encH), cPath, cSrc, &ccfg, &sc); rc != 0 || sc == nil {
 		return fmt.Errorf("encoder: load Metal PBR scene %s failed (rc=%d)", scenePath, int(rc))
 	}
 	s.scene = sc
 	return nil
+}
+
+// SceneStats returns .cxrscene renderer telemetry, or false if no scene is loaded.
+func (s *Session) SceneStats() (SceneStats, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.scene == nil {
+		return SceneStats{}, false
+	}
+	var cs C.cloudxr_scene_stats_t
+	if C.cloudxr_scene_get_stats(s.scene, &cs) != 0 {
+		return SceneStats{}, false
+	}
+	mode := UpscaleOff
+	if cs.upscale_mode == C.CLOUDXR_UPSCALE_SPATIAL {
+		mode = UpscaleSpatial
+	}
+	return SceneStats{
+		UpscaleMode:   mode,
+		UpscaleActive: cs.upscale_active != 0,
+		FallbackUsed:  cs.fallback_used != 0,
+		InternalW:     int(cs.internal_w),
+		InternalH:     int(cs.internal_h),
+		OutputW:       int(cs.output_w),
+		OutputH:       int(cs.output_h),
+		EncW:          int(cs.enc_w),
+		EncH:          int(cs.enc_h),
+		RenderedPairs: uint64(cs.rendered_pairs),
+		GPUEye0LastMs: float64(cs.gpu_eye0_last_ms),
+		GPUEye1LastMs: float64(cs.gpu_eye1_last_ms),
+		GPUEye0SumMs:  float64(cs.gpu_eye0_sum_ms),
+		GPUEye1SumMs:  float64(cs.gpu_eye1_sum_ms),
+	}, true
+}
+
+// CopyLastSceneLuma copies one eye's last rendered luma plane (video-range
+// BT.709, tightly packed) and returns it with its width and height. It is meant
+// for quality metrics; do not call it concurrently with SubmitScenePair.
+func (s *Session) CopyLastSceneLuma(eye int) ([]byte, int, int, error) {
+	if eye < 0 || eye > 1 {
+		return nil, 0, 0, fmt.Errorf("encoder: eye must be 0 or 1, got %d", eye)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.scene == nil {
+		return nil, 0, 0, errors.New("encoder: no .cxrscene loaded")
+	}
+	buf := make([]byte, s.encW*s.encH)
+	var w, h C.int
+	rc := C.cloudxr_scene_copy_last_luma(s.scene, C.int(eye),
+		(*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)), &w, &h)
+	if rc != 0 {
+		return nil, 0, 0, fmt.Errorf("encoder: copy scene luma failed (rc=%d)", int(rc))
+	}
+	return buf, int(w), int(h), nil
 }
 
 // SubmitScenePair renders the loaded .cxrscene PBR world (2560x2560 4x MSAA HDR
