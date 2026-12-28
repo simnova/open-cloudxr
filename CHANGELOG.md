@@ -6,6 +6,7 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- The Linux/Windows ffmpeg HEVC path now attaches a valid hvcC to every key frame, not only the first. The access-unit splitter used to put a GOP key frame's VPS/SPS/PPS into the preceding delta frame. The hvcC now holds full NAL units and takes its profile, tier, level, chroma format and bit depths from the SPS.
 - The Metal scene loader rejects `.cxrscene` files whose header counts need more bytes than the file has, with `rc=-21` and both sizes in the log. A corrupt texture count (2^29 or more) used to kill the process with SIGTRAP.
 - The Metal scene loader rejects `.cxrscene` files with no vertices or no indices, and draws with `indexCount` 0, with `rc=-21` instead of aborting in zero-length buffer creation or in `drawIndexedPrimitives`.
 - The Metal scene loader rejects `.cxrscene` textures wider or taller than Metal's 16384 limit with `rc=-21` instead of aborting the process in texture creation.

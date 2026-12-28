@@ -441,7 +441,8 @@ func annexBAUIsKey(au []byte) bool {
 }
 
 // hvccFromAnnexBAU extracts VPS/SPS/PPS from a key access unit and builds the
-// decoder configuration record. Returns nil when any parameter set is missing.
+// decoder configuration record. Returns nil when any parameter set is missing or
+// the SPS cannot be parsed.
 func hvccFromAnnexBAU(au []byte) []byte {
 	var vps, sps, pps []byte
 	for _, nal := range parseAnnexBNALs(au) {
@@ -450,11 +451,11 @@ func hvccFromAnnexBAU(au []byte) []byte {
 		}
 		switch nalTypeOf(nal) {
 		case 32:
-			vps = nal[2:]
+			vps = nal
 		case 33:
-			sps = nal[2:]
+			sps = nal
 		case 34:
-			pps = nal[2:]
+			pps = nal
 		}
 	}
 	if vps == nil || sps == nil || pps == nil {
@@ -504,11 +505,11 @@ func findStartCodes(b []byte) []startCode {
 	return out
 }
 
-// annexBScanner incrementally groups NALs into access units. A new AU starts
-// at a slice segment whose first_slice_segment_in_pic_flag is set, once the
-// current AU already contains a slice (parameter sets belong to the key AU
-// that follows them). Completed AUs are emitted with normalised 4-byte
-// start codes.
+// annexBScanner incrementally groups NALs into access units. Once the current
+// AU contains a slice, the next AU starts at either a slice segment with
+// first_slice_segment_in_pic_flag set or a NAL that can only lead an AU (see
+// startsNextAU), so parameter sets stay with the key AU that follows them.
+// Completed AUs are emitted with normalised 4-byte start codes.
 type annexBScanner struct {
 	pending    []byte // unconsumed stream tail (last, incomplete NAL)
 	au         []byte
@@ -522,13 +523,12 @@ func (s *annexBScanner) addNAL(nal []byte) (completed []byte) {
 	t := nalTypeOf(nal)
 	isSlice := isSliceNALType(t)
 	firstSlice := isSlice && len(nal) > 2 && nal[2]&0x80 != 0
-	if firstSlice && s.auHasSlice {
+	if s.auHasSlice && (firstSlice || startsNextAU(t)) {
 		completed = s.au
 		s.au = nil
 		s.auHasSlice = false
 	}
-	s.au = append(s.au, 0, 0, 0, 1)
-	s.au = append(s.au, nal...)
+	s.au = appendNAL(s.au, nal)
 	if isSlice {
 		s.auHasSlice = true
 	}
