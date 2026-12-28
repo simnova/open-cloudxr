@@ -322,3 +322,175 @@ func TestFoveationConcurrentRace(t *testing.T) {
 		<-done
 	}
 }
+
+func TestFoveationFeedbackGapFallback(t *testing.T) {
+	// Production path has no GazeTimestampMs; a gap between Step calls means
+	// feedback stopped. The first sample after such a gap must fall back (not
+	// keep stale off-center Tier 2) and then require resume dwell.
+	cfg := DefaultFovConfig()
+	cfg.StaleGazeAfterMs = 500
+	cfg.GazeResumeDwellMs = 150
+	c := NewFovController(cfg)
+
+	gaze := GazeExtension{
+		GazeU: 0.70, GazeV: 0.30, GazeConfidence: 0.95,
+		Flags: GazeFlagTrackerPresent | GazeFlagValid,
+	}
+
+	var out FovOutput
+	for i := 0; i < 240; i++ {
+		out = c.Step(FovInput{NowMs: float64(i) * 11.11, BitrateMbps: 15.0, Gaze: gaze})
+	}
+	if out.Tier != FovTierEyeTracked || math.Abs(out.CenterU-0.70) > 0.05 {
+		t.Fatalf("expected established Tier 2 near gaze before gap, got %+v", out)
+	}
+
+	// 2s feedback gap: next call has valid gaze but no timestamp.
+	out = c.Step(FovInput{NowMs: 240*11.11 + 2000, BitrateMbps: 15.0, Gaze: gaze})
+	if out.Tier != FovTierAdaptiveFixed {
+		t.Fatalf("expected fallback tier on feedback gap, got %+v", out)
+	}
+	if out.K > cfg.FixedMaxK+0.001 {
+		t.Fatalf("expected safe widened k on feedback gap, got k=%v", out.K)
+	}
+	// Must not keep the stale off-center Tier 2 spot; should move toward center.
+	if out.CenterU >= 0.70 {
+		t.Fatalf("expected center to move toward 0.5 on gap (not stale hold), got %+v", out)
+	}
+
+	// Immediate next fresh samples must NOT jump straight back to Tier 2; dwell required.
+	resumeStart := 240*11.11 + 2000
+	for i := 1; i <= 5; i++ { // ~55ms, below 150ms dwell
+		out = c.Step(FovInput{NowMs: resumeStart + float64(i)*11.11, BitrateMbps: 15.0, Gaze: gaze})
+		if out.Tier == FovTierEyeTracked {
+			t.Fatalf("Tier 2 resumed too early after gap at step %d: %+v", i, out)
+		}
+	}
+
+	// After resume dwell, Tier 2 should recover.
+	for i := 6; i < 120; i++ {
+		out = c.Step(FovInput{NowMs: resumeStart + float64(i)*11.11, BitrateMbps: 15.0, Gaze: gaze})
+	}
+	if out.Tier != FovTierEyeTracked {
+		t.Fatalf("expected Tier 2 recovery after dwell, got %+v", out)
+	}
+	if math.Abs(out.CenterU-0.70) > 0.05 {
+		t.Fatalf("expected recovered center near gaze, got %+v", out)
+	}
+}
+
+func TestFoveationImmediateTier2AcquisitionAtStartup(t *testing.T) {
+	// Initial valid gaze should engage Tier 2 immediately (no resume dwell),
+	// while resume dwell still applies after a real fallback.
+	cfg := DefaultFovConfig()
+	cfg.GazeResumeDwellMs = 150
+	c := NewFovController(cfg)
+
+	gaze := GazeExtension{
+		GazeU: 0.68, GazeV: 0.38, GazeConfidence: 0.95,
+		Flags: GazeFlagTrackerPresent | GazeFlagValid,
+	}
+	// First sample: should acquire Tier 2 immediately (no resume dwell).
+	out := c.Step(FovInput{NowMs: 0, BitrateMbps: 15.0, Gaze: gaze})
+	if out.Tier != FovTierEyeTracked {
+		t.Fatalf("expected immediate Tier 2 on initial valid gaze, got %+v", out)
+	}
+	// Center slews smoothly from default 0.5 toward gaze on first sample.
+	if out.CenterU <= 0.5 || out.CenterU > 0.68 {
+		t.Fatalf("expected center to move toward gaze on startup, got %+v", out)
+	}
+	// Confirm no startup dwell delay: within a few frames Tier 2 remains active.
+	for i := 1; i < 5; i++ {
+		out = c.Step(FovInput{NowMs: float64(i) * 11.11, BitrateMbps: 15.0, Gaze: gaze})
+		if out.Tier != FovTierEyeTracked {
+			t.Fatalf("expected Tier 2 to remain active at startup frame %d, got %+v", i, out)
+		}
+	}
+
+	// Establish stable Tier 2, then force a staleness fallback.
+	for i := 1; i < 120; i++ {
+		out = c.Step(FovInput{NowMs: float64(i) * 11.11, BitrateMbps: 15.0, Gaze: gaze, GazeTimestampMs: float64(i) * 11.11})
+	}
+	if out.Tier != FovTierEyeTracked {
+		t.Fatalf("expected Tier 2 before fallback, got %+v", out)
+	}
+	staleTs := 119 * 11.11
+	for i := 120; i < 200; i++ {
+		out = c.Step(FovInput{NowMs: float64(i) * 11.11, BitrateMbps: 15.0, Gaze: gaze, GazeTimestampMs: staleTs})
+	}
+	if out.Tier != FovTierAdaptiveFixed {
+		t.Fatalf("expected fallback after staleness, got %+v", out)
+	}
+
+	// After fallback, resume dwell must apply (not immediate).
+	resumeBase := 200 * 11.11
+	out = c.Step(FovInput{NowMs: resumeBase + 11.11, BitrateMbps: 15.0, Gaze: gaze, GazeTimestampMs: resumeBase + 11.11})
+	if out.Tier == FovTierEyeTracked {
+		t.Fatalf("expected resume dwell after fallback, got immediate Tier 2: %+v", out)
+	}
+	for i := 2; i < 60; i++ {
+		out = c.Step(FovInput{NowMs: resumeBase + float64(i)*11.11, BitrateMbps: 15.0, Gaze: gaze, GazeTimestampMs: resumeBase + float64(i)*11.11})
+	}
+	if out.Tier != FovTierEyeTracked {
+		t.Fatalf("expected Tier 2 after resume dwell, got %+v", out)
+	}
+}
+
+func TestFoveationAllowFixedFalseLostGazeImmediateUniform(t *testing.T) {
+	// When fixed foveation is not allowed, lost gaze must return immediate
+	// uniform output (legacy behavior), not a slewed/widening intermediate.
+	cfg := DefaultFovConfig()
+	cfg.AllowFixed = false
+	cfg.AllowEyeTracked = true
+	c := NewFovController(cfg)
+
+	gaze := GazeExtension{
+		GazeU: 0.72, GazeV: 0.35, GazeConfidence: 0.95,
+		Flags: GazeFlagTrackerPresent | GazeFlagValid,
+	}
+	var out FovOutput
+	for i := 0; i < 240; i++ {
+		out = c.Step(FovInput{NowMs: float64(i) * 11.11, BitrateMbps: 15.0, Gaze: gaze, GazeTimestampMs: float64(i) * 11.11})
+	}
+	if out.Tier != FovTierEyeTracked || out.K < 0.7 {
+		t.Fatalf("expected Tier 2 established before loss, got %+v", out)
+	}
+
+	// Lose gaze (invalid confidence/flags) while timestamps continue.
+	lost := GazeExtension{GazeU: 0.72, GazeV: 0.35, GazeConfidence: 0.2, Flags: GazeFlagTrackerPresent}
+	out = c.Step(FovInput{NowMs: 240 * 11.11, BitrateMbps: 15.0, Gaze: lost, GazeTimestampMs: 240 * 11.11})
+	if out.Tier != FovTierOff || out.K != 0 || out.CenterU != 0.5 || out.CenterV != 0.5 {
+		t.Fatalf("expected immediate uniform on lost gaze when AllowFixed=false, got %+v", out)
+	}
+}
+
+func TestNormalizeFovConfigPreservesExistingZeroFields(t *testing.T) {
+	// Explicit zero values in a non-zero config must not be overwritten for
+	// existing fields (directive: avoid changing meaning for existing callers).
+	cfg := FovConfig{
+		AllowFixed:      true,
+		AllowEyeTracked: true,
+		FixedBaseK:      0.30,
+		FixedMaxK:       0.45,
+		EyeBaseK:        0.80,
+		EyeMaxK:         1.00,
+		SaccadeSafeK:    0.35,
+		SaccadeThreshUV: 2.0,
+		MinGazeConf:     0.75,
+		MaxSlewUpPerS:   0.35,
+		MaxSlewDownPerS: 0, // explicit zero: must be preserved
+		// new fields left zero -> defaulted
+	}
+	n := normalizeFovConfig(cfg)
+	if n.MaxSlewDownPerS != 0 {
+		t.Fatalf("expected MaxSlewDownPerS preserved as 0, got %v", n.MaxSlewDownPerS)
+	}
+	if n.GazeLostDwellMs == 0 || n.GazeResumeDwellMs == 0 || n.FallbackSlewDownPerS == 0 {
+		t.Fatalf("expected new fields defaulted, got %+v", n)
+	}
+	// Fully zero config still safe/defaulted.
+	z := normalizeFovConfig(FovConfig{})
+	if z.MaxSlewDownPerS == 0 || z.MaxSlewUpPerS == 0 {
+		t.Fatalf("expected zero-value config to receive safe defaults, got %+v", z)
+	}
+}

@@ -97,20 +97,21 @@ type FovOutput struct {
 }
 
 type FovController struct {
-	cfg             FovConfig
-	curK            float64
-	curU            float64
-	curV            float64
-	prevRawU        float64
-	prevRawV        float64
-	lastMs          float64
-	saccadeHoldMs   float64
-	gazeValidMs     float64
-	gazeInvalidMs   float64
-	gazeFresh       bool
-	fastPanBoost    bool
-	congestionBoost bool
-	inited          bool
+	cfg              FovConfig
+	curK             float64
+	curU             float64
+	curV             float64
+	prevRawU         float64
+	prevRawV         float64
+	lastMs           float64
+	saccadeHoldMs    float64
+	gazeValidMs      float64
+	gazeInvalidMs    float64
+	gazeFresh        bool
+	fastPanBoost     bool
+	congestionBoost  bool
+	resumeDwellArmed bool // true after a loss/staleness fallback; gates resume dwell
+	inited           bool
 }
 
 func NewFovController(cfg FovConfig) *FovController {
@@ -123,36 +124,12 @@ func NewFovController(cfg FovConfig) *FovController {
 }
 
 func normalizeFovConfig(cfg FovConfig) FovConfig {
+	if cfg == (FovConfig{}) {
+		return DefaultFovConfig()
+	}
 	def := DefaultFovConfig()
-	// Preserve explicit false/zero semantics only where safe; fill zero-value
-	// thresholds so zero-value config is safe and backward compatible.
-	if cfg.FixedBaseK == 0 {
-		cfg.FixedBaseK = def.FixedBaseK
-	}
-	if cfg.FixedMaxK == 0 {
-		cfg.FixedMaxK = def.FixedMaxK
-	}
-	if cfg.EyeBaseK == 0 {
-		cfg.EyeBaseK = def.EyeBaseK
-	}
-	if cfg.EyeMaxK == 0 {
-		cfg.EyeMaxK = def.EyeMaxK
-	}
-	if cfg.SaccadeSafeK == 0 {
-		cfg.SaccadeSafeK = def.SaccadeSafeK
-	}
-	if cfg.SaccadeThreshUV == 0 {
-		cfg.SaccadeThreshUV = def.SaccadeThreshUV
-	}
-	if cfg.MinGazeConf == 0 {
-		cfg.MinGazeConf = def.MinGazeConf
-	}
-	if cfg.MaxSlewUpPerS == 0 {
-		cfg.MaxSlewUpPerS = def.MaxSlewUpPerS
-	}
-	if cfg.MaxSlewDownPerS == 0 {
-		cfg.MaxSlewDownPerS = def.MaxSlewDownPerS
-	}
+	// Default only newly added fields. Preserve existing field values (including
+	// explicit zeros) to avoid changing meaning for existing callers.
 	// StaleGazeAfterMs: 0 means disabled (backward compat). Leave as-is.
 	if cfg.GazeLostDwellMs == 0 {
 		cfg.GazeLostDwellMs = def.GazeLostDwellMs
@@ -163,8 +140,6 @@ func normalizeFovConfig(cfg FovConfig) FovConfig {
 	if cfg.FallbackSlewDownPerS == 0 {
 		cfg.FallbackSlewDownPerS = def.FallbackSlewDownPerS
 	}
-	// Hysteresis band thresholds: zero means "no hysteresis" / use primary.
-	// Keep zero as-is for off thresholds? That would break. Default them.
 	if cfg.FastPanOffDps == 0 {
 		cfg.FastPanOffDps = def.FastPanOffDps
 	}
@@ -187,13 +162,15 @@ func (c *FovController) Step(in FovInput) FovOutput {
 		c.curU, c.curV = 0.5, 0.5
 		c.prevRawU, c.prevRawV = in.Gaze.GazeU, in.Gaze.GazeV
 	}
-	dtS := (in.NowMs - c.lastMs) / 1000.0
-	if dtS < 0 {
-		dtS = 0
+	rawDtMs := in.NowMs - c.lastMs
+	if rawDtMs < 0 {
+		rawDtMs = 0
 	}
+	dtS := rawDtMs / 1000.0
 	if dtS > 0.25 {
 		dtS = 0.25
 	}
+	stepGapStale := c.cfg.StaleGazeAfterMs > 0 && rawDtMs > c.cfg.StaleGazeAfterMs
 	c.lastMs = in.NowMs
 	dtMs := dtS * 1000.0
 
@@ -204,13 +181,14 @@ func (c *FovController) Step(in FovInput) FovOutput {
 		c.gazeValidMs = 0
 		c.gazeInvalidMs = 0
 		c.saccadeHoldMs = 0
+		c.resumeDwellArmed = true
 		return FovOutput{Tier: FovTierOff, CenterU: 0.5, CenterV: 0.5, K: 0}
 	}
 
 	hasTracker := (in.Gaze.Flags & GazeFlagTrackerPresent) != 0
 	flagsValid := (in.Gaze.Flags & GazeFlagValid) != 0
-	stale := false
-	if c.cfg.StaleGazeAfterMs > 0 && in.GazeTimestampMs > 0 {
+	stale := stepGapStale
+	if !stale && c.cfg.StaleGazeAfterMs > 0 && in.GazeTimestampMs > 0 {
 		stale = in.NowMs-in.GazeTimestampMs > c.cfg.StaleGazeAfterMs
 	}
 	conf := in.Gaze.GazeConfidence
@@ -218,43 +196,62 @@ func (c *FovController) Step(in FovInput) FovOutput {
 	rawValidForResume := !hardLost && conf >= c.cfg.ConfidenceResume
 	rawValidForHold := !hardLost && conf >= c.cfg.ConfidenceDrop
 
-	// Dwell/hysteresis: hard loss/staleness drops immediately (safe), while
-	// borderline confidence jitter around thresholds is damped by dwell.
-	if c.gazeFresh {
-		switch {
-		case rawValidForHold:
-			c.gazeInvalidMs = 0
-			c.gazeValidMs += dtMs
-		case hardLost:
-			c.gazeFresh = false
-			c.gazeValidMs = 0
-			c.gazeInvalidMs = 0
-			c.saccadeHoldMs = 0
-		default:
-			// Borderline: valid flag present but confidence in hysteresis gap.
-			c.gazeValidMs = 0
-			c.gazeInvalidMs += dtMs
-			if c.cfg.GazeLostDwellMs <= 0 || c.gazeInvalidMs >= c.cfg.GazeLostDwellMs {
-				c.gazeFresh = false
-				c.gazeInvalidMs = 0
-			}
-		}
+	if stepGapStale {
+		// Feedback gap (no Step calls during dropout): treat as stale/lost now,
+		// require resume dwell before returning to Tier 2.
+		c.gazeFresh = false
+		c.gazeValidMs = 0
+		c.gazeInvalidMs = 0
+		c.saccadeHoldMs = 0
+		c.resumeDwellArmed = true
 	} else {
-		switch {
-		case rawValidForResume:
-			c.gazeInvalidMs = 0
-			c.gazeValidMs += dtMs
-			if c.cfg.GazeResumeDwellMs <= 0 || c.gazeValidMs >= c.cfg.GazeResumeDwellMs {
-				c.gazeFresh = true
+		// Dwell/hysteresis: hard loss/staleness drops immediately (safe), while
+		// borderline confidence jitter around thresholds is damped by dwell.
+		if c.gazeFresh {
+			switch {
+			case rawValidForHold:
+				c.gazeInvalidMs = 0
+				c.gazeValidMs += dtMs
+			case hardLost:
+				c.gazeFresh = false
 				c.gazeValidMs = 0
+				c.gazeInvalidMs = 0
+				c.saccadeHoldMs = 0
+				c.resumeDwellArmed = true
+			default:
+				// Borderline: valid flag present but confidence in hysteresis gap.
+				c.gazeValidMs = 0
+				c.gazeInvalidMs += dtMs
+				if c.cfg.GazeLostDwellMs <= 0 || c.gazeInvalidMs >= c.cfg.GazeLostDwellMs {
+					c.gazeFresh = false
+					c.gazeInvalidMs = 0
+					c.resumeDwellArmed = true
+				}
 			}
-		case hardLost:
-			c.gazeValidMs = 0
-			c.gazeInvalidMs = 0
-		default:
-			// Borderline confidence: don't accumulate resume dwell.
-			c.gazeValidMs = 0
-			c.gazeInvalidMs += dtMs
+		} else {
+			switch {
+			case rawValidForResume:
+				c.gazeInvalidMs = 0
+				if !c.resumeDwellArmed {
+					// Initial acquisition: engage immediately (no startup dwell).
+					c.gazeFresh = true
+					c.gazeValidMs = 0
+				} else {
+					c.gazeValidMs += dtMs
+					if c.cfg.GazeResumeDwellMs <= 0 || c.gazeValidMs >= c.cfg.GazeResumeDwellMs {
+						c.gazeFresh = true
+						c.gazeValidMs = 0
+					}
+				}
+			case hardLost:
+				c.gazeValidMs = 0
+				c.gazeInvalidMs = 0
+				// Still no valid gaze; keep existing arming state.
+			default:
+				// Borderline confidence: don't accumulate resume dwell.
+				c.gazeValidMs = 0
+				c.gazeInvalidMs += dtMs
+			}
 		}
 	}
 
@@ -357,11 +354,10 @@ func (c *FovController) Step(in FovInput) FovOutput {
 		}
 	}
 
-	// No fixed tier allowed: smoothly widen to uniform.
-	if c.curK > 0 {
-		c.curK = c.slewDown(c.curK, 0, dtS, c.cfg.FallbackSlewDownPerS)
-	}
-	return FovOutput{Tier: FovTierOff, CenterU: c.curU, CenterV: c.curV, K: c.curK}
+	// No fixed tier allowed: keep previous immediate uniform output.
+	c.curK = 0
+	c.curU, c.curV = 0.5, 0.5
+	return FovOutput{Tier: FovTierOff, CenterU: 0.5, CenterV: 0.5, K: 0}
 }
 
 func (c *FovController) slew(cur, target, dtS float64) float64 {
