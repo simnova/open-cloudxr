@@ -4,8 +4,10 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"math/big"
@@ -17,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/simnova/open-cloudxr/internal/assetcache"
 	"github.com/simnova/open-cloudxr/internal/transport"
 )
 
@@ -311,11 +314,12 @@ func TestCollectDoctorReportInvalidAdvertiseIPWarns(t *testing.T) {
 	// silently grading against the env pin.
 	t.Setenv(transport.AdvertiseIPEnv, "192.0.2.123")
 	rep := collectDoctorReport(doctorOptions{
-		HTTPAddr:     "127.0.0.1:0",
-		WTAddr:       "127.0.0.1:0",
-		AdvertiseIP:  "bogus",
-		ProbeTimeout: 1200 * time.Millisecond,
-		ADBTimeout:   300 * time.Millisecond,
+		HTTPAddr:      "127.0.0.1:0",
+		WTAddr:        "127.0.0.1:0",
+		AdvertiseIP:   "bogus",
+		AssetCacheDir: t.TempDir(),
+		ProbeTimeout:  1200 * time.Millisecond,
+		ADBTimeout:    300 * time.Millisecond,
 	})
 	var lan *doctorCheck
 	for i := range rep.Checks {
@@ -349,16 +353,23 @@ func TestCheckADBIsNeverFail(t *testing.T) {
 func TestCollectDoctorReportFastAndJSON(t *testing.T) {
 	start := time.Now()
 	rep := collectDoctorReport(doctorOptions{
-		HTTPAddr:     "127.0.0.1:0", // always free; keeps test hermetic
-		WTAddr:       "127.0.0.1:0",
-		ProbeTimeout: 1200 * time.Millisecond,
-		ADBTimeout:   300 * time.Millisecond,
+		HTTPAddr:      "127.0.0.1:0", // always free; keeps test hermetic
+		WTAddr:        "127.0.0.1:0",
+		AssetCacheDir: t.TempDir(), // empty cache: WARN, never FAIL on its own
+		ProbeTimeout:  1200 * time.Millisecond,
+		ADBTimeout:    300 * time.Millisecond,
 	})
 	if dt := time.Since(start); dt > 2*time.Second {
 		t.Fatalf("doctor exceeded 2s budget: %s", dt)
 	}
-	if len(rep.Checks) != 9 {
-		t.Fatalf("expected 9 checks, got %d", len(rep.Checks))
+	if len(rep.Checks) != 10 {
+		t.Fatalf("expected 10 checks, got %d", len(rep.Checks))
+	}
+	if rep.AssetCache == nil {
+		t.Fatal("report missing structured asset_cache status")
+	}
+	if rep.AssetCache.EntryCount != 0 || !rep.AssetCache.Exists || !rep.AssetCache.Writable {
+		t.Fatalf("report asset_cache = %+v, want exists/writable empty-cache status", rep.AssetCache)
 	}
 	if rep.Overall != doctorOverall(rep.Checks) {
 		t.Fatalf("overall mismatch: %s vs %s", rep.Overall, doctorOverall(rep.Checks))
@@ -367,7 +378,7 @@ func TestCollectDoctorReportFastAndJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"overall"`, `"hardware"`, `"port-tcp"`, `"port-udp"`, `"chrome"`, `"macos"`, `"adb"`, `"tls"`, `"auth"`} {
+	for _, want := range []string{`"overall"`, `"hardware"`, `"port-tcp"`, `"port-udp"`, `"chrome"`, `"macos"`, `"adb"`, `"tls"`, `"auth"`, `"asset-cache"`, `"asset_cache"`, `"entry_count"`, `"total_bytes"`, `"orphaned_temp_files"`, `"exists"`, `"writable"`} {
 		if !strings.Contains(string(b), want) {
 			t.Fatalf("json missing %s: %s", want, b)
 		}
@@ -375,6 +386,9 @@ func TestCollectDoctorReportFastAndJSON(t *testing.T) {
 	h := formatDoctorHuman(rep)
 	if !strings.Contains(h, "[PASS]") && !strings.Contains(h, "[WARN]") && !strings.Contains(h, "[FAIL]") {
 		t.Fatalf("human output missing checklist rows:\n%s", h)
+	}
+	if !strings.Contains(h, "Asset cache") || !strings.Contains(h, "orphaned_temp_files: 0") {
+		t.Fatalf("human output missing asset-cache structured summary:\n%s", h)
 	}
 }
 
@@ -899,5 +913,200 @@ func TestCheckTLSMissingSANAndExpiringSoonKeepsBothWarnings(t *testing.T) {
 	}
 	if strings.Contains(c.Detail, "https://fd00::99") {
 		t.Fatalf("ipv6 detail %q contains unbracketed https literal", c.Detail)
+	}
+}
+
+// writeFakeAssetCache lays out a minimal well-formed cache under root with
+// the given bodies (one origin subdir, content-addressed blobs + index),
+// returning the entry count and total indexed bytes.
+func writeFakeAssetCache(t *testing.T, root string, bodies map[string][]byte) (int64, int64) {
+	t.Helper()
+	originDir := filepath.Join(root, "0123456789abcdef")
+	if err := os.MkdirAll(originDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	idx := make(map[string]assetcache.Entry, len(bodies))
+	var total int64
+	for rawURL, body := range bodies {
+		sum := sha256.Sum256(body)
+		name := hex.EncodeToString(sum[:])
+		if err := os.WriteFile(filepath.Join(originDir, name), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		idx[rawURL] = assetcache.Entry{URL: rawURL, File: name, SHA256: name, Bytes: int64(len(body))}
+		total += int64(len(body))
+	}
+	raw, err := json.Marshal(idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(originDir, "index.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return int64(len(bodies)), total
+}
+
+func TestCheckAssetCacheMissingAndEmptyWarnNotFail(t *testing.T) {
+	// Missing dir (writable parent): WARN with remediation, exists=false
+	// in the structured status — never a doctor FAIL on its own.
+	missing := filepath.Join(t.TempDir(), "no-cache-here")
+	c := checkAssetCache(missing)
+	if c.ID != "asset-cache" || c.Name != "Asset cache" || c.Status != doctorWarn {
+		t.Fatalf("missing cache check = %+v, want WARN asset-cache", c)
+	}
+	if c.AssetCache == nil || c.AssetCache.Dir != missing || c.AssetCache.Exists || !c.AssetCache.Writable ||
+		c.AssetCache.EntryCount != 0 || c.AssetCache.TotalBytes != 0 || c.AssetCache.OrphanedTempFiles != 0 {
+		t.Fatalf("missing cache structured status = %+v", c.AssetCache)
+	}
+	for _, want := range []string{missing, "exists: false", "writable: true", "opencloudxr prefetch"} {
+		if !strings.Contains(c.Detail, want) {
+			t.Fatalf("missing cache detail %q missing %q", c.Detail, want)
+		}
+	}
+	if !strings.Contains(c.AssetCache.Remediation, "opencloudxr prefetch") {
+		t.Fatalf("missing cache remediation = %q, want prefetch hint", c.AssetCache.Remediation)
+	}
+	if doctorOverall([]doctorCheck{c}) == doctorFail {
+		t.Fatalf("empty/missing cache alone must not FAIL doctor overall: %s", c.Detail)
+	}
+
+	// Existing but empty dir: same WARN verdict, exists=true.
+	empty := t.TempDir()
+	c = checkAssetCache(empty)
+	if c.Status != doctorWarn || c.AssetCache == nil || !c.AssetCache.Exists || !c.AssetCache.Writable {
+		t.Fatalf("empty cache check = (%s, %+v), want WARN exists/writable", c.Status, c.AssetCache)
+	}
+	if !strings.Contains(c.Detail, "empty") || !strings.Contains(c.Detail, "opencloudxr prefetch") {
+		t.Fatalf("empty cache detail = %q, want empty + prefetch remediation", c.Detail)
+	}
+
+	// No flag: the OPENCLOUDXR_ASSET_CACHE_DIR env default resolves the
+	// same way prefetch resolves it.
+	envDir := filepath.Join(t.TempDir(), "env-cache")
+	t.Setenv(assetcache.EnvCacheDir, envDir)
+	c = checkAssetCache("")
+	if c.AssetCache == nil || c.AssetCache.Dir != envDir {
+		t.Fatalf("env-defaulted cache dir = %+v, want %s", c.AssetCache, envDir)
+	}
+}
+
+func TestCheckAssetCachePopulatedPassesWithCounts(t *testing.T) {
+	root := t.TempDir()
+	bodies := map[string][]byte{
+		"http://127.0.0.1:5173/a.glb": []byte("alpha glb bytes"),
+		"http://127.0.0.1:5173/b.glb": []byte("beta glb bytes, longer"),
+	}
+	entries, total := writeFakeAssetCache(t, root, bodies)
+	c := checkAssetCache(root)
+	if c.Status != doctorPass {
+		t.Fatalf("populated cache = %s (%s), want PASS", c.Status, c.Detail)
+	}
+	if c.AssetCache.EntryCount != entries || c.AssetCache.TotalBytes != total ||
+		c.AssetCache.OrphanedTempFiles != 0 || c.AssetCache.CorruptEntries != 0 || c.AssetCache.CorruptIndexes != 0 {
+		t.Fatalf("structured status = %+v, want entries=%d total=%d clean", c.AssetCache, entries, total)
+	}
+	for _, want := range []string{root, "exists: true", "writable: true",
+		"entries: 2", "orphaned_temp_files: 0"} {
+		if !strings.Contains(c.Detail, want) {
+			t.Fatalf("populated detail %q missing %q", c.Detail, want)
+		}
+	}
+}
+
+func TestCheckAssetCacheOrphanedTempsWarn(t *testing.T) {
+	root := t.TempDir()
+	writeFakeAssetCache(t, root, map[string][]byte{
+		"http://127.0.0.1:5173/a.glb": []byte("kept body"),
+	})
+	originDir := filepath.Join(root, "0123456789abcdef")
+	for _, tmp := range []string{"index-123.tmp", "dl-456.part", "leftover.tmp"} {
+		if err := os.WriteFile(filepath.Join(originDir, tmp), []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := checkAssetCache(root)
+	if c.Status != doctorWarn {
+		t.Fatalf("orphaned temps = %s (%s), want WARN (not FAIL)", c.Status, c.Detail)
+	}
+	if c.AssetCache.OrphanedTempFiles != 3 || c.AssetCache.EntryCount != 1 {
+		t.Fatalf("structured status = %+v, want 3 orphaned temps, 1 entry", c.AssetCache)
+	}
+	for _, want := range []string{"orphaned_temp_files: 3", "interrupted"} {
+		if !strings.Contains(c.Detail, want) {
+			t.Fatalf("orphaned detail %q missing %q", c.Detail, want)
+		}
+	}
+}
+
+func TestCheckAssetCacheCorruptFails(t *testing.T) {
+	// Corrupt index: FAIL (the cache would be rebuilt empty on open, but
+	// only after discarding every indexed entry, so doctor surfaces it).
+	root := t.TempDir()
+	originDir := filepath.Join(root, "0123456789abcdef")
+	if err := os.MkdirAll(originDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(originDir, "index.json"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := checkAssetCache(root)
+	if c.Status != doctorFail || c.AssetCache.CorruptIndexes != 1 {
+		t.Fatalf("corrupt index = %s (%+v), want FAIL corrupt_indexes=1", c.Status, c.AssetCache)
+	}
+	if !strings.Contains(c.Detail, "corrupt") {
+		t.Fatalf("corrupt index detail = %q, want corrupt named", c.Detail)
+	}
+
+	// Index entry whose blob is missing/wrong-sized: FAIL corrupt entry.
+	root = t.TempDir()
+	writeFakeAssetCache(t, root, map[string][]byte{
+		"http://127.0.0.1:5173/a.glb": []byte("doomed body"),
+		"http://127.0.0.1:5173/b.glb": []byte("short"),
+	})
+	// Shrink a.glb's blob so its indexed size no longer matches.
+	sum := sha256.Sum256([]byte("doomed body"))
+	blob := filepath.Join(root, "0123456789abcdef", hex.EncodeToString(sum[:]))
+	if err := os.WriteFile(blob, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c = checkAssetCache(root)
+	if c.Status != doctorFail || c.AssetCache.CorruptEntries != 1 {
+		t.Fatalf("size-mismatched blob = %s (%+v: %s), want FAIL corrupt_entries=1", c.Status, c.AssetCache, c.Detail)
+	}
+}
+
+func TestCheckAssetCacheNotADirectoryAndUnwritableFail(t *testing.T) {
+	// A regular file at the cache path: FAIL.
+	filePath := filepath.Join(t.TempDir(), "cache-is-a-file")
+	if err := os.WriteFile(filePath, []byte("not a dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := checkAssetCache(filePath)
+	if c.Status != doctorFail || c.AssetCache == nil || !c.AssetCache.Exists {
+		t.Fatalf("file-as-cache = %s (%+v), want FAIL exists", c.Status, c.AssetCache)
+	}
+	if !strings.Contains(c.Detail, "not a directory") {
+		t.Fatalf("file-as-cache detail = %q, want not-a-directory", c.Detail)
+	}
+
+	// Read-only dir: FAIL unwritable. Root bypasses mode bits with a
+	// real create probe, so skip when running as root.
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory write permission bits")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits are not meaningful on Windows")
+	}
+	ro := t.TempDir()
+	if err := os.Chmod(ro, 0o500); err != nil {
+		t.Skipf("chmod unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ro, 0o700) })
+	c = checkAssetCache(ro)
+	if c.Status != doctorFail || c.AssetCache.Writable {
+		t.Fatalf("read-only cache dir = %s (%+v), want FAIL not writable", c.Status, c.AssetCache)
+	}
+	if !strings.Contains(c.Detail, "not writable") {
+		t.Fatalf("read-only detail = %q, want not-writable guidance", c.Detail)
 	}
 }
