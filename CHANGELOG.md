@@ -6,6 +6,7 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- `serve --system-audio` no longer keeps up to 341 ms of extra delay after startup or a host stall. The reader skips to recent audio, with a 2 ms fade, when more than 40 ms is queued (59.7 ms for 1024-frame device buffers, more for larger ones), and a full capture ring now drops the oldest audio instead of the newest.
 - The Metal scene loader rejects `.cxrscene` files whose header counts need more bytes than the file has, with `rc=-21` and both sizes in the log. A corrupt texture count (2^29 or more) used to kill the process with SIGTRAP.
 - The Metal scene loader rejects `.cxrscene` files with no vertices or no indices, and draws with `indexCount` 0, with `rc=-21` instead of aborting in zero-length buffer creation or in `drawIndexedPrimitives`.
 - The Metal scene loader rejects `.cxrscene` textures wider or taller than Metal's 16384 limit with `rc=-21` instead of aborting the process in texture creation.

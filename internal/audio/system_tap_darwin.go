@@ -35,7 +35,8 @@ func OpenSystemTap() (*SystemTap, error) {
 
 // ReadStereo10ms reads 480 stereo frames (960 interleaved int16 samples = 10 ms
 // at 48 kHz) into dst. Returns true when a full live frame was read (false when
-// zero-padded due to silence/underrun).
+// zero-padded due to silence/underrun). A backlog left by startup or a host stall
+// is skipped so playout stays near live; sysaudio_ring.h documents the bound.
 func (t *SystemTap) ReadStereo10ms(dst *[FrameSamples10ms * 2]int16) bool {
 	if t == nil {
 		return false
