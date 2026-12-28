@@ -74,9 +74,24 @@ def read_accessor(gltf, bufs, idx):
         arr = np.frombuffer(buf, dtype=dtype, count=count * ncomp, offset=offset)
         arr = arr.reshape((count, ncomp)) if ncomp > 1 else arr.copy()
     else:
-        raw = np.frombuffer(buf, dtype=np.uint8, count=count * stride, offset=offset).reshape((count, stride))
+        # The last strided element needs only elem_bytes, not a full stride.
+        needed = (count - 1) * stride + elem_bytes if count else 0
+        raw_bytes = np.frombuffer(buf, dtype=np.uint8, count=needed, offset=offset)
+        if needed < count * stride:
+            padded = np.zeros(count * stride, dtype=np.uint8)
+            padded[:needed] = raw_bytes
+            raw = padded.reshape((count, stride))
+        else:
+            raw = raw_bytes.reshape((count, stride))
         arr = np.ascontiguousarray(raw[:, :elem_bytes]).view(dtype)
         arr = arr.reshape((count, ncomp)) if ncomp > 1 else arr.reshape((count,))
+    if acc.get("normalized", False):
+        kind = np.dtype(dtype).kind
+        if kind in "iu":
+            max_val = float(np.iinfo(dtype).max)
+            arr = (arr.astype(np.float64) / max_val).astype(np.float32)
+            if kind == "i":
+                np.clip(arr, -1.0, None, out=arr)
     return arr
 
 
@@ -264,9 +279,16 @@ class SceneBaker:
             self.materials.append((bc, met, rough, alpha_cut, em_val, bc_tex, n_tex, mr_tex, flags))
             mat_map.append(mat_idx)
 
-        if not mat_map:
-            mat_map.append(len(self.materials))
-            self.materials.append(([0.8, 0.8, 0.8, 1.0], 0.0, 0.7, 0.0, 0.0, -1, -1, -1, 0))
+        # glTF default material for primitives without one, created lazily
+        # (values match the former no-materials-in-file fallback).
+        default_mat_idx = None
+
+        def default_material():
+            nonlocal default_mat_idx
+            if default_mat_idx is None:
+                default_mat_idx = len(self.materials)
+                self.materials.append(([0.8, 0.8, 0.8, 1.0], 0.0, 0.7, 0.0, 0.0, -1, -1, -1, 0))
+            return default_mat_idx
 
         nodes = gltf.get("nodes", [])
         scene_idx = gltf.get("scene", 0)
@@ -295,8 +317,10 @@ class SceneBaker:
                     idx = read_accessor(gltf, bufs, p["indices"]).astype(np.uint32).reshape(-1)
                 else:
                     idx = np.arange(pos.shape[0], dtype=np.uint32)
-                m_local = p.get("material", 0)
-                mat_i = mat_map[m_local]
+                if "material" in p:
+                    mat_i = mat_map[p["material"]]
+                else:
+                    mat_i = default_material()
                 flags = self.materials[mat_i][8]
                 out.append((pos, nrm, uv, idx, mat_i, flags))
             mesh_cache[midx] = out
