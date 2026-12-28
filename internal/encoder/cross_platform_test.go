@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -751,10 +752,27 @@ func TestAnnexBScannerAUBoundaries(t *testing.T) {
 		{"PPS leads", [][]byte{au(trailR), au(pps, trailR)}},
 		{"prefix SEI leads", [][]byte{au(idr), au(prefixSEI, trailR), au(prefixSEI, trailN)}},
 		{"suffix SEI trails", [][]byte{au(vps, sps, pps, idr, suffixSEI), au(trailR, suffixSEI), au(prefixSEI, trailN, suffixSEI), au(aud, trailR)}},
+		{"EOS, EOB and filler trail", [][]byte{au(idr, nal(38, 0x11)), au(trailR, []byte{36 << 1, 0x01}, []byte{37 << 1, 0x01}), au(vps, sps, pps, idr)}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) { checkScan(t, tc.aus) })
 	}
+
+	// libx265 uses 3-byte start codes after an AU's first NAL; the scanner
+	// normalises them to 4 bytes without moving any boundary.
+	t.Run("3-byte start codes", func(t *testing.T) {
+		want := [][]byte{au(vps, sps, pps, prefixSEI, idr), au(trailR), au(vps, sps, pps, idr)}
+		var stream []byte
+		for _, a := range want {
+			stream = append(stream, a[:4]...)
+			stream = append(stream, bytes.ReplaceAll(a[4:], []byte{0, 0, 0, 1}, []byte{0, 0, 1})...)
+		}
+		for _, chunk := range []int{1, len(stream)} {
+			if got := scanAnnexB(stream, chunk); !slices.EqualFunc(got, want, bytes.Equal) {
+				t.Fatalf("chunk %d:\n got %x\nwant %x", chunk, got, want)
+			}
+		}
+	})
 }
 
 // TestOpenCrossPlatformFallsBackWhenFFmpegUnusable: a detected-but-broken
