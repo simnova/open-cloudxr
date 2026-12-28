@@ -198,6 +198,26 @@ uv run --with numpy --with pillow python3 tools/bake_scene.py --chess-copies 3 -
 ./bench/quest-openxr-bench/build.sh && adb install -r bench/quest-openxr-bench/build/openxr-bench.apk
 ```
 
+#### Optional geometry LOD
+
+LOD is off by default, so the numbers above are for full geometry at native resolution.
+
+- `--lod-error-px 1` simplifies dense opaque meshes while the estimated vertex movement stays within one render pixel. Meshes under 512 triangles, such as flat textured charts, and alpha-tested meshes are never simplified.
+- MetalFX spatial upscaling was evaluated on a branch and is not offered: it did not clearly reduce GPU cost on M1 Max, and it degrades small text.
+
+Medians of 3 interleaved runs of `bench --scene sponza_chess.cxrscene --raster 1792 --bitrate 18 --fov-k 0.35 --frames 450` on an M1 Max that was also running other jobs:
+
+| Mode | Triangles/pair | GPU Mcycles/pair | GPU wall ms/pair | PSNR vs. native |
+|---|---:|---:|---:|---:|
+| Native | 9.38M | 5.23 | 6.45 | – |
+| `--lod-error-px 1` | 4.69M | 4.15 | 6.31 | 54.7 dB |
+| `--lod-error-px 2` | 2.61M | 4.16 | 6.11 | 50.6 dB |
+| MetalFX spatial, not offered (0.67×) | 9.38M | 5.06 | 6.52 | 32.2 dB |
+
+LOD at 1 px saved 21% of GPU cycles in this run and 10% in a repeat under heavier background load. Frame latency barely changes: with less work at a fixed 90 Hz, the GPU spends more time at lower clocks. Cycles come from P-state sampling as in `bench/gpu_cycles.c`, minus an idle-desktop baseline (without subtracting it, the savings are 14% and 10%).
+
+MetalFX *temporal* upscaling is not offered. Its scaler alone (`bench/metalfx_scaler_bench.m`, 1202→1792) used 7.7 Mcycles/pair (range 6.4–8.1), more than the 5.4 of the entire native frame in the same session.
+
 ### 2. Stream Any External WebXR URL on Your Mac GPU (`--url`)
 
 Point `opencloudxr serve --url <https://...>` at **any unmodified public WebXR URL** (Three.js, SparkJS 3D Gaussian Splats, raymarched shaders, Babylon.js, A-Frame). `opencloudxr` launches headless Chromium on your Mac's Metal GPU, injects a zero-dependency **Virtual WebXR 1.0 runtime** (`navigator.xr`) before page scripts execute, hardware-encodes dual `1792×1792` HEVC eyes directly via Apple Silicon VideoToolbox (`WebCodecs`, **zero macOS Screen Recording permissions**), and streams them to Meta Quest 3 with 90 Hz rotational homography reprojection and live 6-DoF controllers:

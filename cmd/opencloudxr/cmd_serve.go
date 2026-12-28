@@ -121,6 +121,18 @@ func advertisedWebTransportURL(ip net.IP, wtAddr string) string {
 	return transport.WebTransportURL(ip.String(), port)
 }
 
+// resolveSceneOptions validates --lod-error-px for serve and bench.
+func resolveSceneOptions(lodErrorPx float64, scenePath string) (encoder.SceneOptions, error) {
+	opts := encoder.SceneOptions{LODErrorPx: lodErrorPx}
+	if err := opts.Validate(); err != nil {
+		return encoder.SceneOptions{}, fmt.Errorf("--lod-error-px: %w", err)
+	}
+	if lodErrorPx > 0 && scenePath == "" {
+		return encoder.SceneOptions{}, fmt.Errorf("--lod-error-px requires --scene")
+	}
+	return opts, nil
+}
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	httpAddr := fs.String("http", ":8080", "TCP address for embedded WebXR viewer and /api/status")
@@ -131,6 +143,7 @@ func runServe(args []string) error {
 	foveation := fs.String("foveation", "auto", "Foveation policy: auto, fixed, eye, off")
 	testPattern := fs.Bool("test-pattern", false, "Encode and stream live 6-DoF 3D Metal stereo frames via VideoToolbox")
 	scenePath := fs.String("scene", "", "Path to a baked .cxrscene PBR world (e.g. Sponza + ABeautifulGame) rendered on Metal 4x MSAA HDR")
+	lodErrorPx := fs.Float64("lod-error-px", 0, "Geometry LOD for --scene: simplify dense meshes while vertices move at most this many render pixels, 0..8 (0 = full geometry)")
 	targetURL := fs.String("url", "", "External WebXR URL rendered on host GPU via Chromium and reprojected to Quest 3")
 	chromeBin := fs.String("chrome-bin", "", "Optional explicit path to Chrome/Chromium binary for --url mode")
 	visibleChrome := fs.Bool("visible", false, "Show host Chromium window in --url mode (default: headless)")
@@ -156,6 +169,10 @@ func runServe(args []string) error {
 	}
 	if *assetCacheMaxMB < 0 {
 		return fmt.Errorf("--asset-cache-max-mb must be >= 0")
+	}
+	sceneOpts, err := resolveSceneOptions(*lodErrorPx, *scenePath)
+	if err != nil {
+		return err
 	}
 	if (*certFile != "") != (*keyFile != "") {
 		return fmt.Errorf("--cert and --key must be set together")
@@ -535,7 +552,7 @@ func runServe(args []string) error {
 
 		useScene := false
 		if *scenePath != "" {
-			if loadErr := enc.LoadScene(*scenePath); loadErr != nil {
+			if loadErr := enc.LoadSceneWithOptions(*scenePath, sceneOpts); loadErr != nil {
 				_ = srv.Shutdown(context.Background())
 				return fmt.Errorf("load Metal PBR scene: %w", loadErr)
 			}
@@ -636,6 +653,9 @@ func runServe(args []string) error {
 		}
 	case *scenePath != "":
 		fmt.Printf("  VideoToolbox:      Metal 4x MSAA HDR PBR scene (%s) render %dx%d encode %dx%d @ 90 Hz (%d Mbps/eye)\n", *scenePath, renderW, renderH, encW, encH, *bitrate)
+		if sceneOpts.LODErrorPx > 0 {
+			fmt.Printf("  Geometry LOD:      up to %g px error\n", sceneOpts.LODErrorPx)
+		}
 	case *testPattern:
 		fmt.Printf("  VideoToolbox:      live 6-DoF 3D Metal stereo demo %dx%d @ 90 Hz (%d Mbps/eye)\n", encW, encH, *bitrate)
 	}

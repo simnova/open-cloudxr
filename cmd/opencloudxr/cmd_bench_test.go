@@ -858,3 +858,116 @@ func TestRunBenchMarkdownCompare(t *testing.T) {
 		t.Fatalf("multi-run markdown missing Runs line:\n%s", multiOut)
 	}
 }
+
+func TestRunBenchSceneFlagValidation(t *testing.T) {
+	skip := []string{"--skip-video", "--skip-audio", "--skip-wire"}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"lod without scene", []string{"--lod-error-px", "1"}, "requires --scene"},
+		{"lod negative", []string{"--scene", "x", "--lod-error-px", "-1"}, "--lod-error-px"},
+		{"lod too large", []string{"--scene", "x", "--lod-error-px", "9"}, "--lod-error-px"},
+		{"lod NaN", []string{"--scene", "x", "--lod-error-px", "NaN"}, "--lod-error-px"},
+		{"fov-k NaN", []string{"--fov-k", "NaN"}, "--fov-k"},
+		{"fov-k negative", []string{"--fov-k", "-0.3"}, "--fov-k"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := runBench(append(tc.args, skip...))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+	missing := filepath.Join(t.TempDir(), "missing.cxrscene")
+	if err := runBench([]string{"--scene", missing, "--skip-audio", "--skip-wire"}); err == nil || !strings.Contains(err.Error(), "--scene") {
+		t.Fatalf("missing scene file: err = %v", err)
+	}
+}
+
+func TestResolveBenchFovK(t *testing.T) {
+	for _, tc := range []struct {
+		flag  float64
+		scene bool
+		want  float64
+	}{
+		{-1, false, 0.30}, {-1, true, 0}, {0, false, 0}, {0.35, true, 0.35}, {0.2, false, 0.2},
+	} {
+		if got := resolveBenchFovK(tc.flag, tc.scene); got != tc.want {
+			t.Errorf("resolveBenchFovK(%v, %v) = %v, want %v", tc.flag, tc.scene, got, tc.want)
+		}
+	}
+}
+
+func testSceneReport() BenchReport {
+	r := testBaselineReport()
+	r.Video.Scene = "sponza.cxrscene"
+	r.Video.InternalRes = "1792x1792"
+	r.Video.OutputRes = "1792x1792"
+	r.Video.EncodeRes = "1536x1536"
+	r.Video.FovK = 0.35
+	r.Video.GPUEye0MeanMs = 2.25
+	r.Video.GPUEye1MeanMs = 2.5
+	r.Video.GPUPairMeanMs = 4.75
+	r.Video.GPUPairWallMs = 3.125
+	r.Video.LODErrorPx = 1.5
+	r.Video.TrisPerPair = 1.25e6
+	return r
+}
+
+func TestBenchSceneReportRendering(t *testing.T) {
+	r := testSceneReport()
+	tbl, md := formatBenchTable(r), formatBenchMarkdown(r)
+	for _, out := range []string{tbl, md} {
+		for _, want := range []string{"sponza.cxrscene", "1792x1792", "1536x1536", "0.35", "2.25", "2.50", "4.75", "3.12", "1.25M tris/pair", "1.5 px"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("output missing %q:\n%s", want, out)
+			}
+		}
+	}
+}
+
+func TestBenchLegacyReportOmitsSceneFields(t *testing.T) {
+	r := testBaselineReport()
+	raw, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"scene", "internal_res", "output_res", "encode_res", "fov_k", "gpu_eye0_mean_ms", "gpu_eye1_mean_ms", "gpu_pair_mean_ms", "gpu_pair_wall_ms", "lod_error_px", "tris_per_pair"} {
+		if strings.Contains(string(raw), `"`+key+`"`) {
+			t.Errorf("legacy JSON must omit %q: %s", key, raw)
+		}
+	}
+	if out := formatBenchTable(r) + formatBenchMarkdown(r); strings.Contains(out, "GPU time") || strings.Contains(out, "Scene") {
+		t.Errorf("legacy output must not contain scene rows:\n%s", out)
+	}
+}
+
+func TestAggregateBenchRunsScene(t *testing.T) {
+	a, b, c := testSceneReport(), testSceneReport(), testSceneReport()
+	b.Video.GPUPairMeanMs = 6
+	c.Video.GPUPairMeanMs = 5
+	agg := aggregateBenchRuns([]BenchReport{a, b, c})
+	v := agg.Video
+	if v.Scene != a.Video.Scene || v.InternalRes != a.Video.InternalRes ||
+		v.EncodeRes != a.Video.EncodeRes || v.FovK != a.Video.FovK || v.GPUPairMeanMs != 5 ||
+		v.GPUPairWallMs != 3.125 || v.LODErrorPx != 1.5 || v.TrisPerPair != 1.25e6 {
+		t.Fatalf("scene fields not aggregated: %+v", v)
+	}
+	found := false
+	for _, m := range agg.RunStats.Metrics {
+		found = found || m.Name == "video.gpu_pair_mean_ms"
+	}
+	if !found {
+		t.Fatal("run stats missing video.gpu_pair_mean_ms")
+	}
+}
+
+func TestBenchVerdictFailsWhenSceneDidNotRun(t *testing.T) {
+	r := BenchReport{OK: true, Video: BenchVideo{Scene: "s.cxrscene", Reason: "boom"}, Audio: BenchAudio{Skipped: true}}
+	finalizeBenchVerdict(&r)
+	if r.OK || len(r.Notes) != 1 || !strings.Contains(r.Notes[0], "boom") {
+		t.Fatalf("expected failed verdict with reason, got OK=%v notes=%v", r.OK, r.Notes)
+	}
+}

@@ -181,9 +181,57 @@ int cloudxr_demo_render_submit(cloudxr_demo_t d, q72e_t e, uint64_t pair_id,
 // Sponza + ABeautifulGame with 4x MSAA HDR, 2048px PCF shadow map, 16x Aniso
 // PBR, 6 dynamic torch lights, 3D IWSDK hands/lasers, and foveated NV12 resolve).
 typedef struct cloudxr_scene *cloudxr_scene_t;
+
+typedef struct cloudxr_scene_stats {
+  int      internal_w;       // 4x MSAA HDR render size
+  int      internal_h;
+  int      output_w;         // full raster size fed to the resolve
+  int      output_h;
+  int      enc_w;            // NV12 / HEVC size
+  int      enc_h;
+  uint64_t rendered_pairs;
+  // Per-eye command buffer GPU durations (render + resolve).
+  // Eye 0 of the first pair also includes the one-time shadow map build.
+  double   gpu_eye0_last_ms;
+  double   gpu_eye1_last_ms;
+  double   gpu_eye0_sum_ms;
+  double   gpu_eye1_sum_ms;
+  // First GPU start to last GPU end of a pair. Below eye0 + eye1 when the GPU
+  // overlaps eye 1's vertex work with eye 0's fragment work.
+  double   gpu_pair_wall_sum_ms;
+  // Per-stage sums over both eyes; only filled with stage timing enabled.
+  int      stage_timing;
+  double   stage_vertex_sum_ms;   // vertex + tiling
+  double   stage_fragment_sum_ms; // fragment + MSAA resolve
+  double   stage_upscale_sum_ms;  // fragment end to NV12 resolve start
+  double   stage_resolve_sum_ms;  // NV12 resolve compute
+  // Geometry LOD.
+  float    lod_error_px;     // 0 = off
+  double   lod_build_ms;     // load-time cost
+  uint64_t submitted_tris;   // scene triangles submitted, summed over eyes and pairs
+} cloudxr_scene_stats_t;
+
 // enc_w/enc_h 0 = NV12 pool matches the raster. Nonzero keeps the 4x MSAA HDR
 // render target at the raster and writes NV12 at enc_w x enc_h.
 int cloudxr_scene_create(int raster, int enc_w, int enc_h, const char *scene_path, const char *metal_src, cloudxr_scene_t *out);
+// lod_error_px > 0 enables geometry LOD for dense opaque meshes: each uses the
+// coarsest level whose vertices move at most that many render pixels. 0 = off.
+int cloudxr_scene_create_ex(int raster, int enc_w, int enc_h,
+                            const char *scene_path, const char *metal_src,
+                            float lod_error_px,
+                            cloudxr_scene_t *out);
+// Thread-safe telemetry snapshot. Returns 0 on success, -1 on bad args.
+int cloudxr_scene_get_stats(cloudxr_scene_t sc, cloudxr_scene_stats_t *out);
+// Enables per-stage GPU timestamps (diagnostics). Call before the first render.
+// Returns 0 on success, -1 on bad args, -2 if the GPU cannot sample timestamps.
+int cloudxr_scene_enable_stage_timing(cloudxr_scene_t sc);
+// Copies the last rendered NV12 luma plane tightly packed (enc_w * enc_h bytes).
+// Do not call while another thread is in cloudxr_scene_render_submit.
+// Returns 0 on success, -1 bad args, -2 no frame rendered yet, -3 dst_cap too
+// small (out_w/out_h are still set), -4 pixel buffer lock failure.
+int cloudxr_scene_copy_last_luma(cloudxr_scene_t sc, int eye,
+                                 uint8_t *dst, size_t dst_cap,
+                                 int *out_w, int *out_h);
 void cloudxr_scene_destroy(cloudxr_scene_t sc);
 int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
                                 int64_t pts_us,

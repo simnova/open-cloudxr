@@ -16,13 +16,23 @@
 #import <CoreVideo/CVMetalTextureCache.h>
 #import <simd/simd.h>
 #import <math.h>
+#import <os/lock.h>
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
 #import "dualvt.h"
+#import "scene_lod.h"
 
 #define SCENE_POOL_N 4
 #define SHADOW_DIM   2048
+
+// Timestamp sample slots for one eye.
+enum {
+    STAGE_VERTEX_START, STAGE_VERTEX_END,
+    STAGE_FRAGMENT_START, STAGE_FRAGMENT_END,
+    STAGE_RESOLVE_START, STAGE_RESOLVE_END,
+    STAGE_SAMPLES
+};
 
 typedef struct {
     char     magic[4];
@@ -34,15 +44,6 @@ typedef struct {
     uint32_t numTextures;
     uint32_t reserved;
 } cxr_header_t;
-
-typedef struct {
-    uint32_t firstIndex;
-    uint32_t indexCount;
-    int32_t  materialIndex;
-    uint32_t flags;
-    float    aabbMin[3];
-    float    aabbMax[3];
-} cxr_draw_t;
 
 typedef struct {
     float   baseColor[4];
@@ -109,7 +110,8 @@ typedef struct {
 
 struct cloudxr_scene {
     int encW, encH;
-    int renderW, renderH;
+    int renderW, renderH; // 4x MSAA HDR render size (the full raster)
+    int outputW, outputH; // full raster size sampled by the resolve
     uint32_t numDraws;
     uint32_t numOpaqueDraws;
     uint32_t numMaterials;
@@ -118,6 +120,11 @@ struct cloudxr_scene {
 
     cxr_draw_t *draws;
     cxr_mat_t  *mats;
+
+    // Optional geometry LOD: NULL when off, else one entry per opaque draw.
+    float            lodErrorPx;
+    cxr_draw_lods_t *lods;
+    uint8_t         *lodLevel; // current level per opaque draw; 0 = full detail
 
     id<MTLDevice>        dev;
     id<MTLCommandQueue>  cmdq;
@@ -150,6 +157,10 @@ struct cloudxr_scene {
     id<MTLTexture> msaaDepth[2];
     id<MTLTexture> resolvedDepth[2];
 
+    // Optional per-stage timestamps, STAGE_SAMPLES per eye. A pair completes
+    // before the next one is encoded, so one set of samples is enough.
+    id<MTLCounterSampleBuffer> stageSamples;
+
     CVMetalTextureCacheRef texCache;
     CVPixelBufferRef       pool[2][SCENE_POOL_N];
     uint32_t               slotIdx;
@@ -160,6 +171,11 @@ struct cloudxr_scene {
     simd_float4            cachedSelMisc[2];
     float                  lastHoverTrigger[2];
     float                  lastHoverSqueeze[2];
+
+    os_unfair_lock         statsLock; // guards lastPoolIdx, hasLastFrame, stats
+    uint32_t               lastPoolIdx;
+    int                    hasLastFrame;
+    cloudxr_scene_stats_t  stats;
 };
 
 static CVPixelBufferRef scene_make_nv12(int w, int h) {
@@ -262,6 +278,41 @@ static inline int aabb_in_frustum(const float mn[3], const float mx[3], const si
     return 1;
 }
 
+// Upper estimate of render pixels per meter at the nearest point of a box.
+static float pixels_per_meter(const cxr_draw_t *dr, const float *c2w, const float *proj,
+                              int w, int h, float lift) {
+    simd_float3 cam = simd_make_float3(c2w[12], c2w[13], c2w[14]);
+    simd_float3 mn = simd_make_float3(dr->aabbMin[0], dr->aabbMin[1], dr->aabbMin[2]);
+    simd_float3 mx = simd_make_float3(dr->aabbMax[0], dr->aabbMax[1], dr->aabbMax[2]);
+    float dist = simd_length(simd_clamp(cam, mn, mx) - cam) - lift;
+    if (dist < 0.05f) return INFINITY;
+    float focal = 0.5f * fmaxf(fabsf(proj[0]) * (float)w, fabsf(proj[5]) * (float)h);
+    // Perspective stretches off-axis detail by up to 1/cos^2 of the view angle.
+    simd_float3 toBox = (mn + mx) * 0.5f - cam;
+    simd_float3 fwd = -simd_make_float3(c2w[8], c2w[9], c2w[10]);
+    float c = simd_dot(toBox, fwd) / fmaxf(simd_length(toBox) * simd_length(fwd), 1e-6f);
+    c = fmaxf(c, 0.35f);
+    return focal / (dist * c * c);
+}
+
+// Picks one level per opaque draw for both eyes, so stereo views match. lift is
+// how far a grabbed object may have moved from its box.
+static void select_lods(struct cloudxr_scene *sc, const float *const c2ws[2], const float *const projs[2], float lift) {
+    for (uint32_t d = 0; d < sc->numOpaqueDraws; d++) {
+        const cxr_draw_lods_t *l = &sc->lods[d];
+        if (l->count == 0) continue;
+        float ppm = fmaxf(pixels_per_meter(&sc->draws[d], c2ws[0], projs[0], sc->renderW, sc->renderH, lift),
+                          pixels_per_meter(&sc->draws[d], c2ws[1], projs[1], sc->renderW, sc->renderH, lift));
+        uint32_t cur = sc->lodLevel[d], want = 0;
+        for (uint32_t k = 1; k <= l->count; k++) {
+            // Going coarser needs a 15% margin, so head sway does not flip levels.
+            float limit = (k > cur) ? 0.85f * sc->lodErrorPx : sc->lodErrorPx;
+            if (l->level[k - 1].errorM * ppm <= limit) want = k;
+        }
+        sc->lodLevel[d] = (uint8_t)want;
+    }
+}
+
 static simd_float4x4 make_segment_model(simd_float3 a, simd_float3 b, float radius) {
     simd_float3 diff = b - a;
     float len = simd_length(diff);
@@ -316,8 +367,16 @@ static id<MTLTexture> make_solid_tex(id<MTLDevice> dev, uint8_t r, uint8_t g, ui
 }
 
 int cloudxr_scene_create(int raster, int encW, int encH, const char *scene_path, const char *metal_src, cloudxr_scene_t *out) {
+    return cloudxr_scene_create_ex(raster, encW, encH, scene_path, metal_src, 0.0f, out);
+}
+
+int cloudxr_scene_create_ex(int raster, int encW, int encH,
+                            const char *scene_path, const char *metal_src,
+                            float lod_error_px,
+                            cloudxr_scene_t *out) {
     if (!out || !scene_path || !metal_src) return -1;
     *out = NULL;
+    if (!(lod_error_px >= 0.0f) || isinf(lod_error_px)) return -1;
     int renderW = 0, renderH = 0;
     if (q72e_raster_dims(raster, &renderW, &renderH) != 0) return -1;
     // 0,0 keeps NV12 matched to the raster (foveation off / other sizes).
@@ -378,8 +437,8 @@ int cloudxr_scene_create(int raster, int encW, int encH, const char *scene_path,
         sc->encH = encH;
         // 4x MSAA HDR stays at the full raster (1792x1792 when foveated encode
         // is 1536x1536). Memoryless TBDR attachments; Möbius resolve writes NV12.
-        sc->renderW = renderW;
-        sc->renderH = renderH;
+        sc->renderW = sc->outputW = renderW;
+        sc->renderH = sc->outputH = renderH;
         sc->numDraws = hdr.numDraws;
         sc->numMaterials = hdr.numMaterials;
         sc->numTextures = hdr.numTextures;
@@ -406,7 +465,8 @@ int cloudxr_scene_create(int raster, int encW, int encH, const char *scene_path,
                 free(sc->draws);
                 sc->draws = sorted;
             } else {
-                sc->numOpaqueDraws = sc->numDraws;
+                free(vData); free(iData); fclose(fp); cloudxr_scene_destroy(sc);
+                return -20;
             }
         } else {
             sc->numOpaqueDraws = sc->numDraws;
@@ -414,10 +474,46 @@ int cloudxr_scene_create(int raster, int encW, int encH, const char *scene_path,
         sc->dev = dev;
         sc->cmdq = cmdq;
 
+        cxr_lod_set_t lodSet;
+        memset(&lodSet, 0, sizeof(lodSet));
+        double lodBuildMs = 0.0;
+        if (lod_error_px > 0.0f) {
+            CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+            // Masked draws keep full detail: their alpha edges are the silhouette.
+            if (cxr_lods_build((const float *)vData, hdr.numVertices, (const uint32_t *)iData, hdr.numIndices,
+                               sc->draws, sc->numOpaqueDraws, &lodSet) != 0) {
+                free(vData); free(iData); fclose(fp); cloudxr_scene_destroy(sc);
+                return -18;
+            }
+            lodBuildMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+            sc->lodLevel = (uint8_t *)calloc(MAX(sc->numOpaqueDraws, 1u), 1);
+            if (!sc->lodLevel) {
+                cxr_lods_free(&lodSet);
+                free(vData); free(iData); fclose(fp); cloudxr_scene_destroy(sc);
+                return -18;
+            }
+            sc->lodErrorPx = lod_error_px;
+            sc->lods = lodSet.draws; // owned by the scene from here on
+            lodSet.draws = NULL;
+        }
+
         // Stage vertex & index buffers into GPU-private Apple Silicon memory for peak vertex throughput
-        id<MTLBuffer> vbStage = [dev newBufferWithBytes:vData length:vBytes options:MTLResourceStorageModeShared];
-        id<MTLBuffer> ibStage = [dev newBufferWithBytes:iData length:iBytes options:MTLResourceStorageModeShared];
+        const size_t vBase = vBytes, iBase = iBytes;
+        vBytes += (size_t)lodSet.numVerts * CXR_VERTEX_FLOATS * sizeof(float);
+        iBytes += (size_t)lodSet.numIndices * sizeof(uint32_t);
+        id<MTLBuffer> vbStage = [dev newBufferWithLength:vBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> ibStage = [dev newBufferWithLength:iBytes options:MTLResourceStorageModeShared];
+        if (vbStage && ibStage) {
+            memcpy(vbStage.contents, vData, vBase);
+            memcpy(ibStage.contents, iData, iBase);
+            if (lodSet.numIndices > 0) {
+                memcpy((uint8_t *)vbStage.contents + vBase, lodSet.verts, vBytes - vBase);
+                memcpy((uint8_t *)ibStage.contents + iBase, lodSet.indices, iBytes - iBase);
+            }
+        }
+        cxr_lods_free(&lodSet);
         free(vData); free(iData);
+        if (!vbStage || !ibStage) { fclose(fp); cloudxr_scene_destroy(sc); return -19; }
         sc->vb = [dev newBufferWithLength:vBytes options:MTLResourceStorageModePrivate];
         sc->ib = [dev newBufferWithLength:iBytes options:MTLResourceStorageModePrivate];
         sc->handVB = build_unit_cylinder_vb(dev, &sc->handVertCount);
@@ -584,6 +680,14 @@ int cloudxr_scene_create(int raster, int encW, int encH, const char *scene_path,
         fprintf(stderr, "cloudxr_scene: loaded %s (%u tris, %u draws, %u mats, %u tex) -> %dx%d 4xMSAA HDR -> %dx%d NV12\n",
                 scene_path, sc->numTris, sc->numDraws, sc->numMaterials, sc->numTextures,
                 sc->renderW, sc->renderH, sc->encW, sc->encH);
+        sc->stats.internal_w = sc->renderW;
+        sc->stats.internal_h = sc->renderH;
+        sc->stats.output_w = sc->outputW;
+        sc->stats.output_h = sc->outputH;
+        sc->stats.enc_w = sc->encW;
+        sc->stats.enc_h = sc->encH;
+        sc->stats.lod_error_px = sc->lodErrorPx;
+        sc->stats.lod_build_ms = lodBuildMs;
         *out = sc;
         return 0;
     }
@@ -602,6 +706,7 @@ void cloudxr_scene_destroy(cloudxr_scene_t sc) {
             sc->resolvedDepth[eye] = nil;
         }
         if (sc->texCache) { CVMetalTextureCacheFlush(sc->texCache, 0); CFRelease(sc->texCache); sc->texCache = NULL; }
+        sc->stageSamples = nil;
         sc->shadowDepth = nil;
         sc->textures = nil;
         sc->vb = nil; sc->ib = nil; sc->handVB = nil;
@@ -612,6 +717,8 @@ void cloudxr_scene_destroy(cloudxr_scene_t sc) {
         sc->cmdq = nil; sc->dev = nil;
         free(sc->draws);
         free(sc->mats);
+        free(sc->lods);
+        free(sc->lodLevel);
         free(sc);
     }
 }
@@ -702,7 +809,14 @@ static int encode_eye_resolve(struct cloudxr_scene *sc, id<MTLCommandBuffer> cb,
     ru.params        = simd_make_float4(tSec, (float)sc->encW, (float)sc->encH, fovK);
     ru.center        = simd_make_float4(cx, cy, 0.09f, 1.12f); // subtle server-side CAS + clean exposure
 
-    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    MTLComputePassDescriptor *cp = [MTLComputePassDescriptor computePassDescriptor];
+    if (sc->stageSamples) {
+        NSUInteger base = (NSUInteger)eye * STAGE_SAMPLES;
+        cp.sampleBufferAttachments[0].sampleBuffer = sc->stageSamples;
+        cp.sampleBufferAttachments[0].startOfEncoderSampleIndex = base + STAGE_RESOLVE_START;
+        cp.sampleBufferAttachments[0].endOfEncoderSampleIndex = base + STAGE_RESOLVE_END;
+    }
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDescriptor:cp];
     [ce setComputePipelineState:sc->resolvePSO];
     [ce setTexture:sc->resolvedHDR[eye] atIndex:0];
     [ce setTexture:texY atIndex:1];
@@ -719,6 +833,117 @@ static int encode_eye_resolve(struct cloudxr_scene *sc, id<MTLCommandBuffer> cb,
     CFRelease(uvRef);
     CFRelease(yRef);
     return 0;
+}
+
+static double gpu_duration_ms(id<MTLCommandBuffer> cb) {
+    CFTimeInterval t0 = cb.GPUStartTime, t1 = cb.GPUEndTime;
+    return (t0 > 0.0 && t1 > t0) ? (t1 - t0) * 1000.0 : 0.0;
+}
+
+int cloudxr_scene_enable_stage_timing(cloudxr_scene_t sc) {
+    if (!sc) return -1;
+    if (sc->stageSamples) return 0;
+    @autoreleasepool {
+        if (![sc->dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) return -2;
+        id<MTLCounterSet> timestamps = nil;
+        for (id<MTLCounterSet> cs in sc->dev.counterSets) {
+            if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) timestamps = cs;
+        }
+        if (!timestamps) return -2;
+        MTLCounterSampleBufferDescriptor *sbd = [[MTLCounterSampleBufferDescriptor alloc] init];
+        sbd.counterSet = timestamps;
+        sbd.storageMode = MTLStorageModeShared;
+        sbd.sampleCount = 2 * STAGE_SAMPLES;
+        sc->stageSamples = [sc->dev newCounterSampleBufferWithDescriptor:sbd error:nil];
+        if (!sc->stageSamples) return -2;
+        os_unfair_lock_lock(&sc->statsLock);
+        sc->stats.stage_timing = 1;
+        os_unfair_lock_unlock(&sc->statsLock);
+        return 0;
+    }
+}
+
+// Sums stage durations over both eyes into out[4] = vertex, fragment, upscale,
+// resolve. Apple GPU timestamps are in nanoseconds.
+static void read_stage_ms(struct cloudxr_scene *sc, double out[4]) {
+    memset(out, 0, 4 * sizeof(double));
+    if (!sc->stageSamples) return;
+    NSData *data = [sc->stageSamples resolveCounterRange:NSMakeRange(0, 2 * STAGE_SAMPLES)];
+    if (data.length < 2 * STAGE_SAMPLES * sizeof(MTLCounterResultTimestamp)) return;
+    const MTLCounterResultTimestamp *ts = (const MTLCounterResultTimestamp *)data.bytes;
+    static const int spans[4][2] = {
+        { STAGE_VERTEX_START, STAGE_VERTEX_END },
+        { STAGE_FRAGMENT_START, STAGE_FRAGMENT_END },
+        { STAGE_FRAGMENT_END, STAGE_RESOLVE_START },
+        { STAGE_RESOLVE_START, STAGE_RESOLVE_END },
+    };
+    for (int eye = 0; eye < 2; eye++, ts += STAGE_SAMPLES) {
+        for (int s = 0; s < 4; s++) {
+            uint64_t a = ts[spans[s][0]].timestamp, b = ts[spans[s][1]].timestamp;
+            if (a != MTLCounterErrorValue && b != MTLCounterErrorValue && b > a) {
+                out[s] += (double)(b - a) * 1e-6;
+            }
+        }
+    }
+}
+
+// Both command buffers must have completed.
+static void scene_record_frame(struct cloudxr_scene *sc, uint32_t idx,
+                               id<MTLCommandBuffer> cb0, id<MTLCommandBuffer> cb1,
+                               uint64_t submittedTris) {
+    double ms0 = gpu_duration_ms(cb0), ms1 = gpu_duration_ms(cb1);
+    double wall = 0.0;
+    if (ms0 > 0.0 && ms1 > 0.0) wall = (MAX(cb0.GPUEndTime, cb1.GPUEndTime) - MIN(cb0.GPUStartTime, cb1.GPUStartTime)) * 1000.0;
+    double stage[4];
+    read_stage_ms(sc, stage);
+    os_unfair_lock_lock(&sc->statsLock);
+    sc->stats.gpu_eye0_last_ms = ms0;
+    sc->stats.gpu_eye1_last_ms = ms1;
+    sc->stats.gpu_eye0_sum_ms += ms0;
+    sc->stats.gpu_eye1_sum_ms += ms1;
+    sc->stats.gpu_pair_wall_sum_ms += wall;
+    sc->stats.submitted_tris += submittedTris;
+    sc->stats.stage_vertex_sum_ms += stage[0];
+    sc->stats.stage_fragment_sum_ms += stage[1];
+    sc->stats.stage_upscale_sum_ms += stage[2];
+    sc->stats.stage_resolve_sum_ms += stage[3];
+    sc->stats.rendered_pairs++;
+    sc->lastPoolIdx = idx;
+    sc->hasLastFrame = 1;
+    os_unfair_lock_unlock(&sc->statsLock);
+}
+
+int cloudxr_scene_get_stats(cloudxr_scene_t sc, cloudxr_scene_stats_t *out) {
+    if (!sc || !out) return -1;
+    os_unfair_lock_lock(&sc->statsLock);
+    *out = sc->stats;
+    os_unfair_lock_unlock(&sc->statsLock);
+    return 0;
+}
+
+int cloudxr_scene_copy_last_luma(cloudxr_scene_t sc, int eye,
+                                 uint8_t *dst, size_t dst_cap,
+                                 int *out_w, int *out_h) {
+    if (!sc || !dst || !out_w || !out_h || eye < 0 || eye > 1) return -1;
+    *out_w = sc->encW;
+    *out_h = sc->encH;
+    os_unfair_lock_lock(&sc->statsLock);
+    uint32_t idx = sc->lastPoolIdx;
+    int has = sc->hasLastFrame;
+    os_unfair_lock_unlock(&sc->statsLock);
+    if (!has) return -2;
+    size_t w = (size_t)sc->encW, h = (size_t)sc->encH;
+    if (dst_cap < w * h) return -3;
+
+    CVPixelBufferRef pb = sc->pool[eye][idx];
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return -4;
+    const uint8_t *src = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    if (src) {
+        for (size_t y = 0; y < h; y++) memcpy(dst + y * w, src + y * stride, w);
+    }
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    return src ? 0 : -4;
 }
 
 int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
@@ -870,6 +1095,10 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
         const float *projs[2] = { left_proj, right_proj };
         simd_float4x4 invVPs[2];
         simd_float3   camPositions[2];
+        uint64_t      submittedTris = 0;
+        if (sc->lods) {
+            select_lods(sc, c2ws, projs, 0.22f * fmaxf(selMisc[0].y, selMisc[1].y)); // 0.22 m: grab lift in pbr_vert
+        }
         for (int eye = 0; eye < 2; eye++) {
             simd_float4x4 V  = view_from_c2w(c2ws[eye]);
             simd_float4x4 P  = mat4_from_gl_proj_to_metal(projs[eye]);
@@ -890,6 +1119,15 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
             rp.depthAttachment.loadAction = MTLLoadActionClear;
             rp.depthAttachment.clearDepth = 1.0;
             rp.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
+
+            if (sc->stageSamples) {
+                NSUInteger base = (NSUInteger)eye * STAGE_SAMPLES;
+                rp.sampleBufferAttachments[0].sampleBuffer = sc->stageSamples;
+                rp.sampleBufferAttachments[0].startOfVertexSampleIndex = base + STAGE_VERTEX_START;
+                rp.sampleBufferAttachments[0].endOfVertexSampleIndex = base + STAGE_VERTEX_END;
+                rp.sampleBufferAttachments[0].startOfFragmentSampleIndex = base + STAGE_FRAGMENT_START;
+                rp.sampleBufferAttachments[0].endOfFragmentSampleIndex = base + STAGE_FRAGMENT_END;
+            }
 
             id<MTLRenderCommandEncoder> re = [cb[eye] renderCommandEncoderWithDescriptor:rp];
 
@@ -941,11 +1179,18 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
                     [re setFragmentTexture:(m->normalTex >= 0)    ? sc->textures[(NSUInteger)m->normalTex]    : sc->dummyNormal atIndex:1];
                     [re setFragmentTexture:(m->mrTex >= 0)        ? sc->textures[(NSUInteger)m->mrTex]        : sc->dummyWhite atIndex:2];
                 }
+                uint32_t firstIndex = dr->firstIndex, indexCount = dr->indexCount;
+                if (sc->lods && d < sc->numOpaqueDraws && sc->lodLevel[d] > 0) {
+                    const cxr_lod_t *lod = &sc->lods[d].level[sc->lodLevel[d] - 1];
+                    firstIndex = lod->firstIndex;
+                    indexCount = lod->indexCount;
+                }
+                submittedTris += indexCount / 3;
                 [re drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                                indexCount:dr->indexCount
+                                indexCount:indexCount
                                  indexType:MTLIndexTypeUInt32
                                indexBuffer:sc->ib
-                         indexBufferOffset:(NSUInteger)dr->firstIndex * 4];
+                         indexBufferOffset:(NSUInteger)firstIndex * 4];
             }
 
             // 2b. Sky dome drawn AFTER opaque/masked geometry (Early-Z skips 85% occluded pixels!)
@@ -982,6 +1227,7 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
         // As soon as Eye 0 GPU finishes (~4 ms), Eye 0 immediately kicks hevc.rtvc
         // on Media Engine 0 while Metal simultaneously renders Eye 1 (cb[1]).
         if (encode_eye_resolve(sc, cb[1], 1, pbR, scene, invVPs[1], lightVP, camPositions[1], sunDir) != 0) {
+            [cb[0] waitUntilCompleted]; // eye 0 still writes this slot's pixels and timestamps
             return -3;
         }
         [cb[1] commit];
@@ -997,6 +1243,7 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
         }
 
         [cb[1] waitUntilCompleted];
+        scene_record_frame(sc, idx, cb[0], cb[1], submittedTris);
         if ((idx & 3u) == 0u) {
             CVMetalTextureCacheFlush(sc->texCache, 0);
         }

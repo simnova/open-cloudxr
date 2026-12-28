@@ -6,7 +6,10 @@
 // the single executable.
 package encoder
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // ErrUnsupportedPlatform is returned on hosts whose native GPU encoder backend
 // has not been implemented yet. macOS (Apple Silicon Metal + VideoToolbox) is
@@ -155,6 +158,94 @@ type DemoSceneParams struct {
 	TeleZ      float32
 	TeleActive bool
 	Hands      [2]HandState // 0 = left, 1 = right
+}
+
+// SceneOptions configures how a .cxrscene is rendered. The zero value is native
+// resolution with full geometry.
+type SceneOptions struct {
+	// LODErrorPx > 0 lets dense opaque meshes use simplified geometry whose
+	// vertices move at most about this many render pixels. 0 = full geometry.
+	LODErrorPx float64
+}
+
+// MaxLODErrorPx bounds SceneOptions.LODErrorPx; more is visibly wrong.
+const MaxLODErrorPx = 8
+
+// Validate checks the LOD error.
+func (o SceneOptions) Validate() error {
+	// Written as a negated range so NaN is rejected too.
+	if !(o.LODErrorPx >= 0 && o.LODErrorPx <= MaxLODErrorPx) {
+		return fmt.Errorf("encoder: LOD error must be in [0, %d] pixels, got %v", MaxLODErrorPx, o.LODErrorPx)
+	}
+	return nil
+}
+
+// SceneStats snapshots .cxrscene renderer dimensions and
+// per-eye GPU timing. Each eye's GPU time covers render and
+// NV12 resolve; eye 0 of the first pair also includes the shadow map build.
+type SceneStats struct {
+	InternalW     int     `json:"internal_w"`
+	InternalH     int     `json:"internal_h"`
+	OutputW       int     `json:"output_w"`
+	OutputH       int     `json:"output_h"`
+	EncW          int     `json:"enc_w"`
+	EncH          int     `json:"enc_h"`
+	RenderedPairs uint64  `json:"rendered_pairs"`
+	GPUEye0LastMs float64 `json:"gpu_eye0_last_ms"`
+	GPUEye1LastMs float64 `json:"gpu_eye1_last_ms"`
+	GPUEye0SumMs  float64 `json:"gpu_eye0_sum_ms"`
+	GPUEye1SumMs  float64 `json:"gpu_eye1_sum_ms"`
+
+	// First GPU start to last GPU end; less than eye0+eye1 when the eyes overlap.
+	GPUPairWallSumMs float64 `json:"gpu_pair_wall_sum_ms"`
+
+	// Per-stage sums over both eyes, only with EnableSceneStageTiming.
+	StageTiming        bool    `json:"stage_timing"`
+	StageVertexSumMs   float64 `json:"stage_vertex_sum_ms"`
+	StageFragmentSumMs float64 `json:"stage_fragment_sum_ms"`
+	StageUpscaleSumMs  float64 `json:"stage_upscale_sum_ms"`
+	StageResolveSumMs  float64 `json:"stage_resolve_sum_ms"`
+
+	LODErrorPx    float64 `json:"lod_error_px"` // 0 = off
+	LODBuildMs    float64 `json:"lod_build_ms"`
+	SubmittedTris uint64  `json:"submitted_tris"` // both eyes, all pairs
+}
+
+// MeanGPUEye0Ms is the mean left-eye GPU time per rendered pair.
+func (s SceneStats) MeanGPUEye0Ms() float64 { return s.perPair(s.GPUEye0SumMs) }
+
+// MeanGPUEye1Ms is the mean right-eye GPU time per rendered pair.
+func (s SceneStats) MeanGPUEye1Ms() float64 { return s.perPair(s.GPUEye1SumMs) }
+
+// MeanGPUPairMs is the mean summed GPU time of both eyes per rendered pair.
+func (s SceneStats) MeanGPUPairMs() float64 { return s.perPair(s.GPUEye0SumMs + s.GPUEye1SumMs) }
+
+// MeanGPUPairWallMs is the mean GPU time from the pair's first start to last end.
+func (s SceneStats) MeanGPUPairWallMs() float64 { return s.perPair(s.GPUPairWallSumMs) }
+
+// MeanTrisPerPair is the mean scene triangles submitted for both eyes together.
+func (s SceneStats) MeanTrisPerPair() float64 { return s.perPair(float64(s.SubmittedTris)) }
+
+func (s SceneStats) perPair(sum float64) float64 {
+	if s.RenderedPairs == 0 {
+		return 0
+	}
+	return sum / float64(s.RenderedPairs)
+}
+
+// Since returns s with pair count and GPU sums relative to an earlier snapshot
+// of the same scene, so means can exclude warmup frames.
+func (s SceneStats) Since(earlier SceneStats) SceneStats {
+	s.RenderedPairs -= earlier.RenderedPairs
+	s.GPUEye0SumMs -= earlier.GPUEye0SumMs
+	s.GPUEye1SumMs -= earlier.GPUEye1SumMs
+	s.GPUPairWallSumMs -= earlier.GPUPairWallSumMs
+	s.StageVertexSumMs -= earlier.StageVertexSumMs
+	s.StageFragmentSumMs -= earlier.StageFragmentSumMs
+	s.StageUpscaleSumMs -= earlier.StageUpscaleSumMs
+	s.StageResolveSumMs -= earlier.StageResolveSumMs
+	s.SubmittedTris -= earlier.SubmittedTris
+	return s
 }
 
 // Stats snapshots monotonic encoder counters.
