@@ -15,9 +15,16 @@ import (
 
 const lodSphereRings = 192
 
+// lodSceneVariant makes the sphere ineligible for LOD.
+type lodSceneVariant struct {
+	masked   bool // alpha-tested material
+	badBox   bool // vertices outside the draw's AABB
+	badIndex bool // an index past the vertex buffer
+}
+
 // writeLODTestScene bakes a dense untextured sphere, small enough on screen for
 // LOD to apply, plus a two-triangle floor that must never be simplified.
-func writeLODTestScene(t *testing.T) string {
+func writeLODTestScene(t *testing.T, variant lodSceneVariant) string {
 	t.Helper()
 	const rings, segs, radius = lodSphereRings, 2 * lodSphereRings, 0.06
 	center := [3]float32{0, 1.6, -4}
@@ -58,6 +65,17 @@ func writeLODTestScene(t *testing.T) string {
 		Metal, Rough, Cut, Emit    float32
 		BaseTex, NormTex, MRTex, F int32
 	}
+	sphereMax := [3]float32{center[0] + radius, center[1] + radius, center[2] + radius}
+	if variant.badBox {
+		sphereMax[1] = center[1]
+	}
+	if variant.badIndex {
+		idx[0] = uint32(len(verts)) + 1000
+	}
+	mat := material{Base: [4]float32{0.8, 0.8, 0.8, 1}, Rough: 0.7, BaseTex: -1, NormTex: -1, MRTex: -1}
+	if variant.masked {
+		mat.F = 1
+	}
 	path := filepath.Join(t.TempDir(), "lod.cxrscene")
 	f, err := os.Create(path)
 	if err != nil {
@@ -69,9 +87,9 @@ func writeLODTestScene(t *testing.T) string {
 		verts, idx,
 		draw{0, sphereIdx, 0, 0,
 			[3]float32{center[0] - radius, center[1] - radius, center[2] - radius},
-			[3]float32{center[0] + radius, center[1] + radius, center[2] + radius}},
+			sphereMax},
 		draw{sphereIdx, 6, 0, 0, [3]float32{-5, 0, -10}, [3]float32{5, 0, 5}},
-		material{Base: [4]float32{0.8, 0.8, 0.8, 1}, Rough: 0.7, BaseTex: -1, NormTex: -1, MRTex: -1},
+		mat,
 	} {
 		if err := binary.Write(f, binary.LittleEndian, v); err != nil {
 			t.Fatal(err)
@@ -89,7 +107,7 @@ func TestSceneLODReducesTrianglesWithinError(t *testing.T) {
 		t.Skipf("no hardware encoder: %v", err)
 	}
 	defer func() { _ = sess.Close() }()
-	path := writeLODTestScene(t)
+	path := writeLODTestScene(t, lodSceneVariant{})
 	render := func(lodPx float64) (lumaPair, SceneStats) {
 		t.Helper()
 		if err := sess.LoadSceneWithOptions(path, SceneOptions{Upscale: SceneUpscaleConfig{Mode: UpscaleOff}, LODErrorPx: lodPx}); err != nil {
@@ -124,6 +142,59 @@ func TestSceneLODReducesTrianglesWithinError(t *testing.T) {
 			t.Logf("lod %v px eye %d: %.0f tris/pair PSNR=%.2f dB SSIM=%.4f", px, eye, tris, p, s)
 			if px == 1 && (p < 38 || s < 0.98) {
 				t.Errorf("lod 1 px eye %d differs too much from full geometry: PSNR %.2f dB SSIM %.4f", eye, p, s)
+			}
+		}
+	}
+}
+
+func TestSceneLODSkipsUnsafeDraws(t *testing.T) {
+	sess, err := Open(DefaultConfig(), func(EncodedFrame) {})
+	if err != nil {
+		t.Skipf("no hardware encoder: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+	for name, v := range map[string]lodSceneVariant{
+		"masked": {masked: true}, "vertices outside box": {badBox: true}, "index out of range": {badIndex: true},
+	} {
+		opts := SceneOptions{Upscale: SceneUpscaleConfig{Mode: UpscaleOff}, LODErrorPx: MaxLODErrorPx}
+		if err := sess.LoadSceneWithOptions(writeLODTestScene(t, v), opts); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if v.badIndex {
+			continue // building LODs must not crash; do not send bad indices to the GPU
+		}
+		renderLuma(t, sess, pitchLevel, 0)
+		if got, want := sceneStats(t, sess).MeanTrisPerPair(), float64(2*(4*lodSphereRings*lodSphereRings+2)); got != want {
+			t.Errorf("%s: %v tris/pair, want full geometry %v", name, got, want)
+		}
+	}
+}
+
+// Charts and signs are flat textured quads; LOD must leave them bit-identical.
+func TestSceneLODKeepsFlatSurfaces(t *testing.T) {
+	sess, err := Open(DefaultConfig(), func(EncodedFrame) {})
+	if err != nil {
+		t.Skipf("no hardware encoder: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+	path := writeLODTestScene(t, lodSceneVariant{})
+	var full lumaPair
+	for _, px := range []float64{0, MaxLODErrorPx} {
+		if err := sess.LoadSceneWithOptions(path, SceneOptions{Upscale: SceneUpscaleConfig{Mode: UpscaleOff}, LODErrorPx: px}); err != nil {
+			t.Fatalf("LoadSceneWithOptions(lod %v): %v", px, err)
+		}
+		// Looking down, only the floor is in view.
+		got := renderLuma(t, sess, -1.4, 0)
+		if tris := sceneStats(t, sess).MeanTrisPerPair(); tris != 4 {
+			t.Fatalf("lod %v: %v tris/pair in view, want the 4 floor triangles", px, tris)
+		}
+		if px == 0 {
+			full = got
+			continue
+		}
+		for eye := range got.eye {
+			if n := diffBytes(full.eye[eye], got.eye[eye]); n != 0 {
+				t.Errorf("eye %d: LOD changed %d luma bytes of a flat surface", eye, n)
 			}
 		}
 	}
