@@ -445,6 +445,17 @@ func (s *Server) poseIDRCooldown() time.Duration {
 }
 
 func (s *Server) handlePose(sessGen uint64, pose PoseDatagram) {
+	// Drop non-finite poses before any state change: a NaN/Inf in any matrix
+	// float or SampleMs would otherwise poison CaptureLaw permanently and
+	// be recorded in latestPose/the trace. Allocation-free scan.
+	if !finiteFloat64(pose.SampleMs) {
+		return
+	}
+	for i := range pose.Mats {
+		if !finiteFloat32(pose.Mats[i]) {
+			return
+		}
+	}
 	now := time.Now()
 	var c2wL [16]float32
 	copy(c2wL[:], pose.Mats[0:16])
