@@ -594,6 +594,15 @@ int cloudxr_scene_create_ex(int raster, int encW, int encH,
         for (uint32_t t = 0; t < hdr.numTextures; t++) {
             cxr_tex_hdr_t th;
             if (fread(&th, sizeof(th), 1, fp) != 1) { [blit endEncoding]; fclose(fp); cloudxr_scene_destroy(sc); return -9; }
+            // Metal allows 2D textures up to 16384 on each side on every macOS GPU
+            // family this binary targets. A larger side makes newTextureWithDescriptor
+            // raise a Metal validation assertion that aborts the process, so reject it
+            // here and fail the load instead.
+            if (th.width > 16384u || th.height > 16384u) {
+                fprintf(stderr, "cloudxr_scene: texture %u is %ux%u, larger than the 16384 Metal limit\n",
+                        t, th.width, th.height);
+                [blit endEncoding]; fclose(fp); cloudxr_scene_destroy(sc); return -21;
+            }
             // replaceRegion reads width*height*4 bytes, so a short payload would read past pix.
             if (th.width == 0 || th.height == 0 ||
                 (uint64_t)th.dataBytes < (uint64_t)th.width * th.height * 4u) {
@@ -610,6 +619,10 @@ int cloudxr_scene_create_ex(int raster, int encW, int encH,
                 width:th.width height:th.height mipmapped:YES];
             td.usage = MTLTextureUsageShaderRead;
             id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+            if (!tex) {
+                fprintf(stderr, "cloudxr_scene: texture %u (%ux%u) could not be created\n", t, th.width, th.height);
+                free(pix); [blit endEncoding]; fclose(fp); cloudxr_scene_destroy(sc); return -21;
+            }
             [tex replaceRegion:MTLRegionMake2D(0, 0, th.width, th.height)
                    mipmapLevel:0 withBytes:pix bytesPerRow:(NSUInteger)th.width * 4];
             free(pix);
