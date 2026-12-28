@@ -8,6 +8,7 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 - `--lod-error-px` for `serve --scene` and `bench --scene`: opt-in geometry LOD for dense meshes,
   bounded by projected pixel error and shared by both eyes. Off by default.
+- Opt-in geometry LOD keeps open mesh boundaries, including edges shared by two draws, at their original positions so simplification cannot open a cross-draw gap.
 - `bench --scene` reports GPU wall time per pair (the two eyes overlap) and submitted triangles.
 - Per-stage GPU timestamps for scene profiling (`TestSceneStageProfile`).
 

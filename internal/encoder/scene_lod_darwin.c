@@ -3,8 +3,9 @@
 // Every vertex moves to the mean position of its grid cell, so nothing moves
 // farther than the cell diagonal. That bound lets the renderer pick a level by
 // projected pixel error. All vertices in a cell share one position, so UV and
-// normal seams inside a draw cannot open cracks. Two draws that share an edge
-// are clustered separately, so a gap of up to twice the error can open there.
+// normal seams inside a draw cannot open cracks. Open mesh boundaries, including
+// edges shared with another draw, stay at their original positions and are not
+// collapsed, so separately clustered draws cannot open a gap along a shared edge.
 #include "scene_lod.h"
 #include <dispatch/dispatch.h>
 #include <math.h>
@@ -67,6 +68,52 @@ static uint64_t attribute_key(const float *v) {
     return key; // 32 bits
 }
 
+
+// Marks vertices on edges used by only one triangle of this draw, and vertices
+// on non-manifold edges (used by more than two). Those vertices are the open
+// boundary, which is where a neighboring draw can share an edge.
+static int mark_boundary_vertices(const uint32_t *idx, uint32_t indexCount, uint32_t lo,
+                                 uint32_t n, uint8_t *boundary) {
+    uint32_t cap = 16;
+    while (cap < indexCount * 2u) {
+        if (cap > UINT32_MAX / 2u) { cap = indexCount * 2u; break; }
+        cap *= 2u;
+    }
+    uint64_t *keys = malloc((size_t)cap * sizeof(uint64_t));
+    uint32_t *counts = calloc(cap, sizeof(uint32_t));
+    if (!keys || !counts) {
+        free(keys);
+        free(counts);
+        return 0;
+    }
+    uint32_t mask = cap - 1u;
+    memset(boundary, 0, n);
+    for (uint32_t i = 0; i < indexCount; i += 3) {
+        uint32_t tri[3] = { idx[i] - lo, idx[i + 1] - lo, idx[i + 2] - lo };
+        for (int e = 0; e < 3; e++) {
+            uint32_t a = tri[e], b = tri[(e + 1) % 3];
+            if (a == b) continue;
+            uint32_t mn = a < b ? a : b, mx = a < b ? b : a;
+            uint64_t key = ((uint64_t)mn << 32) | mx;
+            uint64_t x = key * 0x9E3779B97F4A7C15ull;
+            uint32_t slot = (uint32_t)(x >> 32) & mask;
+            while (counts[slot] != 0 && keys[slot] != key) slot = (slot + 1u) & mask;
+            if (counts[slot] == 0) keys[slot] = key;
+            if (counts[slot] < UINT32_MAX) counts[slot]++;
+        }
+    }
+    for (uint32_t slot = 0; slot < cap; slot++) {
+        if (counts[slot] == 0 || counts[slot] == 2) continue;
+        uint32_t a = (uint32_t)(keys[slot] >> 32);
+        uint32_t b = (uint32_t)keys[slot];
+        if (a < n) boundary[a] = 1;
+        if (b < n) boundary[b] = 1;
+    }
+    free(keys);
+    free(counts);
+    return 1;
+}
+
 static void build_draw(const float *verts, uint32_t numVerts,
                        const uint32_t *indices, uint32_t numIndices,
                        const cxr_draw_t *dr, draw_out_t *out, cxr_draw_lods_t *lods) {
@@ -98,8 +145,12 @@ static void build_draw(const float *verts, uint32_t numVerts,
     uint32_t *cellOf = malloc((size_t)n * sizeof(uint32_t));  // vertex -> cell
     uint32_t *groupOf = malloc((size_t)n * sizeof(uint32_t)); // vertex -> output vertex
     uint32_t *groupCell = malloc((size_t)n * sizeof(uint32_t));
+    uint32_t *groupSrc = malloc((size_t)n * sizeof(uint32_t));
+    uint8_t  *boundary = malloc((size_t)n);
+    uint8_t  *groupBoundary = malloc((size_t)n);
     double   *cellSum = malloc((size_t)n * 4 * sizeof(double));
-    if (!h.keys || !h.vals || !cellOf || !groupOf || !groupCell || !cellSum) {
+    if (!h.keys || !h.vals || !cellOf || !groupOf || !groupCell || !groupSrc || !boundary || !groupBoundary || !cellSum ||
+        !mark_boundary_vertices(idx, dr->indexCount, lo, n, boundary)) {
         out->failed = 1;
         goto done;
     }
@@ -132,8 +183,11 @@ static void build_draw(const float *verts, uint32_t numVerts,
         // 2. Keep the level only if it removes enough triangles.
         uint32_t tris = 0;
         for (uint32_t i = 0; i < dr->indexCount; i += 3) {
-            uint32_t a = cellOf[idx[i] - lo], b = cellOf[idx[i + 1] - lo], c = cellOf[idx[i + 2] - lo];
-            tris += (a != b && b != c && a != c);
+            uint32_t a = idx[i] - lo, b = idx[i + 1] - lo, c = idx[i + 2] - lo;
+            uint32_t ra = boundary[a] ? numCells + a : cellOf[a];
+            uint32_t rb = boundary[b] ? numCells + b : cellOf[b];
+            uint32_t rc = boundary[c] ? numCells + c : cellOf[c];
+            tris += (ra != rb && rb != rc && ra != rc);
         }
         if (tris < LOD_KEEP_TRIS) break;
         if (tris > prevTris / 10 * 6) continue;
@@ -144,7 +198,8 @@ static void build_draw(const float *verts, uint32_t numVerts,
         const uint32_t vbase = out->numVerts;
         for (uint32_t v = 0; v < n; v++) {
             const float *p = base + (size_t)v * CXR_VERTEX_FLOATS;
-            uint32_t g = hash_get_or_add(&h, (uint64_t)cellOf[v] << 32 | attribute_key(p), numGroups);
+            uint64_t gkey = boundary[v] ? (1ull << 63) | v : ((uint64_t)cellOf[v] << 32 | attribute_key(p));
+            uint32_t g = hash_get_or_add(&h, gkey, numGroups);
             if (g == numGroups) {
                 if (!reserve((void **)&out->verts, &out->capVerts, vbase + g + 1, CXR_VERTEX_FLOATS * sizeof(float))) {
                     out->failed = 1;
@@ -152,6 +207,8 @@ static void build_draw(const float *verts, uint32_t numVerts,
                 }
                 numGroups++;
                 groupCell[g] = cellOf[v];
+                groupSrc[g] = v;
+                groupBoundary[g] = boundary[v];
                 memcpy(out->verts + (size_t)(vbase + g) * CXR_VERTEX_FLOATS, p, CXR_VERTEX_FLOATS * sizeof(float));
             } else {
                 float *o = out->verts + (size_t)(vbase + g) * CXR_VERTEX_FLOATS;
@@ -164,7 +221,7 @@ static void build_draw(const float *verts, uint32_t numVerts,
             const double *s = cellSum + (size_t)groupCell[g] * 4;
             float len = sqrtf(o[3] * o[3] + o[4] * o[4] + o[5] * o[5]);
             for (int k = 0; k < 3; k++) {
-                o[k] = (float)(s[k] / s[3]);
+                o[k] = groupBoundary[g] ? base[(size_t)groupSrc[g] * CXR_VERTEX_FLOATS + k] : (float)(s[k] / s[3]);
                 if (len > 1e-6f) o[3 + k] /= len;
             }
         }
@@ -180,7 +237,10 @@ static void build_draw(const float *verts, uint32_t numVerts,
         lod->errorM = cell * sqrtf(3.0f);
         for (uint32_t i = 0; i < dr->indexCount; i += 3) {
             uint32_t a = idx[i] - lo, b = idx[i + 1] - lo, c = idx[i + 2] - lo;
-            if (cellOf[a] == cellOf[b] || cellOf[b] == cellOf[c] || cellOf[a] == cellOf[c]) continue;
+            uint32_t ra = boundary[a] ? numCells + a : cellOf[a];
+            uint32_t rb = boundary[b] ? numCells + b : cellOf[b];
+            uint32_t rc = boundary[c] ? numCells + c : cellOf[c];
+            if (ra == rb || rb == rc || ra == rc) continue;
             out->indices[out->numIndices++] = vbase + groupOf[a];
             out->indices[out->numIndices++] = vbase + groupOf[b];
             out->indices[out->numIndices++] = vbase + groupOf[c];
@@ -190,7 +250,7 @@ static void build_draw(const float *verts, uint32_t numVerts,
     }
 done:
     free(h.keys); free(h.vals);
-    free(cellOf); free(groupOf); free(groupCell); free(cellSum);
+    free(cellOf); free(groupOf); free(groupCell); free(groupSrc); free(boundary); free(groupBoundary); free(cellSum);
 }
 
 int cxr_lods_build(const float *verts, uint32_t numVerts,
