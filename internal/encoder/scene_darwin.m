@@ -366,6 +366,45 @@ static id<MTLTexture> make_solid_tex(id<MTLDevice> dev, uint8_t r, uint8_t g, ui
     return t;
 }
 
+// Rejects scenes whose draws, materials, or indices point outside the file's own
+// tables. Rendering such a scene indexes past sc->mats or past the texture array
+// (an uncaught NSRangeException that aborts the process) or submits out-of-range
+// indices to the GPU. Returns 0 when every reference is in range.
+static int validate_scene_refs(const cxr_header_t *hdr, const uint32_t *indices,
+                               const cxr_draw_t *draws, const cxr_mat_t *mats) {
+    for (uint32_t d = 0; d < hdr->numDraws; d++) {
+        const cxr_draw_t *dr = &draws[d];
+        if (dr->materialIndex < 0 || (uint32_t)dr->materialIndex >= hdr->numMaterials) {
+            fprintf(stderr, "cloudxr_scene: draw %u material index %d out of range (%u materials)\n",
+                    d, dr->materialIndex, hdr->numMaterials);
+            return -21;
+        }
+        if ((uint64_t)dr->firstIndex + dr->indexCount > hdr->numIndices) {
+            fprintf(stderr, "cloudxr_scene: draw %u index range [%u, +%u) exceeds %u indices\n",
+                    d, dr->firstIndex, dr->indexCount, hdr->numIndices);
+            return -21;
+        }
+        for (uint32_t i = 0; i < dr->indexCount; i++) {
+            if (indices[dr->firstIndex + i] >= hdr->numVertices) {
+                fprintf(stderr, "cloudxr_scene: draw %u index %u out of range (%u vertices)\n",
+                        d, indices[dr->firstIndex + i], hdr->numVertices);
+                return -21;
+            }
+        }
+    }
+    for (uint32_t m = 0; m < hdr->numMaterials; m++) {
+        const int32_t tex[3] = { mats[m].baseColorTex, mats[m].normalTex, mats[m].mrTex };
+        for (int k = 0; k < 3; k++) {
+            if (tex[k] < -1 || (tex[k] >= 0 && (uint32_t)tex[k] >= hdr->numTextures)) {
+                fprintf(stderr, "cloudxr_scene: material %u texture index %d out of range (%u textures)\n",
+                        m, tex[k], hdr->numTextures);
+                return -21;
+            }
+        }
+    }
+    return 0;
+}
+
 int cloudxr_scene_create(int raster, int encW, int encH, const char *scene_path, const char *metal_src, cloudxr_scene_t *out) {
     return cloudxr_scene_create_ex(raster, encW, encH, scene_path, metal_src, 0.0f, out);
 }
@@ -414,6 +453,10 @@ int cloudxr_scene_create_ex(int raster, int encW, int encH,
         fread(mats,  sizeof(cxr_mat_t),  hdr.numMaterials, fp) != hdr.numMaterials) {
         free(vData); free(iData); free(draws); free(mats); fclose(fp);
         return -5;
+    }
+    if (validate_scene_refs(&hdr, (const uint32_t *)iData, draws, mats) != 0) {
+        free(vData); free(iData); free(draws); free(mats); fclose(fp);
+        return -21;
     }
 
     @autoreleasepool {
@@ -528,10 +571,17 @@ int cloudxr_scene_create_ex(int raster, int encW, int encH,
         [blit copyFromBuffer:ibStage sourceOffset:0 toBuffer:sc->ib destinationOffset:0 size:iBytes];
         for (uint32_t t = 0; t < hdr.numTextures; t++) {
             cxr_tex_hdr_t th;
-            if (fread(&th, sizeof(th), 1, fp) != 1) { fclose(fp); cloudxr_scene_destroy(sc); return -9; }
+            if (fread(&th, sizeof(th), 1, fp) != 1) { [blit endEncoding]; fclose(fp); cloudxr_scene_destroy(sc); return -9; }
+            // replaceRegion reads width*height*4 bytes, so a short payload would read past pix.
+            if (th.width == 0 || th.height == 0 ||
+                (uint64_t)th.dataBytes < (uint64_t)th.width * th.height * 4u) {
+                fprintf(stderr, "cloudxr_scene: texture %u payload %u bytes too small for %ux%u\n",
+                        t, th.dataBytes, th.width, th.height);
+                [blit endEncoding]; fclose(fp); cloudxr_scene_destroy(sc); return -21;
+            }
             void *pix = malloc(th.dataBytes);
             if (!pix || fread(pix, 1, th.dataBytes, fp) != th.dataBytes) {
-                free(pix); fclose(fp); cloudxr_scene_destroy(sc); return -10;
+                free(pix); [blit endEncoding]; fclose(fp); cloudxr_scene_destroy(sc); return -10;
             }
             MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
                 th.srgb ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm
