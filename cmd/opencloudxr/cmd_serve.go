@@ -121,6 +121,26 @@ func advertisedWebTransportURL(ip net.IP, wtAddr string) string {
 	return transport.WebTransportURL(ip.String(), port)
 }
 
+// resolveSceneUpscale validates the --upscale / --render-scale pair shared by
+// serve and bench. Options that would silently have no effect are rejected.
+func resolveSceneUpscale(mode string, renderScale float64, scenePath string) (encoder.SceneUpscaleConfig, error) {
+	m, err := encoder.ParseUpscaleMode(mode)
+	if err != nil {
+		return encoder.SceneUpscaleConfig{}, fmt.Errorf("--upscale: %w", err)
+	}
+	cfg := encoder.SceneUpscaleConfig{Mode: m, RenderScale: renderScale}
+	if err := cfg.Validate(); err != nil {
+		return encoder.SceneUpscaleConfig{}, fmt.Errorf("--render-scale: %w", err)
+	}
+	if m == encoder.UpscaleSpatial && scenePath == "" {
+		return encoder.SceneUpscaleConfig{}, fmt.Errorf("--upscale %s requires --scene", m)
+	}
+	if m == encoder.UpscaleOff && renderScale != 0 && renderScale != 1 {
+		return encoder.SceneUpscaleConfig{}, fmt.Errorf("--render-scale %v requires --upscale spatial", renderScale)
+	}
+	return cfg, nil
+}
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	httpAddr := fs.String("http", ":8080", "TCP address for embedded WebXR viewer and /api/status")
@@ -131,6 +151,8 @@ func runServe(args []string) error {
 	foveation := fs.String("foveation", "auto", "Foveation policy: auto, fixed, eye, off")
 	testPattern := fs.Bool("test-pattern", false, "Encode and stream live 6-DoF 3D Metal stereo frames via VideoToolbox")
 	scenePath := fs.String("scene", "", "Path to a baked .cxrscene PBR world (e.g. Sponza + ABeautifulGame) rendered on Metal 4x MSAA HDR")
+	upscaleFlag := fs.String("upscale", string(encoder.UpscaleOff), "Upscaler for --scene: off (native) or spatial (Apple MetalFX, falls back to native)")
+	renderScale := fs.Float64("render-scale", 0, "Per-axis render scale for --upscale spatial, 0.5..1.0 (0 = mode default: 0.67 spatial, 1.0 off)")
 	targetURL := fs.String("url", "", "External WebXR URL rendered on host GPU via Chromium and reprojected to Quest 3")
 	chromeBin := fs.String("chrome-bin", "", "Optional explicit path to Chrome/Chromium binary for --url mode")
 	visibleChrome := fs.Bool("visible", false, "Show host Chromium window in --url mode (default: headless)")
@@ -156,6 +178,10 @@ func runServe(args []string) error {
 	}
 	if *assetCacheMaxMB < 0 {
 		return fmt.Errorf("--asset-cache-max-mb must be >= 0")
+	}
+	sceneUpscale, err := resolveSceneUpscale(*upscaleFlag, *renderScale, *scenePath)
+	if err != nil {
+		return err
 	}
 	if (*certFile != "") != (*keyFile != "") {
 		return fmt.Errorf("--cert and --key must be set together")
@@ -535,7 +561,7 @@ func runServe(args []string) error {
 
 		useScene := false
 		if *scenePath != "" {
-			if loadErr := enc.LoadScene(*scenePath); loadErr != nil {
+			if loadErr := enc.LoadSceneWithOptions(*scenePath, sceneUpscale); loadErr != nil {
 				_ = srv.Shutdown(context.Background())
 				return fmt.Errorf("load Metal PBR scene: %w", loadErr)
 			}
@@ -636,6 +662,15 @@ func runServe(args []string) error {
 		}
 	case *scenePath != "":
 		fmt.Printf("  VideoToolbox:      Metal 4x MSAA HDR PBR scene (%s) render %dx%d encode %dx%d @ 90 Hz (%d Mbps/eye)\n", *scenePath, renderW, renderH, encW, encH, *bitrate)
+		if st, ok := enc.SceneStats(); ok && st.UpscaleMode == encoder.UpscaleSpatial {
+			state := "inactive (render scale 1.0)"
+			if st.UpscaleActive {
+				state = "active"
+			} else if st.FallbackUsed {
+				state = "unavailable, native fallback"
+			}
+			fmt.Printf("  MetalFX spatial:   %s, render %dx%d -> %dx%d\n", state, st.InternalW, st.InternalH, st.OutputW, st.OutputH)
+		}
 	case *testPattern:
 		fmt.Printf("  VideoToolbox:      live 6-DoF 3D Metal stereo demo %dx%d @ 90 Hz (%d Mbps/eye)\n", encW, encH, *bitrate)
 	}

@@ -6,7 +6,10 @@
 // the single executable.
 package encoder
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // ErrUnsupportedPlatform is returned on hosts whose native GPU encoder backend
 // has not been implemented yet. macOS (Apple Silicon Metal + VideoToolbox) is
@@ -155,6 +158,90 @@ type DemoSceneParams struct {
 	TeleZ      float32
 	TeleActive bool
 	Hands      [2]HandState // 0 = left, 1 = right
+}
+
+// UpscaleMode selects the optional .cxrscene render upscaler.
+type UpscaleMode string
+
+const (
+	// UpscaleOff renders natively at the full raster (default).
+	UpscaleOff UpscaleMode = "off"
+	// UpscaleSpatial renders at a reduced size and upscales with Apple MetalFX.
+	UpscaleSpatial UpscaleMode = "spatial"
+)
+
+// ParseUpscaleMode parses an --upscale value ("off" or "spatial").
+func ParseUpscaleMode(s string) (UpscaleMode, error) {
+	switch m := UpscaleMode(s); m {
+	case UpscaleOff, UpscaleSpatial:
+		return m, nil
+	default:
+		return "", fmt.Errorf("encoder: unknown upscale mode %q (expected off or spatial)", s)
+	}
+}
+
+// SceneUpscaleConfig configures optional MetalFX upscaling for a .cxrscene.
+type SceneUpscaleConfig struct {
+	Mode          UpscaleMode
+	RenderScale   float64 // 0 = mode default (1.0 off, 0.67 spatial), else [0.5, 1.0]; ignored when off
+	ForceFallback bool    // force the native fallback path (tests)
+}
+
+// Validate checks the upscale mode and render scale.
+func (c SceneUpscaleConfig) Validate() error {
+	if _, err := ParseUpscaleMode(string(c.Mode)); err != nil {
+		return err
+	}
+	// Written as a negated range so NaN is rejected too.
+	if c.RenderScale != 0 && !(c.RenderScale >= 0.5 && c.RenderScale <= 1.0) {
+		return fmt.Errorf("encoder: render scale must be 0 (default) or in [0.5, 1.0], got %v", c.RenderScale)
+	}
+	return nil
+}
+
+// SceneStats snapshots .cxrscene renderer dimensions, upscaling state, and
+// per-eye GPU timing. Each eye's GPU time covers render, optional upscale, and
+// NV12 resolve; eye 0 of the first pair also includes the shadow map build.
+type SceneStats struct {
+	UpscaleMode   UpscaleMode `json:"upscale_mode"`
+	UpscaleActive bool        `json:"upscale_active"`
+	FallbackUsed  bool        `json:"fallback_used"`
+	InternalW     int         `json:"internal_w"`
+	InternalH     int         `json:"internal_h"`
+	OutputW       int         `json:"output_w"`
+	OutputH       int         `json:"output_h"`
+	EncW          int         `json:"enc_w"`
+	EncH          int         `json:"enc_h"`
+	RenderedPairs uint64      `json:"rendered_pairs"`
+	GPUEye0LastMs float64     `json:"gpu_eye0_last_ms"`
+	GPUEye1LastMs float64     `json:"gpu_eye1_last_ms"`
+	GPUEye0SumMs  float64     `json:"gpu_eye0_sum_ms"`
+	GPUEye1SumMs  float64     `json:"gpu_eye1_sum_ms"`
+}
+
+// MeanGPUEye0Ms is the mean left-eye GPU time per rendered pair.
+func (s SceneStats) MeanGPUEye0Ms() float64 { return s.meanMs(s.GPUEye0SumMs) }
+
+// MeanGPUEye1Ms is the mean right-eye GPU time per rendered pair.
+func (s SceneStats) MeanGPUEye1Ms() float64 { return s.meanMs(s.GPUEye1SumMs) }
+
+// MeanGPUPairMs is the mean summed GPU time of both eyes per rendered pair.
+func (s SceneStats) MeanGPUPairMs() float64 { return s.meanMs(s.GPUEye0SumMs + s.GPUEye1SumMs) }
+
+func (s SceneStats) meanMs(sum float64) float64 {
+	if s.RenderedPairs == 0 {
+		return 0
+	}
+	return sum / float64(s.RenderedPairs)
+}
+
+// Since returns s with pair count and GPU sums relative to an earlier snapshot
+// of the same scene, so means can exclude warmup frames.
+func (s SceneStats) Since(earlier SceneStats) SceneStats {
+	s.RenderedPairs -= earlier.RenderedPairs
+	s.GPUEye0SumMs -= earlier.GPUEye0SumMs
+	s.GPUEye1SumMs -= earlier.GPUEye1SumMs
+	return s
 }
 
 // Stats snapshots monotonic encoder counters.

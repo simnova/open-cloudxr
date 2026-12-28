@@ -88,6 +88,24 @@ func (s *Session) LoadScene(scenePath string) error {
 	return fmt.Errorf("%w: .cxrscene rendering requires the macOS Metal backend (darwin); %s/%s has no scene renderer", ErrUnsupportedPlatform, runtime.GOOS, runtime.GOARCH)
 }
 
+// LoadSceneWithOptions is unsupported on !darwin for the same reason as LoadScene.
+func (s *Session) LoadSceneWithOptions(scenePath string, upscale SceneUpscaleConfig) error {
+	if err := upscale.Validate(); err != nil {
+		return err
+	}
+	return s.LoadScene(scenePath)
+}
+
+// SceneStats always reports false on !darwin (no scene renderer).
+func (s *Session) SceneStats() (SceneStats, bool) {
+	return SceneStats{}, false
+}
+
+// CopyLastSceneLuma is unsupported on !darwin (no scene renderer).
+func (s *Session) CopyLastSceneLuma(eye int) ([]byte, int, int, error) {
+	return nil, 0, 0, ErrUnsupportedPlatform
+}
+
 // SubmitScenePair is unsupported on !darwin for the same reason as LoadScene.
 func (s *Session) SubmitScenePair(pairID uint64, ptsMicros int64, scene DemoSceneParams,
 	leftC2W, leftProj, rightC2W, rightProj [16]float32) error {
