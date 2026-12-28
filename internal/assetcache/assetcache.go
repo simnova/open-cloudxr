@@ -450,7 +450,11 @@ func (c *Cache) evictLocked() bool {
 		}
 		delete(c.index, victimURL)
 		delete(c.validated, victimURL)
-		_ = os.Remove(filepath.Join(c.dir, victim.File))
+		// The blob is content-addressed: another entry may reference
+		// the same file, in which case it must survive this eviction.
+		if !c.fileReferencedLocked(victim.File) {
+			_ = os.Remove(filepath.Join(c.dir, victim.File))
+		}
 		total -= victim.Bytes
 		evicted = true
 	}
@@ -606,8 +610,21 @@ func (c *Cache) Get(rawURL string) (Entry, []byte, bool) {
 	}
 	body, err := c.readVerified(entry)
 	if err != nil {
-		c.deleteEntry(rawURL, entry.SHA256)
-		atomic.AddInt64(&c.stats.integrityFailures, 1)
+		// A concurrent eviction/replacement can remove or supersede
+		// the snapshot's blob between the index lookup and this read;
+		// that is a plain miss, not corruption. Retry once against
+		// the current entry when it is unchanged (its blob may have
+		// been recreated), and only count/delete an integrity
+		// failure when the entry we failed to read is still indexed.
+		if cur, present := c.EntryByURL(rawURL); present && cur.SHA256 == entry.SHA256 {
+			entry = cur
+			body, err = c.readVerified(entry)
+		}
+	}
+	if err != nil {
+		if c.deleteEntry(rawURL, entry.SHA256) {
+			atomic.AddInt64(&c.stats.integrityFailures, 1)
+		}
 		atomic.AddInt64(&c.stats.misses, 1)
 		return Entry{}, nil, false
 	}
@@ -665,10 +682,21 @@ func (c *Cache) GetEntry(rawURL string) (Entry, bool) {
 		return Entry{}, false
 	}
 	if err := c.VerifyEntry(entry); err != nil {
-		c.deleteEntry(rawURL, entry.SHA256)
-		atomic.AddInt64(&c.stats.integrityFailures, 1)
-		atomic.AddInt64(&c.stats.misses, 1)
-		return Entry{}, false
+		// As in Get: a concurrent eviction/replacement that removed
+		// or superseded the snapshot is a plain miss, not corruption.
+		// Retry once against the unchanged current entry, and only
+		// count/delete when the failed entry is still indexed.
+		if cur, present := c.EntryByURL(rawURL); present && cur.SHA256 == entry.SHA256 {
+			entry = cur
+			err = c.VerifyEntry(entry)
+		}
+		if err != nil {
+			if c.deleteEntry(rawURL, entry.SHA256) {
+				atomic.AddInt64(&c.stats.integrityFailures, 1)
+			}
+			atomic.AddInt64(&c.stats.misses, 1)
+			return Entry{}, false
+		}
 	}
 	c.mu.Lock()
 	if cur, present := c.index[rawURL]; present && cur.SHA256 == entry.SHA256 {
@@ -706,9 +734,20 @@ func (c *Cache) peekVerifiedEntry(rawURL string) (Entry, bool) {
 		return Entry{}, false
 	}
 	if err := c.VerifyEntry(entry); err != nil {
-		c.deleteEntry(rawURL, entry.SHA256)
-		atomic.AddInt64(&c.stats.integrityFailures, 1)
-		return Entry{}, false
+		// As in Get/GetEntry: raced eviction or replacement is a
+		// plain miss, not an integrity failure. Retry once against
+		// the unchanged current entry; count/delete only when the
+		// failed entry is still the indexed one.
+		if cur, present := c.EntryByURL(rawURL); present && cur.SHA256 == entry.SHA256 {
+			entry = cur
+			err = c.VerifyEntry(entry)
+		}
+		if err != nil {
+			if c.deleteEntry(rawURL, entry.SHA256) {
+				atomic.AddInt64(&c.stats.integrityFailures, 1)
+			}
+			return Entry{}, false
+		}
 	}
 	c.mu.Lock()
 	if cur, present := c.index[rawURL]; present && cur.SHA256 == entry.SHA256 {
@@ -854,19 +893,37 @@ func (c *Cache) readVerified(entry Entry) ([]byte, error) {
 	return body, nil
 }
 
+// fileReferencedLocked reports whether any indexed entry still
+// references blob file. The caller must hold c.mu.
+func (c *Cache) fileReferencedLocked(file string) bool {
+	for _, e := range c.index {
+		if e.File == file {
+			return true
+		}
+	}
+	return false
+}
+
 // deleteEntry removes an entry (only if it still has the expected content
-// hash) together with its blob file, and persists the index.
-func (c *Cache) deleteEntry(rawURL, wantSHA string) {
+// hash) together with its blob file when no remaining entry references
+// that blob, and persists the index. It reports whether the entry was
+// actually deleted, so callers can distinguish a genuine integrity
+// failure (the entry they failed to read is still indexed) from a
+// concurrent eviction or replacement that already removed/superseded it.
+func (c *Cache) deleteEntry(rawURL, wantSHA string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.index[rawURL]
 	if !ok || (wantSHA != "" && e.SHA256 != wantSHA) {
-		return
+		return false
 	}
 	delete(c.index, rawURL)
 	delete(c.validated, rawURL)
-	_ = os.Remove(filepath.Join(c.dir, e.File))
+	if !c.fileReferencedLocked(e.File) {
+		_ = os.Remove(filepath.Join(c.dir, e.File))
+	}
 	_ = c.persistLocked()
+	return true
 }
 
 // streamToPart streams body to a .part file while hashing and fsyncing it.
@@ -900,8 +957,15 @@ func (c *Cache) streamToPart(body io.Reader) (partPath, sumHex string, n int64, 
 // name and commits the index entry atomically (evicting LRU entries past
 // the cap). It reports whether the URL was previously present.
 func (c *Cache) commitPart(rawURL, partPath, sumHex string, n int64, meta responseMeta) (Entry, bool, error) {
+	// Rename under c.mu, atomically with the index insert and eviction
+	// below: renaming before locking would let a concurrent commit's
+	// eviction remove this blob (referenced only by the not-yet-inserted
+	// entry) between the rename and the insert, leaving an indexed
+	// entry whose file is gone.
+	c.mu.Lock()
 	if err := os.Rename(partPath, filepath.Join(c.dir, sumHex)); err != nil {
 		_ = os.Remove(partPath)
+		c.mu.Unlock()
 		return Entry{}, false, err
 	}
 	now := time.Now()
@@ -918,13 +982,14 @@ func (c *Cache) commitPart(rawURL, partPath, sumHex string, n int64, meta respon
 		StoredAt:        now,
 		LastUsed:        now,
 	}
-	c.mu.Lock()
 	old, existed := c.index[rawURL]
 	c.index[rawURL] = entry
 	// The streamed body was hashed as it transferred (verified) and the
 	// origin was just contacted (revalidated): both stamps are fresh.
 	c.markStoredLocked(rawURL, sumHex, now)
-	if existed && old.File != sumHex {
+	if existed && old.File != sumHex && !c.fileReferencedLocked(old.File) {
+		// No remaining entry (the new one names a different blob)
+		// references the superseded file.
 		_ = os.Remove(filepath.Join(c.dir, old.File))
 	}
 	_ = c.evictLocked()

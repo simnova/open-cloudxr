@@ -8,15 +8,18 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/simnova/open-cloudxr/internal/assetcache"
 	"github.com/simnova/open-cloudxr/internal/encoder"
 	"github.com/simnova/open-cloudxr/internal/transport"
 	"github.com/simnova/open-cloudxr/internal/urlbridge"
@@ -35,6 +38,28 @@ type doctorCheck struct {
 	Name   string `json:"name"`
 	Status string `json:"status"` // PASS | WARN | FAIL
 	Detail string `json:"detail"`
+	// AssetCache carries the structured asset-cache status; set only on
+	// the asset-cache row (omitted for every other check).
+	AssetCache *assetCacheStatus `json:"asset_cache,omitempty"`
+}
+
+// assetCacheStatus is the structured asset-cache readiness/integrity
+// summary reported by the asset-cache doctor check, both inside its
+// checklist row and at the top level of the JSON report.
+type assetCacheStatus struct {
+	Dir               string `json:"dir"`
+	Exists            bool   `json:"exists"`
+	Writable          bool   `json:"writable"`
+	EntryCount        int64  `json:"entry_count"`
+	TotalBytes        int64  `json:"total_bytes"`
+	OrphanedTempFiles int64  `json:"orphaned_temp_files"`
+	CorruptIndexes    int64  `json:"corrupt_indexes"`
+	CorruptEntries    int64  `json:"corrupt_entries"`
+	Remediation       string `json:"remediation,omitempty"`
+
+	// scanProblem is the first corrupt/walk problem found by
+	// scanAssetCacheRoot, folded into the human detail (not JSON).
+	scanProblem string
 }
 
 // doctorReport is the machine-readable `doctor --json` payload.
@@ -45,6 +70,8 @@ type doctorReport struct {
 	Overall   string        `json:"overall"`
 	ElapsedMs float64       `json:"elapsed_ms"`
 	Checks    []doctorCheck `json:"checks"`
+	// AssetCache mirrors the asset-cache check's structured status.
+	AssetCache *assetCacheStatus `json:"asset_cache,omitempty"`
 }
 
 // doctorOptions tunes the probe. Production TLS/auth flags (--cert/--key/
@@ -60,6 +87,7 @@ type doctorOptions struct {
 	TokenOrigin        tokenOrigin // where Token came from (flag/file/env)
 	TokenFileMode      os.FileMode
 	TokenFileModeKnown bool
+	AssetCacheDir      string // resolved --asset-cache-dir flag value; "" = env/default (see resolveAssetCacheRoot)
 	ProbeTimeout       time.Duration
 	ADBTimeout         time.Duration
 }
@@ -75,6 +103,7 @@ func runDoctor(args []string) error {
 	keyFile := fs.String("key", "", "CA-signed TLS private key PEM to validate (requires --cert)")
 	token := fs.String("token", "", "Shared-secret auth token (prefer --token-file or OPENCLOUDXR_TOKEN)")
 	tokenFile := fs.String("token-file", "", "Read the shared-secret auth token from <path> (should be chmod 600)")
+	assetCacheDir := fs.String("asset-cache-dir", "", "Persistent asset cache root to inspect (default: "+assetcache.EnvCacheDir+" env or user cache dir, as in prefetch)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -97,6 +126,7 @@ func runDoctor(args []string) error {
 		TokenOrigin:        tokOrigin,
 		TokenFileMode:      tokenMode,
 		TokenFileModeKnown: tokenModeKnown,
+		AssetCacheDir:      *assetCacheDir,
 		ProbeTimeout:       6000 * time.Millisecond,
 		ADBTimeout:         800 * time.Millisecond,
 	})
@@ -130,9 +160,9 @@ func collectDoctorReport(opts doctorOptions) doctorReport {
 		opts.ADBTimeout = 800 * time.Millisecond
 	}
 
-	checks := make([]doctorCheck, 9)
+	checks := make([]doctorCheck, 10)
 	var wg sync.WaitGroup
-	wg.Add(9)
+	wg.Add(10)
 	go func() { defer wg.Done(); checks[0] = checkHardware(opts.ProbeTimeout) }()
 	go func() {
 		defer wg.Done()
@@ -151,15 +181,17 @@ func collectDoctorReport(opts doctorOptions) doctorReport {
 	go func() { defer wg.Done(); checks[6] = checkADB(opts.ADBTimeout) }()
 	go func() { defer wg.Done(); checks[7] = checkTLS(opts) }()
 	go func() { defer wg.Done(); checks[8] = checkAuth(opts) }()
+	go func() { defer wg.Done(); checks[9] = checkAssetCache(opts.AssetCacheDir) }()
 	wg.Wait()
 
 	return doctorReport{
-		Version:   version,
-		OS:        runtime.GOOS + "/" + runtime.GOARCH,
-		Arch:      runtime.GOARCH,
-		Overall:   doctorOverall(checks),
-		ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
-		Checks:    checks,
+		Version:    version,
+		OS:         runtime.GOOS + "/" + runtime.GOARCH,
+		Arch:       runtime.GOARCH,
+		Overall:    doctorOverall(checks),
+		ElapsedMs:  float64(time.Since(start).Microseconds()) / 1000.0,
+		Checks:     checks,
+		AssetCache: checks[9].AssetCache,
 	}
 }
 
@@ -538,6 +570,212 @@ func matchesLANIP(sanIPs []net.IP) bool {
 		}
 	}
 	return false
+}
+
+// formatAssetCacheStatus renders the one-line structured summary shared by
+// every asset-cache detail string, so human output carries the same fields
+// as the JSON report.
+func formatAssetCacheStatus(st *assetCacheStatus) string {
+	return fmt.Sprintf("dir: %s; exists: %t; writable: %t; entries: %d; total_bytes: %d; orphaned_temp_files: %d",
+		st.Dir, st.Exists, st.Writable, st.EntryCount, st.TotalBytes, st.OrphanedTempFiles)
+}
+
+// checkAssetCache reports asset-cache readiness and structural integrity
+// for the root resolved exactly as prefetch/serve resolve it (flag, then
+// OPENCLOUDXR_ASSET_CACHE_DIR, then the per-user default). An empty or
+// not-yet-created cache is only a WARN — doctor must not fail solely
+// because prefetch has not run — as are orphaned *.tmp/*.part leftovers
+// from interrupted downloads. An unwritable cache location, a path that
+// is not a directory, or corrupt indexes/entries FAIL, mirroring what
+// assetcache.Open would refuse or discard.
+func checkAssetCache(dirFlag string) doctorCheck {
+	const id, name = "asset-cache", "Asset cache"
+	root, _, err := resolveAssetCacheRoot(dirFlag)
+	if err != nil {
+		st := &assetCacheStatus{Dir: strings.TrimSpace(dirFlag), Remediation: fmt.Sprintf(
+			"set --asset-cache-dir <dir> or %s=<dir>, then run opencloudxr prefetch --url <URL> --asset-cache-dir <dir>", assetcache.EnvCacheDir)}
+		return doctorCheck{ID: id, Name: name, Status: doctorFail, AssetCache: st,
+			Detail: fmt.Sprintf("cannot resolve asset cache dir: %v; %s", err, st.Remediation)}
+	}
+	st := &assetCacheStatus{Dir: root}
+	prefetchHint := fmt.Sprintf("run opencloudxr prefetch --url <URL> --asset-cache-dir %s to populate the cache", root)
+	fail := func(detail string) doctorCheck {
+		return doctorCheck{ID: id, Name: name, Status: doctorFail, AssetCache: st, Detail: detail}
+	}
+
+	info, statErr := os.Stat(root)
+	if statErr != nil && !os.IsNotExist(statErr) {
+		st.Remediation = fmt.Sprintf("fix permissions on %s (or point --asset-cache-dir elsewhere), then %s", root, prefetchHint)
+		return fail(fmt.Sprintf("%s; stat failed: %v; %s", formatAssetCacheStatus(st), statErr, st.Remediation))
+	}
+	st.Exists = statErr == nil
+	if st.Exists && !info.IsDir() {
+		st.Remediation = fmt.Sprintf("remove the non-directory at %s (or point --asset-cache-dir elsewhere), then %s", root, prefetchHint)
+		return fail(fmt.Sprintf("%s; cache path is not a directory; %s", formatAssetCacheStatus(st), st.Remediation))
+	}
+
+	// Writability is probed for real (create + remove a temp file): for
+	// an existing cache inside the cache dir itself, otherwise in the
+	// nearest existing ancestor that prefetch would create the cache
+	// under.
+	probeDir := root
+	if !st.Exists {
+		probeDir = nearestExistingPath(root)
+	}
+	if probeDir == "" {
+		st.Remediation = fmt.Sprintf("create the cache parent directory writable, then %s", prefetchHint)
+		return fail(fmt.Sprintf("%s; no existing parent directory to probe for writability; %s", formatAssetCacheStatus(st), st.Remediation))
+	}
+	writable, probeErr := probeDirWritable(probeDir)
+	st.Writable = writable
+	if !writable {
+		st.Remediation = fmt.Sprintf("fix ownership/permissions on %s (or point --asset-cache-dir elsewhere), then %s", probeDir, prefetchHint)
+		return fail(fmt.Sprintf("%s; not writable (probed %s: %v); %s", formatAssetCacheStatus(st), probeDir, probeErr, st.Remediation))
+	}
+
+	if !st.Exists {
+		st.Remediation = prefetchHint
+		return doctorCheck{ID: id, Name: name, Status: doctorWarn, AssetCache: st,
+			Detail: fmt.Sprintf("%s; cache does not exist yet (not yet prefetched); %s", formatAssetCacheStatus(st), st.Remediation)}
+	}
+
+	scanRoot := root
+	if resolved, rerr := filepath.EvalSymlinks(root); rerr == nil {
+		scanRoot = resolved
+	}
+	scanAssetCacheRoot(scanRoot, st)
+	summary := formatAssetCacheStatus(st)
+
+	if st.CorruptIndexes > 0 || st.CorruptEntries > 0 {
+		st.Remediation = fmt.Sprintf("back up or remove the corrupt cache data under %s, then %s", root, prefetchHint)
+		return fail(fmt.Sprintf("%s; corrupt_indexes: %d; corrupt_entries: %d; %s; %s",
+			summary, st.CorruptIndexes, st.CorruptEntries, st.scanProblem, st.Remediation))
+	}
+	if st.EntryCount == 0 {
+		st.Remediation = prefetchHint
+		detail := fmt.Sprintf("%s; cache is empty (not yet prefetched); %s", summary, st.Remediation)
+		if st.OrphanedTempFiles > 0 {
+			detail = fmt.Sprintf("%s; cache is empty (not yet prefetched) with %d orphaned temporary file(s) (*.tmp/*.part) from interrupted downloads (safe to remove; the next cache open cleans them); %s",
+				summary, st.OrphanedTempFiles, st.Remediation)
+		}
+		return doctorCheck{ID: id, Name: name, Status: doctorWarn, AssetCache: st, Detail: detail}
+	}
+	if st.OrphanedTempFiles > 0 {
+		st.Remediation = fmt.Sprintf("orphaned temporary files are leftovers from interrupted downloads (safe to remove, or %s; the next cache open cleans them)", prefetchHint)
+		return doctorCheck{ID: id, Name: name, Status: doctorWarn, AssetCache: st,
+			Detail: fmt.Sprintf("%s; %d orphaned temporary file(s) (*.tmp/*.part) from interrupted downloads; %s",
+				summary, st.OrphanedTempFiles, st.Remediation)}
+	}
+	return doctorCheck{ID: id, Name: name, Status: doctorPass, AssetCache: st,
+		Detail: fmt.Sprintf("%s; indexed entries verified present with matching sizes", summary)}
+}
+
+// scanAssetCacheRoot fills the counters of st by walking the cache root:
+// every index.json found (one per origin subdir, or the root itself when
+// pointed straight at an origin dir) contributes its entries, each of
+// which must name a present regular blob of the indexed size, and every
+// leftover *.tmp/*.part file counts as an orphaned temporary. Full
+// sha256 verification happens on cache reads (assetcache.Get), exactly
+// as the cache's own open-time pruning checks structure and size.
+func scanAssetCacheRoot(root string, st *assetCacheStatus) {
+	var problem string
+	noteProblem := func(format string, args ...any) {
+		if problem == "" {
+			problem = fmt.Sprintf(format, args...)
+		}
+	}
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			st.CorruptEntries++
+			noteProblem("walk error at %s: %v", path, err)
+			return nil
+		}
+		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		lower := strings.ToLower(d.Name())
+		if strings.HasSuffix(lower, ".tmp") || strings.HasSuffix(lower, ".part") {
+			st.OrphanedTempFiles++
+			return nil
+		}
+		if d.Name() != "index.json" {
+			return nil
+		}
+		raw, rerr := os.ReadFile(filepath.Clean(path)) //nolint:gosec // own cache dir, index file we wrote
+		if rerr != nil {
+			st.CorruptIndexes++
+			noteProblem("unreadable index %s: %v", path, rerr)
+			return nil
+		}
+		var idx map[string]assetcache.Entry
+		if jerr := json.Unmarshal(raw, &idx); jerr != nil || idx == nil {
+			st.CorruptIndexes++
+			noteProblem("corrupt index %s: %v", path, jerr)
+			return nil
+		}
+		dir := filepath.Dir(path)
+		for url, e := range idx {
+			st.EntryCount++
+			st.TotalBytes += e.Bytes
+			bad := e.Bytes < 0 || !isCacheBlobName(e.File) ||
+				(e.SHA256 != "" && !strings.EqualFold(e.File, e.SHA256))
+			if !bad {
+				fi, ferr := os.Stat(filepath.Join(dir, e.File))
+				bad = ferr != nil || !fi.Mode().IsRegular() || fi.Size() != e.Bytes
+			}
+			if bad {
+				st.CorruptEntries++
+				noteProblem("corrupt entry for %q in %s (file %q, bytes %d)", url, path, e.File, e.Bytes)
+			}
+		}
+		return nil
+	})
+	st.scanProblem = problem
+}
+
+// isCacheBlobName mirrors assetcache's content-addressed blob naming:
+// exactly 64 lower-case hex characters (the body sha256).
+func isCacheBlobName(name string) bool {
+	if len(name) != 64 {
+		return false
+	}
+	for _, r := range name {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// probeDirWritable reports whether dir accepts a freshly created temp
+// file (removed immediately), so the answer reflects real access —
+// ownership, mode bits and ACLs — for the current user.
+func probeDirWritable(dir string) (bool, error) {
+	f, err := os.CreateTemp(dir, ".doctor-write-probe-*.tmp")
+	if err != nil {
+		return false, err
+	}
+	name := f.Name()
+	if cerr := f.Close(); cerr != nil {
+		_ = os.Remove(name)
+		return false, cerr
+	}
+	return true, os.Remove(name)
+}
+
+// nearestExistingPath walks up from p to the first path that exists.
+func nearestExistingPath(p string) string {
+	cur := filepath.Clean(p)
+	for {
+		if _, err := os.Stat(cur); err == nil {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return ""
+		}
+		cur = parent
+	}
 }
 
 // checkPortBind verifies TCP/UDP bindability with an ephemeral listen+close
