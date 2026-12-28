@@ -20,6 +20,7 @@
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
+#import <sys/stat.h>
 #import "dualvt.h"
 #import "scene_lod.h"
 
@@ -388,6 +389,27 @@ static id<MTLTexture> make_solid_tex(id<MTLDevice> dev, uint8_t r, uint8_t g, ui
     return t;
 }
 
+// Rejects a header whose tables cannot fit in the file, before any count sizes an
+// allocation. Every texture needs its header and at least one RGBA8 pixel. A pipe
+// has no size to check; its short reads fail later.
+static int validate_scene_size(const cxr_header_t *hdr, FILE *fp) {
+    struct stat st;
+    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    // Each product is below 2^38, so the sum cannot wrap.
+    const uint64_t need = sizeof(*hdr) +
+                          (uint64_t)hdr->numVertices * CXR_VERTEX_FLOATS * sizeof(float) +
+                          (uint64_t)hdr->numIndices * sizeof(uint32_t) +
+                          (uint64_t)hdr->numDraws * sizeof(cxr_draw_t) +
+                          (uint64_t)hdr->numMaterials * sizeof(cxr_mat_t) +
+                          (uint64_t)hdr->numTextures * (sizeof(cxr_tex_hdr_t) + 4u);
+    if (need <= (uint64_t)st.st_size) return 0;
+    fprintf(stderr, "cloudxr_scene: header lists %u vertices, %u indices, %u draws, %u materials, %u textures "
+                    "(at least %llu bytes) but the file has %llu bytes\n",
+            hdr->numVertices, hdr->numIndices, hdr->numDraws, hdr->numMaterials, hdr->numTextures,
+            (unsigned long long)need, (unsigned long long)st.st_size);
+    return -21;
+}
+
 // Rejects scenes whose draws, materials, or indices point outside the file's own
 // tables. Rendering such a scene indexes past sc->mats or past the texture array
 // (an uncaught NSRangeException that aborts the process) or submits out-of-range
@@ -470,6 +492,11 @@ int cloudxr_scene_create_ex(int raster, int encW, int encH,
         fclose(fp);
         fprintf(stderr, "cloudxr_scene: invalid header in %s\n", scene_path);
         return -3;
+    }
+
+    if (validate_scene_size(&hdr, fp) != 0) {
+        fclose(fp);
+        return -21;
     }
 
     size_t vBytes = (size_t)hdr.numVertices * 48;
@@ -599,7 +626,9 @@ int cloudxr_scene_create_ex(int raster, int encW, int encH,
         sc->dummyNormal = make_solid_tex(dev, 128, 128, 255, 255, NO);
 
         // Upload geometry + all scene PBR textures + generate full mipmap chains on GPU!
-        sc->textures = [NSMutableArray arrayWithCapacity:hdr.numTextures];
+        // Grows as textures load. arrayWithCapacity: traps on a huge header count,
+        // which a pipe could still deliver past validate_scene_size.
+        sc->textures = [NSMutableArray array];
         id<MTLCommandBuffer> mipCB = [cmdq commandBuffer];
         id<MTLBlitCommandEncoder> blit = [mipCB blitCommandEncoder];
         [blit copyFromBuffer:vbStage sourceOffset:0 toBuffer:sc->vb destinationOffset:0 size:vBytes];
