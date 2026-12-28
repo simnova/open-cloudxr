@@ -278,6 +278,28 @@ static inline int aabb_in_frustum(const float mn[3], const float mx[3], const si
     return 1;
 }
 
+// World +Y lift that pbr_vert can apply to any vertex of this box. A grabbed
+// hand lifts vertices within its selection radius by selMisc.y * 0.22 m, and a
+// vertex inside both hands' radii is lifted by both, so the lifts add. The box
+// test is conservative: it can expand a draw that only touches the radius.
+static inline float grab_lift_for_box(const float mn[3], const float mx[3],
+                                      const simd_float4 selPos[2], const simd_float4 selMisc[2]) {
+    float lift = 0.0f;
+    for (int h = 0; h < 2; h++) {
+        if (!(selMisc[h].x > 0.5f && selMisc[h].y > 0.01f)) continue;
+        float d2 = 0.0f;
+        const float c[3] = { selPos[h].x, selPos[h].y, selPos[h].z };
+        for (int k = 0; k < 3; k++) {
+            float v = c[k] < mn[k] ? mn[k] : (c[k] > mx[k] ? mx[k] : c[k]);
+            float diff = c[k] - v;
+            d2 += diff * diff;
+        }
+        float r = selPos[h].w;
+        if (d2 <= r * r) lift += selMisc[h].y * 0.22f;
+    }
+    return lift;
+}
+
 // Upper estimate of render pixels per meter at the nearest point of a box.
 static float pixels_per_meter(const cxr_draw_t *dr, const float *c2w, const float *proj,
                               int w, int h, float lift) {
@@ -1206,13 +1228,30 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
 
             int lastMat = -1;
             BOOL maskedActive = NO;
+            // Grab lift is zero unless a hand is actively grabbing, so the
+            // ungrabbed cull below stays the stored-box test.
+            BOOL grabLiftActive = (selMisc[0].x > 0.5f && selMisc[0].y > 0.01f) ||
+                                  (selMisc[1].x > 0.5f && selMisc[1].y > 0.01f);
             for (uint32_t d = 0; d < sc->numDraws; d++) {
                 if (!maskedActive && d == sc->numOpaqueDraws) {
                     maskedActive = YES;
                     [re setRenderPipelineState:sc->pbrMaskedPSO];
                 }
                 const cxr_draw_t *dr = &sc->draws[d];
-                if (!aabb_in_frustum(dr->aabbMin, dr->aabbMax, planes)) continue;
+                if (grabLiftActive) {
+                    // pbr_vert moves grabbed vertices up by as much as 0.22 m.
+                    // Cull the lifted box so a prop lifted into view is drawn.
+                    float lift = grab_lift_for_box(dr->aabbMin, dr->aabbMax, selPos, selMisc);
+                    if (lift > 0.0f) {
+                        float mn[3] = { dr->aabbMin[0], dr->aabbMin[1], dr->aabbMin[2] };
+                        float mx[3] = { dr->aabbMax[0], dr->aabbMax[1] + lift, dr->aabbMax[2] };
+                        if (!aabb_in_frustum(mn, mx, planes)) continue;
+                    } else if (!aabb_in_frustum(dr->aabbMin, dr->aabbMax, planes)) {
+                        continue;
+                    }
+                } else if (!aabb_in_frustum(dr->aabbMin, dr->aabbMax, planes)) {
+                    continue;
+                }
                 if (dr->materialIndex != lastMat) {
                     lastMat = dr->materialIndex;
                     const cxr_mat_t *m = &sc->mats[lastMat];

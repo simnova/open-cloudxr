@@ -6,6 +6,7 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- Metal scene rendering keeps a grabbed prop when the grab lift (up to 0.22 m) moves it into view: frustum culling tests the lifted box instead of the stored, unlifted box.
 - `--lod-error-px` for `serve --scene` and `bench --scene`: opt-in geometry LOD for dense meshes,
   bounded by projected pixel error and shared by both eyes. Off by default.
 - Opt-in geometry LOD keeps open mesh boundaries, including edges shared by two draws, at their original positions so simplification cannot open a cross-draw gap.
