@@ -110,3 +110,215 @@ func TestAdaptiveThreeTierController(t *testing.T) {
 		t.Fatalf("expected Tier 0 k=0, got %+v", out)
 	}
 }
+
+func TestFoveationStaleFallbackAndRecovery(t *testing.T) {
+	tests := []struct {
+		name         string
+		staleAfterMs float64
+	}{
+		{name: "stale_after_200ms", staleAfterMs: 200},
+		{name: "stale_after_500ms", staleAfterMs: 500},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultFovConfig()
+			cfg.StaleGazeAfterMs = tt.staleAfterMs
+			cfg.GazeResumeDwellMs = 100
+			c := NewFovController(cfg)
+
+			gaze := GazeExtension{
+				GazeU: 0.72, GazeV: 0.35, GazeConfidence: 0.95,
+				Flags: GazeFlagTrackerPresent | GazeFlagValid,
+			}
+
+			// Establish fresh Tier 2 tracking.
+			var out FovOutput
+			for i := 0; i < 240; i++ {
+				now := float64(i) * 11.11
+				out = c.Step(FovInput{
+					NowMs: now, HeadYawDps: 0, BitrateMbps: 15,
+					Gaze: gaze, GazeTimestampMs: now,
+				})
+			}
+			if out.Tier != FovTierEyeTracked {
+				t.Fatalf("expected Tier 2 before staleness, got %+v", out)
+			}
+			if math.Abs(out.CenterU-0.72) > 0.05 {
+				t.Fatalf("expected center near gaze before staleness, got %+v", out)
+			}
+			if out.K < 0.70 {
+				t.Fatalf("expected high k before staleness, got %+v", out)
+			}
+
+			// Gaze goes stale (timestamp stops advancing) while frames continue.
+			staleStart := 240 * 11.11
+			staleTs := staleStart - 1 // last fresh sample just before staleness window
+			for i := 240; i < 360; i++ {
+				now := float64(i) * 11.11
+				out = c.Step(FovInput{
+					NowMs: now, HeadYawDps: 0, BitrateMbps: 15,
+					Gaze: gaze, GazeTimestampMs: staleTs,
+				})
+			}
+			if out.Tier != FovTierAdaptiveFixed {
+				t.Fatalf("expected fallback tier on stale gaze, got %+v", out)
+			}
+			if out.K > cfg.FixedMaxK+0.001 {
+				t.Fatalf("expected safe widened k on stale gaze, got %+v", out)
+			}
+			if math.Abs(out.CenterU-0.5) > 0.10 || math.Abs(out.CenterV-0.5) > 0.10 {
+				t.Fatalf("expected recenter toward 0.5 on stale gaze, got %+v", out)
+			}
+
+			// Fresh gaze resumes at a new position; should recover smoothly.
+			resumeStart := 360
+			for i := resumeStart; i < resumeStart+240; i++ {
+				now := float64(i) * 11.11
+				fresh := GazeExtension{
+					GazeU: 0.30, GazeV: 0.60, GazeConfidence: 0.95,
+					Flags: GazeFlagTrackerPresent | GazeFlagValid,
+				}
+				out = c.Step(FovInput{
+					NowMs: now, HeadYawDps: 0, BitrateMbps: 15,
+					Gaze: fresh, GazeTimestampMs: now,
+				})
+			}
+			if out.Tier != FovTierEyeTracked {
+				t.Fatalf("expected Tier 2 recovery after fresh gaze, got %+v", out)
+			}
+			if math.Abs(out.CenterU-0.30) > 0.05 || math.Abs(out.CenterV-0.60) > 0.05 {
+				t.Fatalf("expected recovered center near fresh gaze, got %+v", out)
+			}
+			if out.K < 0.70 {
+				t.Fatalf("expected recovered high k after fresh gaze, got %+v", out)
+			}
+		})
+	}
+}
+
+func TestFoveationHysteresisAntiOscillation(t *testing.T) {
+	tests := []struct {
+		name     string
+		confSeq  []float64
+		wantTier uint8
+		minTier2 int
+		maxDrops int
+	}{
+		{
+			name: "confidence_jitter_around_threshold",
+			// Oscillates around 0.75 but stays above drop threshold (0.70) once in Tier 2.
+			confSeq:  []float64{0.95, 0.95, 0.95, 0.74, 0.76, 0.73, 0.77, 0.72, 0.76, 0.74, 0.76, 0.73},
+			wantTier: FovTierEyeTracked,
+			minTier2: 8,
+			maxDrops: 1,
+		},
+		{
+			name:     "sustained_low_confidence_drops",
+			confSeq:  []float64{0.95, 0.95, 0.95, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60},
+			wantTier: FovTierAdaptiveFixed,
+			minTier2: 2,
+			maxDrops: 99,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultFovConfig()
+			cfg.GazeResumeDwellMs = 0
+			cfg.GazeLostDwellMs = 100
+			c := NewFovController(cfg)
+
+			// Prime into Tier 2.
+			for i := 0; i < 60; i++ {
+				c.Step(FovInput{
+					NowMs: float64(i) * 11.11, BitrateMbps: 15,
+					Gaze: GazeExtension{GazeU: 0.6, GazeV: 0.4, GazeConfidence: 0.95, Flags: GazeFlagTrackerPresent | GazeFlagValid},
+				})
+			}
+
+			tier2Count := 0
+			drops := 0
+			prevTier := FovTierEyeTracked
+			var out FovOutput
+			for i, conf := range tt.confSeq {
+				out = c.Step(FovInput{
+					NowMs: float64(60+i) * 11.11, BitrateMbps: 15,
+					Gaze: GazeExtension{GazeU: 0.6, GazeV: 0.4, GazeConfidence: conf, Flags: GazeFlagTrackerPresent | GazeFlagValid},
+				})
+				if out.Tier == FovTierEyeTracked {
+					tier2Count++
+				}
+				if prevTier == FovTierEyeTracked && out.Tier != FovTierEyeTracked {
+					drops++
+				}
+				prevTier = out.Tier
+			}
+			if out.Tier != tt.wantTier {
+				t.Fatalf("final tier=%d want %d (out=%+v)", out.Tier, tt.wantTier, out)
+			}
+			if tier2Count < tt.minTier2 {
+				t.Fatalf("tier2Count=%d want >= %d", tier2Count, tt.minTier2)
+			}
+			if drops > tt.maxDrops {
+				t.Fatalf("drops=%d want <= %d (oscillation)", drops, tt.maxDrops)
+			}
+		})
+	}
+}
+
+func TestFoveationDefaultSafety(t *testing.T) {
+	// Zero-value config must be safe (no panic, sane output).
+	c := NewFovController(FovConfig{})
+	out := c.Step(FovInput{})
+	if out.CenterU < 0 || out.CenterU > 1 || out.CenterV < 0 || out.CenterV > 1 {
+		t.Fatalf("center out of range: %+v", out)
+	}
+	if out.K < 0 || out.K > 1.5 {
+		t.Fatalf("k out of range: %+v", out)
+	}
+	// DefaultFovConfig also safe.
+	c2 := NewFovController(DefaultFovConfig())
+	out2 := c2.Step(FovInput{NowMs: 1, Gaze: GazeExtension{GazeU: 0.5, GazeV: 0.5}})
+	if out2.CenterU < 0 || out2.CenterU > 1 || out2.K < 0 {
+		t.Fatalf("default config unsafe output: %+v", out2)
+	}
+}
+
+func TestFoveationConcurrentRace(t *testing.T) {
+	const goroutines = 8
+	const iters = 500
+	done := make(chan struct{}, goroutines)
+	for g := 0; g < goroutines; g++ {
+		g := g
+		go func() {
+			cfg := DefaultFovConfig()
+			cfg.StaleGazeAfterMs = 100
+			cfg.GazeLostDwellMs = 50
+			cfg.GazeResumeDwellMs = 50
+			c := NewFovController(cfg)
+			for i := 0; i < iters; i++ {
+				now := float64(g*iters+i) * 11.0
+				conf := 0.95
+				if i%17 == 0 {
+					conf = 0.2
+				}
+				ts := now
+				if i%29 == 0 {
+					ts = now - 1000 // stale
+				}
+				out := c.Step(FovInput{
+					NowMs: now, HeadYawDps: float64(i%30 - 15), BitrateMbps: 14,
+					Gaze:            GazeExtension{GazeU: 0.3 + 0.01*float64(i%40), GazeV: 0.4, GazeConfidence: conf, Flags: GazeFlagTrackerPresent | GazeFlagValid},
+					GazeTimestampMs: ts,
+				})
+				if out.K < 0 || out.K > 1.5 || out.CenterU < 0 || out.CenterU > 1 || out.CenterV < 0 || out.CenterV > 1 {
+					t.Errorf("invalid output: %+v", out)
+					break
+				}
+			}
+			done <- struct{}{}
+		}()
+	}
+	for i := 0; i < goroutines; i++ {
+		<-done
+	}
+}
