@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/simnova/open-cloudxr/internal/assetcache"
 	"github.com/simnova/open-cloudxr/internal/audio"
 	"github.com/simnova/open-cloudxr/internal/encoder"
 	"github.com/simnova/open-cloudxr/internal/transport"
@@ -134,6 +135,9 @@ func runServe(args []string) error {
 	chromeBin := fs.String("chrome-bin", "", "Optional explicit path to Chrome/Chromium binary for --url mode")
 	visibleChrome := fs.Bool("visible", false, "Show host Chromium window in --url mode (default: headless)")
 	autoEnterVR := fs.Bool("auto-enter-vr", true, "Automatically click the external page's Enter VR button in --url mode")
+	assetCacheEnabled := fs.Bool("asset-cache", false, "Serve --url assets from the persistent Mac disk cache (IS-82; default off, warm it with `opencloudxr prefetch --url ...`)")
+	assetCacheDir := fs.String("asset-cache-dir", "", "Persistent asset cache root for --url mode (implies --asset-cache; default: OPENCLOUDXR_ASSET_CACHE_DIR env or user cache dir)")
+	assetCacheMaxMB := fs.Int("asset-cache-max-mb", 0, "Asset cache size cap in MiB (0 = default 4096); only used when the asset cache is enabled")
 	enableAudio := fs.Bool("audio", true, "Enable 48 kHz bidirectional WebXR audio (Q72A speaker + Q72M mic)")
 	audioLoopback := fs.Bool("audio-loopback", false, "Mix incoming Quest 3 microphone audio into spatial speaker output for roundtrip testing")
 	micOut := fs.String("mic-out", "", "Write the 48 kHz mono Quest 3 microphone uplink to <path> (.wav = RIFF/WAVE, otherwise raw PCM16LE, e.g. a FIFO)")
@@ -149,6 +153,9 @@ func runServe(args []string) error {
 	ltrRecoveryFlag := fs.Bool("ltr-recovery", os.Getenv("Q72E_LTR_RECOVERY") == "1", "Enable opt-in VideoToolbox HEVC LTR recovery (smaller loss-recovery frames than IDR)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *assetCacheMaxMB < 0 {
+		return fmt.Errorf("--asset-cache-max-mb must be >= 0")
 	}
 	if (*certFile != "") != (*keyFile != "") {
 		return fmt.Errorf("--cert and --key must be set together")
@@ -217,6 +224,7 @@ func runServe(args []string) error {
 
 	fovMode := *foveation
 	var bridge *urlbridge.Bridge
+	var assetCache *assetcache.Cache
 	var bridgeHandler http.Handler
 	var srv *transport.Server
 	var enc *encoder.Session
@@ -273,6 +281,10 @@ func runServe(args []string) error {
 		encW, encH = encoder.FoveatedEncodeWH, encoder.FoveatedEncodeWH
 	}
 	if *targetURL != "" {
+		// IS-82: optional persistent asset cache (--asset-cache* flags or
+		// OPENCLOUDXR_ASSET_CACHE_DIR). Open failure degrades to plain
+		// network loading; it never prevents the bridge from starting.
+		assetCache = serveAssetCache(*assetCacheEnabled, *assetCacheDir, *assetCacheMaxMB, *targetURL, logger)
 		bridge, err = urlbridge.New(urlbridge.Config{
 			TargetURL:         *targetURL,
 			ChromeBin:         *chromeBin,
@@ -281,6 +293,7 @@ func runServe(args []string) error {
 			BitrateMbpsPerEye: *bitrate,
 			Visible:           *visibleChrome,
 			AutoEnterVR:       *autoEnterVR,
+			AssetCache:        assetCache,
 			Logger:            logger,
 			OnFrame: func(f encoder.EncodedFrame) {
 				if srv != nil {
@@ -326,6 +339,9 @@ func runServe(args []string) error {
 			return err
 		}
 		bridgeHandler = bridge.Handler()
+	}
+	if *targetURL == "" && assetCacheFlagRequested(*assetCacheEnabled, *assetCacheDir) {
+		logger.Warn("--asset-cache* flags only apply in --url mode; ignoring")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -615,6 +631,9 @@ func runServe(args []string) error {
 	switch {
 	case bridge != nil:
 		fmt.Printf("  External WebXR:    %s (%dx%d/eye @ 90 Hz, %d Mbps/eye via host GPU)\n", *targetURL, encW, encH, *bitrate)
+		if assetCache != nil {
+			fmt.Printf("  Asset cache:       %s (%d MiB cap, %d assets cached)\n", assetCache.Dir(), assetCache.MaxBytes()>>20, assetCache.Len())
+		}
 	case *scenePath != "":
 		fmt.Printf("  VideoToolbox:      Metal 4x MSAA HDR PBR scene (%s) render %dx%d encode %dx%d @ 90 Hz (%d Mbps/eye)\n", *scenePath, renderW, renderH, encW, encH, *bitrate)
 	case *testPattern:

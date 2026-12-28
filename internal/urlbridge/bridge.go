@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/simnova/open-cloudxr/internal/assetcache"
 	"github.com/simnova/open-cloudxr/internal/encoder"
 )
 
@@ -36,10 +37,25 @@ type Config struct {
 	BitrateMbpsPerEye int
 	Visible           bool // show host Chrome window instead of --headless=new
 	AutoEnterVR       bool
-	Logger            *slog.Logger
-	OnFrame           func(encoder.EncodedFrame)
-	OnAudioDown       func(rtpTs uint32, codec, flags uint8, samplesPerCh uint16, payload []byte)
-	OnHaptic          func(hand, intensity, flags uint8, durationMs, seq uint32)
+	// AssetCache, when non-nil, enables IS-82 persistent asset serving:
+	// Fetch-domain interception (Request stage, asset patterns only) is
+	// enabled before navigation and every asset request the page issues is
+	// served from / stored into this cache first (see asset_fetch.go).
+	// Non-JSON bodies are never sent over CDP: paused requests are
+	// fulfilled with a 302 to a loopback HTTP server owned by this
+	// bridge that streams the cached blob from disk (see
+	// asset_server.go). Tiny JSON responses are the exception — they
+	// are fulfilled inline with their body (size-capped) so the
+	// browser's response.url stays at the original origin (see
+	// asset_fetch.go). The server starts with the cache and is shut
+	// down by Close.
+	// Nil keeps the original behaviour byte-for-byte (no Fetch/Network
+	// domains, identical Chrome args).
+	AssetCache  *assetcache.Cache
+	Logger      *slog.Logger
+	OnFrame     func(encoder.EncodedFrame)
+	OnAudioDown func(rtpTs uint32, codec, flags uint8, samplesPerCh uint16, payload []byte)
+	OnHaptic    func(hand, intensity, flags uint8, durationMs, seq uint32)
 	// OnHostDRS is the shim's 2 Hz 0x07 echo: applied scale, auto mode
 	// (0=off, 1=on, 2=paused), and the 1s sliding-window FPS / GPU percentiles
 	// (×10). Nil-safe. Not a control input — the loop lives in the shim.
@@ -62,6 +78,23 @@ type Bridge struct {
 	cdpWS   *WSConn
 	cdpMu   sync.Mutex
 	cdpSeq  int
+
+	// loopCtx scopes background work (asset downloads, paused handlers);
+	// cancelled by Close via cancelLoop.
+	loopCtx context.Context
+	// fetchEnabled is set when Fetch.enable was successfully issued.
+	fetchEnabled atomic.Bool
+	// Loopback asset server (asset_server.go), started lazily/eagerly
+	// when AssetCache is set and shut down by Close. Guarded by
+	// assetSrvMu; assetSrvTried latches a failed start.
+	assetSrvMu    sync.Mutex
+	assetSrv      *assetLoopbackServer
+	assetSrvTried bool
+	// Network-domain idle tracking state (prefetch completion).
+	netMu        sync.Mutex
+	netPending   map[string]bool
+	netTotal     int
+	netLastEvent time.Time
 
 	mu         sync.Mutex
 	bridgeWS   *WSConn
@@ -631,33 +664,7 @@ func (b *Bridge) Start(ctx context.Context) error {
 	}
 	b.userDir = userDir
 
-	args := []string{
-		fmt.Sprintf("--remote-debugging-port=%d", cdpPort),
-		"--user-data-dir=" + userDir,
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--enable-gpu",
-		"--ignore-gpu-blocklist",
-		"--enable-features=PlatformHEVCEncoderSupport",
-		"--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessSendPreflights,BlockInsecurePrivateNetworkRequests,AudioServiceOutOfProcess",
-		"--disable-background-timer-throttling",
-		"--disable-renderer-backgrounding",
-		"--disable-backgrounding-occluded-windows",
-		"--disable-background-media-suspend",
-		"--disable-frame-rate-limit",
-		"--autoplay-policy=no-user-gesture-required",
-		"--use-fake-ui-for-media-stream",
-		"--use-fake-device-for-media-stream",
-		fmt.Sprintf("--window-size=%d,%d", b.cfg.EyeWidth*2, b.cfg.EyeHeight),
-	}
-	if runtime.GOOS == "darwin" {
-		// The disposable host profile has no need for the user's login Keychain.
-		args = append(args, "--use-gl=angle", "--use-angle=metal", "--use-mock-keychain", "--password-store=basic")
-	}
-	if !b.cfg.Visible {
-		args = append(args, "--headless=new")
-	}
-	args = append(args, "about:blank")
+	args := chromeLaunchArgs(b.cfg, cdpPort, userDir)
 
 	loopCtx, cancel := context.WithCancel(ctx)
 	b.cancelLoop = cancel
@@ -680,6 +687,12 @@ func (b *Bridge) Start(ctx context.Context) error {
 		return fmt.Errorf("urlbridge: dial CDP: %w", err)
 	}
 	b.cdpWS = cdpWS
+	b.loopCtx = loopCtx
+
+	// Start draining CDP events now (before navigation) so Fetch-domain
+	// requestPaused events issued before Page.navigate are dispatched to
+	// handlers immediately instead of sitting paused in the socket buffer.
+	go b.cdpPump(loopCtx)
 
 	// Inject Virtual WebXR 1.0 + Dual Hardware HEVC shim before page scripts run
 	cfgJSON, mErr := json.Marshal(map[string]any{
@@ -707,13 +720,30 @@ func (b *Bridge) Start(ctx context.Context) error {
 		_ = b.Close()
 		return callErr
 	}
+	if b.cfg.AssetCache != nil {
+		// IS-82: interception must be armed BEFORE navigation or the page's
+		// first asset requests race past us. Failures here degrade to plain
+		// network loading (today's behaviour) — they never block the bridge.
+		// The loopback asset server starts first: a 302 fulfilment must
+		// never point at a server that is not listening yet.
+		if srv := b.loopbackAssetServer(); srv != nil {
+			b.log.Info("urlbridge asset cache: loopback asset server listening", "baseURL", srv.BaseURL())
+		}
+		if callErr := b.cdpCall("Network.enable", nil); callErr != nil {
+			b.log.Warn("urlbridge asset cache: Network.enable failed; idle tracking unavailable", "err", callErr)
+		}
+		if callErr := b.cdpCall("Fetch.enable", fetchEnableParams()); callErr != nil {
+			b.log.Warn("urlbridge asset cache: Fetch.enable failed; assets load over network as before", "err", callErr)
+		} else {
+			b.fetchEnabled.Store(true)
+		}
+	}
 	if callErr := b.cdpCall("Page.navigate", map[string]any{"url": b.cfg.TargetURL}); callErr != nil {
 		_ = b.Close()
 		return callErr
 	}
 
-	// Drain CDP events & optionally auto-click the external site's "Enter VR" button
-	go b.cdpPump(loopCtx)
+	// Optionally auto-click the external site's "Enter VR" button
 	if b.cfg.AutoEnterVR {
 		go b.autoEnterVRLoop(loopCtx)
 	}
@@ -749,11 +779,85 @@ func (b *Bridge) cdpPump(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		// Log console messages from our shim for live visibility
-		if strings.Contains(string(msg), "[opencloudxr-urlbridge]") {
-			b.log.Info("urlbridge page", "cdp", truncate(string(msg), 240))
-		}
+		b.dispatchCDPMessage(msg)
 	}
+}
+
+// dispatchCDPMessage routes one incoming CDP message. Command responses
+// (no "method") are discarded — cdpCall is fire-and-forget and no caller
+// waits on a response. Event handling is deliberately cheap and never
+// blocks the pump: Fetch.requestPaused work is handed to a goroutine.
+func (b *Bridge) dispatchCDPMessage(msg []byte) {
+	// Log console messages from our shim for live visibility
+	if strings.Contains(string(msg), "[opencloudxr-urlbridge]") {
+		b.log.Info("urlbridge page", "cdp", truncate(string(msg), 240))
+	}
+	if b.cfg.AssetCache == nil || !b.fetchEnabled.Load() {
+		return
+	}
+	var ev struct {
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(msg, &ev); err != nil || ev.Method == "" {
+		return
+	}
+	switch ev.Method {
+	case "Fetch.requestPaused":
+		pr, ok := parsePausedRequest(ev.Params)
+		if !ok {
+			return
+		}
+		ctx := b.loopCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					b.log.Warn("urlbridge asset cache: paused-request handler panic", "panic", r, "url", pr.URL)
+				}
+			}()
+			b.handlePausedRequest(ctx, pr, b.cdpCall)
+		}()
+	case "Network.requestWillBeSent":
+		b.onNetworkWillBeSent(ev.Params)
+	case "Network.loadingFinished", "Network.loadingFailed":
+		b.onNetworkFinished(ev.Params)
+	}
+}
+
+// chromeLaunchArgs builds the host Chromium command-line args. Extracted as
+// a pure function so tests can pin that the asset cache never changes them.
+func chromeLaunchArgs(cfg Config, cdpPort int, userDir string) []string {
+	args := []string{
+		fmt.Sprintf("--remote-debugging-port=%d", cdpPort),
+		"--user-data-dir=" + userDir,
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--enable-gpu",
+		"--ignore-gpu-blocklist",
+		"--enable-features=PlatformHEVCEncoderSupport",
+		"--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessSendPreflights,BlockInsecurePrivateNetworkRequests,AudioServiceOutOfProcess",
+		"--disable-background-timer-throttling",
+		"--disable-renderer-backgrounding",
+		"--disable-backgrounding-occluded-windows",
+		"--disable-background-media-suspend",
+		"--disable-frame-rate-limit",
+		"--autoplay-policy=no-user-gesture-required",
+		"--use-fake-ui-for-media-stream",
+		"--use-fake-device-for-media-stream",
+		fmt.Sprintf("--window-size=%d,%d", cfg.EyeWidth*2, cfg.EyeHeight),
+	}
+	if runtime.GOOS == "darwin" {
+		// The disposable host profile has no need for the user's login Keychain.
+		args = append(args, "--use-gl=angle", "--use-angle=metal", "--use-mock-keychain", "--password-store=basic")
+	}
+	if !cfg.Visible {
+		args = append(args, "--headless=new")
+	}
+	args = append(args, "about:blank")
+	return args
 }
 
 func (b *Bridge) autoEnterVRLoop(ctx context.Context) {
@@ -802,6 +906,7 @@ func (b *Bridge) Close() error {
 	if b.cancelLoop != nil {
 		b.cancelLoop()
 	}
+	b.shutdownAssetServer()
 	b.mu.Lock()
 	if b.bridgeWS != nil {
 		_ = b.bridgeWS.Close()
