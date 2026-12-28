@@ -3,9 +3,12 @@ package urlbridge
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -131,10 +134,41 @@ func (s *chromeSession) call(method string, params map[string]any) error {
 	return s.cdp.WriteText(raw)
 }
 
+// skipOversized discards the next CDP message if it is too large for
+// ReadMessage, and returns its size, or 0 if there was nothing to skip. A page
+// can cause one, by logging a huge string for example, and that must not count
+// as a lost connection. Chromium sends every message as one unmasked frame.
+func (s *chromeSession) skipOversized() (uint64, error) {
+	hdr, err := s.cdp.br.Peek(2)
+	if err != nil {
+		return 0, err
+	}
+	if hdr[1] != 127 { // only the 64-bit length form can exceed the cap
+		return 0, nil
+	}
+	if hdr, err = s.cdp.br.Peek(10); err != nil {
+		return 0, err
+	}
+	n := binary.BigEndian.Uint64(hdr[2:])
+	if n <= wsMaxPayload || n > math.MaxInt32 {
+		return 0, nil
+	}
+	_, err = s.cdp.br.Discard(10 + int(n))
+	return n, err
+}
+
 // pump dispatches CDP messages until the connection or the page is lost.
-func (s *chromeSession) pump(dispatch func(msg []byte)) {
+func (s *chromeSession) pump(log *slog.Logger, dispatch func(msg []byte)) {
 	for {
-		_, msg, err := s.cdp.ReadMessage()
+		skipped, err := s.skipOversized()
+		if skipped > 0 && err == nil {
+			log.Warn("urlbridge skipped an oversized CDP message", "bytes", skipped)
+			continue
+		}
+		var msg []byte
+		if err == nil {
+			_, msg, err = s.cdp.ReadMessage()
+		}
 		if err != nil {
 			select {
 			case <-s.exited:

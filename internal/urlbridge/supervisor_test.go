@@ -369,3 +369,27 @@ func TestRelaunchPolicyDelay(t *testing.T) {
 		t.Fatalf("delay is not bounded: %v", got)
 	}
 }
+
+func TestOversizedCDPMessageKeepsBrowser(t *testing.T) {
+	s, first := startSupervised(t, nil)
+	first.do("emitlarge")
+	first.do(`emit {"method":"Runtime.consoleAPICalled","params":{"args":[{"value":"[opencloudxr-urlbridge] still here"}]}}`)
+	s.logs.waitFor(t, "still here")
+	s.requireLogged(t, "skipped an oversized CDP message", 1)
+	s.requireLogged(t, "lost host Chromium", 0)
+}
+
+func TestRelaunchEntersVRAgain(t *testing.T) {
+	s, first := startSupervised(t, func(b *Bridge) { b.cfg.AutoEnterVR = true })
+	first.do("exit 1")
+	second := s.chromes.next(t, "serve")
+	second.untilNavigate(t)
+	select {
+	case ev := <-second.events:
+		if ev.Method != "Runtime.evaluate" {
+			t.Fatalf("got %s, want the enter-VR click", ev.Method)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("relaunched page was not asked to enter VR")
+	}
+}

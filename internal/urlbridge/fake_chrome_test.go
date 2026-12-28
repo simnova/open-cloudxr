@@ -105,6 +105,10 @@ func runFakeChrome(ctrl string) {
 			mu.Lock()
 			_ = cdp.Close()
 			mu.Unlock()
+		case "emitlarge":
+			mu.Lock()
+			_ = cdp.WriteText(bytes.Repeat([]byte{' '}, wsMaxPayload+1))
+			mu.Unlock()
 		case "emit":
 			mu.Lock()
 			_ = cdp.WriteText([]byte(arg))

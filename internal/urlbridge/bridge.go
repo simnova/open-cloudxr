@@ -766,13 +766,12 @@ func (b *Bridge) preparePage(s *chromeSession, cdpPort int) error {
 	b.netMu.Lock()
 	b.netPending = nil
 	b.netMu.Unlock()
-	b.setSession(s)
 
 	// Start draining CDP events now (before navigation) so Fetch-domain
 	// requestPaused events issued before Page.navigate are dispatched to
 	// handlers immediately instead of sitting paused in the socket buffer.
 	s.spawn(func() {
-		s.pump(func(msg []byte) { b.dispatchCDPMessage(s, msg) })
+		s.pump(b.log, func(msg []byte) { b.dispatchCDPMessage(s, msg) })
 	})
 
 	// Inject Virtual WebXR 1.0 + Dual Hardware HEVC shim before page scripts run
@@ -815,7 +814,10 @@ func (b *Bridge) preparePage(s *chromeSession, cdpPort int) error {
 			b.fetchEnabled.Store(true)
 		}
 	}
+	// Publish the session only now: a Navigate before this point must not load
+	// a page without the shim, so it waits for this navigation instead.
 	b.navMu.Lock()
+	b.setSession(s)
 	callErr := s.call("Page.navigate", map[string]any{"url": b.CurrentURL()})
 	b.navMu.Unlock()
 	if callErr != nil {
