@@ -32,6 +32,8 @@ func main() {
 		err = runDoctor(os.Args[2:])
 	case "init-clinic":
 		err = runInitClinic(os.Args[2:])
+	case "prefetch":
+		err = runPrefetch(os.Args[2:])
 	case "bench":
 		err = runBench(os.Args[2:])
 	case "replay":
@@ -63,6 +65,7 @@ Usage:
 
 Commands:
   serve         Start the WebTransport (HTTP/3) server + embedded WebXR viewer
+  prefetch      Pre-download --url assets into the Mac asset cache (IS-82)
   probe         Probe Apple Silicon Metal, VideoToolbox, and dual-engine topology
   encode-check  Run a live hardware hevc.rtvc dual-eye encode sanity check
   doctor        Preflight checklist: hardware, LAN, ports, Chrome, macOS, ADB
