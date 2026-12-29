@@ -339,7 +339,7 @@ func (s *Server) aimdTick(st *aimdState, nowMs float64) (uint32, bool, bool) {
 		// Read-only clinical Wi-Fi badge: hysteresis over the same 10 Hz AIMD
 		// signal. Runs on the rate-control goroutine, never the 90 Hz path.
 		if s.wifiHealth != nil {
-			s.wifiHealth.observe(time.Now(), nextBps, aimdBackoff)
+			s.wifiHealth.observe(time.Now(), nextBps, aimdBackoff, ceilBps)
 		}
 		if s.cfg.OnBitrateUpdate != nil {
 			diff := int64(nextBps) - int64(st.lastSentBps)

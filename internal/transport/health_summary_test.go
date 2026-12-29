@@ -646,7 +646,7 @@ func TestServerStatusPopulatesHealthSummary(t *testing.T) {
 			srv.ltrSessionAck.Store(tc.ltrAck)
 			srv.ltrSessionFallback.Store(tc.ltrFallback)
 			if tc.congestedWiFi {
-				srv.wifiHealth.observe(time.Now(), 1_000_000, true)
+				srv.wifiHealth.observe(time.Now(), 1_000_000, true, 0)
 				if got := srv.wifiHealth.get(); got != "congested" {
 					t.Fatalf("precondition: WiFiHealth = %q, want congested", got)
 				}
@@ -1481,7 +1481,7 @@ func TestStreamHealthEndpointReflectsLiveState(t *testing.T) {
 	// The endpoint grades the recent-window rate (5% here), not the
 	// lifetime counters seeded above.
 	seedServerDropWindow(srv)
-	srv.wifiHealth.observe(time.Now(), 1_000_000, true) // backoff -> congested
+	srv.wifiHealth.observe(time.Now(), 1_000_000, true, 0) // backoff -> congested
 	if got := srv.wifiHealth.get(); got != wifiHealthCongested {
 		t.Fatalf("precondition: WiFiHealth = %q, want congested", got)
 	}
