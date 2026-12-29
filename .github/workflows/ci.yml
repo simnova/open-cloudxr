@@ -57,7 +57,7 @@ jobs:
         with:
           go-version: "1.26"
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: "11.18.0"
 
@@ -72,7 +72,7 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           node vendor.mjs
-          python3 -m pip install --quiet numpy
+          python3 -m pip install --quiet --only-binary :all: --require-hashes -r test/requirements-ci.txt
 
       - name: Audit JS dependencies (pnpm audit & Knip)
         working-directory: examples/clinical-exam-demo

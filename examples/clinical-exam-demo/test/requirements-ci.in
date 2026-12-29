@@ -1,0 +1,3 @@
+# numpy for the offline Python tests in CI, same version as requirements-mlx.lock.
+# Regenerate: uv pip compile --generate-hashes --only-binary :all: --python-version 3.12 --python-platform x86_64-manylinux_2_28 requirements-ci.in -o requirements-ci.txt
+numpy==2.5.5
