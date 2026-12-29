@@ -69,6 +69,10 @@ type BenchComparison struct {
 	MaxRegressionPct  float64                 `json:"max_regression_pct"`
 	Metrics           []BenchMetricComparison `json:"metrics"`
 	SkippedSubsystems []string                `json:"skipped_subsystems,omitempty"`
+	// Failure names a subsystem (or config mismatch) that prevented a valid
+	// comparison, e.g. "video: <reason>" when the current run produced no
+	// usable video result. Empty when the verdict rests on Metrics alone.
+	Failure string `json:"failure,omitempty"`
 }
 
 type BenchHost struct {
@@ -270,12 +274,23 @@ func runBench(args []string) error {
 				regressed = append(regressed, fmt.Sprintf("%s (%.2f%%)", m.Name, m.DeltaPct))
 			}
 		}
-		if !report.OK {
-			return fmt.Errorf("hardware benchmark did not meet real-time budget; benchmark regression exceeded --max-regression-pct=%.2f%%: %s",
+		detail := report.Comparison.Failure
+		if len(regressed) > 0 {
+			regMsg := fmt.Sprintf("benchmark regression exceeded --max-regression-pct=%.2f%%: %s",
 				*maxRegressionPct, strings.Join(regressed, ", "))
+			if detail != "" {
+				detail += "; " + regMsg
+			} else {
+				detail = regMsg
+			}
 		}
-		return fmt.Errorf("benchmark regression exceeded --max-regression-pct=%.2f%%: %s",
-			*maxRegressionPct, strings.Join(regressed, ", "))
+		if detail == "" {
+			detail = "benchmark comparison failed"
+		}
+		if !report.OK {
+			return fmt.Errorf("hardware benchmark did not meet real-time budget; %s", detail)
+		}
+		return errors.New(detail)
 	}
 	if !report.OK {
 		return errors.New("hardware benchmark did not meet real-time budget")
@@ -361,23 +376,125 @@ func compareBenchMetric(name string, baseline, current, maxPct float64, higherIs
 	}
 }
 
+// benchUnsupportedPlatformReason is recorded in BenchVideo.Reason when the
+// host has no native Metal + VideoToolbox backend (ErrUnsupportedPlatform).
+const benchUnsupportedPlatformReason = "native Metal + VideoToolbox requires macOS Apple Silicon"
+
+// benchVideoIsUnsupportedPlatform reports whether v.Reason marks the
+// ErrUnsupportedPlatform case (canonical bench string or the sentinel's
+// own message, which runVideoBench may surface via a wrapped scene load).
+func benchVideoIsUnsupportedPlatform(v BenchVideo) bool {
+	if v.Reason == "" {
+		return false
+	}
+	return strings.Contains(v.Reason, "macOS Apple Silicon") ||
+		strings.Contains(v.Reason, "native GPU backend not yet implemented")
+}
+
+// benchVideoZeroMeasuredPairs reports whether no stereo pair was measured:
+// Pairs and StereoFPS are both zero. (Pairs==0 with a measured FPS is a
+// legacy/synthetic shape and still counts as having run.)
+func benchVideoZeroMeasuredPairs(v BenchVideo) bool {
+	return v.Pairs == 0 && v.StereoFPS == 0
+}
+
+// benchVideoUsableResult reports whether v carries a usable video result:
+// supported, no error, and at least one measured pair.
+func benchVideoUsableResult(v BenchVideo) bool {
+	return !v.Skipped && v.Supported && v.Reason == "" && !benchVideoZeroMeasuredPairs(v)
+}
+
+// benchVideoRunFailed reports whether a single --runs iteration's video
+// attempt failed. A bare unsupported-platform result (no --scene) is not a
+// failure: bench has always reported OK on such hosts. Any other error, an
+// unsupported result reached during aggregation (which already disables
+// median aggregation), or zero measured pairs counts as failed.
+func benchVideoRunFailed(v BenchVideo) bool {
+	if v.Skipped {
+		return false
+	}
+	if v.Scene == "" && benchVideoIsUnsupportedPlatform(v) {
+		return false
+	}
+	switch {
+	case v.Reason != "":
+		return true
+	case !v.Supported:
+		return true
+	case benchVideoZeroMeasuredPairs(v):
+		return true
+	}
+	return false
+}
+
+// benchConfigMismatchReasons lists recorded benchmark configurations that
+// differ between baseline and current. A field is only compared when both
+// reports record it (non-zero/non-empty); fov_k and lod_error_px count as
+// recorded for scene runs, which always set them (JSON omits a zero fov_k).
+func benchConfigMismatchReasons(baseline, current BenchReport) []string {
+	bv, cv := baseline.Video, current.Video
+	var out []string
+	if bv.Raster != "" && cv.Raster != "" && bv.Raster != cv.Raster {
+		out = append(out, fmt.Sprintf("raster baseline %q vs current %q", bv.Raster, cv.Raster))
+	}
+	if bv.TargetMbps != 0 && cv.TargetMbps != 0 && bv.TargetMbps != cv.TargetMbps {
+		out = append(out, fmt.Sprintf("target bitrate baseline %d Mbps vs current %d Mbps", bv.TargetMbps, cv.TargetMbps))
+	}
+	if bv.Scene != "" && cv.Scene != "" && bv.Scene != cv.Scene {
+		out = append(out, fmt.Sprintf("scene baseline %q vs current %q", bv.Scene, cv.Scene))
+	}
+	bFovRecorded := bv.FovK != 0 || bv.Scene != ""
+	cFovRecorded := cv.FovK != 0 || cv.Scene != ""
+	if bFovRecorded && cFovRecorded && bv.FovK != cv.FovK {
+		out = append(out, fmt.Sprintf("fov_k baseline %g vs current %g", bv.FovK, cv.FovK))
+	}
+	bLODRecorded := bv.LODErrorPx != 0 || bv.Scene != ""
+	cLODRecorded := cv.LODErrorPx != 0 || cv.Scene != ""
+	if bLODRecorded && cLODRecorded && bv.LODErrorPx != cv.LODErrorPx {
+		out = append(out, fmt.Sprintf("lod_error_px baseline %g vs current %g", bv.LODErrorPx, cv.LODErrorPx))
+	}
+	return out
+}
+
 // compareBenchReports diffs current against baseline across all non-skipped
-// subsystems. Passed is true when no compared metric regressed.
+// subsystems. Passed is true when no compared metric regressed. The
+// comparison fails (with Failure naming the subsystem) when the baseline
+// has supported video but the current run produced no usable video result,
+// and when both reports record differing benchmark configurations.
 func compareBenchReports(baseline, current BenchReport, maxRegressionPct float64) BenchComparison {
 	cmp := BenchComparison{
 		Passed:           true,
 		MaxRegressionPct: maxRegressionPct,
 		Metrics:          []BenchMetricComparison{},
 	}
+	if !baseline.Video.Skipped && !current.Video.Skipped {
+		if mismatches := benchConfigMismatchReasons(baseline, current); len(mismatches) > 0 {
+			cmp.Passed = false
+			cmp.Failure = "config mismatch: " + strings.Join(mismatches, "; ")
+			return cmp
+		}
+	}
 	switch {
 	case baseline.Video.Skipped || current.Video.Skipped:
 		cmp.SkippedSubsystems = append(cmp.SkippedSubsystems, "video")
-	case baseline.Video.Supported && current.Video.Supported:
+	case baseline.Video.Supported && benchVideoUsableResult(current.Video):
 		cmp.Metrics = append(cmp.Metrics,
 			compareBenchMetric("video.stereo_fps", baseline.Video.StereoFPS, current.Video.StereoFPS, maxRegressionPct, false, "fps"),
 			compareBenchMetric("video.p95_ms", baseline.Video.P95Ms, current.Video.P95Ms, maxRegressionPct, true, "ms"),
 			compareBenchMetric("video.p99_ms", baseline.Video.P99Ms, current.Video.P99Ms, maxRegressionPct, true, "ms"),
 		)
+	case baseline.Video.Supported:
+		// Current run attempted video (not skipped, per above) but produced
+		// no usable result while the baseline has supported video: fail.
+		reason := current.Video.Reason
+		if reason == "" {
+			if benchVideoZeroMeasuredPairs(current.Video) {
+				reason = "zero measured stereo pairs"
+			} else {
+				reason = "video not supported"
+			}
+		}
+		cmp.Failure = fmt.Sprintf("video benchmark did not run: %s", reason)
 	default:
 		cmp.SkippedSubsystems = append(cmp.SkippedSubsystems, "video")
 	}
@@ -405,6 +522,9 @@ func compareBenchReports(baseline, current BenchReport, maxRegressionPct float64
 			break
 		}
 	}
+	if cmp.Failure != "" {
+		cmp.Passed = false
+	}
 	return cmp
 }
 
@@ -416,6 +536,9 @@ func formatBenchComparison(c BenchComparison) string {
 		verdict = "FAIL"
 	}
 	add("Benchmark Regression vs Baseline (max allowed %.2f%%) [%s]\n", c.MaxRegressionPct, verdict)
+	if c.Failure != "" {
+		add("  Failure: %s\n", c.Failure)
+	}
 	if len(c.Metrics) == 0 {
 		add("  (no comparable metrics: all compared subsystems skipped or unsupported)\n")
 		return string(b)
@@ -442,6 +565,9 @@ func formatBenchComparisonMarkdown(c BenchComparison) string {
 		verdict = "FAIL"
 	}
 	add("#### Benchmark Regression vs Baseline (max allowed %.2f%%) - %s\n\n", c.MaxRegressionPct, verdict)
+	if c.Failure != "" {
+		add("**Failure:** %s\n\n", c.Failure)
+	}
 	if len(c.Metrics) == 0 {
 		add("_(no comparable metrics: all compared subsystems skipped or unsupported)_\n\n")
 		add("**Overall: %s**\n", verdict)
@@ -510,16 +636,29 @@ func parseBenchRaster(v int) (encoder.Raster, error) {
 // finalizeBenchVerdict derives Notes and OK from the report's own values,
 // mirroring the single-run verdict logic exactly.
 func finalizeBenchVerdict(rep *BenchReport) {
-	if rep.Video.Scene != "" && !rep.Video.Supported {
+	v := rep.Video
+	// Exactly one failure note when the requested video benchmark did not
+	// run. Priority: an explicit --scene request that never became
+	// supported, then any error on a supported platform, then measuring
+	// zero pairs. A bare ErrUnsupportedPlatform host without --scene keeps
+	// the historical OK verdict (video is simply unavailable there).
+	switch {
+	case v.Scene != "" && !v.Supported:
 		rep.OK = false
-		rep.Notes = append(rep.Notes, fmt.Sprintf("Requested --scene benchmark did not run: %s", rep.Video.Reason))
+		rep.Notes = append(rep.Notes, fmt.Sprintf("Requested --scene benchmark did not run: %s", v.Reason))
+	case !v.Skipped && v.Reason != "" && !benchVideoIsUnsupportedPlatform(v):
+		rep.OK = false
+		rep.Notes = append(rep.Notes, fmt.Sprintf("Video benchmark did not run: %s", v.Reason))
+	case !v.Skipped && v.Supported && benchVideoZeroMeasuredPairs(v):
+		rep.OK = false
+		rep.Notes = append(rep.Notes, "Video benchmark did not run: zero measured stereo pairs.")
 	}
-	if !rep.Video.Skipped && rep.Video.Supported {
-		if !rep.Video.Budget90HzOK {
-			rep.Notes = append(rep.Notes, fmt.Sprintf("Video p95 (%.2f ms) or FPS (%.1f) exceeded 90 Hz budget (11.11 ms); try --raster 1680 or check thermals.", rep.Video.P95Ms, rep.Video.StereoFPS))
+	if benchVideoUsableResult(v) {
+		if !v.Budget90HzOK {
+			rep.Notes = append(rep.Notes, fmt.Sprintf("Video p95 (%.2f ms) or FPS (%.1f) exceeded 90 Hz budget (11.11 ms); try --raster 1680 or check thermals.", v.P95Ms, v.StereoFPS))
 		}
-		if rep.Video.P50Ms > 0 && rep.Video.P99Ms > 2.0*rep.Video.P50Ms {
-			rep.Notes = append(rep.Notes, fmt.Sprintf("High tail latency ratio p99/p50 = %.2fx (possible thermal throttling or background GPU load).", rep.Video.P99Ms/rep.Video.P50Ms))
+		if v.P50Ms > 0 && v.P99Ms > 2.0*v.P50Ms {
+			rep.Notes = append(rep.Notes, fmt.Sprintf("High tail latency ratio p99/p50 = %.2fx (possible thermal throttling or background GPU load).", v.P99Ms/v.P50Ms))
 		}
 	}
 	if !rep.Audio.Skipped && !rep.Audio.RealtimeOK {
@@ -596,6 +735,19 @@ func aggregateBenchRuns(reps []BenchReport) BenchReport {
 		OK:        true,
 	}
 	stats := BenchRunStats{Runs: len(reps)}
+
+	// Any run whose video attempt failed fails the aggregate (below, after
+	// the shared verdict logic has run on the aggregated video).
+	videoFailedRuns := 0
+	var firstFailedVideo BenchVideo
+	for _, r := range reps {
+		if benchVideoRunFailed(r.Video) {
+			if videoFailedRuns == 0 {
+				firstFailedVideo = r.Video
+			}
+			videoFailedRuns++
+		}
+	}
 
 	// VIDEO
 	videoUnsupported := false
@@ -733,6 +885,18 @@ func aggregateBenchRuns(reps []BenchReport) BenchReport {
 	}
 
 	finalizeBenchVerdict(&agg)
+	if videoFailedRuns > 0 {
+		agg.OK = false
+		reason := firstFailedVideo.Reason
+		if reason == "" {
+			if benchVideoZeroMeasuredPairs(firstFailedVideo) {
+				reason = "zero measured stereo pairs"
+			} else {
+				reason = "video not supported"
+			}
+		}
+		agg.Notes = append(agg.Notes, fmt.Sprintf("Video benchmark failed in %d of %d runs: %s", videoFailedRuns, len(reps), reason))
+	}
 	agg.RunStats = &stats
 	return agg
 }
@@ -864,7 +1028,7 @@ func runVideoBench(opts benchOptions) BenchVideo {
 	if err != nil {
 		out.Supported = false
 		if errors.Is(err, encoder.ErrUnsupportedPlatform) {
-			out.Reason = "native Metal + VideoToolbox requires macOS Apple Silicon"
+			out.Reason = benchUnsupportedPlatformReason
 		} else {
 			out.Reason = err.Error()
 		}
@@ -940,6 +1104,9 @@ func runVideoBench(opts benchOptions) BenchVideo {
 			continue
 		}
 		if err != nil {
+			mu.Lock()
+			out.Pairs = len(latMs)
+			mu.Unlock()
 			out.Reason = err.Error()
 			return out
 		}
@@ -976,6 +1143,10 @@ doneDrain:
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	out.Pairs = len(latMs)
+	if len(latMs) == 0 && out.Reason == "" {
+		out.Reason = "zero measured stereo pairs"
+	}
 	if len(latMs) > 0 && elapsed > 0 {
 		sort.Float64s(latMs)
 		out.Pairs = len(latMs)
