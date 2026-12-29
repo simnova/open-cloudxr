@@ -16,6 +16,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -101,20 +103,39 @@ func (e *ffmpegEye) dead() bool {
 	}
 }
 
-func (e *ffmpegEye) shutdown() {
-	e.closeOnce.Do(func() { close(e.jobs) })
+// closeJobs closes the jobs channel exactly once. Callers that must
+// exclude concurrent senders (ffmpegEncoder.close) hold submitMu while
+// calling it; see there.
+func (e *ffmpegEye) closeJobs() {
+	e.closeOnce.Do(func() {
+		if e.jobs != nil {
+			close(e.jobs)
+		}
+	})
+}
+
+// waitShutdown waits for the writer/reader goroutines and the process to
+// finish, killing the process after a grace period. It must not be called
+// while holding submitMu or the encoder mutex: the wait can take seconds
+// and onFrame callbacks during the drain may call Stats.
+func (e *ffmpegEye) waitShutdown() {
 	select {
 	case <-e.finished:
 		return
 	case <-time.After(3 * time.Second):
 	}
-	if e.cmd.Process != nil {
+	if e.cmd != nil && e.cmd.Process != nil {
 		_ = e.cmd.Process.Kill()
 	}
 	select {
 	case <-e.finished:
 	case <-time.After(2 * time.Second):
 	}
+}
+
+func (e *ffmpegEye) shutdown() {
+	e.closeJobs()
+	e.waitShutdown()
 }
 
 type ffmpegEncoder struct {
@@ -179,13 +200,21 @@ func (e *ffmpegEncoder) startEye(eye int) (*ffmpegEye, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encoder: ffmpeg eye %d stdin pipe: %w", eye, err)
 	}
-	stdout, err := cmd.StdoutPipe()
+	// Not cmd.StdoutPipe: cmd.Wait closes that pipe when the process exits, losing
+	// output the reader has not read yet. runReader owns this pipe instead, so
+	// Wait can run at once (dead() sees an exit promptly) without losing any.
+	stdout, stdoutW, err := os.Pipe()
 	if err != nil {
+		_ = stdin.Close()
 		return nil, fmt.Errorf("encoder: ffmpeg eye %d stdout pipe: %w", eye, err)
 	}
+	cmd.Stdout = stdoutW
 	stderr := &lockedBuffer{}
 	cmd.Stderr = stderr
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	_ = stdoutW.Close() // only the child may hold it, or the reader never sees EOF
+	if err != nil {
+		_ = stdout.Close()
 		return nil, fmt.Errorf("encoder: start ffmpeg eye %d (%s %s): %w", eye, e.info.FFmpegPath, e.info.Backend.ffmpegEncoderName(), err)
 	}
 
@@ -245,8 +274,10 @@ func (fe *ffmpegEye) runWriter(width, height int) {
 	}
 }
 
-func (fe *ffmpegEye) runReader(stdout interface{ Read([]byte) (int, error) }, onAU func([]byte)) {
+// runReader delivers access units until EOF, then closes stdout.
+func (fe *ffmpegEye) runReader(stdout io.ReadCloser, onAU func([]byte)) {
 	defer fe.wg.Done()
+	defer func() { _ = stdout.Close() }()
 	scanner := &annexBScanner{}
 	buf := make([]byte, 32*1024)
 	for {
@@ -414,15 +445,36 @@ func (e *ffmpegEncoder) isBusy() bool {
 }
 
 func (e *ffmpegEncoder) close() error {
+	// submitPair holds submitMu from its closed check through its sends
+	// on the eyes' jobs channels. Taking submitMu here (before e.mu, the
+	// same order submitPair uses) therefore excludes any in-progress
+	// submit: once we hold it, no goroutine can send on a jobs channel
+	// after we close it, and any job already admitted is buffered before
+	// the close below so the writers still drain it. Submits that start
+	// after we release submitMu see closed and return errSessionClosed
+	// without touching the channels.
+	e.submitMu.Lock()
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
+		e.submitMu.Unlock()
 		return nil
 	}
 	e.closed = true
-	e.mu.Unlock()
 	for _, eye := range e.eyes {
-		eye.shutdown()
+		if eye != nil {
+			eye.closeJobs()
+		}
+	}
+	e.mu.Unlock()
+	e.submitMu.Unlock()
+	// Wait without holding submitMu or e.mu: the per-eye wait can take
+	// seconds, and onFrame callbacks during the drain may call Stats()
+	// (which takes e.mu).
+	for _, eye := range e.eyes {
+		if eye != nil {
+			eye.waitShutdown()
+		}
 	}
 	return nil
 }

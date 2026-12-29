@@ -671,11 +671,15 @@ export class FixedRing {
     this.width = width;
     this.buf = new Float64Array(cap * width);
     this.n = 0;
+    this.maxPoseSeq = -Infinity;
   }
   push(row) {
     if (this.n >= this.cap) return false;
-    this.buf.set(row, this.n * this.width);
+    const offset = this.n * this.width;
+    this.buf.set(row, offset);
     this.n++;
+    const poseSeq = this.buf[offset];
+    if (poseSeq > this.maxPoseSeq) this.maxPoseSeq = poseSeq;
     return true;
   }
   // Mark the first row matching poseSeq+eye with submitMs (exact identity).
@@ -692,6 +696,9 @@ export class FixedRing {
         return true;
       }
     }
+    // No stored row can have a poseSeq above the highest one pushed (rows
+    // rejected by a full ring are not stored), so skip the scan entirely.
+    if (poseSeq > this.maxPoseSeq) return false;
     for (let i = 0; i < this.n; i++) {
       const b = i * w;
       if (this.buf[b] === poseSeq && this.buf[b + 7] === eye && !this.buf[b + 4]) {

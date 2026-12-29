@@ -115,6 +115,7 @@ def trans_scale(tx, ty, tz, sc):
 def compute_tangents(pos, norm, uv, indices):
     n = pos.shape[0]
     tan1 = np.zeros((n, 3), dtype=np.float32)
+    tan2 = np.zeros((n, 3), dtype=np.float32)
     i0 = indices[0::3]
     i1 = indices[1::3]
     i2 = indices[2::3]
@@ -129,9 +130,13 @@ def compute_tangents(pos, norm, uv, indices):
     det = du1 * dv2 - du2 * dv1
     r = np.where(np.abs(det) > 1e-8, 1.0 / np.where(np.abs(det) > 1e-8, det, 1.0), 0.0).astype(np.float32)
     tdir = (e1 * dv2[:, None] - e2 * dv1[:, None]) * r[:, None]
+    bdir = (e2 * du1[:, None] - e1 * du2[:, None]) * r[:, None]
     np.add.at(tan1, i0, tdir)
     np.add.at(tan1, i1, tdir)
     np.add.at(tan1, i2, tdir)
+    np.add.at(tan2, i0, bdir)
+    np.add.at(tan2, i1, bdir)
+    np.add.at(tan2, i2, bdir)
     # Gram-Schmidt orthogonalize against normal
     dot = np.sum(norm * tan1, axis=1, keepdims=True)
     t = tan1 - norm * dot
@@ -143,7 +148,30 @@ def compute_tangents(pos, norm, uv, indices):
     t = np.where(tlen > 1e-5, t / np.maximum(tlen, 1e-5), fb / fb_len)
     out = np.ones((n, 4), dtype=np.float32)
     out[:, :3] = t
+    # Handedness: renderers build B = cross(N, T) * w. glTF V points down
+    # the image while the normal-map green channel points image-up, so an
+    # ordinary unmirrored face (dP/dv opposite cross(N, T)) keeps w = +1 and
+    # mirrored faces get w = -1. Degenerate UVs accumulate tan2 = 0 -> +1.
+    handed = np.sum(np.cross(norm, t) * tan2, axis=1)
+    out[:, 3] = np.where(handed > 0, -1.0, 1.0).astype(np.float32)
     return out
+
+
+def marble_normal_map(hmap):
+    """RGBA tangent-space normal map derived from a marble height map.
+
+    The green (dy) channel sign is flipped relative to the naive encoding:
+    add_box() UVs run V upward, so its new tangents carry w = -1 and the
+    renderer-reconstructed bitangent flips too; flipping green keeps the
+    world-space bump direction on the box pedestals unchanged.
+    """
+    dx = (np.roll(hmap, -1, axis=1) - np.roll(hmap, 1, axis=1)) * 3.0
+    dy = (np.roll(hmap, -1, axis=0) - np.roll(hmap, 1, axis=0)) * 3.0
+    nz = np.ones_like(dx)
+    nl = np.sqrt(dx * dx + dy * dy + nz * nz)
+    nrgba = np.stack([(-dx / nl * 0.5 + 0.5) * 255, (dy / nl * 0.5 + 0.5) * 255,
+                      (nz / nl * 0.5 + 0.5) * 255, np.full_like(dx, 255)], axis=-1).astype(np.uint8)
+    return nrgba
 
 
 class SceneBaker:
@@ -418,12 +446,7 @@ def main():
     baker.textures.append((N, N, 1, rgba.tobytes()))
     # Derive subtle tangent-space normal map from vein + stone relief
     hmap = 0.08 * turb + 0.16 * vein
-    dx = (np.roll(hmap, -1, axis=1) - np.roll(hmap, 1, axis=1)) * 3.0
-    dy = (np.roll(hmap, -1, axis=0) - np.roll(hmap, 1, axis=0)) * 3.0
-    nz = np.ones_like(dx)
-    nl = np.sqrt(dx * dx + dy * dy + nz * nz)
-    nrgba = np.stack([(-dx / nl * 0.5 + 0.5) * 255, (-dy / nl * 0.5 + 0.5) * 255,
-                      (nz / nl * 0.5 + 0.5) * 255, np.full_like(dx, 255)], axis=-1).astype(np.uint8)
+    nrgba = marble_normal_map(hmap)
     marble_nm = len(baker.textures)
     baker.textures.append((N, N, 0, nrgba.tobytes()))
 

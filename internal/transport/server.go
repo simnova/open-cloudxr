@@ -250,7 +250,12 @@ type Server struct {
 	audioMicVoicedPackets atomic.Uint64
 	audioMicBytesWritten  atomic.Uint64
 	hapticsSent           atomic.Uint64
-	targetBitrateBps      atomic.Uint32
+	// hapticSeq is the server-wide Q72H sequence authority: SendHaptic
+	// overwrites every caller-supplied Seq with the next value from this
+	// counter (starting at 1) so the viewer's per-hand monotonic check can
+	// never be starved by a restarted page or unrelated caller counter.
+	hapticSeq        atomic.Uint32
+	targetBitrateBps atomic.Uint32
 	// bitrateCeilBps is the operator-configured per-eye ceiling and
 	// bitrateGen increments on every override. Both are guarded by mu so
 	// the AIMD loop can never publish a value computed against a stale
