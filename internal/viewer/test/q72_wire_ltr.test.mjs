@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DecodeWorkerEngine } from "../web/q72-decode-worker.mjs";
+import { Q72Viewer } from "../web/q72-viewer.mjs";
 import {
   decodeFrameHeader,
   decodeLtrAck,
@@ -164,4 +165,78 @@ test("DecodeWorkerEngine emits ltrAck only on _onDecoded (post-DPB), never on su
   assert.equal(acks.length, 1);
   assert.equal(acks[0].eye, 0);
   assert.equal(acks[0].token, 99);
+});
+
+test("Q72Viewer emits ltrAck only on onDecoded (post-decode), never on submit", () => {
+  const v = new Q72Viewer({
+    url: "https://127.0.0.1:4433/q72b",
+    certHashHex: "00".repeat(32),
+    mode: "noxr",
+    audioEngine: { start: async () => {}, stop: async () => {}, summary: () => null },
+  });
+  const acks = [];
+  v.dgWriter = {
+    write(dg) {
+      acks.push(dg);
+      return Promise.resolve();
+    },
+    releaseLock() {},
+  };
+  const chunks = [];
+  v.configured[0] = true;
+  v.decoders[0] = {
+    decodeQueueSize: 0,
+    decode(chunk) {
+      chunks.push(chunk);
+    },
+  };
+  const prevEncodedVideoChunk = globalThis.EncodedVideoChunk;
+  if (typeof prevEncodedVideoChunk !== "function") {
+    globalThis.EncodedVideoChunk = class EncodedVideoChunk {
+      constructor(init) {
+        Object.assign(this, init);
+      }
+    };
+  }
+  const header = (poseSeq, ltrToken) => ({
+    eye: 0,
+    poseSeq,
+    epoch: 1,
+    sampleMs: 90,
+    _recvMs: 95,
+    _au: new Uint8Array([1, 2, 3]),
+    auLen: 512,
+    isKey: false,
+    hasLtrToken: true,
+    ltrToken,
+    c2w: identMat4(),
+    proj: identMat4(),
+    topDown: false,
+  });
+  try {
+    // Submit alone must not ack: the frame is not yet a usable reference.
+    assert.equal(v.submitEncoded(header(42, 99), 95), true);
+    assert.equal(chunks.length, 1);
+    assert.equal(acks.length, 0);
+
+    // Successful decode acks exactly once, with the header's eye/token.
+    v.onDecoded(0, { timestamp: 42, close() {} });
+    assert.equal(acks.length, 1);
+    const ack = decodeLtrAck(acks[0]);
+    assert.equal(ack.eye, 0);
+    assert.equal(ack.token, 99n);
+
+    // A duplicate/orphan output for the same timestamp must not ack again.
+    v.onDecoded(0, { timestamp: 42, close() {} });
+    assert.equal(acks.length, 1);
+
+    // A frame whose decode submit throws must never be acked.
+    v.decoders[0].decode = () => {
+      throw new Error("decode boom");
+    };
+    assert.equal(v.submitEncoded(header(43, 100), 96), true);
+    assert.equal(acks.length, 1);
+  } finally {
+    if (typeof prevEncodedVideoChunk !== "function") delete globalThis.EncodedVideoChunk;
+  }
 });
