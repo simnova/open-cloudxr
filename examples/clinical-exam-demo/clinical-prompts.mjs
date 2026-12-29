@@ -155,6 +155,11 @@ export const SYSTEM_PROMPTS = {
     "must be ordered first. Until asked do not mention it. " + GUARDRAIL,
 };
 
+// Several short patterns read as one: true when any of them matches.
+const anyOf = (...patterns) => ({
+  test: (text) => patterns.some((pattern) => pattern.test(text)),
+});
+
 // Question-scoped disclosure: exactly one of these scope lines is
 // appended to the prompt for the CURRENT question so the model answers only
 // the topic asked. A broad opener (no specific topic keywords) is scoped to
@@ -169,15 +174,27 @@ export const SYSTEM_PROMPTS = {
 // keep the exertion scope, and "short of breath" is the breathing symptom,
 // not a breath maneuver, so SOB questions keep the breathing scope.
 const PAIN_LINK_RE = /\b(?:pain\w*|hurt\w*|ache|aching|worse|better)\b/i;
-const BREATH_MOVEMENT_RE =
-  /(?:\bdeep\s+breath\w*\b|\b(?:take|taking|takes|took)\b[^?.;]{0,24}\bbreath\b|\b(?:breathe|breathing|breathes)\s+(?:in|deeply|deep|out)\b|\bbreath\w*\s+in\b|\b(?:to|when|with)\s+(?:you\s+)?(?:deep\s+)?(?:breathe|breathing)\b|\binhal\w*\b|\bbreathe\s+for\s+me\b)/i;
-const ARM_MOVEMENT_RE =
-  /(?:\b(?:raise|raising|raises|lift|lifting|lifts)\b[^?.;]{0,24}\b(?:arm|it)\b|\barm\b[^?.;]{0,24}\b(?:raised|lifted)\b|\bmove\w*\s+(?:your|his|the)\s+arm\b)/i;
+const BREATH_MOVEMENT_RE = anyOf(
+  /\bdeep\s+breath\w*\b/i,
+  /\b(?:take|taking|takes|took)\b[^?.;]{0,24}\bbreath\b/i,
+  /\b(?:breathe|breathing|breathes)\s+(?:in|deeply|deep|out)\b/i,
+  /\bbreath\w*\s+in\b/i,
+  /\b(?:to|when|with)\s+(?:you\s+)?(?:deep\s+)?(?:breathe|breathing)\b/i,
+  /\binhal\w*\b/i,
+  /\bbreathe\s+for\s+me\b/i,
+);
+const ARM_MOVEMENT_RE = anyOf(
+  /\b(?:raise|raising|raises|lift|lifting|lifts)\b[^?.;]{0,24}\b(?:arm|it)\b/i,
+  /\barm\b[^?.;]{0,24}\b(?:raised|lifted)\b/i,
+  /\bmove\w*\s+(?:your|his|the)\s+arm\b/i,
+);
 const LEAN_MOVEMENT_RE = /\blean\w*\s+(?:forward|back|over)\b/i;
 const LIE_BACK_MOVEMENT_RE = /\b(?:lie|lies|lying)\s+(?:back|down|flat)\b|\blying\b[^?.;]{0,16}\bback\b/i;
 const SIT_UP_MOVEMENT_RE = /\b(?:sit\w*|sat)\s+(?:up|upright)\b/i;
-const HEAD_TURN_MOVEMENT_RE =
-  /(?:\b(?:turn\w*|rotat\w*)\b[^?.;]{0,16}\bhead\b|\bhead\b[^?.;]{0,16}\b(?:turn\w*|rotat\w*)\b)/i;
+const HEAD_TURN_MOVEMENT_RE = anyOf(
+  /\b(?:turn\w*|rotat\w*)\b[^?.;]{0,16}\bhead\b/i,
+  /\bhead\b[^?.;]{0,16}\b(?:turn\w*|rotat\w*)\b/i,
+);
 
 export function isPainWithMovementQuestion(text) {
   const t = String(text ?? "");
