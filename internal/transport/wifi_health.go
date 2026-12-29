@@ -14,16 +14,18 @@ const (
 	wifiHealthHealthy   = "healthy"
 	wifiHealthCongested = "congested"
 
-	// wifiCongestedBelowBps is the per-eye target under which the link is
-	// considered congested (the same 8 Mbps/eye boundary as the Phase 7 IDR
-	// cooldown split).
+	// wifiCongestedBelowBps is the default per-eye target under which the
+	// link is considered congested (the same 8 Mbps/eye boundary as the
+	// Phase 7 IDR cooldown split). When the operator ceiling is below
+	// this, the ceiling is the threshold instead (see observe).
 	wifiCongestedBelowBps = 8_000_000
 	// wifiCongestedChecks is how many consecutive low-bitrate checks are
 	// required before declaring congestion (a single transient dip is not
 	// enough to make the badge flap).
 	wifiCongestedChecks = 2
-	// wifiRecoverHysteresis is how long the bitrate must stay >= 8 Mbps/eye
-	// with no backoff before returning to "healthy".
+	// wifiRecoverHysteresis is how long the bitrate must stay at or above
+	// the active threshold (see observe) with no backoff before returning
+	// to "healthy".
 	wifiRecoverHysteresis = 3 * time.Second
 )
 
@@ -42,16 +44,28 @@ func newWiFiHealthTracker() *wifiHealthTracker {
 
 // observe feeds one AIMD sample and returns the resulting state.
 //
+// The bitrate is judged against the smaller of 8 Mbps/eye and the active
+// operator ceiling (ceilingBps; 0 = unknown, keep the 8 Mbps rule), so a
+// clean link at a deliberately low operator-chosen bitrate (e.g. 6 Mbps
+// on busy hospital Wi-Fi) is not reported congested merely because the
+// target can never reach 8 Mbps.
+//
 //   - backoff is active (loss / queuing age) -> congested immediately;
-//   - otherwise < 8 Mbps/eye for >= 2 consecutive checks -> congested;
-//   - >= 8 Mbps/eye with no backoff for >= 3 s -> healthy (hysteresis).
-func (t *wifiHealthTracker) observe(now time.Time, bitrateBps uint32, backoff bool) string {
+//   - otherwise below that threshold for >= 2 consecutive checks ->
+//     congested;
+//   - at or above that threshold with no backoff for >= 3 s -> healthy
+//     (hysteresis).
+func (t *wifiHealthTracker) observe(now time.Time, bitrateBps uint32, backoff bool, ceilingBps uint32) string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.state == "" {
 		t.state = wifiHealthHealthy
 	}
-	if backoff || bitrateBps < wifiCongestedBelowBps {
+	thresholdBps := uint32(wifiCongestedBelowBps)
+	if ceilingBps > 0 && ceilingBps < thresholdBps {
+		thresholdBps = ceilingBps
+	}
+	if backoff || bitrateBps < thresholdBps {
 		t.lowStreak++
 		t.healthySince = time.Time{}
 		if t.state != wifiHealthCongested && (backoff || t.lowStreak >= wifiCongestedChecks) {

@@ -638,7 +638,7 @@ func TestServerStatusPopulatesHealthSummary(t *testing.T) {
 			srv.ltrSessionAck.Store(tc.ltrAck)
 			srv.ltrSessionFallback.Store(tc.ltrFallback)
 			if tc.congestedWiFi {
-				srv.wifiHealth.observe(time.Now(), 1_000_000, true)
+				srv.wifiHealth.observe(time.Now(), 1_000_000, true, 0)
 				if got := srv.wifiHealth.get(); got != "congested" {
 					t.Fatalf("precondition: WiFiHealth = %q, want congested", got)
 				}
@@ -1468,7 +1468,7 @@ func TestStreamHealthEndpointReflectsLiveState(t *testing.T) {
 		srv.framesSent[eye].Store([2]uint64{60, 35}[eye])
 		srv.framesDropped[eye].Store([2]uint64{3, 2}[eye]) // 5/100 = 5% critical
 	}
-	srv.wifiHealth.observe(time.Now(), 1_000_000, true) // backoff -> congested
+	srv.wifiHealth.observe(time.Now(), 1_000_000, true, 0) // backoff -> congested
 	if got := srv.wifiHealth.get(); got != wifiHealthCongested {
 		t.Fatalf("precondition: WiFiHealth = %q, want congested", got)
 	}
