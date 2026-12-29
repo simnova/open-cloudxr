@@ -1280,6 +1280,7 @@ function syncHud() {
     audioEl.pause();
     audioEl.removeAttribute("src");
     visemeTrack = [];
+    visemeTrackVersion = 0;
   }
   lastEncounterId = roomState.encounterId;
   const v = roomState.ttsVersion || 0;
@@ -1316,10 +1317,11 @@ function currentLipAmp(nowMs) {
 // Fetch the phoneme/viseme track for a TTS version alongside its WAV.
 // 404 / stale responses leave visemeTrack empty (lipAmp fallback).
 function fetchVisemeTrack(version) {
+  const encounterId = lastEncounterId;
   fetch(`/tts/visemes.json?v=${version}`)
     .then((resp) => (resp.ok ? resp.json() : null))
     .then((json) => {
-      if (!json || json.ttsVersion !== version) return;
+      if (!json || json.ttsVersion !== version || encounterId !== lastEncounterId) return;
       visemeTrack = Array.isArray(json.visemes) ? json.visemes : [];
       visemeTrackVersion = version;
     })
@@ -1534,7 +1536,9 @@ function updateGazeTarget(nowMs) {
   }
 }
 
-function sendMsg(kind, payload) {
+function sendMsg(kind, payload = {}) {
+  // The server drops messages that a reset overtook.
+  payload.encounterId ??= lastEncounterId;
   // Tag examinee/clinician utterances with the current gaze target so
   // ambiguous follow-ups route to whoever is being looked at.
   if ((kind === "utterance" || kind === "examinee_utterance") &&
@@ -1550,11 +1554,12 @@ function sendMsg(kind, payload) {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b || {}),
   }).catch(() => {});
   if (kind === "utterance" || kind === "examinee_utterance") post("/hook/utterance", payload);
-  else if (kind === "advance") post("/hook/advance", {});
+  else if (kind === "advance") post("/hook/advance", payload);
   else if (kind === "prompt") post("/hook/utterance", {
     role: "examinee",
     text: (payload && payload.text) || "Please describe your symptoms.",
     gazeActor: (payload && payload.gazeActor) || gazeActorCurrent,
+    encounterId: payload.encounterId,
   });
 }
 
@@ -1562,16 +1567,17 @@ function sendMsg(kind, payload) {
 // 'examinee_utterance' message, else the HTTP hook. Either way the server
 // runs the routed patient/nurse LLM/scripted reply, voice-bridge drains
 // the pending-TTS job, and the speaking humanoid lip-syncs.
-function sendExaminee(text) {
+// encounterId: the encounter in which the speaker started talking.
+function sendExaminee(text, encounterId = lastEncounterId) {
   const clean = String(text || "").trim();
   if (!clean) return;
   if (room) {
-    room.send("examinee_utterance", { role: "examinee", text: clean, gazeActor: gazeActorCurrent });
+    room.send("examinee_utterance", { role: "examinee", text: clean, gazeActor: gazeActorCurrent, encounterId });
     return;
   }
   fetch("/hook/utterance", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ role: "examinee", text: clean, gazeActor: gazeActorCurrent }),
+    body: JSON.stringify({ role: "examinee", text: clean, gazeActor: gazeActorCurrent, encounterId }),
   }).catch(() => {});
 }
 
@@ -1651,9 +1657,10 @@ function toggleTalk() {
     try { recognizer.stop(); } catch { /* already stopped */ }
     return;
   }
+  const encounterId = lastEncounterId;
   if (!SpeechRecognitionCtor) {
     const answer = window.prompt("Speech recognition is not available in this browser. Type your question for the patient or nurse:");
-    if (answer) sendExaminee(answer);
+    if (answer) sendExaminee(answer, encounterId);
     return;
   }
   recognizer = new SpeechRecognitionCtor();
@@ -1663,7 +1670,7 @@ function toggleTalk() {
   recognizer.onresult = (ev) => {
     const transcript = ev.results && ev.results[0] && ev.results[0][0]
       ? ev.results[0][0].transcript : "";
-    if (transcript) sendExaminee(transcript);
+    if (transcript) sendExaminee(transcript, encounterId);
   };
   recognizer.onend = () => setListening(false);
   recognizer.onerror = () => setListening(false);

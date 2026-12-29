@@ -663,13 +663,16 @@ export function peekOnsetGaze(maxAgeMs = 20000) {
 // snapshots via the global.
 export async function snapshotGazeAtOnset() {
   const gen = onsetGeneration;
+  // The id known when speech began wins over the /health answer: a reset may
+  // land in between, and that speech belongs to the old encounter.
+  const startedIn = knownEncounterId;
   try {
     const health = await examGetHealth();
     const gazeActor =
       health.gazeActor === "patient" || health.gazeActor === "nurse"
         ? health.gazeActor
         : undefined;
-    const snap = { gazeActor, phase: health.phase, encounterId: health.encounterId, at: Date.now(), gen };
+    const snap = { gazeActor, phase: health.phase, encounterId: startedIn ?? health.encounterId, at: Date.now(), gen };
     if (gen === onsetGeneration) onsetGaze = snap;
     return { ...snap };
   } catch {

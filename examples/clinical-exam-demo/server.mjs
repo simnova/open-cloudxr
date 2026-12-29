@@ -909,6 +909,13 @@ export function applySpeak(holder, { actor = "patient", text = "", anim = "nod",
 
 // ------------------------------------------------------------------- room
 
+// True when the caller labelled its message with an earlier encounter.
+// Unlabelled callers (older clients, scripts) act on the current one.
+function namesOldEncounter(holder, payload) {
+  const id = payload?.encounterId;
+  return id != null && id !== holder.encounter.id;
+}
+
 function broadcastExaminee(holder, payload, result) {
   if (result?.dropped) return;
   const message = {
@@ -936,6 +943,7 @@ export function createExamRoomClass(holder) {
       this.setState(holder.state);
       holder.rooms.add(this);
       this.onMessage("prompt", async (_client, payload = {}) => {
+        if (namesOldEncounter(holder, payload)) return;
         const text = typeof payload === "string" ? payload : payload?.text;
         if (text && String(text).trim()) {
           // VR-trigger prompt (urlbridge host has no mic): treat the
@@ -953,7 +961,8 @@ export function createExamRoomClass(holder) {
         appendTranscript(holder, "clinician", "(prompt)");
         await applyPatientReply(holder, "", {});
       });
-      this.onMessage("advance", () => {
+      this.onMessage("advance", (_client, payload) => {
+        if (namesOldEncounter(holder, payload)) return;
         applyAdvance(holder);
       });
       // Head-gaze target from the client (throttled ~5 Hz, sent on
@@ -965,6 +974,7 @@ export function createExamRoomClass(holder) {
         setClientGaze(holder, client?.sessionId, payload);
       });
       this.onMessage("utterance", async (_client, payload = {}) => {
+        if (namesOldEncounter(holder, payload)) return;
         const result = await applyUtterance(holder, payload?.role, payload?.text, {
           gazeActor: payload?.gazeActor ?? payload?.gaze,
           lastActor: payload?.lastActor,
@@ -977,6 +987,7 @@ export function createExamRoomClass(holder) {
       // broadcasts it to all clients (voice-bridge also drains the reply
       // via GET /hook/pending-tts for WAV synthesis + lip-sync).
       this.onMessage("examinee_utterance", async (_client, payload = {}) => {
+        if (namesOldEncounter(holder, payload)) return;
         const text = typeof payload === "string" ? payload : payload?.text;
         const gazeActor = typeof payload === "string"
           ? undefined
@@ -1087,8 +1098,7 @@ export function createRequestHandler(holder) {
       // Late work for an earlier learner: the caller named another encounter,
       // or a reset arrived while this request was being read or answered.
       // 409 tells the voice bridge to drop the line without retrying.
-      const isStale = (body) => encounter.signal.aborted ||
-        (body?.encounterId !== undefined && body.encounterId !== encounter.id);
+      const isStale = (body) => encounter.signal.aborted || namesOldEncounter(holder, body);
       const sendStale = () => sendJson(res, 409, { ok: false, error: "encounter was reset" });
 
       if (req.method === "GET" && pathname === "/health") {

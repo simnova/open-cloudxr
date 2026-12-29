@@ -37,11 +37,10 @@ async function connect() {
     const client = new Colyseus.Client((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
     link = await client.joinOrCreate("exam");
     lastSent = undefined;
-    roomSync.joined();
     link.onStateChange(sync);
     link.onLeave(() => {
       state = link = null;
-      voice.stop();
+      roomSync.left();
       setTimeout(connect, 1200);
     });
     link.onMessage("examinee_utterance", () => {});
@@ -72,7 +71,7 @@ document.querySelector('form').onsubmit = e => {
   const input = el('question'), text = input.value.trim();
   if (!text || !link) return;
   voice.unlock().catch(console.warn);
-  link.send("examinee_utterance", {text, gazeActor:el("target").value || frame.gazeActor});
+  link.send("examinee_utterance", {text, gazeActor:el("target").value || frame.gazeActor, encounterId:roomSync.encounter});
   input.value = "";
 };
 
@@ -197,7 +196,7 @@ button.onclick = async () => {
       target = new THREE.WebGLRenderTarget(layer.framebufferWidth,layer.framebufferHeight,{colorSpace:renderer.outputColorSpace});
       target.isXRRenderTarget = true;
     }
-    session.addEventListener("squeezestart", () => link?.send("advance"));
+    session.addEventListener("squeezestart", () => link?.send("advance", {encounterId:roomSync.encounter}));
     lastSent = undefined;
     session.requestAnimationFrame(stereo);
   } catch (error) {

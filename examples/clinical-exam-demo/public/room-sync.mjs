@@ -6,11 +6,13 @@ export class RoomSync {
     this.voice = voice;
     this.now = now;
   }
-  // The encounter id is kept: a rejoin after a network drop resumes the same
-  // encounter, unless the operator reset it in the meantime.
-  joined() {
+  // The connection dropped: stop playback and forget anything still loading.
+  // The encounter id is kept, because a rejoin resumes the same encounter
+  // unless the operator reset it in the meantime.
+  left() {
     this.ttsVersion = this.motionVersion = undefined;
     this.liveMotion = null;
+    this.voice.reset();
   }
   update(state) {
     const encounter = state.encounterId;
@@ -31,7 +33,8 @@ export class RoomSync {
       fetch(`/motion/current.json?v=${motion}`, { cache: "no-store" })
         .then((r) => (r.ok ? r.json() : null))
         .then((clip) => {
-          if (clip?.tracks && clip.motionVersion === motion && this.encounter === encounter) {
+          if (clip?.tracks && clip.motionVersion === motion &&
+              this.motionVersion === motion && this.encounter === encounter) {
             this.liveMotion = { ...clip, startedAt: this.now() };
           }
         })

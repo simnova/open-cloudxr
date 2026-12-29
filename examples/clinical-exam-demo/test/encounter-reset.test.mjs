@@ -237,6 +237,22 @@ test("(reset6) hooks refuse calls labelled with an earlier encounter", async (t)
   assert.equal(app.state.ttsVersion, 0);
 });
 
+test("(reset6b) room messages labelled with an earlier encounter are ignored", async (t) => {
+  const app = await clinic(t);
+  const a = await app.join();
+  const { encounterId } = a.state;
+  await app.reset();
+  // Browser speech recognition can finish after the reset.
+  for (const kind of ["examinee_utterance", "utterance", "prompt", "advance"]) {
+    a.send(kind, { role: "examinee", text: "Old question?", encounterId });
+  }
+  await until(() => a.state.encounterId !== encounterId, "reset");
+  a.send("examinee_utterance", { text: "Any allergies?", encounterId: a.state.encounterId });
+  await until(() => app.holder.history.length === 1, "current question");
+  assert.deepEqual(app.holder.history.map((h) => h.question), ["Any allergies?"]);
+  assert.equal(app.state.transcript.length, 2);
+});
+
 for (const path of ["typed", "browser"]) {
   test(`(reset7) ${path} bridge synthesis held across a reset is not spoken`, async (t) => {
     const app = await clinic(t);
@@ -293,6 +309,20 @@ for (const [name, env, transcript] of [
     assert.equal(app.state.voiceStage, "listening");
   });
 }
+
+test("(reset8b) speech that began just before a reset keeps its old label", async (t) => {
+  const app = await clinic(t);
+  app.state.gazeActor = "patient";
+  const { encounterId } = await snapshotGazeAtOnset(); // the bridge knows the encounter
+  await app.reset();
+  setTranscribeForTests(async () => "Where is the pain?");
+  const onset = snapshotGazeAtOnset(); // answered after the reset
+  assert.equal((await onset).encounterId, encounterId);
+  await handleMicUtterance(new Int16Array(4800), { onset });
+  assertCleanHolder(app.holder);
+  await drainPendingTts(); // the regular poll learns the new encounter
+  assert.notEqual((await snapshotGazeAtOnset()).encounterId, encounterId);
+});
 
 test("(reset9) a reset during playback reopens the microphone", async (t) => {
   const app = await clinic(t);
@@ -365,11 +395,17 @@ test("(reset12) page stops old audio and motion, then plays the next reply", asy
   held.open();
   await tick();
   assert.equal(sync.liveMotion, null, "a clip fetched for the old encounter is dropped");
-  sync.joined();
-  update();
-  assert.deepEqual(calls, [4, "reset"], "a plain reconnect does not reset");
+  assert.deepEqual(calls, [4, "reset"]);
   update({ encounterId: "c", ttsVersion: 5 });
   assert.deepEqual(calls, [4, "reset", "reset", 5], "silence first, then the new reply");
+  // A dropped connection cancels a clip that is still loading.
+  calls.length = 0;
+  update({ motionVersion: 3 });
+  sync.left();
+  await tick();
+  assert.equal(sync.liveMotion, null);
+  update();
+  assert.deepEqual(calls, ["reset"], "rejoining the same encounter replays nothing");
 });
 
 test("(reset13) ActorVoice.reset stops playback and cancels a pending play", async (t) => {
