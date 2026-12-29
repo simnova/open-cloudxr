@@ -324,6 +324,17 @@ test("(reset8b) speech that began just before a reset keeps its old label", asyn
   assert.notEqual((await snapshotGazeAtOnset()).encounterId, encounterId);
 });
 
+test("(reset8c) the first question after a reset is kept", async (t) => {
+  const app = await clinic(t);
+  app.state.gazeActor = "patient";
+  await snapshotGazeAtOnset(); // the bridge knows the old encounter
+  await app.reset();
+  await drainPendingTts(); // the regular poll, with nothing to speak
+  setTranscribeForTests(async () => "Where is the pain?");
+  await handleMicUtterance(new Int16Array(4800), { onset: snapshotGazeAtOnset() });
+  assert.ok([...app.state.transcript].some((l) => l.text === "Where is the pain?"));
+});
+
 test("(reset9) a reset during playback reopens the microphone", async (t) => {
   const app = await clinic(t);
   const wav = Buffer.concat([makeToneWav("x"), Buffer.alloc(22050 * 2 * 5)]);

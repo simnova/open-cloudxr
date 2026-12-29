@@ -36,6 +36,7 @@ startup. Run from the demo dir (or adjust the venv path).
   multipart `file=<wav>` (alias field `audio` accepted; optional
   `model`/`language` fields accepted, `language` defaults to `en`)
   → `200 {"text": "..."}`.
+- Silence gate: audio below the shared RMS threshold in `stt_service.py` returns `200 {"text": ""}` without calling the model, so Whisper cannot invent words from silence.
 - Errors are JSON: `400` missing/empty part, invalid WAV, audio longer than
   `STT_MAX_SECONDS`; `413` body over `STT_MAX_MB`; `500` transcription
   failure (never leaks audio/tracebacks). On any STT error the bridge keeps

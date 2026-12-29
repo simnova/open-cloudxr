@@ -190,10 +190,21 @@ export class VadSegmenter {
     const keep = this.frames.length - this.silenceRun;
     const speechFrames = this.speechFrames;
     const frames = this.frames;
+    const silenceRun = this.silenceRun;
     this.inSpeech = false;
     this.frames = [];
     this.speechFrames = 0;
     this.silenceRun = 0;
+    // Seed the next utterance's pre-roll from the trailing silent frames
+    // being cut from this one, so speech restarting right after the
+    // close still gets a full pre-roll. When still loud (force-close at
+    // MAX_UTTERANCE_FRAMES) silenceRun is 0 and nothing is seeded, so
+    // voiced audio is never repeated.
+    this.preRoll = [];
+    if (this.preRollFrames > 0 && silenceRun > 0 && frames.length > 0) {
+      const seedCount = Math.min(silenceRun, this.preRollFrames);
+      this.preRoll = frames.slice(frames.length - seedCount).map((f) => f.slice());
+    }
     if (speechFrames < this.minFrames || keep <= 0) {
       this._fireSpeechDiscard();
       return null;

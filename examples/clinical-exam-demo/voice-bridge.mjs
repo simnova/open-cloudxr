@@ -1475,9 +1475,11 @@ async function drainPendingTts() {
       }
       if (!resp.ok) return 0;
       const body = await resp.json().catch(() => ({}));
+      // Even an empty answer names the encounter. Without it, the first speech
+      // after a reset would carry the old id and be refused.
+      noteEncounter(body?.encounterId);
       const fetched = body?.jobs?.[0];
       if (!fetched) return 0;
-      noteEncounter(body.encounterId);
       pendingJob = { ...fetched, encounterId: body.encounterId };
       // The fetch above awaited: recheck the mic before claiming the
       // turn. Capture or suppression that started mid-fetch keeps its

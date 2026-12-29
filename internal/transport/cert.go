@@ -35,6 +35,11 @@ type EphemeralCert struct {
 // GenerateEphemeralCert mints an ECDSA P-256 leaf valid for days (default 7,
 // max 13) covering loopback plus any supplied LAN IP addresses.
 func GenerateEphemeralCert(ips []net.IP, days int) (*EphemeralCert, error) {
+	return generateEphemeralCertAt(ips, days, time.Now())
+}
+
+// generateEphemeralCertAt is GenerateEphemeralCert with an explicit issue time.
+func generateEphemeralCertAt(ips []net.IP, days int, now time.Time) (*EphemeralCert, error) {
 	if days == 0 {
 		days = 7
 	}
@@ -63,7 +68,6 @@ func GenerateEphemeralCert(ips []net.IP, days int) (*EphemeralCert, error) {
 		return nil, fmt.Errorf("transport: generate serial: %w", err)
 	}
 
-	now := time.Now()
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{

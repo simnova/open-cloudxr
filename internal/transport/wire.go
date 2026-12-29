@@ -86,7 +86,20 @@ type InputDatagram struct {
 	Hands      [2]HandInput
 }
 
+// inputFiniteF32 reports whether v is finite (neither NaN nor ±Inf): an
+// all-ones exponent encodes both. Named distinctly from other finite checks
+// in this package to avoid a duplicate definition.
+func inputFiniteF32(v float32) bool {
+	return math.Float32bits(v)&0x7f800000 != 0x7f800000
+}
+
 // DecodeInput parses a 252-byte Q72I input datagram with zero heap allocations.
+//
+// Non-finite floats are sanitized rather than reported as an error, so that
+// DecodeCombined can still deliver a valid pose and the other hand: a hand
+// with any non-finite float is reset to its zero value, and a non-finite
+// teleport target clears TeleX/TeleZ and TeleActive. A single bad packet
+// must not poison downstream consumers (e.g. spatial audio) indefinitely.
 func DecodeInput(b []byte) (InputDatagram, error) {
 	if len(b) != InputLen {
 		return InputDatagram{}, errors.New("wire: invalid input length")
@@ -102,6 +115,9 @@ func DecodeInput(b []byte) (InputDatagram, error) {
 		TeleX:      readF32(8),
 		TeleZ:      readF32(12),
 		TeleActive: binary.LittleEndian.Uint32(b[16:20])&1 != 0,
+	}
+	if !inputFiniteF32(out.TeleX) || !inputFiniteF32(out.TeleZ) {
+		out.TeleX, out.TeleZ, out.TeleActive = 0, 0, false
 	}
 	for i := 0; i < 2; i++ {
 		base := 20 + i*116
@@ -119,6 +135,21 @@ func DecodeInput(b []byte) (InputDatagram, error) {
 		for f := 0; f < 5; f++ {
 			foff := base + 36 + f*16
 			h.Tips[f] = [4]float32{readF32(foff), readF32(foff + 4), readF32(foff + 8), readF32(foff + 12)}
+		}
+		handFinite := inputFiniteF32(h.Trigger) && inputFiniteF32(h.Squeeze)
+		for _, v := range h.Grip {
+			handFinite = handFinite && inputFiniteF32(v)
+		}
+		for _, v := range h.Aim {
+			handFinite = handFinite && inputFiniteF32(v)
+		}
+		for f := 0; f < 5; f++ {
+			for _, v := range h.Tips[f] {
+				handFinite = handFinite && inputFiniteF32(v)
+			}
+		}
+		if !handFinite {
+			*h = HandInput{}
 		}
 	}
 	return out, nil
