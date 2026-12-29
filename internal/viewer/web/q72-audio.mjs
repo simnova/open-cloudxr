@@ -625,6 +625,18 @@ export class Q72AudioEngine {
     for (let i = 0; i < q.length; i++) this._playDownlink(q[i]);
   }
 
+  // Reset downlink sequence state for a transport rebind (server restart):
+  // the new server renumbers from low seq values, so a stale lastRxSeq
+  // would drop its early packets as reordered for up to ~10 s. Touches
+  // only sequence/concealment/pre-roll state — never the AudioContext,
+  // worklet nodes or the mic (those keep running across a rebind).
+  resetDownlinkSequenceState() {
+    this.lastRxSeq = 0;
+    this.lastTailL = 0;
+    this.lastTailR = 0;
+    this._preRoll = [];
+  }
+
   // Stop every track of a stream obtained by one start attempt. Tolerates
   // fakes/streams without getTracks and tracks whose stop() throws.
   _stopStreamTracks(stream) {
