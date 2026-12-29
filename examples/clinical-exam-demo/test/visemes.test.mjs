@@ -93,6 +93,76 @@ test("monotonic t across contractions and quoted text", () => {
   }
 });
 
+const VOWEL_LIKE_CODES = new Set(["aa", "E", "ih", "oh", "ou"]);
+
+test('"ph" is FF, not PP, before the first vowel (phone, pharmacy, physical)', () => {
+  for (const word of ["phone", "pharmacy", "physical"]) {
+    const seq = codes(textToVisemes(word, 1));
+    assert.equal(seq[0], "FF", `${word} should start with FF, got ${seq.join(" ")}`);
+    const firstVowel = seq.findIndex((v) => VOWEL_LIKE_CODES.has(v));
+    assert.ok(firstVowel > 0, `${word} should have a vowel, got ${seq.join(" ")}`);
+    assert.ok(
+      !seq.slice(0, firstVowel).includes("PP"),
+      `${word} must not close the lips (PP) before its first vowel, got ${seq.join(" ")}`,
+    );
+  }
+  // The "m" in pharmacy still closes the lips.
+  assert.ok(
+    codes(textToVisemes("pharmacy", 1)).includes("PP"),
+    "pharmacy should keep the PP for its m",
+  );
+  // "ph" across an "up-" + h- compound is not the f digraph.
+  assert.deepEqual(codes(textToVisemes("uphill", 1)), ["ou", "PP", "ih", "ih", "nn", "nn"]);
+  assert.deepEqual(codes(textToVisemes("upheld", 1)), ["ou", "PP", "ih", "E", "nn", "DD"]);
+});
+
+test('"gh" in cough/laugh family is FF; other gh after a vowel is silent', () => {
+  for (const word of ["cough", "coughing", "laugh", "laughing", "rough", "tough", "enough"]) {
+    const seq = codes(textToVisemes(word, 1));
+    assert.ok(seq.includes("FF"), `${word} should contain FF, got ${seq.join(" ")}`);
+    const firstVowel = seq.findIndex((v) => VOWEL_LIKE_CODES.has(v));
+    assert.ok(
+      !seq.slice(firstVowel + 1).includes("kk"),
+      `${word} must have no kk after its vowel, got ${seq.join(" ")}`,
+    );
+  }
+  for (const word of ["night", "right", "high", "weight", "through"]) {
+    assert.ok(
+      !codes(textToVisemes(word, 1)).includes("kk"),
+      `${word} should have no kk (silent gh), got ${codes(textToVisemes(word, 1)).join(" ")}`,
+    );
+  }
+  // Word-initial gh stays kk.
+  assert.equal(codes(textToVisemes("ghost", 1))[0], "kk");
+});
+
+test("word-initial kn/wr drop the silent first letter (knee, wrist)", () => {
+  assert.equal(codes(textToVisemes("knee", 1))[0], "nn");
+  assert.equal(codes(textToVisemes("wrist", 1))[0], "RR");
+});
+
+test("unaffected words keep their previous sequences (pain, help, stomach, back)", () => {
+  assert.deepEqual(codes(textToVisemes("pain", 1)), ["PP", "aa", "ih", "nn"]);
+  assert.deepEqual(codes(textToVisemes("help", 1)), ["ih", "E", "nn", "PP"]);
+  assert.deepEqual(codes(textToVisemes("stomach", 1)), ["SS", "DD", "oh", "PP", "aa", "CH"]);
+  assert.deepEqual(codes(textToVisemes("back", 1)), ["PP", "aa", "kk"]);
+});
+
+test("keyframe times stay monotonic within [0, duration] for ph/gh/kn/wr words", () => {
+  const dur = 2;
+  const track = textToVisemes(
+    "phone pharmacy physical cough coughing laugh night right high knee wrist uphill",
+    dur,
+  );
+  assert.equal(track[0].t, 0);
+  let prev = -Infinity;
+  for (const kf of track) {
+    assert.ok(kf.t >= prev, `t must be monotonic (${kf.t} after ${prev})`);
+    assert.ok(kf.t >= 0 && kf.t <= dur, `t=${kf.t} outside [0, ${dur}]`);
+    prev = kf.t;
+  }
+});
+
 test("amplitude-gated silence still snaps to sil", () => {
   // Without an envelope the contraction has no silence beat...
   assert.ok(!codes(textToVisemes("don't", 1)).includes("sil"));
