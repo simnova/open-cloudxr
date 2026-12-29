@@ -264,3 +264,125 @@ test("(C17) input is not mutated and long histories are tolerated", () => {
   assert.equal(r.vitalsRevealed, true);
   assert.equal(r.phase, "vitals");
 });
+
+test("(C18) 'not sweating' denials never chart sweating (straight and curly)", () => {
+  for (const answer of ["I'm not sweating.", "I’m not sweating."]) {
+    const r = caseProgress([{ actor: "patient", question: "Are you sweating?", answer }]);
+    assert.ok(!r.timeline.some((t) => t.label === "Sweating"), answer);
+    assert.deepEqual(r.timeline, [], answer);
+  }
+});
+
+test("(C19) 'not short of breath' denials never chart breathing (straight and curly)", () => {
+  for (const answer of ["I'm not short of breath.", "I’m not short of breath."]) {
+    const r = caseProgress([{ actor: "patient", question: "Any trouble breathing?", answer }]);
+    assert.ok(!r.timeline.some((t) => t.label === "Breathing"), answer);
+    assert.deepEqual(r.timeline, [], answer);
+  }
+});
+
+test("(C20) \"doesn't go to my jaw\" denials never chart radiation (straight and curly)", () => {
+  for (const answer of ["It doesn't go to my jaw.", "It doesn’t go to my jaw."]) {
+    const r = caseProgress([
+      { actor: "patient", question: "Does it spread to your jaw?", answer },
+    ]);
+    assert.ok(!r.timeline.some((t) => t.label === "Radiation"), answer);
+    assert.deepEqual(r.timeline, [], answer);
+  }
+});
+
+test("(C21) 'not allergic to penicillin' denials never chart allergy (straight and curly)", () => {
+  for (const answer of ["No, I'm not allergic to penicillin.", "No, I’m not allergic to penicillin."]) {
+    const r = caseProgress([{ actor: "patient", question: "Any allergies?", answer }]);
+    assert.ok(!r.timeline.some((t) => t.label === "Allergy"), answer);
+    assert.deepEqual(r.timeline, [], answer);
+  }
+});
+
+test("(C22) \"don't take lisinopril\" denials never chart meds (straight and curly)", () => {
+  for (const answer of ["No, I don't take lisinopril.", "No, I don’t take lisinopril."]) {
+    const r = caseProgress([
+      { actor: "patient", question: "What medications do you take?", answer },
+    ]);
+    assert.ok(!r.timeline.some((t) => t.label === "Meds"), answer);
+    assert.deepEqual(r.timeline, [], answer);
+  }
+});
+
+test("(C23) \"don't have any chest pain\" denials never chart chest (straight and curly)", () => {
+  for (const answer of ["I don't have any chest pain.", "I don’t have any chest pain."]) {
+    const r = caseProgress([{ actor: "patient", question: "Do you have chest pain?", answer }]);
+    assert.ok(!r.timeline.some((t) => t.label === "Chest"), answer);
+    assert.deepEqual(r.timeline, [], answer);
+  }
+});
+
+test("(C24) \"didn't start yesterday, it was today\" reports Today, never Yesterday (straight and curly)", () => {
+  for (const answer of [
+    "It didn't start yesterday, it was today.",
+    "It didn’t start yesterday, it was today.",
+  ]) {
+    const r = caseProgress([{ actor: "patient", question: "When did it start?", answer }]);
+    assert.deepEqual(r.timeline, [{ label: "Onset", value: "Today" }], answer);
+  }
+});
+
+test("(C25) negation stays in its clause: \"No, but I was sweating earlier\" charts sweating", () => {
+  const r = caseProgress([
+    { actor: "patient", question: "Are you sweating?", answer: "No, but I was sweating earlier." },
+  ]);
+  assert.deepEqual(r.timeline, [{ label: "Sweating", value: "Present" }]);
+});
+
+test("(C26) negation stays in its clause: \"I don't smoke, but I take lisinopril\" charts meds (straight and curly)", () => {
+  for (const answer of [
+    "I don't smoke, but I take lisinopril.",
+    "I don’t smoke, but I take lisinopril.",
+  ]) {
+    const r = caseProgress([
+      { actor: "patient", question: "What medications do you take?", answer },
+    ]);
+    assert.deepEqual(r.timeline, [{ label: "Meds", value: "Lisinopril" }], answer);
+  }
+});
+
+const chart = (question, answer) =>
+  caseProgress([{ actor: "patient", question, answer }]).timeline;
+
+test("(C27) a denial covers every item in its comma list", () => {
+  for (const [question, answer] of [
+    ["Any sweating?", "No chest pain, sweating, or nausea."],
+    ["Any sweating?", "No, sweating or chills."],
+    ["Any sweating?", "I haven't had any fever, sweating or chills."],
+    ["Any sweating?", "I haven’t had any fever, sweating or chills."],
+    ["Does it spread to your jaw or arm?", "No, it doesn't go to my arm, jaw, or back."],
+    ["Any shortness of breath?", "No sweating, wheeze, or dizziness."],
+    ["Any drug allergies?", "No allergies to latex, penicillin, or sulfa."],
+    ["What medications do you take?", "I don't take aspirin, lisinopril, or anything else."],
+  ]) {
+    assert.deepEqual(chart(question, answer), [], answer);
+  }
+});
+
+test("(C28) a denial does not hide a finding stated after it", () => {
+  const sweating = [{ label: "Sweating", value: "Present" }];
+  for (const answer of [
+    "No, just sweating a little.",
+    "No nausea, some sweating.",
+    "No fever, I'm sweating though.",
+    "No chest pain, but sweating a lot.",
+    "I can't sleep, sweating all night.",
+    "No relief, sweating all night.",
+  ]) {
+    assert.deepEqual(chart("Any sweating?", answer), sweating, answer);
+  }
+  assert.deepEqual(chart("Any drug allergies?", "No allergies except penicillin."), [
+    { label: "Allergy", value: "Penicillin" },
+  ]);
+  assert.deepEqual(chart("Do you take any pills?", "Nothing other than lisinopril."), [
+    { label: "Meds", value: "Lisinopril" },
+  ]);
+  assert.deepEqual(chart("When did it start?", "Not yesterday, today."), [
+    { label: "Onset", value: "Today" },
+  ]);
+});

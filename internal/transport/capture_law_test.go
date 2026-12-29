@@ -195,6 +195,104 @@ func TestCaptureLawPhotonAgeDrivenWalkPrediction(t *testing.T) {
 	}
 }
 
+func TestCaptureLawObservePoseRejectsNonFiniteAndRecovers(t *testing.T) {
+	proj := questAsymProj()
+	t0 := time.Unix(1000, 0)
+	const dtMs = 1000.0 / 90.0
+
+	seededLaw := func() CaptureLaw {
+		var law CaptureLaw
+		for i := 0; i < 10; i++ {
+			ts := float64(i) * dtMs
+			p := makePoseMatrix(float64(i)/90.0, 1.6, 0, float64(i)*0.02, 0, 0)
+			law.ObservePose(p, ts, t0.Add(time.Duration(ts*float64(time.Millisecond))))
+		}
+		return law
+	}
+
+	bad32 := []struct {
+		name string
+		v    float32
+	}{
+		{"NaN", float32(math.NaN())},
+		{"+Inf", float32(math.Inf(1))},
+		{"-Inf", float32(math.Inf(-1))},
+	}
+	// Indexes 0, 8, 12 are the evidence cases; 1, 5, 9, 13, 14, 15 cover the
+	// remaining basis/position entries actually read by ObservePose.
+	for _, bad := range bad32 {
+		for _, idx := range []int{0, 1, 5, 8, 9, 12, 13, 14, 15} {
+			law := seededLaw()
+			before := law
+			p := makePoseMatrix(0.2, 1.6, 0, 0.25, 0, 0)
+			p[idx] = bad.v
+			ts := 10 * dtMs
+			law.ObservePose(p, ts, t0.Add(time.Duration(ts*float64(time.Millisecond))))
+			if law != before {
+				t.Fatalf("%s at c2w index %d mutated CaptureLaw state: before=%+v after=%+v", bad.name, idx, before, law)
+			}
+		}
+		// Non-finite sampleMs with an otherwise clean c2w must also be ignored.
+		badMs := []float64{math.NaN(), math.Inf(1), math.Inf(-1)}
+		if bad.name == "NaN" {
+			for _, ms := range badMs {
+				law := seededLaw()
+				before := law
+				p := makePoseMatrix(0.2, 1.6, 0, 0.25, 0, 0)
+				ts := 10 * dtMs
+				law.ObservePose(p, ms, t0.Add(time.Duration(ts*float64(time.Millisecond))))
+				if law != before {
+					t.Fatalf("non-finite SampleMs %v mutated CaptureLaw state: before=%+v after=%+v", ms, before, law)
+				}
+			}
+		}
+	}
+
+	// A bad pose as the very first pose must leave a fresh law untouched
+	// (in particular hasPose stays false).
+	{
+		var law CaptureLaw
+		p := makePoseMatrix(0, 1.6, 0, 0, 0, 0)
+		p[0] = float32(math.NaN())
+		law.ObservePose(p, 0, t0)
+		if law.hasPose {
+			t.Fatal("non-finite first pose set hasPose")
+		}
+		if law != (CaptureLaw{}) {
+			t.Fatalf("non-finite first pose mutated fresh CaptureLaw: %+v", law)
+		}
+	}
+
+	// Recovery (evidence repro): one bad pose (NaN at index 0, 8 or 12), then
+	// 380 clean poses with ObservePose+Apply per pose. Apply must stay finite.
+	for _, idx := range []int{0, 8, 12} {
+		var law CaptureLaw
+		bad := makePoseMatrix(0, 1.6, 0, 0, 0, 0)
+		bad[idx] = float32(math.NaN())
+		law.ObservePose(bad, 0, t0)
+		var dec CaptureDecision
+		for i := 0; i < 380; i++ {
+			ts := float64(i) * dtMs
+			p := makePoseMatrix(float64(i)*0.001, 1.6, 0, float64(i)*0.02, 0, 0)
+			law.ObservePose(p, ts, t0.Add(time.Duration(ts*float64(time.Millisecond))))
+			dec = law.Apply(p, proj, p, proj, 0)
+			for _, v := range []float64{
+				float64(dec.Overscan[0]), float64(dec.Overscan[1]),
+				float64(dec.ShiftNDC[0]), float64(dec.ShiftNDC[1]),
+				float64(dec.PredShift[0]), float64(dec.PredShift[1]), float64(dec.PredShift[2]),
+				dec.LeadSec, dec.HorizonS,
+			} {
+				if math.IsNaN(v) || math.IsInf(v, 0) {
+					t.Fatalf("index %d: non-finite Apply output %v at clean pose %d (dec=%+v)", idx, v, i, dec)
+				}
+			}
+		}
+		if math.IsNaN(float64(dec.Overscan[0])) || math.IsNaN(float64(dec.ShiftNDC[0])) {
+			t.Fatalf("index %d: Apply still NaN after 380 clean poses: %+v", idx, dec)
+		}
+	}
+}
+
 func TestCaptureLawTurnaroundAndSameSignDecel(t *testing.T) {
 	var law CaptureLaw
 	t0 := time.Unix(2000, 0)

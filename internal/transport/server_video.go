@@ -80,6 +80,34 @@ func aimdLossFloorBps(ceilBps uint32) uint32 {
 	return floor
 }
 
+// feedbackStaleMs is how old the newest viewer feedback may be before
+// aimdTick stops acting on its RTT. The viewer sends at about 10 Hz from its
+// own timer, so this rides out clock drift and two lost datagrams.
+const feedbackStaleMs = 300.0
+
+// delayGlideDropTicks is how many 10 Hz ticks (3 s) after a QUIC drop
+// aimdTick keeps using the more sensitive RTT backoff threshold.
+const delayGlideDropTicks = 30
+
+// noteFeedbackLocked records one viewer feedback report. Loss flags
+// accumulate until the next aimdTick consumes them, so a clean report cannot
+// hide an earlier lossy one. Callers must hold s.mu.
+func (s *Server) noteFeedbackLocked(fb controller.Feedback, nowMs float64) {
+	s.lastFb = fb
+	s.hasLastFb = true
+	s.lastFbMs = nowMs
+	s.pendingFbLoss |= fb.LossFlags
+}
+
+// resetFeedbackLocked forgets all viewer feedback, including unconsumed
+// loss, for a new session. Callers must hold s.mu.
+func (s *Server) resetFeedbackLocked() {
+	s.lastFb = controller.Feedback{}
+	s.hasLastFb = false
+	s.lastFbMs = 0
+	s.pendingFbLoss = 0
+}
+
 // aimdState is the persistent 10 Hz AIMD loop state. It is owned by the
 // single goroutine calling aimdTick (the production aimdLoop, or a test's
 // tick goroutine); all Server fields it touches go through s.mu/atomics.
@@ -93,6 +121,7 @@ type aimdState struct {
 	cleanTicks    int
 	minRttMs      float64
 	lastSessGen   uint64
+	pacedNoFb     bool // curBps has been published since the controller last ran
 }
 
 // newAimdState snapshots the server's current operator ceiling as the
@@ -135,8 +164,18 @@ func (s *Server) aimdLoop() {
 // no-feedback 0.85x/backoff + 1.005x recovery law), caps the result at
 // the active ceiling, and publishes under s.mu so a concurrent POST
 // either lands entirely before the tick computes or entirely after the
-// tick stores — never in between. It returns the published bitrate, the
-// backoff predicate, and whether a connected tick published at all.
+// tick stores — never in between.
+//
+// Each feedback loss report counts in exactly one tick (reports landing
+// between the same two ticks share it). Once a session has sent feedback the
+// controller keeps the rate even if feedback goes quiet: a stale tick applies
+// no feedback loss and no RTT backoff, so only QUIC drops lower the rate, and
+// otherwise the controller's usual hold and recovery slope apply. Not falling
+// back to the no-feedback law means resumed feedback has no second bitrate to
+// jump to.
+//
+// It returns the published bitrate, the backoff predicate, and whether a
+// connected tick published at all.
 func (s *Server) aimdTick(st *aimdState, nowMs float64) (uint32, bool, bool) {
 	if s == nil || st == nil {
 		return 0, false, false
@@ -157,13 +196,26 @@ func (s *Server) aimdTick(st *aimdState, nowMs float64) (uint32, bool, bool) {
 		s.mu.Unlock()
 		return 0, false, false
 	}
+	ceilBps := s.operatorCeilingLocked()
 	if s.sessGen != st.lastSessGen {
 		// New headset session: the previous client's Wi-Fi RTT floor
 		// must not pin this session's congestion baseline.
 		st.minRttMs = 0
 		st.lastSessGen = s.sessGen
+		// Drops counted since the last tick, and the recent-drop window,
+		// belong to the previous link. (A drop on the new link before this
+		// first tick is ignored too; later ones count.)
+		netDrop = false
+		st.cleanTicks = delayGlideDropTicks
+		// Nor may its congested bitrate. The no-feedback rate and the
+		// controller both start at the operator ceiling (the controller's
+		// BInit), so the first feedback does not change the rate.
+		st.curBps = ceilBps
+		st.pacedNoFb = false
+		if s.ctrl != nil {
+			s.ctrl.StartSession()
+		}
 	}
-	ceilBps := s.operatorCeilingLocked()
 	gen := s.bitrateGen
 	if !st.synced || st.syncedGen != gen || st.syncedCeilBps != ceilBps {
 		// An operator override landed since the last tick (or this state
@@ -184,27 +236,39 @@ func (s *Server) aimdTick(st *aimdState, nowMs float64) (uint32, bool, bool) {
 
 	var nextBps uint32
 	if s.hasLastFb && s.ctrl != nil {
-		fb := s.lastFb
+		fbLoss := s.pendingFbLoss
+		s.pendingFbLoss = 0
+		if st.pacedNoFb {
+			// First feedback after no-feedback pacing: continue from the
+			// published rate if QUIC drops had lowered it, instead of
+			// jumping up to the controller's untouched target.
+			st.pacedNoFb = false
+			s.ctrl.LowerBitrate(float64(st.curBps), nowMs)
+			st.curBps = ceilBps
+		}
 		// Separate baseline Wi-Fi RTT from real queuing inflation (Copa/BBR style):
 		// track session minRttMs so healthy 40-75 ms Wi-Fi never pins AIMD at 8 Mbps,
 		// and only glide bitrate down on actual loss or severe >65 ms queuing inflation.
-		rttMs := fb.RttMs()
-		if rttMs <= 0 {
-			rttMs = 10.0
-		}
-		if st.minRttMs <= 0 || rttMs < st.minRttMs {
-			st.minRttMs = rttMs
-		} else {
-			st.minRttMs += 0.005 // gentle 0.05 ms/s upward relaxation
-		}
+		// A stale RTT says nothing about the link now, so it is ignored.
 		congestionAgeMs := 0.0
-		if st.cleanTicks < 30 {
-			// Only apply delay-based glide when drops also occurred recently (<3 s).
-			congestionAgeMs = math.Max(0, (rttMs-st.minRttMs)-55.0)
-		} else if rttMs-st.minRttMs > 95.0 {
-			congestionAgeMs = (rttMs - st.minRttMs) - 75.0
+		if nowMs-s.lastFbMs <= feedbackStaleMs {
+			rttMs := s.lastFb.RttMs()
+			if rttMs <= 0 {
+				rttMs = 10.0
+			}
+			if st.minRttMs <= 0 || rttMs < st.minRttMs {
+				st.minRttMs = rttMs
+			} else {
+				st.minRttMs += 0.005 // gentle 0.05 ms/s upward relaxation
+			}
+			if st.cleanTicks < delayGlideDropTicks {
+				// Only apply delay-based glide when drops also occurred recently (<3 s).
+				congestionAgeMs = math.Max(0, (rttMs-st.minRttMs)-55.0)
+			} else if rttMs-st.minRttMs > 95.0 {
+				congestionAgeMs = (rttMs - st.minRttMs) - 75.0
+			}
 		}
-		loss := fb.LossFlags&(controller.LossDecoderError|controller.LossIncompleteAU) != 0 ||
+		loss := fbLoss&(controller.LossDecoderError|controller.LossIncompleteAU) != 0 ||
 			netDrop
 		// Mirror the controller's own backoff predicate (loss or
 		// queuing age > 16 ms) for the read-only Wi-Fi badge.
@@ -244,6 +308,7 @@ func (s *Server) aimdTick(st *aimdState, nowMs float64) (uint32, bool, bool) {
 			s.lastCtrlState = "TRACK"
 		}
 		nextBps = st.curBps
+		st.pacedNoFb = true
 	}
 	if nextBps == 0 {
 		s.mu.Unlock()

@@ -13,6 +13,7 @@ import {
   isSpeechCacheEnabled,
   makeToneWav,
   normalizeSpeechCacheText,
+  parseWavInfo,
   resolveSpeechCacheKey,
   SPEECH_CACHE_MAX_BYTES,
   SPEECH_CACHE_MAX_ITEMS,
@@ -57,6 +58,7 @@ function saveEnv() {
     SPEECH_LOCAL_URL: process.env.SPEECH_LOCAL_URL,
     SPEECH_CACHE: process.env.SPEECH_CACHE,
     SPEECH_RHUBARB: process.env.SPEECH_RHUBARB,
+    SPEECH_RHUBARB_BIN: process.env.SPEECH_RHUBARB_BIN,
   };
 }
 
@@ -72,6 +74,7 @@ function baseSetup() {
   fetchCalls = 0;
   process.env.SPEECH_LOCAL_URL = "http://127.0.0.1:1";
   process.env.SPEECH_RHUBARB = "0";
+  delete process.env.SPEECH_RHUBARB_BIN;
   delete process.env.SPEECH_CACHE;
   mockAlignedWavPerText();
 }
@@ -145,22 +148,37 @@ test("(c3) service errors are never cached", async () => {
   }
 });
 
-test("(c4) non-aligned service reply (no visemes) falls back and is not cached", async () => {
+test("(c4) non-aligned service reply (no visemes) kept as kokoro and not cached", async () => {
   const saved = saveEnv();
   const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
   Object.defineProperty(process, "platform", { value: "linux" });
   try {
     baseSetup();
+    const serviceWav = makeToneWav("plain:F.", 24000);
     mockImpl = async (_url, opts) => {
       const body = JSON.parse(opts?.body ?? "{}");
-      const wav = makeToneWav(`plain:${body.text}`);
+      const wav = makeToneWav(`plain:${body.text}`, 24000);
       return jsonResponse({ wavBase64: wav.toString("base64") });
     };
     const a = await synthesizeSpeech({ actor: "nurse", text: "F." });
-    assert.notEqual(a.engine, "kokoro-aligned");
+    assert.equal(a.engine, "kokoro");
+    assert.equal(a.cached, false);
+    assert.ok(a.wav.equals(serviceWav), "returned bytes are the service WAV, not say/tone");
+    assert.equal(parseWavInfo(a.wav).sampleRate, 24000, "service sample rate preserved");
+    assert.ok(Array.isArray(a.visemes) && a.visemes.length > 0, "grapheme visemes supplied");
     const b = await synthesizeSpeech({ actor: "nurse", text: "F." });
-    assert.notEqual(b.engine, "kokoro-aligned");
-    assert.equal(fetchCalls, 2, "say/tone fallback never cached");
+    assert.equal(b.engine, "kokoro");
+    assert.ok(b.wav.equals(serviceWav));
+    assert.equal(parseWavInfo(b.wav).sampleRate, 24000);
+    assert.equal(fetchCalls, 2, "unaligned reply never cached: service retried");
+    assert.equal(getSpeechCacheStats().size, 0, "unaligned reply not written to cache");
+    // Cache off: same unaligned service WAV is still Kokoro audio.
+    process.env.SPEECH_CACHE = "0";
+    const c = await synthesizeSpeech({ actor: "nurse", text: "F." });
+    assert.equal(c.engine, "kokoro");
+    assert.ok(c.wav.equals(serviceWav));
+    assert.equal(parseWavInfo(c.wav).sampleRate, 24000);
+    assert.equal(fetchCalls, 3);
   } finally {
     Object.defineProperty(process, "platform", realPlatform);
     restoreEnv(saved);
@@ -275,6 +293,119 @@ test("(c9) opt-out: SPEECH_CACHE=0 bypasses read and write", async () => {
     assert.equal(fetchCalls, 3);
     assert.equal(getSpeechCacheStats().size, 1);
   } finally {
+    restoreEnv(saved);
+    clearSpeechCache();
+  }
+});
+
+test("(c11) audio/wav reply with SPEECH_RHUBARB=1 kept as kokoro (missing rhubarb bin)", async () => {
+  const saved = saveEnv();
+  const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { value: "linux" });
+  try {
+    baseSetup();
+    process.env.SPEECH_RHUBARB = "1";
+    process.env.SPEECH_RHUBARB_BIN = "/nonexistent/openclinxr-rhubarb-missing";
+    const serviceWav = makeToneWav("rhubarb-offline wav reply.", 24000);
+    let seenAligned = null;
+    mockImpl = async (_url, opts) => {
+      const body = JSON.parse(opts?.body ?? "{}");
+      seenAligned = body.aligned;
+      return {
+        ok: true,
+        headers: { get: () => "audio/wav" },
+        arrayBuffer: async () => Uint8Array.from(serviceWav).buffer,
+      };
+    };
+    const a = await synthesizeSpeech({ actor: "nurse", text: "Real wav reply." });
+    assert.equal(seenAligned, false, "SPEECH_RHUBARB=1 sends aligned:false");
+    assert.equal(a.engine, "kokoro");
+    assert.equal(a.cached, false);
+    assert.ok(a.wav.equals(serviceWav), "returned bytes are the service WAV, not say/tone");
+    assert.equal(parseWavInfo(a.wav).sampleRate, 24000);
+    assert.ok(Array.isArray(a.visemes) && a.visemes.length > 0, "grapheme visemes supplied");
+    assert.equal(fetchCalls, 1, "service called once for one request");
+    const b = await synthesizeSpeech({ actor: "nurse", text: "Real wav reply." });
+    assert.equal(b.engine, "kokoro");
+    assert.ok(b.wav.equals(serviceWav));
+    assert.equal(fetchCalls, 2, "unaligned reply never cached");
+    assert.equal(getSpeechCacheStats().size, 0);
+  } finally {
+    Object.defineProperty(process, "platform", realPlatform);
+    restoreEnv(saved);
+    clearSpeechCache();
+  }
+});
+
+test("(c12) concurrent unaligned requests share one fetch, each gets own copy", async () => {
+  const saved = saveEnv();
+  const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { value: "linux" });
+  try {
+    baseSetup();
+    const serviceWav = makeToneWav("concurrent-unaligned", 24000);
+    mockImpl = async () => {
+      await new Promise((r) => setTimeout(r, 50));
+      return jsonResponse({
+        wavBase64: serviceWav.toString("base64"),
+        visemes: [{ t: 0, v: "sil", open: 0, wide: 0, round: 0 }],
+      });
+    };
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        synthesizeSpeech({ actor: "nurse", text: "Concurrent unaligned probe.", seed: 11 }),
+      ),
+    );
+    assert.equal(fetchCalls, 1, "single shared service fetch");
+    for (const r of results) {
+      assert.equal(r.engine, "kokoro");
+      assert.equal(r.cached, false);
+      assert.ok(r.wav.equals(serviceWav), "each caller gets the service WAV");
+      assert.equal(parseWavInfo(r.wav).sampleRate, 24000);
+      assert.ok(Array.isArray(r.visemes) && r.visemes.length > 0);
+    }
+    assert.notEqual(results[0].wav, results[1].wav, "isolated Buffer instances");
+    assert.notEqual(results[0].visemes, results[1].visemes, "isolated viseme tracks");
+    assert.notEqual(results[0].visemes[0], results[1].visemes[0], "isolated viseme keyframes");
+    results[0].wav[44] = results[0].wav[44] ^ 0xff;
+    results[0].visemes[0].v = "MUTATED";
+    assert.ok(results[1].wav.equals(serviceWav), "peer buffer unaffected by caller mutation");
+    assert.notEqual(results[1].visemes[0].v, "MUTATED", "peer track unaffected by caller mutation");
+    assert.equal(getSpeechCacheStats().size, 0, "unaligned reply never cached");
+    assert.equal(getSpeechCacheStats().inflight, 0, "inflight drained");
+    const again = await synthesizeSpeech({ actor: "nurse", text: "Concurrent unaligned probe.", seed: 11 });
+    assert.equal(again.engine, "kokoro");
+    assert.equal(fetchCalls, 2, "sequential retry refetches (never cached)");
+  } finally {
+    Object.defineProperty(process, "platform", realPlatform);
+    restoreEnv(saved);
+    clearSpeechCache();
+  }
+});
+
+test("(c13) service failure falls back to tone once per request and is not cached", async () => {
+  const saved = saveEnv();
+  const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { value: "linux" });
+  try {
+    baseSetup();
+    mockImpl = async () => {
+      throw new Error("service offline");
+    };
+    const a = await synthesizeSpeech({ actor: "nurse", text: "Failure probe." });
+    assert.equal(a.engine, "tone", "linux: no say binary, tone only when service gives no valid WAV");
+    assert.equal(a.cached, false);
+    assert.equal(parseWavInfo(a.wav).sampleRate, 22050, "tone WAV, not a service WAV");
+    assert.ok(Array.isArray(a.visemes) && a.visemes.length > 0);
+    assert.equal(fetchCalls, 1, "service not called twice for one request");
+    assert.equal(getSpeechCacheStats().size, 0, "failure never cached");
+    const b = await synthesizeSpeech({ actor: "nurse", text: "Failure probe." });
+    assert.equal(b.engine, "tone");
+    assert.equal(fetchCalls, 2, "each sequential turn retries the service");
+    assert.equal(getSpeechCacheStats().size, 0);
+    assert.equal(getSpeechCacheStats().inflight, 0, "inflight drained");
+  } finally {
+    Object.defineProperty(process, "platform", realPlatform);
     restoreEnv(saved);
     clearSpeechCache();
   }

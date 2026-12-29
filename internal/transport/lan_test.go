@@ -112,8 +112,10 @@ func TestIsLikelyVirtualInterface(t *testing.T) {
 		"utun0", "utun5", "bridge0", "bridge100", "vmnet1", "vmnet8",
 		"awdl0", "llw0", "docker0", "docker_gwbridge", "veth2a3b4c",
 		"tailscale0", "wg0", "wg-quick0", "tun0", "tap0",
-		"anpi0", "anpi1", "ap0", "ap1", "vboxnet0", "lo", "lo0",
+		"anpi0", "anpi1", "ap0", "ap1", "vboxnet0", "lo", "lo0", "LO0",
 		"UTUN0", "Vmnet1", "DOCKER0",
+		// Docker user-defined network bridges and libvirt bridges.
+		"br-1a2b3c4d5e6f", "BR-1A2B3C4D5E6F", "virbr0", "virbr0-nic",
 	}
 	for _, name := range virtual {
 		if !IsLikelyVirtualInterface(name) {
@@ -123,11 +125,41 @@ func TestIsLikelyVirtualInterface(t *testing.T) {
 	physical := []string{
 		"en0", "en1", "en5", "eth0", "eth1", "wlan0", "wlan1",
 		"wlp3s0", "bond0", "enp0s3", "xutun0", "",
+		// Host LAN bridges and Windows adapters are not Docker/libvirt
+		// bridges or loopback, despite their "br"/"lo" prefixes.
+		"br0", "br-lan", "br-1a2b3c4d5e6", "br-1a2b3c4d5e6f7", "br-1a2b3c4d5e6g",
+		"Local Area Connection", "Local Area Connection 2",
 	}
 	for _, name := range physical {
 		if IsLikelyVirtualInterface(name) {
 			t.Fatalf("IsLikelyVirtualInterface(%q) = true, want false", name)
 		}
+	}
+}
+
+func TestRankLANEndpointsDockerAndLibvirtBridgesBelowRealNIC(t *testing.T) {
+	// Docker (br-<12 hex>) and libvirt (virbr0) bridges are RFC1918 too, but
+	// a headset cannot reach them; the real NIC must rank first regardless
+	// of input order (previously "br-..." sorted ahead of "enp...").
+	in := []LANEndpoint{
+		lanEP("enp3s0", "192.168.1.20"),
+		lanEP("br-1a2b3c4d5e6f", "172.18.0.1"),
+		lanEP("virbr0", "192.168.122.1"),
+	}
+	want := []string{
+		"enp3s0=192.168.1.20",
+		"br-1a2b3c4d5e6f=172.18.0.1",
+		"virbr0=192.168.122.1",
+	}
+	if got := epKeys(RankLANEndpoints(in)); !reflect.DeepEqual(got, want) {
+		t.Fatalf("ranked = %v, want %v", got, want)
+	}
+	rev := make([]LANEndpoint, len(in))
+	for i, ep := range in {
+		rev[len(in)-1-i] = ep
+	}
+	if got := epKeys(RankLANEndpoints(rev)); !reflect.DeepEqual(got, want) {
+		t.Fatalf("reversed-input ranked = %v, want %v", got, want)
 	}
 }
 
@@ -210,6 +242,32 @@ func TestPrioritizeAdvertisedEndpoint(t *testing.T) {
 	}
 	if !reflect.DeepEqual(epKeys(eps), orig) {
 		t.Fatalf("input mutated: %v, want %v", epKeys(eps), orig)
+	}
+}
+
+func TestPrioritizeAdvertisedEndpointVirtualBridgeStillWins(t *testing.T) {
+	// An explicit --advertise-ip / OPENCLOUDXR_ADVERTISE_IP pin wins even
+	// when it belongs to a (now correctly classified) virtual bridge,
+	// ahead of the real NIC that would otherwise rank first.
+	eps := []LANEndpoint{
+		lanEP("br-1a2b3c4d5e6f", "172.18.0.1"),
+		lanEP("virbr0", "192.168.122.1"),
+		lanEP("enp3s0", "192.168.1.20"),
+	}
+	for _, pin := range []struct {
+		ip   string
+		want string
+	}{
+		{"172.18.0.1", "br-1a2b3c4d5e6f=172.18.0.1"},
+		{"192.168.122.1", "virbr0=192.168.122.1"},
+	} {
+		got := PrioritizeAdvertisedEndpoint(eps, net.ParseIP(pin.ip))
+		if len(got) == 0 || epKeys(got[:1])[0] != pin.want {
+			t.Fatalf("pinned %s ranked = %v, want first %q", pin.ip, epKeys(got), pin.want)
+		}
+		if got[1].Interface != "enp3s0" {
+			t.Fatalf("pinned %s ranked = %v, want real NIC second", pin.ip, epKeys(got))
+		}
 	}
 }
 

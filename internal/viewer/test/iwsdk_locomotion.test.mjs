@@ -204,6 +204,179 @@ describe('IWSDKInputLocomotor & Q72I wire encoding', () => {
     assert.ok(Math.abs(loc.rigZ - (-2.749545)) < 1e-3);
   });
 
+  it('teleport commit lands head on aimed ring at yaw 0 when head is offset from Guardian origin', () => {
+    const loc = new IWSDKInputLocomotor();
+    // Head 1 m right and 1 m back of origin; aim ray hits floor at (1, -0.6):
+    // t = -1 / -0.5 = 2, teleZ = 0.4 + (-0.5 * 2) = -0.6.
+    loc.stepLocomotion({
+      dtSec: 0.011,
+      headForwardXZ: [0, -1],
+      headLocalXZ: [1, 1],
+      rightStickY: -0.9,
+      aimOrigin: [1, 1, 0.4],
+      aimDir: [0, -0.5, -0.5],
+    });
+    assert.equal(loc.teleAiming, true);
+    assert.ok(Math.abs(loc.teleX - 1) < 1e-6);
+    assert.ok(Math.abs(loc.teleZ - (-0.6)) < 1e-6);
+    assert.equal(loc.rigX, 0); // not teleported yet
+    assert.equal(loc.rigZ, 0);
+
+    // Release: rig = tele - R(0) * [1, 1] = (0, -1.6), so head world = (1, -0.6).
+    loc.stepLocomotion({
+      dtSec: 0.011,
+      headForwardXZ: [0, -1],
+      headLocalXZ: [1, 1],
+      rightStickY: 0.0,
+    });
+    assert.equal(loc.teleAiming, false);
+    assert.ok(Math.abs(loc.rigX - 0) < 1e-6, `rigX ${loc.rigX} != 0`);
+    assert.ok(Math.abs(loc.rigZ - (-1.6)) < 1e-6, `rigZ ${loc.rigZ} != -1.6`);
+  });
+
+  it('teleport commit lands head on aimed ring at non-zero yaw when head is offset', () => {
+    const loc = new IWSDKInputLocomotor();
+    loc.rigYaw = Math.PI / 2;
+    const headLocalXZ = [1, 1];
+    // Straight down from (2, 1.2, -1) -> ring at (2, -1).
+    loc.stepLocomotion({
+      dtSec: 0.011,
+      headForwardXZ: [0, -1],
+      headLocalXZ,
+      rightStickY: -0.9,
+      aimOrigin: [2, 1.2, -1],
+      aimDir: [0, -1, 0],
+    });
+    assert.equal(loc.teleAiming, true);
+    assert.ok(Math.abs(loc.teleX - 2) < 1e-6);
+    assert.ok(Math.abs(loc.teleZ - (-1)) < 1e-6);
+    assert.equal(loc.rigX, 0);
+    assert.equal(loc.rigZ, 0);
+
+    loc.stepLocomotion({
+      dtSec: 0.011,
+      headForwardXZ: [0, -1],
+      headLocalXZ,
+      rightStickY: 0.0,
+    });
+    assert.equal(loc.teleAiming, false);
+    // R(pi/2) * [1, 1] = (cos*1 + sin*1, -sin*1 + cos*1) ~= (1, -1),
+    // so rig = (2, -1) - (1, -1) = (1, 0) and head world lands on (2, -1).
+    assert.ok(Math.abs(loc.rigX - 1) < 1e-6, `rigX ${loc.rigX} != 1`);
+    assert.ok(Math.abs(loc.rigZ - 0) < 1e-6, `rigZ ${loc.rigZ} != 0`);
+    const c = Math.cos(loc.rigYaw), s = Math.sin(loc.rigYaw);
+    assert.ok(Math.abs(loc.rigX + (c * headLocalXZ[0] + s * headLocalXZ[1]) - loc.teleX) < 1e-6);
+    assert.ok(Math.abs(loc.rigZ + (-s * headLocalXZ[0] + c * headLocalXZ[1]) - loc.teleZ) < 1e-6);
+  });
+
+  it('aim-then-point-up-then-release clears teleAiming while held and does not move rig on release', () => {
+    const loc = new IWSDKInputLocomotor();
+    const aimValid = {
+      dtSec: 0.011,
+      headForwardXZ: [0, -1],
+      rightStickY: -0.9,
+      aimOrigin: [0, 1.2, 0],
+      aimDir: [0, -0.4, -0.9165151],
+    };
+    loc.stepLocomotion(aimValid);
+    assert.equal(loc.teleAiming, true);
+
+    // Still holding, but ray points at/above the horizon: stale ring must clear.
+    loc.stepLocomotion({
+      dtSec: 0.011,
+      headForwardXZ: [0, -1],
+      rightStickY: -0.9,
+      aimOrigin: [0, 1.2, 0],
+      aimDir: [0, 0.1, -0.9949874],
+    });
+    assert.equal(loc.teleAiming, false);
+    assert.equal(loc.rigX, 0);
+    assert.equal(loc.rigZ, 0);
+
+    // Release must not jump to the stale target.
+    loc.stepLocomotion({ dtSec: 0.011, headForwardXZ: [0, -1], rightStickY: 0.0 });
+    assert.equal(loc.teleAiming, false);
+    assert.equal(loc.rigX, 0);
+    assert.equal(loc.rigZ, 0);
+
+    // Missing aim while held also clears a stale ring.
+    loc.stepLocomotion(aimValid);
+    assert.equal(loc.teleAiming, true);
+    loc.stepLocomotion({ dtSec: 0.011, headForwardXZ: [0, -1], rightStickY: -0.9 });
+    assert.equal(loc.teleAiming, false);
+    loc.stepLocomotion({ dtSec: 0.011, headForwardXZ: [0, -1], rightStickY: 0.0 });
+    assert.equal(loc.rigX, 0);
+    assert.equal(loc.rigZ, 0);
+
+    // Out-of-range floor hit while held also clears a stale ring (t = 20 > 16).
+    loc.stepLocomotion(aimValid);
+    assert.equal(loc.teleAiming, true);
+    loc.stepLocomotion({
+      dtSec: 0.011,
+      headForwardXZ: [0, -1],
+      rightStickY: -0.9,
+      aimOrigin: [0, 1.2, 0],
+      aimDir: [0, -0.06, -0.998198],
+    });
+    assert.equal(loc.teleAiming, false);
+    loc.stepLocomotion({ dtSec: 0.011, headForwardXZ: [0, -1], rightStickY: 0.0 });
+    assert.equal(loc.rigX, 0);
+    assert.equal(loc.rigZ, 0);
+  });
+
+  it('updateFromXRFrame teleport commit lands head on ring with an offset head pose', () => {
+    const loc = new IWSDKInputLocomotor();
+    // Head local pose offset 1 m right / 1 m back of the Guardian origin.
+    const headLocal = id4();
+    headLocal[12] = 1;
+    headLocal[13] = 1.6;
+    headLocal[14] = 1;
+    const makeFrame = (rightStickY) => {
+      const gripMat = id4();
+      gripMat[12] = 1; gripMat[13] = 1; gripMat[14] = 0.4;
+      const aimMat = id4();
+      aimMat[12] = 1; aimMat[13] = 1; aimMat[14] = 0.4;
+      // Aim dir local = [-m8, -m9, -m10] = [0, -1/sqrt(2), -1/sqrt(2)]:
+      // from y=1 hits floor at t=sqrt(2), z = 0.4 - 1 = -0.6, x = 1.
+      aimMat[8] = 0;
+      aimMat[9] = Math.SQRT1_2;
+      aimMat[10] = Math.SQRT1_2;
+      return {
+        session: {
+          inputSources: [{
+            handedness: 'right',
+            targetRaySpace: { id: 'ray' },
+            gripSpace: { id: 'grip' },
+            gamepad: {
+              axes: [0, 0, 0, rightStickY],
+              buttons: Array.from({ length: 8 }, () => ({ value: 0, pressed: false, touched: false })),
+            },
+          }],
+        },
+        getPose(space) {
+          const m = space.id === 'grip' ? gripMat : aimMat;
+          return { transform: { matrix: m, position: { x: m[12], y: m[13], z: m[14] } } };
+        },
+      };
+    };
+
+    loc.updateFromXRFrame(makeFrame(-0.9), {}, headLocal, 1000);
+    assert.equal(loc.teleAiming, true);
+    assert.ok(Math.abs(loc.teleX - 1) < 1e-5, `teleX ${loc.teleX} != 1`);
+    assert.ok(Math.abs(loc.teleZ - (-0.6)) < 1e-5, `teleZ ${loc.teleZ} != -0.6`);
+    assert.equal(loc.rigX, 0);
+    assert.equal(loc.rigZ, 0);
+
+    loc.updateFromXRFrame(makeFrame(0), {}, headLocal, 1016);
+    assert.equal(loc.teleAiming, false);
+    // rig = tele - [1, 1] = (0, -1.6); head world must equal the aimed ring.
+    assert.ok(Math.abs(loc.rigX - 0) < 1e-5, `rigX ${loc.rigX} != 0`);
+    assert.ok(Math.abs(loc.rigZ - (-1.6)) < 1e-5, `rigZ ${loc.rigZ} != -1.6`);
+    const worldHead = loc.worldMatrix(headLocal);
+    assert.ok(Math.abs(worldHead[12] - loc.teleX) < 1e-5, `head world X ${worldHead[12]} != teleX ${loc.teleX}`);
+    assert.ok(Math.abs(worldHead[14] - loc.teleZ) < 1e-5, `head world Z ${worldHead[14]} != teleZ ${loc.teleZ}`);
+  });
+
   it('composeRigMat4 preserves orthogonality and stays exact with rotational reprojection', () => {
     const local = id4();
     local[12] = 0.032; local[13] = 1.6; local[14] = -0.1;

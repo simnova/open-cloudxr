@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/simnova/open-cloudxr/internal/transport"
 )
@@ -28,6 +29,13 @@ const (
 	initClinicDefaultDir      = "./clinic-config"
 	initClinicDefaultCADays   = 825
 	initClinicDefaultLeafDays = 90
+	// initClinicMaxCADays bounds --ca-days well below the point where
+	// time.Duration(days)*24*time.Hour overflows int64 nanoseconds
+	// (~292 years), which would mint a CA already expired in the past.
+	initClinicMaxCADays = 36500
+
+	initClinicMaxDNSNameLen  = 253
+	initClinicMaxDNSLabelLen = 63
 
 	initClinicCertMode   os.FileMode = 0o644
 	initClinicSecretMode os.FileMode = 0o600
@@ -106,11 +114,21 @@ func initClinic(opts initClinicOptions, stdout, _ io.Writer) error {
 	if opts.CADays < 1 {
 		return fmt.Errorf("init-clinic: --ca-days must be >= 1, got %d", opts.CADays)
 	}
+	if opts.CADays > initClinicMaxCADays {
+		return fmt.Errorf("init-clinic: --ca-days (%d) exceeds maximum of %d days", opts.CADays, initClinicMaxCADays)
+	}
 	if opts.LeafDays < 1 {
 		return fmt.Errorf("init-clinic: --leaf-days must be >= 1, got %d", opts.LeafDays)
 	}
 	if opts.LeafDays > opts.CADays {
 		return fmt.Errorf("init-clinic: --leaf-days (%d) must not exceed --ca-days (%d)", opts.LeafDays, opts.CADays)
+	}
+
+	// Validate every --dns entry before anything is written: a name that
+	// can never match (URL, host:port, IP literal, malformed label, ...)
+	// must fail here rather than land uselessly in the leaf DNS SANs.
+	if err := validateClinicDNSNames(opts.DNSNames); err != nil {
+		return err
 	}
 
 	// Validate addresses before creating anything on disk. The
@@ -255,6 +273,81 @@ func validateClinicIP(ip net.IP) error {
 		return nil
 	}
 	return fmt.Errorf("init-clinic: IP %s is publicly routable; --ip only accepts loopback, RFC1918 (10/8, 172.16/12, 192.168/16), CGNAT 100.64/10, IPv6 link-local, or ULA fc00::/7; instead issuing/renewing a CA-signed leaf cert covering %s is required for a public address", ip, ip)
+}
+
+// validateClinicDNSNames validates each operator-supplied --dns entry
+// (trimmed, empties skipped exactly as initClinicDNSNames skips them)
+// before any certificate is generated or any file is written.
+func validateClinicDNSNames(names []string) error {
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if err := validateClinicDNSName(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateClinicDNSName rejects a --dns entry that cannot work as a DNS
+// SAN: URL schemes, ports, paths, whitespace, empty or over-long labels,
+// over-long names, hyphen-edged labels, and characters outside letters,
+// digits, and hyphen. A leading "*." wildcard label is the one exception
+// to the character rule. An IP literal is rejected with guidance to use
+// --ip instead, where it becomes a proper IP SAN.
+func validateClinicDNSName(name string) error {
+	if name == "" {
+		return fmt.Errorf("init-clinic: --dns %q is empty", name)
+	}
+	if ip := net.ParseIP(name); ip != nil {
+		return fmt.Errorf("init-clinic: --dns %q is an IP address (%s); use --ip %q instead", name, ip, name)
+	}
+	if strings.HasPrefix(name, "[") && strings.HasSuffix(name, "]") {
+		if ip := net.ParseIP(name[1 : len(name)-1]); ip != nil {
+			return fmt.Errorf("init-clinic: --dns %q is an IP address (%s); use --ip %q instead", name, ip, strings.Trim(name, "[]"))
+		}
+	}
+	if strings.Contains(name, "://") {
+		return fmt.Errorf("init-clinic: --dns %q contains a URL scheme; use a bare DNS name without scheme, port, or path", name)
+	}
+	if strings.Contains(name, "/") {
+		return fmt.Errorf("init-clinic: --dns %q contains a path separator \"/\"; use a bare DNS name without scheme, port, or path", name)
+	}
+	if strings.Contains(name, ":") {
+		if host, _, err := net.SplitHostPort(name); err == nil && net.ParseIP(host) != nil {
+			return fmt.Errorf("init-clinic: --dns %q is an IP address with a port; use --ip %q instead", name, host)
+		}
+		return fmt.Errorf("init-clinic: --dns %q contains a \":\" (port or URL scheme separator); use a bare DNS name without scheme, port, or path", name)
+	}
+	for _, r := range name {
+		if unicode.IsSpace(r) {
+			return fmt.Errorf("init-clinic: --dns %q contains whitespace; use a bare DNS name without spaces", name)
+		}
+	}
+	if len(name) > initClinicMaxDNSNameLen {
+		return fmt.Errorf("init-clinic: --dns %q is %d characters, exceeding the maximum DNS name length of %d", name, len(name), initClinicMaxDNSNameLen)
+	}
+	host := strings.TrimPrefix(name, "*.")
+	for _, label := range strings.Split(host, ".") {
+		if label == "" {
+			return fmt.Errorf("init-clinic: --dns %q contains an empty label", name)
+		}
+		if len(label) > initClinicMaxDNSLabelLen {
+			return fmt.Errorf("init-clinic: --dns %q has a label %q over %d characters", name, label, initClinicMaxDNSLabelLen)
+		}
+		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return fmt.Errorf("init-clinic: --dns %q has a label %q that starts or ends with a hyphen", name, label)
+		}
+		for _, r := range label {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' {
+				continue
+			}
+			return fmt.Errorf("init-clinic: --dns %q contains invalid character %q; DNS labels may only contain letters, digits, and hyphen", name, r)
+		}
+	}
+	return nil
 }
 
 func initClinicDNSNames(extra []string) []string {

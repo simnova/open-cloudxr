@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -316,5 +317,120 @@ func TestServerKeyframesFlushStaleDeltasAndPreventEpochChurn(t *testing.T) {
 	srv.mu.Unlock()
 	if genAfter != gen0 {
 		t.Fatalf("dirty-eye P discard bumped lossGen %d -> %d; must stay unchanged during in-flight IDR", gen0, genAfter)
+	}
+}
+
+func TestServerHandlePoseDropsNonFinitePose(t *testing.T) {
+	srv, err := NewServer(ServerConfig{HTTPAddr: "127.0.0.1:0", WTAddr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	gen := srv.currentSessGen()
+	if srv.trace == nil {
+		t.Fatal("expected trace recorder enabled by default")
+	}
+
+	// Seed one clean pose so state is non-trivial, then snapshot everything
+	// a dropped pose must not change.
+	clean := makePoseAtX(1, 0)
+	srv.handlePose(gen, clean)
+	srv.mu.RLock()
+	beforeLaw := srv.captureLaw
+	beforePose := srv.latestPose
+	beforeHasPose := srv.hasPose
+	beforeFirst := srv.sessFirstPose
+	srv.mu.RUnlock()
+	beforeReceived := srv.posesReceived.Load()
+	beforeTrace := srv.trace.Status().Samples
+	if !beforeHasPose || beforePose != clean {
+		t.Fatalf("seed pose not installed: hasPose=%v latest=%+v clean=%+v", beforeHasPose, beforePose, clean)
+	}
+
+	badVals := []struct {
+		name string
+		v    float32
+	}{
+		{"NaN", float32(math.NaN())},
+		{"+Inf", float32(math.Inf(1))},
+		{"-Inf", float32(math.Inf(-1))},
+	}
+	// Indexes span all four 16-float matrices: L c2w, L proj, R c2w, R proj.
+	indexes := []int{0, 5, 8, 12, 16, 21, 24, 32, 37, 48, 53, 63}
+	assertUnchanged := func(what string) {
+		t.Helper()
+		srv.mu.RLock()
+		law, pose, hasPose, first := srv.captureLaw, srv.latestPose, srv.hasPose, srv.sessFirstPose
+		srv.mu.RUnlock()
+		if law != beforeLaw {
+			t.Fatalf("%s mutated CaptureLaw", what)
+		}
+		if pose != beforePose || hasPose != beforeHasPose {
+			t.Fatalf("%s mutated latestPose/hasPose: hasPose=%v latestSeq=%d", what, hasPose, pose.Seq)
+		}
+		if first != beforeFirst {
+			t.Fatalf("%s mutated sessFirstPose", what)
+		}
+		if got := srv.posesReceived.Load(); got != beforeReceived {
+			t.Fatalf("%s incremented posesReceived %d -> %d", what, beforeReceived, got)
+		}
+		if got := srv.trace.Status().Samples; got != beforeTrace {
+			t.Fatalf("%s recorded a trace sample: %d -> %d", what, beforeTrace, got)
+		}
+	}
+
+	for _, bad := range badVals {
+		for _, idx := range indexes {
+			p := makePoseAtX(999, 0.1)
+			p.Mats[idx] = bad.v
+			srv.handlePose(gen, p)
+			assertUnchanged(fmt.Sprintf("%s at Mats index %d", bad.name, idx))
+		}
+	}
+	// Non-finite SampleMs with clean matrices must also be dropped.
+	for _, ms := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		p := makePoseAtX(998, 0.1)
+		p.SampleMs = ms
+		srv.handlePose(gen, p)
+		assertUnchanged("non-finite SampleMs")
+	}
+
+	// A bad pose as the very first pose must not install any pose state.
+	srv2, err := NewServer(ServerConfig{HTTPAddr: "127.0.0.1:0", WTAddr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatalf("NewServer (fresh): %v", err)
+	}
+	p2 := makePoseAtX(1, 0)
+	p2.Mats[12] = float32(math.NaN())
+	srv2.handlePose(srv2.currentSessGen(), p2)
+	srv2.mu.RLock()
+	has2, pose2, law2 := srv2.hasPose, srv2.latestPose, srv2.captureLaw
+	srv2.mu.RUnlock()
+	if has2 || pose2 != (PoseDatagram{}) || law2 != (CaptureLaw{}) {
+		t.Fatalf("non-finite first pose installed state: hasPose=%v pose=%+v law=%+v", has2, pose2, law2)
+	}
+	if got := srv2.trace.Status().Samples; got != 0 {
+		t.Fatalf("non-finite first pose recorded trace samples = %d, want 0", got)
+	}
+
+	// Recovery: clean poses after the bad ones are accepted and PrepareStereoPair
+	// output (incl. overscan/pred-shift side state) is finite.
+	for i := uint32(2); i <= 21; i++ {
+		srv.handlePose(gen, makePoseAtX(i, float32(i)*0.011))
+	}
+	lC2W, lProj, rC2W, rProj := srv.PrepareStereoPair(42)
+	for name, m := range map[string][16]float32{"lC2W": lC2W, "lProj": lProj, "rC2W": rC2W, "rProj": rProj} {
+		for i, v := range m {
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				t.Fatalf("recovery %s[%d] = %v, want finite", name, i, v)
+			}
+		}
+	}
+	srv.mu.RLock()
+	os_, shift := srv.lastOverscan, srv.lastPredShift
+	srv.mu.RUnlock()
+	for _, v := range []float32{os_[0], os_[1], shift[0], shift[1], shift[2]} {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			t.Fatalf("recovery overscan/predShift non-finite: overscan=%v shift=%v", os_, shift)
+		}
 	}
 }

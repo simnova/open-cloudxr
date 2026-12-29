@@ -66,6 +66,8 @@ func bcBEyeOf(srv *Server) float64 {
 	return srv.ctrl.BEye()
 }
 
+// bcSetFeedback selects the report the simulated viewer sends; bcTicker
+// delivers it once per tick.
 func bcSetFeedback(srv *Server, loss bool) {
 	var flags uint8
 	if loss {
@@ -91,6 +93,11 @@ func newBCTicker(srv *Server) *bcTicker {
 func (tr *bcTicker) mustTick(t *testing.T) uint32 {
 	t.Helper()
 	tr.now += 100
+	tr.srv.mu.Lock()
+	if tr.srv.hasLastFb {
+		tr.srv.noteFeedbackLocked(tr.srv.lastFb, tr.now)
+	}
+	tr.srv.mu.Unlock()
 	bps, _, ok := tr.srv.aimdTick(tr.st, tr.now)
 	if !ok {
 		t.Fatalf("aimdTick at %.0f ms: ok=false target=%d", tr.now, tr.srv.targetBitrateBps.Load())

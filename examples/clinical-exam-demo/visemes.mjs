@@ -71,6 +71,18 @@ function tokenizeToVisemes(rawText) {
     const c2 = text[i + 1] ?? "";
     const pair = c + c2;
     if (!/[a-z]/.test(c)) {
+      // An apostrophe between two letters (contraction/possessive, e.g.
+      // "don't", "I'm", "it’s") is silent: no viseme, no mouth closure.
+      // Leading/trailing quotes and all other non-letters still act as a
+      // silence beat below.
+      if (
+        (c === "'" || c === "\u2019") &&
+        /[a-z]/.test(text[i - 1] ?? "") &&
+        /[a-z]/.test(text[i + 1] ?? "")
+      ) {
+        i++;
+        continue;
+      }
       // Whitespace / punctuation / symbols act as a silence beat.
       if (!pendingSil) { push("sil"); pendingSil = true; }
       i++;
@@ -169,28 +181,38 @@ export function textToVisemes(text, durationSec, lipAmps = []) {
 
 // Alias mapping for external phoneme/viseme vocabularies (Rhubarb OVR
 // codes, speech.cpp / Piper single-letter or IPA phonemes, ...).
+// New IPA entries follow kokoro_alignment.py where they overlap:
+// "ə"/"ɜ" -> E, "ɡ" -> kk, "ɒ" -> aa, "h" -> ih. Diphthongs map to a
+// single documented onset code (one keyframe per input entry), matching
+// kokoro_alignment.py's onset choices: "eɪ" -> E (A=eI), "aɪ" -> aa
+// (I=aI), "aʊ" -> aa (W=aU), "oʊ" -> oh (O=oU), "ɔɪ" -> oh (Y=OI).
 const VISEME_ALIASES = {
   "": "sil", sil: "sil", silence: "sil", x: "sil", rest: "sil", "_": "sil",
   p: "PP", b: "PP", m: "PP", pp: "PP",
   f: "FF", v: "FF", ff: "FF",
   th: "TH", "θ": "TH", "ð": "TH",
   t: "DD", d: "DD", dd: "DD",
-  k: "kk", g: "kk", c: "kk", q: "kk", kk: "kk",
+  k: "kk", g: "kk", "ɡ": "kk", c: "kk", q: "kk", kk: "kk",
   sh: "CH", ch: "CH", j: "CH", zh: "CH", "ʃ": "CH", "ʒ": "CH", "tʃ": "CH", "dʒ": "CH",
   s: "SS", z: "SS", ss: "SS",
   n: "nn", l: "nn", nn: "nn", ng: "nn", "ŋ": "nn",
   r: "RR", rr: "RR", "ɹ": "RR", "ɾ": "RR",
-  a: "aa", aa: "aa", "ɑ": "aa", "æ": "aa", "ʌ": "aa",
-  e: "E", ee: "E", "ɛ": "E",
-  i: "ih", y: "ih", ih: "ih", "ɪ": "ih",
+  a: "aa", aa: "aa", "ɑ": "aa", "ɒ": "aa", "æ": "aa", "ʌ": "aa",
+  "aɪ": "aa", "aʊ": "aa",
+  e: "E", ee: "E", "ɛ": "E", "ə": "E", "ɜ": "E",
+  "eɪ": "E",
+  i: "ih", y: "ih", ih: "ih", "ɪ": "ih", h: "ih",
   o: "oh", oh: "oh", "ɔ": "oh",
+  "oʊ": "oh", "ɔɪ": "oh",
   u: "ou", w: "ou", ou: "ou", oo: "ou", uw: "ou", "ʊ": "ou",
 };
 
 function canonicalViseme(raw) {
   if (typeof raw !== "string") return null;
   if (OVR_VISEMES.includes(raw)) return raw;
-  const key = raw.trim().toLowerCase();
+  // Strip IPA stress (ˈ U+02C8, ˌ U+02CC) and length (ː U+02D0) marks
+  // before lookup, so e.g. "ˈa" -> aa and "iː" -> ih.
+  const key = raw.trim().toLowerCase().replace(/[\u02C8\u02CC\u02D0]/g, "");
   // 'j' is ambiguous (IPA /j/ = y -> ih, English j -> CH); Rhubarb-style
   // vocabs do not emit bare 'j', so the English reading wins above.
   return VISEME_ALIASES[key] ?? (OVR_VISEMES.includes(raw.trim()) ? raw.trim() : null);

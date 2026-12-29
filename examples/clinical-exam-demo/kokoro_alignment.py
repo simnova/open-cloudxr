@@ -389,6 +389,11 @@ def _chunk_events(
     for v, _d in zip(visemes, body):
         events.append((chunk_start + elapsed * unit, v))
         elapsed += _d
+    # Trailing eos silence: without this the last phoneme's shape holds
+    # through the chunk's trailing silence (and each chunk boundary).
+    # The merge pass coalesces it when the body already ended in sil.
+    if durs[-1] > 0:
+        events.append((chunk_start + elapsed * unit, "sil"))
     return events
 
 

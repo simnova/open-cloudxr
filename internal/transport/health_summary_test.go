@@ -2,6 +2,7 @@ package transport
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -1076,13 +1077,15 @@ func TestComputeStreamHealthReportFromStatus(t *testing.T) {
 
 	t.Run("connected snapshot with computed summary is excellent", func(t *testing.T) {
 		st := StatusSnapshot{
-			Connected:        true,
-			WiFiHealth:       "healthy",
-			FramesSent:       [2]uint64{5000, 5000},
-			TargetBitrateBps: 15_000_000,
-			PairingURLs:      []string{"https://viewer.invalid/?token=" + canary},
-			WebTransportURL:  "https://viewer.invalid/q72b?token=" + canary,
-			HealthSummary:    ComputeHealthSummary(HealthSummaryInput{WiFiHealth: "healthy", FramesSent: 10000}),
+			Connected:              true,
+			WiFiHealth:             "healthy",
+			FramesSent:             [2]uint64{5000, 5000},
+			TargetBitrateBps:       15_000_000,
+			MicStreamSubscribers:   2,
+			MicStreamDroppedChunks: 9,
+			PairingURLs:            []string{"https://viewer.invalid/?token=" + canary},
+			WebTransportURL:        "https://viewer.invalid/q72b?token=" + canary,
+			HealthSummary:          ComputeHealthSummary(HealthSummaryInput{WiFiHealth: "healthy", FramesSent: 10000}),
 		}
 		got := ComputeStreamHealthReportFromStatus(st, 20, streamHealthTestTime)
 		if got.Grade != StreamQualityExcellent || len(got.Reasons) != 0 {
@@ -1090,6 +1093,9 @@ func TestComputeStreamHealthReportFromStatus(t *testing.T) {
 		}
 		if got.ActiveSessions != 1 || got.BitrateMbps != 15 || got.RttMs != 20 || got.DropRatePct != 0 {
 			t.Errorf("report metrics = %+v, want sessions=1 bitrate=15 rtt=20 drop=0", got)
+		}
+		if got.MicStreamSubscribers != 2 || got.MicStreamDroppedChunks != 9 {
+			t.Errorf("mic counters = %d/%d, want 2/9", got.MicStreamSubscribers, got.MicStreamDroppedChunks)
 		}
 		raw, err := json.Marshal(got)
 		if err != nil {
@@ -1162,8 +1168,13 @@ func TestStreamHealthReportJSONShapeAndNoSecrets(t *testing.T) {
 	}
 
 	report := ComputeStreamHealthReport(StreamHealthReportInput{
-		Summary:        ComputeHealthSummary(HealthSummaryInput{}),
-		ActiveSessions: 1, BitrateMbps: 15, RttMs: 20, GeneratedAt: streamHealthTestTime,
+		Summary:                ComputeHealthSummary(HealthSummaryInput{}),
+		ActiveSessions:         1,
+		BitrateMbps:            15,
+		RttMs:                  20,
+		MicStreamSubscribers:   2,
+		MicStreamDroppedChunks: 7,
+		GeneratedAt:            streamHealthTestTime,
 	})
 	raw, err := json.Marshal(report)
 	if err != nil {
@@ -1172,6 +1183,7 @@ func TestStreamHealthReportJSONShapeAndNoSecrets(t *testing.T) {
 	for _, want := range []string{
 		`"grade":"EXCELLENT"`, `"reasons":[]`, `"activeSessions":1`,
 		`"bitrateMbps":15`, `"rttMs":20`, `"dropRatePct":0`,
+		`"micStreamSubscribers":2`, `"micStreamDroppedChunks":7`,
 		`"generatedAt":"2026-12-28T12:00:00Z"`,
 	} {
 		if !strings.Contains(string(raw), want) {
@@ -1211,13 +1223,21 @@ func TestStreamHealthReportJSONShapeAndNoSecrets(t *testing.T) {
 
 func TestComputeStreamHealthReportIsDeterministicAndFresh(t *testing.T) {
 	in := StreamHealthReportInput{
-		Summary:        ComputeHealthSummary(HealthSummaryInput{WiFiHealth: "congested", FramesSent: 99, FramesDropped: 1}),
-		ActiveSessions: 1, BitrateMbps: 15, RttMs: 120, GeneratedAt: streamHealthTestTime,
+		Summary:                ComputeHealthSummary(HealthSummaryInput{WiFiHealth: "congested", FramesSent: 99, FramesDropped: 1}),
+		ActiveSessions:         1,
+		BitrateMbps:            15,
+		RttMs:                  120,
+		MicStreamSubscribers:   3,
+		MicStreamDroppedChunks: 42,
+		GeneratedAt:            streamHealthTestTime,
 	}
 	first := ComputeStreamHealthReport(in)
 	second := ComputeStreamHealthReport(in)
 	if !reflect.DeepEqual(first, second) {
 		t.Fatalf("ComputeStreamHealthReport not deterministic:\n%+v\n%+v", first, second)
+	}
+	if first.MicStreamSubscribers != 3 || first.MicStreamDroppedChunks != 42 {
+		t.Errorf("mic counters = %d/%d, want 3/42", first.MicStreamSubscribers, first.MicStreamDroppedChunks)
 	}
 	first.Reasons[0] = "mutated"
 	if got := ComputeStreamHealthReport(in).Reasons[0]; got != HealthReasonWiFiCongested {
@@ -1226,6 +1246,12 @@ func TestComputeStreamHealthReportIsDeterministicAndFresh(t *testing.T) {
 	// The report must not alias the input summary's Reasons either.
 	if got := in.Summary.Reasons[0]; got != HealthReasonWiFiCongested {
 		t.Errorf("input Summary.Reasons[0] = %q, want %q (report aliased input slice)", got, HealthReasonWiFiCongested)
+	}
+
+	// Negative subscriber counts are sanitized (pure/defensive).
+	neg := ComputeStreamHealthReport(StreamHealthReportInput{MicStreamSubscribers: -5, MicStreamDroppedChunks: 9, GeneratedAt: streamHealthTestTime})
+	if neg.MicStreamSubscribers != 0 || neg.MicStreamDroppedChunks != 9 {
+		t.Errorf("negative subscriber sanitization = %+v, want subscribers=0 dropped=9", neg)
 	}
 }
 
@@ -1473,6 +1499,76 @@ func TestStreamHealthEndpointReflectsLiveState(t *testing.T) {
 	for _, bad := range []string{secret, "token", "://", "/"} {
 		if strings.Contains(body, bad) {
 			t.Errorf("report body leaks %q (secrets/URLs/paths forbidden): %s", bad, body)
+		}
+	}
+}
+
+// TestStreamHealthEndpointReflectsMicStreamCounters verifies the endpoint
+// reports live mic-stream subscriber count and cumulative dropped chunks
+// from the server's existing mic stream hub counters.
+func TestStreamHealthEndpointReflectsMicStreamCounters(t *testing.T) {
+	const secret = "stream-health-mic-secret-0123456789"
+	srv := startPhase6Server(t, ServerConfig{Token: secret})
+	url := "http://" + srv.HTTPAddr() + "/api/health/stream"
+
+	// Baseline: no subscribers, no drops.
+	code, _, body := streamHealthHTTPGet(t, url, "X-OpenCloudXR-Token", secret)
+	if code != http.StatusOK {
+		t.Fatalf("baseline GET /api/health/stream = %d, want 200 (body=%q)", code, body)
+	}
+	report := decodeStreamHealthReport(t, body)
+	if report.MicStreamSubscribers != 0 || report.MicStreamDroppedChunks != 0 {
+		t.Fatalf("baseline mic counters = %d/%d, want 0/0", report.MicStreamSubscribers, report.MicStreamDroppedChunks)
+	}
+
+	// One slow subscriber (never read) + one drained subscriber => deterministic drops.
+	slow, err := srv.micStreamHub.Subscribe(micStreamRate48k)
+	if err != nil {
+		t.Fatalf("Subscribe slow: %v", err)
+	}
+	defer srv.micStreamHub.Unsubscribe(slow)
+	fast, err := srv.micStreamHub.Subscribe(micStreamRate48k)
+	if err != nil {
+		t.Fatalf("Subscribe fast: %v", err)
+	}
+	defer srv.micStreamHub.Unsubscribe(fast)
+
+	const drops = 3
+	for i := 0; i < micStreamSubscriberChanCap+drops; i++ {
+		srv.PublishMicPCM([]int16{int16(i), -int16(i)})
+		select {
+		case <-fast.Chan():
+		default:
+			t.Fatalf("fast subscriber missed chunk %d", i)
+		}
+	}
+	if got := srv.MicStreamSubscribers(); got != 2 {
+		t.Fatalf("precondition subscriber count = %d, want 2", got)
+	}
+	if got := srv.MicStreamDroppedChunks(); got != drops {
+		t.Fatalf("precondition dropped chunks = %d, want %d", got, drops)
+	}
+
+	code, header, body := streamHealthHTTPGet(t, url, "X-OpenCloudXR-Token", secret)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/health/stream = %d, want 200 (body=%q)", code, body)
+	}
+	if cc := header.Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", cc)
+	}
+	report = decodeStreamHealthReport(t, body)
+	if report.MicStreamSubscribers != 2 || report.MicStreamDroppedChunks != drops {
+		t.Errorf("report mic counters = %d/%d, want 2/%d (report=%+v)", report.MicStreamSubscribers, report.MicStreamDroppedChunks, drops, report)
+	}
+	// JSON shape/presence on the live endpoint response.
+	for _, want := range []string{`"micStreamSubscribers":2`, fmt.Sprintf(`"micStreamDroppedChunks":%d`, drops)} {
+		if !strings.Contains(body, want) {
+			t.Errorf("report JSON missing %s: %s", want, body)
+		}
+	}
+	for _, bad := range []string{secret, "token", "://"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("report body leaks %q: %s", bad, body)
 		}
 	}
 }

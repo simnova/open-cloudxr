@@ -6,6 +6,13 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- `POST /api/trace/save` accepts only a plain `.jsonl`/`.jsonl.gz` file name inside the snapshot directory (400 otherwise, 409 if it exists) and enforces the viewer Origin check (403), so API callers can no longer choose an arbitrary host path to overwrite; malformed JSON is 400.
+- The Linux/Windows encoder (ffmpeg and synthetic) now delivers access units with 4-byte length prefixes, as `EncodedFrame.AU` documents and the viewer's hvcC-configured decoder expects. It used to send Annex-B start codes. VPS/SPS/PPS are now only in the hvcC, not repeated in key access units.
+- The Linux/Windows ffmpeg HEVC path now attaches a valid hvcC to every key frame, not only the first. The access-unit splitter used to put a GOP key frame's VPS/SPS/PPS into the preceding delta frame. The hvcC now holds full NAL units and takes its profile, tier, level, chroma format and bit depths from the SPS.
+- `serve --url` recovers when the host browser crashes, its page renderer crashes, or its CDP connection drops. The cause is logged and the browser is relaunched with exponential backoff (up to 6 attempts in a row) on the current URL, with render scale, Auto-DRS mode and bitrate restored. Before, the headset silently stopped getting new frames.
+- The bridge token no longer appears in the log when the host page prints its WebSocket URL to the console.
+- A new headset session starts at the operator bitrate ceiling and stays there when its first feedback arrives. After a congested session, a takeover or quick reconnect used to jump to the ceiling and then fall back to the old session's rate.
+- `serve --system-audio` no longer keeps up to 341 ms of extra delay after startup or a host stall. The reader skips to recent audio, with a 2 ms fade, when more than 40 ms is queued (59.7 ms for 1024-frame device buffers, more for larger ones), and a full capture ring now drops the oldest audio instead of the newest.
 - The Metal scene loader rejects `.cxrscene` files whose header counts need more bytes than the file has, with `rc=-21` and both sizes in the log. A corrupt texture count (2^29 or more) used to kill the process with SIGTRAP.
 - The Metal scene loader rejects `.cxrscene` files with no vertices or no indices, and draws with `indexCount` 0, with `rc=-21` instead of aborting in zero-length buffer creation or in `drawIndexedPrimitives`.
 - The Metal scene loader rejects `.cxrscene` textures wider or taller than Metal's 16384 limit with `rc=-21` instead of aborting the process in texture creation.
