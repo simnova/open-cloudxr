@@ -1,0 +1,110 @@
+// Scripted-patient unknown-history deferral: when the LLM is off/fails,
+// questions the case does not cover must defer with "I do not have that
+// information." instead of returning a false chest finding or the timing
+// line, and must chart nothing in caseProgress. Offline only.
+// Run: node --test test/responder-unknown-history.test.mjs
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { respond } from "../responder.mjs";
+import { caseProgress } from "../case-progress.mjs";
+
+const DEFERRAL = { text: "I do not have that information.", anim: "nod" };
+const PAIN_LINE = "Pressure, 6 of 10, worse on exertion.";
+
+function exchange(q, phase = "history", history) {
+  const answer = history ? respond(q, phase, history) : respond(q, phase);
+  const progress = caseProgress([{ actor: "patient", question: q, answer: answer.text }]);
+  return { answer, progress };
+}
+
+test("uncovered pain places defer and chart nothing", () => {
+  for (const q of [
+    "Do you have a headache?",
+    "Any stomach ache?",
+    "Does your back hurt?",
+    "Any belly pain?",
+    "Does your leg hurt?",
+    "Is your abdomen sore?",
+    "Does your head hurt?",
+    "Any backache?",
+    "Do you have a stomachache?",
+  ]) {
+    const { answer, progress } = exchange(q);
+    assert.deepEqual(answer, DEFERRAL, q);
+    assert.deepEqual(progress.timeline, [], `timeline for ${q}`);
+  }
+});
+
+test("unknown-history topics defer (before meds/onset) and chart nothing", () => {
+  for (const q of [
+    "Do you smoke?",
+    "Do you have diabetes?",
+    "Any surgery?",
+    "Do you take aspirin?",
+    "Any nausea or vomiting?",
+    "Do you get dizzy or faint?",
+    "Any family history of heart disease?",
+    "Have you had any procedures?",
+    "Do you take nitro?",
+    "Do you take ibuprofen?",
+    "Do you take Tylenol?",
+    "Do you drink alcohol?",
+    "Do you drink caffeine?",
+    "How long have you smoked?",
+  ]) {
+    const { answer, progress } = exchange(q);
+    assert.deepEqual(answer, DEFERRAL, q);
+    assert.deepEqual(progress.timeline, [], `timeline for ${q}`);
+  }
+});
+
+test("pain words match as whole words: teacher is not a pain ask", () => {
+  assert.notEqual(respond("Are you a teacher?", "history").text, PAIN_LINE);
+  assert.notEqual(respond("Which pharmacy do you use?", "history").text, PAIN_LINE);
+});
+
+test("covered mentions alongside an uncovered place keep the pain line", () => {
+  for (const q of [
+    "Does your back hurt, or is it chest pressure?",
+    "Does your head hurt and go to your jaw?",
+    "Any pain in your leg or arm?",
+  ]) {
+    assert.equal(respond(q, "history").text, PAIN_LINE, q);
+  }
+});
+
+test("unchanged charted questions keep their scripted lines", () => {
+  assert.equal(respond("where is the pain?", "history").text, PAIN_LINE);
+  assert.equal(respond("does your chest ache?", "history").text, PAIN_LINE);
+  assert.equal(respond("any pain in your arms?", "history").text, PAIN_LINE);
+  assert.equal(respond("does it radiate to your jaw?", "history").text, PAIN_LINE);
+  assert.equal(
+    respond("how long has this been going on?", "history").text,
+    "It started yesterday afternoon.",
+  );
+  assert.equal(respond("what medication do you take?", "history").text, "I take lisinopril.");
+  assert.equal(respond("any allergies?", "history").text, "Penicillin gives me a rash.");
+  const hist = [
+    { actor: "patient", question: "where is the pain?", answer: PAIN_LINE },
+  ];
+  assert.equal(respond("and then?", "history", hist).text, PAIN_LINE);
+});
+
+test("summary-phase and vitals answers are unchanged", () => {
+  assert.equal(
+    respond("Do you smoke?", "summary").text,
+    "One day of exertional chest pressure, a bit winded, known blood pressure.",
+  );
+  assert.equal(
+    respond("where is the pain?", "summary").text,
+    "One day of exertional chest pressure, a bit winded, known blood pressure.",
+  );
+  assert.equal(
+    respond("what is the blood pressure?", "history").text,
+    "About 138 over 86, pulse around 92.",
+  );
+  assert.equal(
+    respond("Do you take blood pressure pills?", "history").text,
+    "I take lisinopril.",
+  );
+});
