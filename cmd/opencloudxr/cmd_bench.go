@@ -716,13 +716,19 @@ var benchAudioLimitP99Us = benchAudioBudgetP99Us
 
 func audioRealtimeOK(p99Us float64) bool { return p99Us < benchAudioLimitP99Us }
 
+// benchExecute runs one live benchmark pass. It is a variable only so tests
+// can substitute fixed measurements: whether a shared CI machine is fast says
+// nothing about the --compare verdict, so comparing two live timings makes
+// pass/regress tests flake under load. Production never reassigns it.
+var benchExecute = executeBench
+
 func executeBenchRuns(opts benchOptions, runs int) BenchReport {
 	if runs <= 1 {
-		return executeBench(opts)
+		return benchExecute(opts)
 	}
 	reps := make([]BenchReport, 0, runs)
 	for i := 0; i < runs; i++ {
-		reps = append(reps, executeBench(opts))
+		reps = append(reps, benchExecute(opts))
 	}
 	return aggregateBenchRuns(reps)
 }

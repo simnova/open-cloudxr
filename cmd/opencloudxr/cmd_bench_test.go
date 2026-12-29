@@ -22,6 +22,48 @@ func testBaselineReport() BenchReport {
 	}
 }
 
+// fixedBenchReport is the deterministic "current" report for --compare
+// tests: the same numbers on every machine, so the verdict depends only on
+// the baseline it is compared against, never on how loaded this runner is.
+// Video is skipped, matching the --skip-video flags the tests pass.
+func fixedBenchReport() BenchReport {
+	rep := testBaselineReport()
+	rep.Video = BenchVideo{Skipped: true}
+	rep.Audio.RealtimeOK = true
+	rep.Audio.HeadroomPct = 98
+	return rep
+}
+
+// stubBenchExecute makes runBench report rep instead of timing this machine.
+// Multi-run aggregation still runs for real, over copies of rep.
+func stubBenchExecute(t *testing.T, rep BenchReport) {
+	t.Helper()
+	old := benchExecute
+	benchExecute = func(benchOptions) BenchReport { return rep }
+	t.Cleanup(func() { benchExecute = old })
+}
+
+// writeScaledBenchBaseline writes rep with every compared audio/wire metric
+// scaled by factor as a --compare baseline file. Factor 10 makes the fixed
+// current report look 90% faster (pass); factor 0.1 makes it look 900%
+// slower (regress), on any machine.
+func writeScaledBenchBaseline(t *testing.T, path string, rep BenchReport, factor float64) {
+	t.Helper()
+	rep.Audio.MeanUs *= factor
+	rep.Audio.P99Us *= factor
+	rep.Wire.Q72FNsOp *= factor
+	rep.Wire.Q72ANsOp *= factor
+	rep.Wire.Q72INsOp *= factor
+	rep.Wire.Q72HNsOp *= factor
+	b, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestExecuteBenchAudioAndWire(t *testing.T) {
 	rep := executeBench(benchOptions{
 		Raster:    encoder.Raster1792x1792,
@@ -265,6 +307,9 @@ func TestCompareBenchZeroBaseline(t *testing.T) {
 
 func TestBenchOutAndCompareRoundTrip(t *testing.T) {
 	dir := t.TempDir()
+	// Fixed measurements: the pass/regress verdicts below must not depend
+	// on comparing two live timings taken at different machine loads.
+	stubBenchExecute(t, fixedBenchReport())
 	out := filepath.Join(dir, "baseline.json")
 	if err := runBench([]string{"--skip-video", "--out", out}); err != nil {
 		t.Fatalf("runBench --out failed: %v", err)
@@ -277,44 +322,32 @@ func TestBenchOutAndCompareRoundTrip(t *testing.T) {
 	if err = json.Unmarshal(raw, &rep); err != nil {
 		t.Fatalf("parse --out file: %v", err)
 	}
-	// Compare against an inflated baseline (10x slower): the live run must
-	// pass deterministically despite machine timing jitter.
-	rep.Audio.MeanUs *= 10
-	rep.Audio.P99Us *= 10
-	rep.Wire.Q72FNsOp *= 10
-	rep.Wire.Q72ANsOp *= 10
-	rep.Wire.Q72INsOp *= 10
-	rep.Wire.Q72HNsOp *= 10
-	passBytes, _ := json.MarshalIndent(rep, "", "  ")
-	passPath := filepath.Join(dir, "pass-baseline.json")
-	if err = os.WriteFile(passPath, passBytes, 0o644); err != nil {
-		t.Fatal(err)
+	if rep.Audio.MeanUs != fixedBenchReport().Audio.MeanUs {
+		t.Fatalf("--out file does not hold the measured report: %+v", rep.Audio)
 	}
+	// Passing baseline: 10x slower than the fixed current report.
+	passPath := filepath.Join(dir, "pass-baseline.json")
+	writeScaledBenchBaseline(t, passPath, fixedBenchReport(), 10)
 	if err = runBench([]string{"--skip-video", "--compare", passPath, "--out", filepath.Join(dir, "withcmp.json")}); err != nil {
-		t.Fatalf("runBench --compare (inflated baseline) failed: %v", err)
+		t.Fatalf("runBench --compare (passing baseline) failed: %v", err)
 	}
 	raw2, err := os.ReadFile(filepath.Join(dir, "withcmp.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var rep2 BenchReport
-	if err := json.Unmarshal(raw2, &rep2); err != nil {
+	if err = json.Unmarshal(raw2, &rep2); err != nil {
 		t.Fatalf("parse --compare output: %v", err)
 	}
 	if rep2.Comparison == nil || !rep2.Comparison.Passed {
 		t.Fatalf("expected passing comparison in output: %+v", rep2.Comparison)
 	}
-	// Craft a regressed baseline: 10x better (smaller) than the live run
-	// measured above, so current looks ~900% worse on every metric.
-	// (rep currently holds the 10x-inflated values; divide by 100.)
-	rep.Audio.MeanUs = rep.Audio.MeanUs / 100
-	regBytes, _ := json.MarshalIndent(rep, "", "  ")
+	// Regressed baseline: 10x faster than the fixed current report, so
+	// every compared metric looks ~900% worse.
 	regPath := filepath.Join(dir, "regressed.json")
-	if err := os.WriteFile(regPath, regBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := runBench([]string{"--skip-video", "--compare", regPath}); err == nil {
-		t.Fatal("expected regression error with deflated baseline, got nil")
+	writeScaledBenchBaseline(t, regPath, fixedBenchReport(), 0.1)
+	if err = runBench([]string{"--skip-video", "--compare", regPath}); err == nil {
+		t.Fatal("expected regression error with regressed baseline, got nil")
 	} else if !strings.Contains(err.Error(), "regression") {
 		t.Fatalf("expected regression error, got: %v", err)
 	}
@@ -762,41 +795,14 @@ func TestRunBenchFormatFlag(t *testing.T) {
 
 func TestRunBenchMarkdownCompare(t *testing.T) {
 	dir := t.TempDir()
-	baseOut := filepath.Join(dir, "baseline.json")
-	if err := runBench([]string{"--skip-video", "--out", baseOut}); err != nil {
-		t.Fatalf("runBench --out failed: %v", err)
-	}
-	raw, err := os.ReadFile(baseOut)
-	if err != nil {
-		t.Fatalf("read --out file: %v", err)
-	}
-	var rep BenchReport
-	if err = json.Unmarshal(raw, &rep); err != nil {
-		t.Fatalf("parse --out file: %v", err)
-	}
-	rep.Audio.MeanUs *= 10
-	rep.Audio.P99Us *= 10
-	rep.Wire.Q72FNsOp *= 10
-	rep.Wire.Q72ANsOp *= 10
-	rep.Wire.Q72INsOp *= 10
-	rep.Wire.Q72HNsOp *= 10
-	passBytes, err := json.MarshalIndent(rep, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Fixed measurements: baselines are scaled copies of the same fixed
+	// current report, so the pass/regress verdicts cannot flip when a
+	// later live run lands on a slower, busier machine than the first.
+	stubBenchExecute(t, fixedBenchReport())
 	passPath := filepath.Join(dir, "pass-baseline.json")
-	if err = os.WriteFile(passPath, passBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	rep.Audio.MeanUs = rep.Audio.MeanUs / 100
-	regBytes, err := json.MarshalIndent(rep, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
+	writeScaledBenchBaseline(t, passPath, fixedBenchReport(), 10)
 	regPath := filepath.Join(dir, "regressed.json")
-	if err = os.WriteFile(regPath, regBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeScaledBenchBaseline(t, regPath, fixedBenchReport(), 0.1)
 
 	assertPassMarkdown := func(t *testing.T, out string) {
 		t.Helper()
@@ -839,7 +845,7 @@ func TestRunBenchMarkdownCompare(t *testing.T) {
 		return runBench([]string{"--skip-video", "--markdown", "--compare", regPath})
 	})
 	if err == nil {
-		t.Fatal("expected regression error with deflated baseline, got nil")
+		t.Fatal("expected regression error with regressed baseline, got nil")
 	}
 	if !strings.Contains(err.Error(), "regression") {
 		t.Fatalf("expected regression error, got: %v", err)
