@@ -6,8 +6,7 @@ package encoder
 // platform-neutral crossSession core (cross_platform.go + ffmpeg_encoder.go).
 // Backend auto-detection priority: NVIDIA NVENC (hevc_nvenc) -> Linux VA-API
 // (hevc_vaapi) -> Intel QSV (hevc_qsv) -> software libx265 -> pure-Go
-// synthetic test-double when ffmpeg is unavailable or a detected
-// hardware encoder fails to initialise.
+// synthetic test-double when ffmpeg is unavailable or no listed encoder works.
 //
 // There is no GPU scene renderer on !darwin yet, so SubmitDemoPair /
 // SubmitScenePair encode the synthetic test pattern (like Darwin's
@@ -31,8 +30,8 @@ type Session struct {
 }
 
 // Open initializes a cross-platform dual-eye HEVC encoder session, selecting
-// the best available backend (NVENC/VA-API/QSV/libx265 via ffmpeg, else the
-// synthetic test-double).
+// the first backend that works (NVENC/VA-API/QSV/libx265 via ffmpeg, else the
+// synthetic test-double). See ffmpeg_probe.go for the bound on how long it takes.
 func Open(cfg Config, onFrame FrameHandler) (*Session, error) {
 	core, err := openCrossPlatform(cfg, onFrame)
 	if err != nil {
@@ -43,7 +42,7 @@ func Open(cfg Config, onFrame FrameHandler) (*Session, error) {
 
 func (s *Session) usable() bool { return s != nil && s.core != nil }
 
-// StartupReport describes the selected backend and detection detail.
+// StartupReport describes the backend in use and why earlier ones were rejected.
 func (s *Session) StartupReport() string {
 	if !s.usable() {
 		return ""
@@ -174,24 +173,12 @@ func (s *Session) Close() error {
 	return s.core.close()
 }
 
-// ProbeHardware reports the detected cross-platform backend. Unlike the
-// Darwin probe it runs no GPU topology benchmark: it only resolves ffmpeg
-// and its encoder list (bounded, cached by the OS process table).
+// ProbeHardware reports the encoder that Open would use with the default
+// configuration, and why any higher-priority one was rejected. Unlike the Darwin
+// probe it runs no GPU topology benchmark, only the short per-encoder check.
 func ProbeHardware() (*CapabilityProfile, []byte, error) {
-	info := defaultBackendDetector().detect()
-	prof := &CapabilityProfile{}
-	prof.Device.BrandString = fmt.Sprintf("%s/%s cross-platform (ffmpeg backend: %s)", runtime.GOOS, runtime.GOARCH, info.Backend)
-	prof.Device.NCPU = runtime.NumCPU()
-	prof.GPU.Present = info.Backend.IsHardware()
-	prof.GPU.Name = info.Backend.String()
-	prof.HEVC1792.Available = info.Backend.IsHardware() || info.Backend == BackendLibX265
-	if prof.HEVC1792.Available {
-		prof.HEVC1792.CreateStatus = 0
-	} else {
-		prof.HEVC1792.CreateStatus = -1
-	}
-	prof.Topology.Verdict = info.Backend.String()
-	prof.Thermal.StateName = "unknown (" + runtime.GOOS + ")"
+	info := defaultBackendDetector().detect().firstWorking(DefaultConfig(), nil)
+	prof := crossCapabilityProfile(info)
 	data, err := json.Marshal(prof)
 	if err != nil {
 		return prof, nil, err

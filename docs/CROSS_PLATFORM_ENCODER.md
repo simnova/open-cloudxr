@@ -160,7 +160,32 @@ Key rules:
 6. Verify: `GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./cmd/opencloudxr`
    (stub path) and a MinGW/MSVC cgo build for the real backend.
 
-## 6. Invariants
+## 6. ffmpeg Encoder Selection (Linux/Windows today)
+
+`Open` tries the encoders that `ffmpeg -encoders` lists, in this order: `hevc_nvenc`,
+`hevc_vaapi`, `hevc_qsv`, `libx265`. It uses the first one that works, and the synthetic
+test pattern only when none does. Being listed is not enough: ffmpeg builds commonly include
+hardware encoders for GPUs the machine does not have.
+
+Before an encoder is accepted, a separate ffmpeg process with the live session's arguments and
+raster encodes three NV12 frames (`internal/encoder/ffmpeg_probe.go`). It must exit cleanly and
+output an HEVC access unit. Checking only that ffmpeg starts would miss encoders that fail
+when the first frame arrives. The live eye processes start after the probe has passed and never
+receive probe frames.
+
+- **Time:** a probe is killed after 3 s, then the next encoder is tried. `Open` takes at most
+  about 47 s when nearly every step hangs; `ffmpeg_probe.go` gives the breakdown. The last
+  listed encoder is always tried, however long the earlier ones took.
+- **Reporting:** `StartupReport()` names the encoder in use and gives the reason for each
+  rejected one. The synthetic case says `fell back to synthetic test-double`.
+  `opencloudxr probe` runs the same check at the default raster and lists rejections (JSON:
+  `rejected_encoders`).
+- **Limits:** the probe runs one process, so it does not show that the GPU accepts two sessions
+  at once. An encoder that dies mid-session is not replaced.
+- **Verification:** tests use fake ffmpeg scripts, plus real ffmpeg with `libx265` when it is
+  installed. NVENC, VA-API and QSV have not been verified on hardware.
+
+## 7. Invariants
 
 - Never modify an existing `Submit*` signature or `EncodedFrame` field semantics; downstream
   code in `internal/transport` and `internal/viewer` is already written against them.
