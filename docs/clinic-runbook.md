@@ -72,6 +72,17 @@ PCM stream — **`GET /api/mic/stream?rate=16000`** (16 kHz mono PCM16LE;
 pipes s16le to stdout for Whisper/ffmpeg. Unauthenticated and metrics-token
 requests are rejected with a bare `401` and a 0-byte body.
 
+For the `init-clinic` HTTPS setup, Node must be told to trust the clinic CA,
+otherwise the mic client fails with an untrusted-certificate error. Point
+`NODE_EXTRA_CA_CERTS` at the generated `ca.crt` when running the client:
+
+```sh
+NODE_EXTRA_CA_CERTS=./clinic-config/ca.crt \
+  OPENCLOUDXR_TOKEN="$(cat ./clinic-config/session.token)" \
+  node examples/mic-stream-client.mjs --raw \
+  --url=https://<host>:8080 | whisper --model tiny --language en -f - --output_format txt -
+```
+
 #### Manual alternative (bring your own cert + token file)
 
 ```sh

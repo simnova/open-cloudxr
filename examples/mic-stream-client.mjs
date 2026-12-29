@@ -90,8 +90,80 @@ if (token) {
   );
 }
 
+const UNTRUSTED_CERT_CODES = new Set([
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "CERT_UNTRUSTED",
+]);
+
+function sanitizeMessage(value) {
+  let text = String(value ?? "").split(/\r?\n/, 1)[0];
+  if (token) {
+    text = text.split(token).join("[redacted]");
+  }
+  return text;
+}
+
+function collectCauseChain(err) {
+  const chain = [];
+  let current = err;
+  for (let depth = 0; current && depth < 5; depth++) {
+    chain.push(current);
+    if (typeof current !== "object") break;
+    current = current.cause;
+  }
+  return chain;
+}
+
+function formatErrorDetail(err) {
+  const msg = sanitizeMessage(err?.message ?? err) || "unknown error";
+  let detail = msg;
+  const chain = collectCauseChain(err);
+  const codes = chain
+    .map((entry) => entry?.code)
+    .filter((code) => typeof code === "string" && code.length > 0);
+  const code = codes[0];
+  const distinctCause = chain.find(
+    (entry, index) =>
+      index > 0 &&
+      entry &&
+      typeof entry.message === "string" &&
+      entry.message !== msg,
+  );
+  const causeText = distinctCause
+    ? sanitizeMessage(distinctCause.message)
+    : "";
+  const isUntrustedCert =
+    codes.some((candidate) => UNTRUSTED_CERT_CODES.has(candidate)) ||
+    /SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER|CERT_UNTRUSTED/.test(
+      codes.join(" "),
+    ) ||
+    /self-signed certificate|unable to verify.*certificate|certificate.*untrusted/i.test(
+      `${msg} ${causeText}`,
+    );
+  // For certificate errors Node appends its own remediation advice after a
+  // semicolon in the cause message; keep only the factual part before it so
+  // the sole hint printed is the clinic-CA one below.
+  const causeDetail = isUntrustedCert ? causeText.split(";")[0].trim() : causeText;
+  if (code) {
+    detail += causeDetail ? ` (${code}: ${causeDetail})` : ` (${code})`;
+  } else if (causeDetail) {
+    detail += ` (${causeDetail})`;
+  }
+  if (isUntrustedCert) {
+    detail +=
+      "; hint: set NODE_EXTRA_CA_CERTS=<clinic-config>/ca.crt so Node trusts the clinic CA";
+  }
+  return detail;
+}
+
 const controller = new AbortController();
 let interrupted = false;
+let serverEndedByServer = false;
+let streamConnected = false;
 for (const sig of ["SIGINT", "SIGTERM"]) {
   process.on(sig, () => {
     interrupted = true;
@@ -232,6 +304,7 @@ async function main() {
   console.error(`connected to ${url} (${gotType}); Ctrl-C to stop`);
 
   const reader = resp.body.getReader();
+  streamConnected = true;
   const startedAt = Date.now();
   let pending = Buffer.alloc(0); // odd trailing byte carried across reads
   let totalSamples = 0;
@@ -271,7 +344,19 @@ async function main() {
       result = await reader.read();
     }
     const { done, value } = result;
-    if (done) break;
+    if (done) {
+      if (
+        !interrupted &&
+        !stdoutEpipe &&
+        !stdoutError &&
+        !stdoutClosed &&
+        !controller.signal.aborted &&
+        !(durationSec > 0 && Date.now() - startedAt >= durationSec * 1000)
+      ) {
+        serverEndedByServer = true;
+      }
+      break;
+    }
     if (!value || value.byteLength === 0) continue;
 
     // Re-align to whole int16 samples: TCP/fetch may split a sample.
@@ -332,8 +417,13 @@ try {
   // Aborts caused by Ctrl-C, the --duration deadline, or a stdout failure
   // are reported (or, for EPIPE, silently accepted) below, not here.
   if (!interrupted && !stdoutEpipe && !stdoutError && !stdoutClosed) {
-    const msg = String(err?.message ?? err).split(/\r?\n/, 1)[0];
-    console.error(`mic stream error: ${msg}`);
+    // A failure while reading an established stream (e.g. the server drops
+    // the connection mid-body) also means the server ended the stream, even
+    // though it did not arrive as a clean end-of-body.
+    if (streamConnected && err?.name !== "AbortError") {
+      console.error("mic stream ended by server");
+    }
+    console.error(`mic stream error: ${formatErrorDetail(err)}`);
     process.exitCode = 1;
   }
 }
@@ -341,8 +431,10 @@ if (interrupted) {
   console.error("stopped");
   process.exitCode = 130;
 } else if (stdoutError) {
-  const msg = String(stdoutError?.message ?? stdoutError).split(/\r?\n/, 1)[0];
-  console.error(`mic stream error: ${msg}`);
+  console.error(`mic stream error: ${formatErrorDetail(stdoutError)}`);
+  process.exitCode = 1;
+} else if (serverEndedByServer) {
+  console.error("mic stream ended by server");
   process.exitCode = 1;
 } else if (stdoutEpipe || stdoutClosed) {
   // Consumer (whisper/ffmpeg/head) went away; that is a clean stop.
