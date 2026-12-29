@@ -79,6 +79,18 @@ function doctorOpts(overrides = {}) {
   };
 }
 
+function hfCacheWith(snapshots) {
+  const hfCache = mkdtempSync(join(tmpdir(), "demo-hf-"));
+  for (const [id, files] of Object.entries(snapshots)) {
+    for (const f of files) {
+      touch(join(hfCache, "models--mlx-community--whisper-base.en-mlx", "snapshots", id, f));
+    }
+  }
+  return hfCache;
+}
+const HF_SNAPSHOT = (hfCache, id) =>
+  join(hfCache, "models--mlx-community--whisper-base.en-mlx", "snapshots", id);
+
 test("chooseProfile auto: M1 Max 64GB is exactly 2176/15/72, base M chips go lower", () => {
   assert.deepEqual(
     chooseProfile({ chip: "Apple M1 Max", ramGB: 64, profile: "auto", env: {} }),
@@ -208,6 +220,64 @@ test("findWhisperModel: local .models copy needs BOTH weights.npz and config.jso
     findWhisperModel({ demoDir: weightsOnly.demoDir, env: { STT_MODEL_PATH: ".models/whisper-base.en-mlx" } }).source,
     "STT_MODEL_PATH",
   );
+});
+
+test("findWhisperModel: HF cache snapshot needs config.json AND a weights file", () => {
+  const { demoDir } = provisionedDemo();
+  // Config-only (interrupted download) is not a usable model.
+  assert.equal(
+    findWhisperModel({ demoDir, env: { HF_HUB_CACHE: hfCacheWith({ snap1: ["config.json"] }) } }),
+    null,
+  );
+  // Weights-only is likewise incomplete, for each weights name.
+  for (const weights of ["weights.npz", "weights.safetensors", "model.safetensors"]) {
+    assert.equal(
+      findWhisperModel({ demoDir, env: { HF_HUB_CACHE: hfCacheWith({ snap1: [weights] }) } }),
+      null,
+      weights,
+    );
+  }
+  // Config plus each weights name is accepted.
+  for (const weights of ["weights.npz", "weights.safetensors", "model.safetensors"]) {
+    const hfCache = hfCacheWith({ snap1: ["config.json", weights] });
+    const found = findWhisperModel({ demoDir, env: { HF_HUB_CACHE: hfCache } });
+    assert.ok(found, weights);
+    assert.equal(found.source, "HF cache mlx-community/whisper-base.en-mlx", weights);
+    assert.equal(found.path, HF_SNAPSHOT(hfCache, "snap1"), weights);
+  }
+});
+
+test("findWhisperModel: incomplete HF snapshot listed before a complete one is skipped", () => {
+  const { demoDir } = provisionedDemo();
+  const hfCache = hfCacheWith({
+    "snap-incomplete": ["config.json"],
+    "snap-complete": ["config.json", "weights.npz"],
+  });
+  // Injected readdir pins the listing order: incomplete first.
+  const found = findWhisperModel({
+    demoDir,
+    env: { HF_HUB_CACHE: hfCache },
+    readdir: () => ["snap-incomplete", "snap-complete"],
+  });
+  assert.ok(found);
+  assert.equal(found.path, HF_SNAPSHOT(hfCache, "snap-complete"));
+  assert.equal(found.source, "HF cache mlx-community/whisper-base.en-mlx");
+});
+
+test("doctor fails when the only HF cache Whisper snapshot is incomplete", async () => {
+  for (const files of [
+    ["config.json"],
+    ["weights.npz"],
+    ["weights.safetensors"],
+    ["model.safetensors"],
+  ]) {
+    const opts = doctorOpts();
+    opts.env = { ...opts.env, HF_HUB_CACHE: hfCacheWith({ snap1: files }) };
+    const result = await runDoctor(opts);
+    const checks = byId(result);
+    assert.equal(checks["whisper-model"].status, "fail", files.join(", "));
+    assert.notEqual(checks["whisper-model"].status, "pass", files.join(", "));
+  }
 });
 
 test("staged bundled files mirror the pinned assets/sha256.json staging (actors, grooms, equipment, renderer)", () => {

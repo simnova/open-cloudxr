@@ -84,19 +84,82 @@ const Q_ALLERGY_RE = /allerg\w*|penicillin|rash|hives|reaction/i;
 const A_BP_NUM_RE = /138\s*(over|\/)\s*86/;
 const A_CHEST_RE =
   /chest|tightness|pressure[^\d.]{0,8}6\s*(of|out of|\/)\s*10|6\s*(of|out of|\/)\s*10|worse on exertion|worse when/i;
-const A_CHEST_NEG_RE =
-  /\b(no|without|denies?|denied|negative for)\b[^.?!]{0,30}\b(chest|pressure|pain|tightness|discomfort)\b/i;
 const A_RADIATE_RE = /jaw|radiat\w*/i;
-const A_RADIATE_NEG_RE =
-  /\b(no|without|denies?|denied|negative for)\b[^.?!]{0,30}\b(radiat\w*|jaw|spread)\b/i;
 const A_SWEAT_RE = /sweat\w*|diaphor\w*|clammy|perspir\w*/i;
-const A_SWEAT_NEG_RE =
-  /\b(no|without|denies?|denied|negative for)\b[^.?!]{0,30}\b(sweat\w*|diaphor\w*|clammy)\b/i;
 const A_BREATH_RE = /short of breath|winded|breathless|wheeze/i;
-const A_BREATH_NEG_RE =
-  /\b(no|without|denies?|denied|negative for)\b[^.?!]{0,30}\b(short of breath|winded|breathless|wheeze|dyspnea)\b/i;
 const A_MEDS_RE = /lisinopril/i;
 const A_ALLERGY_RE = /penicillin/i;
+
+// Negation cues, covering "not" and "n't" contractions (don't, doesn't,
+// didn't, ...) written with either a straight or a curly apostrophe. A cue
+// only negates evidence that follows it in the same clause, so "I don't
+// smoke, but I take lisinopril" still counts the meds clause and "No, but
+// I was sweating earlier" still counts sweating.
+const NEGATION_RE =
+  /\b(no|not|never|without|none|nothing|nor|deny|denies|denied|negative for)\b|n[’']t\b/i;
+
+// Statement boundaries: sentence punctuation and contrast words. Negation
+// never crosses these, so "No allergies except penicillin" counts penicillin.
+const STATEMENT_SPLIT_RE =
+  /[.;:!?—]+|\b(?:but|except(?:\s+for)?|other\s+than|apart\s+from|aside\s+from|besides)\b/i;
+
+// A denial of a noun list: "No chest pain, sweating, or nausea".
+const LIST_DENIAL_RE = /\b(?:no|without|deny|denies|denied|negative for)\s+\w/i;
+// "No relief, sweating all night" complains; it does not deny sweating.
+const NOT_A_DENIAL_RE = /\bno\s+(?:relief|change|better|improvement|idea|doubt)\b/i;
+// A comma clause that makes its own statement ("I'm sweating", "just a
+// little sweating", "today") instead of continuing the list before it.
+const OWN_STATEMENT_RE =
+  /^(?:and\s+)?(?:i|it|he|she|we|they|you|my|the|there|that|this|yes|yeah|just|only|mostly|mainly|now|although|though|however|still|sometimes|actually|also|maybe|some|a\s+(?:little|bit|lot)|today|yesterday)\b/i;
+
+// Comma clauses of each statement, each marked denied when an earlier
+// clause's negation carries over the list it belongs to. "No X, Y, or Z"
+// always carries; "not"/"n't"/"never" carry only when an "or"/"nor" shows
+// the clauses are one list, so "I can't sleep, sweating all night" still
+// counts sweating.
+function clausesOf(text) {
+  const out = [];
+  for (const statement of String(text).split(STATEMENT_SPLIT_RE)) {
+    const clauses = (statement ?? "")
+      .split(",")
+      .map((clause) => clause.trim())
+      .filter(Boolean);
+    let carry = false;
+    clauses.forEach((clause, i) => {
+      if (i > 0 && OWN_STATEMENT_RE.test(clause)) carry = false;
+      out.push({ text: clause, denied: carry });
+      if (carry || !NEGATION_RE.test(clause) || NOT_A_DENIAL_RE.test(clause)) return;
+      const rest = clauses.slice(i + 1);
+      const end = rest.findIndex((c) => OWN_STATEMENT_RE.test(c));
+      const list = end < 0 ? rest : rest.slice(0, end);
+      carry =
+        LIST_DENIAL_RE.test(clause) ||
+        list.some((c) => /\b(?:or|nor)\b/i.test(c));
+    });
+  }
+  return out;
+}
+
+// Clauses in which the evidence occurs without a negation that covers it.
+// Evidence merely mentioned in a denial ("I'm not sweating", "No chest
+// pain, sweating, or nausea") never counts as a positive finding.
+function positiveClauses(text, evidenceRe) {
+  const flags = evidenceRe.flags.includes("g") ? evidenceRe.flags : `${evidenceRe.flags}g`;
+  const re = new RegExp(evidenceRe.source, flags);
+  const positives = [];
+  for (const { text: clause, denied } of clausesOf(text)) {
+    if (denied) continue;
+    re.lastIndex = 0;
+    for (let match; (match = re.exec(clause)) !== null; ) {
+      if (!NEGATION_RE.test(clause.slice(0, match.index))) {
+        positives.push(clause);
+        break;
+      }
+      if (re.lastIndex === match.index) re.lastIndex += 1;
+    }
+  }
+  return positives;
+}
 
 function str(value) {
   return String(value ?? "");
@@ -151,13 +214,19 @@ export function caseProgress(turns) {
   for (const turn of list) {
     const { question, answer } = turn;
 
-    // Onset: explicit timing question (or broad opener) + "yesterday" in
-    // the reply. Reports the most specific timing actually stated.
-    if ((Q_ONSET_RE.test(question) || Q_BROAD_RE.test(question)) && /yesterday/i.test(answer)) {
-      onset = /yesterday afternoon/i.test(answer) ? "Yesterday afternoon" : "Yesterday";
+    // Onset: explicit timing question (or broad opener) + timing in the
+    // reply. Negated timings never count ("didn't start yesterday, it was
+    // today" reports Today). Reports the most specific timing stated.
+    if (
+      (Q_ONSET_RE.test(question) || Q_BROAD_RE.test(question)) &&
+      positiveClauses(answer, /yesterday/i).length
+    ) {
+      onset = positiveClauses(answer, /yesterday afternoon/i).length
+        ? "Yesterday afternoon"
+        : "Yesterday";
     } else if (
       (Q_ONSET_RE.test(question) || Q_BROAD_RE.test(question)) &&
-      /\btoday\b/i.test(answer) &&
+      positiveClauses(answer, /\btoday\b/i).length &&
       onset === null
     ) {
       onset = "Today";
@@ -165,49 +234,61 @@ export function caseProgress(turns) {
 
     // Chest discomfort: symptom question (or broad opener) + symptom
     // phrasing in the reply. BP-number reports are excluded so vitals
-    // answers never pose as symptoms; negated replies never count.
+    // answers never pose as symptoms; negated replies never count. As
+    // before, a pain rating beside chest evidence in one clause still
+    // counts even when a negation cue precedes that clause.
+    const chestEvidenceClauses = positiveClauses(answer, A_CHEST_RE);
+    const chestClauses = chestEvidenceClauses.length
+      ? chestEvidenceClauses
+      : clausesOf(answer)
+          .map((clause) => clause.text)
+          .filter(
+            (clause) => A_CHEST_RE.test(clause) && /6\s*(of|out of|\/)\s*10/i.test(clause),
+          );
     if (
       (Q_CHEST_RE.test(question) || Q_BROAD_RE.test(question)) &&
-      A_CHEST_RE.test(answer) &&
-      !A_BP_NUM_RE.test(answer) &&
-      !(A_CHEST_NEG_RE.test(answer) && !/6\s*(of|out of|\/)\s*10/i.test(answer))
+      chestClauses.length &&
+      !A_BP_NUM_RE.test(answer)
     ) {
+      const chestText = chestClauses.join(", ");
       const bits = [];
-      bits.push(/tightness/i.test(answer) && !/pressure/i.test(answer) ? "Tightness" : "Pressure");
-      if (/6\s*(of|out of|\/)\s*10/i.test(answer)) bits.push("6/10");
-      if (/exertion|worse on exertion|worse when/i.test(answer)) bits.push("exertional");
+      bits.push(/tightness/i.test(chestText) && !/pressure/i.test(chestText) ? "Tightness" : "Pressure");
+      if (/6\s*(of|out of|\/)\s*10/i.test(chestText)) bits.push("6/10");
+      if (/exertion|worse on exertion|worse when/i.test(chestText)) bits.push("exertional");
       chest = bits.join(" ");
     }
 
-    // Radiation: jaw/radiation asked AND stated; "without radiation" excluded.
-    if (
-      Q_RADIATE_RE.test(question) &&
-      A_RADIATE_RE.test(answer) &&
-      !A_RADIATE_NEG_RE.test(answer)
-    ) {
-      radiation = /left/i.test(answer) ? "Left jaw" : "Jaw";
+    // Radiation: jaw/radiation asked AND stated in a non-negated clause;
+    // "without radiation" and "doesn't go to my jaw" excluded.
+    const radiationClauses = positiveClauses(answer, A_RADIATE_RE);
+    if (Q_RADIATE_RE.test(question) && radiationClauses.length) {
+      radiation = /left/i.test(radiationClauses.join(" ")) ? "Left jaw" : "Jaw";
     }
 
-    // Sweating: asked AND confirmed; denials excluded.
-    if (Q_SWEAT_RE.test(question) && A_SWEAT_RE.test(answer) && !A_SWEAT_NEG_RE.test(answer)) {
+    // Sweating: asked AND confirmed in a non-negated clause; denials excluded.
+    if (Q_SWEAT_RE.test(question) && positiveClauses(answer, A_SWEAT_RE).length) {
       sweating = true;
     }
 
     // Breathing: symptom question AND symptom phrasing ("short of breath",
-    // "winded"). A vitals "oxygen 97 percent" alone never qualifies, and
-    // denials never count.
-    if (Q_BREATH_RE.test(question) && A_BREATH_RE.test(answer) && !A_BREATH_NEG_RE.test(answer)) {
-      breathing = /walking|exertion|effort|stairs/i.test(answer)
+    // "winded") in a non-negated clause. A vitals "oxygen 97 percent" alone
+    // never qualifies, and denials never count.
+    const breathingClauses = positiveClauses(answer, A_BREATH_RE);
+    if (Q_BREATH_RE.test(question) && breathingClauses.length) {
+      breathing = /walking|exertion|effort|stairs/i.test(breathingClauses.join(" "))
         ? "Short of breath walking"
         : "Short of breath";
     }
 
-    // Meds / allergy: named-drug evidence only, never inferred.
-    if (Q_MEDS_RE.test(question) && A_MEDS_RE.test(answer)) {
+    // Meds / allergy: named-drug evidence in a non-negated clause only,
+    // never inferred ("don't take lisinopril" / "not allergic to
+    // penicillin" never count, but a later "but" clause may).
+    if (Q_MEDS_RE.test(question) && positiveClauses(answer, A_MEDS_RE).length) {
       meds = "Lisinopril";
     }
-    if (Q_ALLERGY_RE.test(question) && A_ALLERGY_RE.test(answer)) {
-      allergy = /rash/i.test(answer) ? "Penicillin (rash)" : "Penicillin";
+    const allergyClauses = positiveClauses(answer, A_ALLERGY_RE);
+    if (Q_ALLERGY_RE.test(question) && allergyClauses.length) {
+      allergy = /rash/i.test(allergyClauses.join(" ")) ? "Penicillin (rash)" : "Penicillin";
     }
 
     for (const part of vitalsPartsFor(turn)) {

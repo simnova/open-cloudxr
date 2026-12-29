@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -40,9 +41,24 @@ func OpenMicSink(path string) (*MicSink, error) {
 	if path == "" {
 		return nil, errors.New("audio: empty mic sink path")
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return nil, err
+	}
+	// Voice recordings are owner-only. The create mode above cannot grant
+	// group/other access, but an existing regular file keeps its old mode,
+	// so tighten it to 0600 before any audio is written. FIFOs, pipes and
+	// devices are not regular files and must keep their mode.
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if info.Mode().IsRegular() {
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 	}
 	m := &MicSink{f: f, path: path, wav: strings.HasSuffix(strings.ToLower(path), ".wav")}
 	if m.wav {
@@ -116,6 +132,22 @@ func (m *MicSink) BytesWritten() int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.dataBytes
+}
+
+// SamplesWritten returns the number of PCM16 samples written so far (the WAV
+// header is never included).
+func (m *MicSink) SamplesWritten() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.dataBytes / 2
+}
+
+// Duration returns the playback duration of the PCM data written so far,
+// based on 48 kHz mono PCM16 samples (the WAV header is never included).
+func (m *MicSink) Duration() time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return time.Duration(m.dataBytes/2) * time.Second / MicSinkSampleRate
 }
 
 // Close patches the WAV sizes (when applicable), closes the file, and makes

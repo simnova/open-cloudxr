@@ -74,7 +74,9 @@ Contract requirements for every backend:
 - Return `ErrBusy` when either eye still has an in-flight frame. Never queue stale pairs.
 - Emit `HVCC` on key frames and length-prefixed AVCC HEVC `AU` bytes; set `TopDown`
   when encoded row 0 is the top of the image. The Q72S/Q72F wire and viewer expect this
-  exact shape.
+  exact shape. `AU` NAL units have 4-byte big-endian length prefixes, not Annex-B start
+  codes. VPS/SPS/PPS go in `HVCC` only, not in the key `AU`: the arrays are marked complete
+  and the viewer configures an `hvc1` decoder.
 - Call `FrameHandler` from encoder threads with correct `Eye`, `PairID`, `PTSMicros`,
   `IsKey`, `CodecEpoch`, and `Status`.
 - `Close()` is idempotent and drains in-flight work before releasing native handles.

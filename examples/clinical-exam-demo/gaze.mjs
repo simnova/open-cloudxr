@@ -10,31 +10,55 @@
 // Positions may be [x, y, z] arrays / typed arrays or { x, y, z } objects.
 // actorPositions may be a map { patient: pos, nurse: pos } or an array of
 // { id|actor, pos|position|headPos } entries. Only 'patient' and 'nurse'
-// are ever returned, regardless of extra keys in the map.
+// are ever returned, regardless of extra keys in the map. Actors (and the
+// head itself) whose position is missing or has a non-finite component are
+// ignored: with no known position, no actor is ever routed to.
 
-function vec3(v, out) {
-  if (!v) return out;
+// A component is usable only when it is a finite number (or a non-empty
+// numeric string, as before). Missing/null/NaN/Infinity/non-numeric values
+// make the whole position invalid instead of silently becoming 0.
+function finiteComponent(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+// Parse a supported position shape into a fresh [x, y, z], or null when the
+// position is missing or any component is non-finite. A real [0, 0, 0]
+// parses fine. Supported shapes: arrays / typed arrays, { x, y, z }, and
+// wrappers { pos | position | headPos | head } around either of those.
+function parseVec3(v, depth = 0) {
+  if (!v || typeof v !== "object" || depth > 8) return null;
   if (Array.isArray(v) || ArrayBuffer.isView(v)) {
-    out[0] = Number(v[0]) || 0;
-    out[1] = Number(v[1]) || 0;
-    out[2] = Number(v[2]) || 0;
-    return out;
+    if (!(v.length >= 3)) return null;
+    const x = finiteComponent(v[0]);
+    const y = finiteComponent(v[1]);
+    const z = finiteComponent(v[2]);
+    if (x === null || y === null || z === null) return null;
+    return [x, y, z];
   }
-  if (typeof v === "object") {
-    const p = v.pos ?? v.position ?? v.headPos ?? v.head;
-    if (p && p !== v) return vec3(p, out);
-    out[0] = Number(v.x) || 0;
-    out[1] = Number(v.y) || 0;
-    out[2] = Number(v.z) || 0;
-    return out;
+  const wrapped = v.pos ?? v.position ?? v.headPos ?? v.head;
+  if (wrapped !== undefined && wrapped !== v) {
+    return parseVec3(wrapped, depth + 1);
   }
-  return out;
+  const x = finiteComponent(v.x);
+  const y = finiteComponent(v.y);
+  const z = finiteComponent(v.z);
+  if (x === null || y === null || z === null) return null;
+  return [x, y, z];
 }
 
 function isVectorLike(v) {
   if (!v || typeof v !== "object") return false;
   if (Array.isArray(v) || ArrayBuffer.isView(v)) return true;
-  return Number.isFinite(Number(v.x)) && Number.isFinite(Number(v.y));
+  return (
+    finiteComponent(v.x) !== null &&
+    finiteComponent(v.y) !== null &&
+    finiteComponent(v.z) !== null
+  );
 }
 
 function entriesOf(actorPositions) {
@@ -49,6 +73,11 @@ function entriesOf(actorPositions) {
   if (Array.isArray(actorPositions)) {
     actorPositions.forEach((e, idx) => {
       if (!e) return;
+      // Tuple entries, e.g. ["patient", pos] (as from [...map.entries()]).
+      if (Array.isArray(e) && (e[0] === "patient" || e[0] === "nurse")) {
+        out.push([e[0], e[1]]);
+        return;
+      }
       const id = e.id ?? e.actor ?? e.name;
       if (id === "patient" || id === "nurse") {
         out.push([id, e]);
@@ -73,22 +102,27 @@ function entriesOf(actorPositions) {
 }
 
 export function computeGazeActor(headPos, headFwd, actorPositions, { minDot = 0.85 } = {}) {
-  const hp = vec3(headPos, [0, 0, 0]);
-  const fwd = vec3(headFwd, [0, 0, 0]);
+  const hp = parseVec3(headPos);
+  if (!hp) return null;
+  const fwd = parseVec3(headFwd);
+  if (!fwd) return null;
   const fl = Math.hypot(fwd[0], fwd[1], fwd[2]);
-  if (!(fl > 1e-9)) return null;
+  if (!(fl > 1e-9) || !Number.isFinite(fl)) return null;
   fwd[0] /= fl; fwd[1] /= fl; fwd[2] /= fl;
   const threshold = Number.isFinite(Number(minDot)) ? Number(minDot) : 0.85;
 
   let bestId = null;
   let bestDot = -Infinity;
-  const p = [0, 0, 0];
   for (const [id, raw] of entriesOf(actorPositions)) {
-    vec3(raw, p);
+    // Fresh parse per actor: missing/invalid positions parse to null and
+    // are skipped, never inheriting another actor's position.
+    const p = parseVec3(raw);
+    if (!p) continue;
     const dx = p[0] - hp[0], dy = p[1] - hp[1], dz = p[2] - hp[2];
     const len = Math.hypot(dx, dy, dz);
-    if (!(len > 1e-9)) continue;
+    if (!(len > 1e-9) || !Number.isFinite(len)) continue;
     const dot = (dx / len) * fwd[0] + (dy / len) * fwd[1] + (dz / len) * fwd[2];
+    if (!Number.isFinite(dot)) continue;
     if (dot > bestDot) {
       bestDot = dot;
       bestId = id;

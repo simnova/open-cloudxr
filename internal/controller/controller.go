@@ -598,6 +598,30 @@ func (c *Controller) SetTargetBitrate(bps float64) {
 	c.bEye = bps
 }
 
+// LowerBitrate lowers the live B_eye to bps (never below BFloorCongested),
+// leaving the ceiling alone so AIMD recovers from there at its normal slope
+// after the usual hold. It never raises B_eye.
+func (c *Controller) LowerBitrate(bps, nowMs float64) {
+	if bps = math.Max(bps, BFloorCongested); bps < c.bEye {
+		c.bEye = bps
+		c.lastDecreaseMs = nowMs
+	}
+}
+
+// StartSession restarts rate control for a new headset session: B_eye returns
+// to BInit, the same rate a LINK_DOWN re-warm uses, and the previous link's
+// decrease hold and oscillation lock are dropped so the new link can back off
+// immediately. Overscan and controller state are left alone.
+func (c *Controller) StartSession() {
+	c.bEye = c.cfg.BInit
+	c.lastTickMs = -1
+	c.lastDecreaseMs = -1e18
+	c.flipTimes = nil
+	c.lastSign = 0
+	c.oscLockUntil = -1
+	c.belowFloorSince = -1
+}
+
 func (c *Controller) enterState(s CtrlState, nowMs float64) {
 	c.state = s
 	c.stateMs = nowMs
