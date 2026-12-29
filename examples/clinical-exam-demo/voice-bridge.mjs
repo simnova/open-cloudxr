@@ -89,7 +89,11 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { VadSegmenter, pcmBytesToInt16, FRAME_MS } from "./vad.mjs";
-import { replyWithFallback } from "./llm-actor.mjs";
+import { replyWithFallback, EXAM_POST_TIMEOUT_MS } from "./llm-actor.mjs";
+
+// Re-exported so the bridge window and the LLM budget below it are one
+// shared constant (see llm-actor.mjs), not two copied numbers.
+export { EXAM_POST_TIMEOUT_MS };
 
 // Mic base resolved per call so tests can point the streamer at an
 // ephemeral fake mic server via process.env.OPENCLOUDXR_BASE_URL.
@@ -1158,7 +1162,7 @@ async function examPost(pathname, body) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(EXAM_POST_TIMEOUT_MS),
   });
   if (!resp.ok) throw new Error(`${pathname} -> HTTP ${resp.status}`);
   return resp.json().catch(() => ({}));
