@@ -26,9 +26,18 @@ const BREATH_RE = /(breath|breathing|shortness|winded|wheeze|oxygen)/i;
 const SWEAT_RE = /(sweat\w*|diaphor\w*|clammy|perspir\w*)/i;
 const MEDS_RE =
   /(meds|medications?|medicine|pills?|tablets?|prescription|drugs?|take any|taking)/i;
+// A blood-pressure pill/medication ask is a meds question, not a vitals
+// measurement. Requiring a pill/medication word (in either order) keeps
+// "what is the blood pressure?" and "I am taking your blood pressure now"
+// on the vitals line.
+const BP_MEDS_RE =
+  /((blood\s*pressure|\bbp\b)[^.?!]*\b(pills?|tablets?|medications?|medicines?|meds?)\b|\b(pills?|tablets?|medications?|medicines?|meds?)\b[^.?!]*\b(blood\s*pressure|\bbp\b))/i;
 // Follow-up / grounding patterns (all map onto existing script lines so
-// long-standing expectations stay stable).
-const RADIATE_RE = /(radiat\w*|spread\w* (to|into)|jaw|neck|arm|shoulder)/i;
+// long-standing expectations stay stable). Body-part words match whole
+// words (allowing a plural -s) so "arm" inside "pharmacy"/"alarm" does
+// not trigger the pain line.
+const RADIATE_RE =
+  /(\bradiat\w*|\bspread\w*\s+(?:to|into)\b|\b(?:jaw|neck|arm|shoulder)s?\b)/i;
 const ALLERGY_RE = /(allerg\w*|penicillin|rash|hives|reaction)/i;
 const ONSET_RE = /(how long|since when|when did|started|onset|yesterday|today|duration)/i;
 const SEVERITY_RE = /(how (bad|much|severe)|scale|out of (ten|10)|severity|rate .* pain)/i;
@@ -72,9 +81,12 @@ function parseRespondArgs(text, phase, history) {
 }
 
 // respond(text, phase, history?) -> { text, anim }
-// Keyword matches win in this order: vitals, summary phase, pain /
-// severity / radiate, breath, meds / allergy, onset-duration, intro phase,
-// vitals phase, history-grounded fallback, then the history default.
+// Keyword matches win in this order: blood-pressure meds, vitals, summary
+// phase, pain / severity / radiate, breath, sweat, allergy, meds,
+// onset-duration, intro phase, vitals phase, history-grounded fallback,
+// then the history default. (Blood-pressure meds precede vitals so
+// "blood pressure pills" is a meds ask; allergy precedes meds so an
+// explicit allergy/reaction ask is not shadowed by "medications"/"drugs".)
 //
 // History only refines ambiguous follow-ups (pronouns, "how long?", "and
 // that?"); it never changes a direct keyword hit, so existing callers see
@@ -85,6 +97,7 @@ export function createResponder(script = DEFAULT_SCRIPT) {
     const t = String(args.text ?? "");
     const ph = args.phase;
     const hist = args.history;
+    if (BP_MEDS_RE.test(t)) return pick(script.history.meds);
     if (VITALS_RE.test(t)) return pick(script.vitals);
     if (ph === "summary") return pick(script.summary);
     if (PAIN_RE.test(t) || SEVERITY_RE.test(t)) return pick(script.history.pain);
@@ -96,9 +109,12 @@ export function createResponder(script = DEFAULT_SCRIPT) {
     if (BREATH_RE.test(t)) return pick(script.history.breath);
     // Sweating/diaphoresis is hidden truth: disclose only when asked.
     if (SWEAT_RE.test(t)) return { text: "Yes, I've been sweaty with this pressure.", anim: "nod" };
-    if (MEDS_RE.test(t)) return pick(script.history.meds);
     // Allergy is hidden truth: disclose only when explicitly asked.
+    // Checked before meds so "allergic to any medications?", "drug
+    // allergies?" and "a reaction to any medication?" are not shadowed
+    // by the generic meds words they contain.
     if (ALLERGY_RE.test(t)) return { text: "Penicillin gives me a rash.", anim: "nod" };
+    if (MEDS_RE.test(t)) return pick(script.history.meds);
     if (ONSET_RE.test(t)) return pick(script.history.default);
     if (ph === "intro") return pick(script.intro);
     if (ph === "vitals") return pick(script.vitals);

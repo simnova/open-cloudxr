@@ -61,6 +61,20 @@ const EnvCacheDir = "OPENCLOUDXR_ASSET_CACHE_DIR"
 // configured: 4 GiB.
 const DefaultMaxBytes int64 = 4 << 30
 
+// errBodyTooLarge reports a response body larger than the cache cap. Such a
+// body is never committed (and must evict no other entry); callers translate
+// it to stored=false / FallbackToNetwork with a nil error.
+var errBodyTooLarge = errors.New("assetcache: body exceeds MaxBytes cap")
+
+// effectiveMaxBytes returns the cap in effect (Open already substitutes the
+// default for a non-positive configured cap).
+func (c *Cache) effectiveMaxBytes() int64 {
+	if c.maxBytes <= 0 {
+		return DefaultMaxBytes
+	}
+	return c.maxBytes
+}
+
 // indexFileName is the on-disk index (JSON map from full URL to Entry).
 const indexFileName = "index.json"
 
@@ -432,12 +446,25 @@ func (c *Cache) persistLocked() error {
 // bytes are within the cap. Returns true if anything was evicted.
 // The caller must hold c.mu.
 func (c *Cache) evictLocked() bool {
+	maxBytes := c.effectiveMaxBytes()
+	evicted := false
+	// An entry larger than the cap can never fit, however referenced: drop
+	// those first so one over-cap asset evicts no entry that does fit.
+	for url, e := range c.index {
+		if e.Bytes > maxBytes {
+			delete(c.index, url)
+			delete(c.validated, url)
+			if !c.fileReferencedLocked(e.File) {
+				_ = os.Remove(filepath.Join(c.dir, e.File))
+			}
+			evicted = true
+		}
+	}
 	var total int64
 	for _, e := range c.index {
 		total += e.Bytes
 	}
-	evicted := false
-	for total > c.maxBytes && len(c.index) > 0 {
+	for total > maxBytes && len(c.index) > 0 {
 		var victimURL string
 		var victim Entry
 		first := true
@@ -622,7 +649,7 @@ func (c *Cache) Get(rawURL string) (Entry, []byte, bool) {
 		}
 	}
 	if err != nil {
-		if c.deleteEntry(rawURL, entry.SHA256) {
+		if c.deleteCorruptEntry(rawURL, entry.SHA256) {
 			atomic.AddInt64(&c.stats.integrityFailures, 1)
 		}
 		atomic.AddInt64(&c.stats.misses, 1)
@@ -691,7 +718,7 @@ func (c *Cache) GetEntry(rawURL string) (Entry, bool) {
 			err = c.VerifyEntry(entry)
 		}
 		if err != nil {
-			if c.deleteEntry(rawURL, entry.SHA256) {
+			if c.deleteCorruptEntry(rawURL, entry.SHA256) {
 				atomic.AddInt64(&c.stats.integrityFailures, 1)
 			}
 			atomic.AddInt64(&c.stats.misses, 1)
@@ -743,7 +770,7 @@ func (c *Cache) peekVerifiedEntry(rawURL string) (Entry, bool) {
 			err = c.VerifyEntry(entry)
 		}
 		if err != nil {
-			if c.deleteEntry(rawURL, entry.SHA256) {
+			if c.deleteCorruptEntry(rawURL, entry.SHA256) {
 				atomic.AddInt64(&c.stats.integrityFailures, 1)
 			}
 			return Entry{}, false
@@ -907,12 +934,29 @@ func (c *Cache) fileReferencedLocked(file string) bool {
 // deleteEntry removes an entry (only if it still has the expected content
 // hash) together with its blob file when no remaining entry references
 // that blob, and persists the index. It reports whether the entry was
-// actually deleted, so callers can distinguish a genuine integrity
-// failure (the entry they failed to read is still indexed) from a
-// concurrent eviction or replacement that already removed/superseded it.
+// actually deleted.
 func (c *Cache) deleteEntry(rawURL, wantSHA string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.deleteEntryLocked(rawURL, wantSHA)
+}
+
+// deleteCorruptEntry is deleteEntry for a reader that failed to verify the
+// blob; true means a genuine integrity failure. The reader checked without
+// holding c.mu, so the blob may have been evicted and stored again since:
+// check it once more under the lock, where neither can happen, and keep a
+// healthy entry.
+func (c *Cache) deleteCorruptEntry(rawURL, wantSHA string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.index[rawURL]; ok && c.VerifyEntry(e) == nil {
+		return false
+	}
+	return c.deleteEntryLocked(rawURL, wantSHA)
+}
+
+// deleteEntryLocked is deleteEntry for a caller that holds c.mu.
+func (c *Cache) deleteEntryLocked(rawURL, wantSHA string) bool {
 	e, ok := c.index[rawURL]
 	if !ok || (wantSHA != "" && e.SHA256 != wantSHA) {
 		return false
@@ -929,6 +973,9 @@ func (c *Cache) deleteEntry(rawURL, wantSHA string) bool {
 // streamToPart streams body to a .part file while hashing and fsyncing it.
 // Nothing is committed: the caller either commits the part (commitPart) or
 // discards it (remove). An interrupted stream leaves no committed entry.
+// Reading stops one byte past the cap: a body larger than MaxBytes fails
+// with errBodyTooLarge and its .part file is removed, so an over-cap asset
+// is never transferred in full or committed.
 func (c *Cache) streamToPart(body io.Reader) (partPath, sumHex string, n int64, err error) {
 	atomic.AddInt64(&c.stats.inFlight, 1)
 	defer atomic.AddInt64(&c.stats.inFlight, -1)
@@ -939,7 +986,15 @@ func (c *Cache) streamToPart(body io.Reader) (partPath, sumHex string, n int64, 
 	}
 	partPath = tmp.Name()
 	h := sha256.New()
-	n, err = io.Copy(io.MultiWriter(tmp, h), body)
+	limit := c.effectiveMaxBytes()
+	readLimit := limit + 1
+	if readLimit < 0 { // limit == MaxInt64: cannot read one past it
+		readLimit = limit
+	}
+	n, err = io.Copy(io.MultiWriter(tmp, h), io.LimitReader(body, readLimit))
+	if err == nil && n > limit {
+		err = errBodyTooLarge
+	}
 	if err == nil {
 		err = tmp.Sync()
 	}
@@ -955,8 +1010,14 @@ func (c *Cache) streamToPart(body io.Reader) (partPath, sumHex string, n int64, 
 
 // commitPart renames a streamed .part file to its content-addressed blob
 // name and commits the index entry atomically (evicting LRU entries past
-// the cap). It reports whether the URL was previously present.
+// the cap). It reports whether the URL was previously present. A body
+// larger than the cap is refused with errBodyTooLarge before anything is
+// indexed or evicted, and its .part file is removed.
 func (c *Cache) commitPart(rawURL, partPath, sumHex string, n int64, meta responseMeta) (Entry, bool, error) {
+	if n > c.effectiveMaxBytes() {
+		_ = os.Remove(partPath)
+		return Entry{}, false, errBodyTooLarge
+	}
 	// Rename under c.mu, atomically with the index insert and eviction
 	// below: renaming before locking would let a concurrent commit's
 	// eviction remove this blob (referenced only by the not-yet-inserted
@@ -993,8 +1054,6 @@ func (c *Cache) commitPart(rawURL, partPath, sumHex string, n int64, meta respon
 		_ = os.Remove(filepath.Join(c.dir, old.File))
 	}
 	_ = c.evictLocked()
-	// The just-stored entry may itself have been evicted if it alone exceeds
-	// the cap; persist either way so the index matches disk.
 	persistErr := c.persistLocked()
 	c.mu.Unlock()
 	if persistErr != nil {
@@ -1134,9 +1193,10 @@ func (c *Cache) downloadEntry(ctx context.Context, rawURL string) (Entry, bool, 
 
 // Download fetches rawURL with a plain GET and stores the body if the
 // response is cacheable, regardless of any existing entry. stored reports
-// whether a new entry was committed. DownloadOnce is preferred by serving
-// callers (it fills only on a miss and deduplicates concurrent calls);
-// Download remains the unconditional fetch/store primitive.
+// whether a new entry was committed; a body larger than the cap is skipped
+// (stored=false, nil error, no entry evicted or counted). DownloadOnce is
+// preferred by serving callers (it fills only on a miss and deduplicates
+// concurrent calls); Download remains the unconditional fetch/store primitive.
 
 func (c *Cache) Download(ctx context.Context, rawURL string) (bool, error) {
 	if !CacheableURL(rawURL) {
@@ -1161,11 +1221,20 @@ func (c *Cache) Download(ctx context.Context, rawURL string) (bool, error) {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return false, nil
 	}
+	if resp.ContentLength > c.effectiveMaxBytes() {
+		return false, nil
+	}
 	partPath, sumHex, n, err := c.streamToPart(resp.Body)
+	if errors.Is(err, errBodyTooLarge) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
 	_, existed, err := c.commitPart(rawURL, partPath, sumHex, n, metaFromResponse(resp))
+	if errors.Is(err, errBodyTooLarge) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
@@ -1304,6 +1373,13 @@ func (c *Cache) revalidate(ctx context.Context, rawURL string, entry Entry, cach
 			_, _ = io.Copy(io.Discard, resp.Body)
 			return RevalidateResult{Outcome: FallbackToNetwork, Entry: entry}, nil
 		}
+		if resp.ContentLength > c.effectiveMaxBytes() {
+			// The cached URL has grown past the cap and can never be
+			// stored: drop its stale entry (and blob, if unreferenced)
+			// and let the caller fetch from the network.
+			_ = c.deleteEntry(rawURL, entry.SHA256)
+			return RevalidateResult{Outcome: FallbackToNetwork, Entry: entry}, nil
+		}
 		meta := metaFromResponse(resp)
 		// Two-phase store: stream to a .part file first and compare its
 		// hash with the cached entry. Identical bytes discard the part
@@ -1311,6 +1387,12 @@ func (c *Cache) revalidate(ctx context.Context, rawURL string, entry Entry, cach
 		// commit atomically. An interrupted transfer leaves the old
 		// entry untouched, so the cached copy can be served.
 		partPath, sumHex, n, serr := c.streamToPart(resp.Body)
+		if errors.Is(serr, errBodyTooLarge) {
+			// Grown past the cap mid-stream: same handling as the
+			// Content-Length case above; count nothing as downloaded.
+			_ = c.deleteEntry(rawURL, entry.SHA256)
+			return RevalidateResult{Outcome: FallbackToNetwork, Entry: entry}, nil
+		}
 		if serr != nil {
 			c.markRevalidated(rawURL, entry.SHA256)
 			return RevalidateResult{Outcome: ServedCachedOriginUnreachable, Entry: entry, Body: cachedBody}, nil
@@ -1325,6 +1407,10 @@ func (c *Cache) revalidate(ctx context.Context, rawURL string, entry Entry, cach
 			return RevalidateResult{Outcome: ServedUnchanged, Entry: entry, Body: cachedBody}, nil
 		}
 		newEntry, _, cerr := c.commitPart(rawURL, partPath, sumHex, n, meta)
+		if errors.Is(cerr, errBodyTooLarge) {
+			_ = c.deleteEntry(rawURL, entry.SHA256)
+			return RevalidateResult{Outcome: FallbackToNetwork, Entry: entry}, nil
+		}
 		if cerr != nil {
 			return RevalidateResult{Outcome: FallbackToNetwork, Entry: entry}, nil
 		}

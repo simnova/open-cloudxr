@@ -6,7 +6,7 @@ package encoder
 // platform-neutral crossSession core (cross_platform.go + ffmpeg_encoder.go).
 // Backend auto-detection priority: NVIDIA NVENC (hevc_nvenc) -> Linux VA-API
 // (hevc_vaapi) -> Intel QSV (hevc_qsv) -> software libx265 -> pure-Go
-// synthetic Annex-B test-double when ffmpeg is unavailable or a detected
+// synthetic test-double when ffmpeg is unavailable or a detected
 // hardware encoder fails to initialise.
 //
 // There is no GPU scene renderer on !darwin yet, so SubmitDemoPair /
@@ -32,7 +32,7 @@ type Session struct {
 
 // Open initializes a cross-platform dual-eye HEVC encoder session, selecting
 // the best available backend (NVENC/VA-API/QSV/libx265 via ffmpeg, else the
-// synthetic Annex-B test-double).
+// synthetic test-double).
 func Open(cfg Config, onFrame FrameHandler) (*Session, error) {
 	core, err := openCrossPlatform(cfg, onFrame)
 	if err != nil {

@@ -243,6 +243,10 @@ export function createExamHolder() {
     // /hook/speak, then { ttsVersion, actor, durationSec, visemes }.
     visemeTrack: null,
     timer: null,
+    // Actor ('patient' | 'nurse') owning the pending revert timer, or null.
+    // setActorThinking cancels the timer only when it belongs to the actor
+    // entering thinking, so the other actor's revert still fires on time.
+    timerActor: null,
     // Actor replies awaiting TTS synthesis by voice-bridge.mjs (drained via
     // GET /hook/pending-tts). Bridge-originated utterances are synthesized
     // directly by the bridge from the /hook/utterance response instead.
@@ -480,18 +484,41 @@ function normalizeActor(actor) {
 function setActorThinking(holder, actor) {
   const { state } = holder;
   const a = normalizeActor(actor);
+  // A pending revert for this same actor must never fire mid-reply and drop
+  // it back to idle while the new turn is still being generated. Cancel it
+  // (and, defensively, the timer callback re-checks the state). A revert
+  // belonging to the *other* actor is left alone so that actor still
+  // returns to idle on time while this one stays thinking.
+  if (holder.timer && holder.timerActor === a) {
+    clearTimeout(holder.timer);
+    holder.timer = null;
+    holder.timerActor = null;
+  }
   state.activeActor = a;
   state.actorState = "thinking";
-  if (a === "patient") state.patientState = "thinking";
-  else state.nurseState = "thinking";
+  // The previous speaking animation must not stay stuck while thinking.
+  state.currentAnim = ACTOR_IDLE_ANIM[a];
+  if (a === "patient") {
+    state.patientState = "thinking";
+    state.patientAnim = ACTOR_IDLE_ANIM.patient;
+  } else {
+    state.nurseState = "thinking";
+    state.nurseAnim = ACTOR_IDLE_ANIM.nurse;
+  }
 }
 
 function scheduleRevert(holder, durationMs, actor = "patient") {
   const { state } = holder;
   const a = normalizeActor(actor);
   if (holder.timer) clearTimeout(holder.timer);
+  holder.timerActor = a;
   holder.timer = setTimeout(() => {
+    if (holder.timerActor === a) holder.timerActor = null;
     holder.timer = null;
+    // Defensive guard: if this actor entered thinking for a newer turn,
+    // the stale revert must not change its state or actorState.
+    const perActorState = a === "patient" ? state.patientState : state.nurseState;
+    if (perActorState === "thinking") return;
     if (a === "patient") {
       state.patientState = "idle";
       state.patientAnim = ACTOR_IDLE_ANIM.patient;
@@ -1256,6 +1283,7 @@ export function createExamServer({ holder = createExamHolder(), greet = false } 
         clearTimeout(holder.timer);
         holder.timer = null;
       }
+      holder.timerActor = null;
       // Prefer Colyseus' own teardown (clears the Stats persist interval,
       // presence/driver) with a timeout so close() can never hang a test.
       try {

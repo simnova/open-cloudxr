@@ -5,7 +5,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
 NODE ?= node
 STRICT_LINT ?= 0
 
-.PHONY: all build test test-go test-js test-demo test-all hooks lint lint-go lint-metal lint-js bench-go docs probe encode-check serve bench clean clinic-gate cross-build
+.PHONY: all build test test-go test-js test-demo test-all hooks lint lint-go lint-metal lint-js bench-go docs probe encode-check serve bench clean clinic-gate clinic-smoke cross-build
 
 all: build test
 
@@ -30,6 +30,11 @@ test-all: test test-demo
 # auth/pairing/trace/metrics/mic-stream/kick smoke + RIFF/WAVE flush + doc hygiene.
 # Zero GPU/encoder hardware and zero perf benchmarks are invoked.
 clinic-gate: test build cross-build
+	./scripts/clinic-gate.sh
+
+# Only the live smoke check and doc hygiene from clinic-gate. ci.yml runs this
+# after the same tests and builds, so the suite is not repeated on a second Mac.
+clinic-smoke: build
 	./scripts/clinic-gate.sh
 
 # Cross-compile check for the !darwin (Linux/Windows) backends: pure-Go

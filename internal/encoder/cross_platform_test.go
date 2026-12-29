@@ -7,10 +7,13 @@ package encoder
 
 import (
 	"bytes"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -240,6 +243,37 @@ func containsInt(xs []int, v int) bool {
 	return false
 }
 
+// lengthPrefixedNALs walks the 4-byte length prefixes of an EncodedFrame.AU and
+// requires them to end exactly at the end of the AU.
+func lengthPrefixedNALs(t *testing.T, au []byte) [][]byte {
+	t.Helper()
+	var nals [][]byte
+	for off := 0; off < len(au); {
+		if len(au)-off < 4 {
+			t.Fatalf("%d stray bytes at offset %d of a %d-byte AU", len(au)-off, off, len(au))
+		}
+		n := int(binary.BigEndian.Uint32(au[off:]))
+		off += 4
+		if n < 2 || n > len(au)-off {
+			t.Fatalf("NAL length %d at offset %d of a %d-byte AU", n, off-4, len(au))
+		}
+		nals = append(nals, au[off:off+n])
+		off += n
+	}
+	if len(nals) == 0 {
+		t.Fatal("AU has no NAL units")
+	}
+	return nals
+}
+
+func nalTypes(nals [][]byte) []int {
+	var types []int
+	for _, nal := range nals {
+		types = append(types, nalTypeOf(nal))
+	}
+	return types
+}
+
 type frameCollector struct {
 	mu     sync.Mutex
 	frames []EncodedFrame
@@ -266,9 +300,9 @@ func newTestSynthetic(t *testing.T, cfg Config, col *frameCollector) *syntheticE
 	return enc
 }
 
-// --- (c) software Annex-B test-double ---
+// --- (c) software test-double ---
 
-func TestSyntheticAnnexBKeyAndNonKey(t *testing.T) {
+func TestSyntheticKeyAndNonKey(t *testing.T) {
 	col := &frameCollector{}
 	enc := newTestSynthetic(t, DefaultConfig(), col)
 	defer func() { _ = enc.close() }()
@@ -293,14 +327,14 @@ func TestSyntheticAnnexBKeyAndNonKey(t *testing.T) {
 		if f.CodecEpoch != 1 {
 			t.Fatalf("first epoch = %d, want 1", f.CodecEpoch)
 		}
-		types := annexBNALTypes(t, f.AU)
-		for _, want := range []int{32, 33, 34, 19} { // VPS, SPS, PPS, IDR_W_RADL
-			if !containsInt(types, want) {
-				t.Fatalf("key AU eye %d missing NAL type %d (types=%v)", f.Eye, want, types)
-			}
+		// VPS/SPS/PPS are in the hvcC only; the AU is the one IDR_W_RADL slice.
+		nals := lengthPrefixedNALs(t, f.AU)
+		input := parseAnnexBNALs(enc.buildAU(f.Eye, f.PairID, f.PTSMicros, true))
+		if types := nalTypes(input); !slices.Equal(types, []int{32, 33, 34, 19}) {
+			t.Fatalf("key input eye %d types=%v", f.Eye, types)
 		}
-		if !bytes.HasPrefix(f.AU, []byte{0, 0, 0, 1}) {
-			t.Fatal("AU must start with an Annex-B start code")
+		if !slices.EqualFunc(nals, input[3:], bytes.Equal) {
+			t.Fatalf("key AU eye %d has NALs %v, want the input's IDR slice", f.Eye, nalTypes(nals))
 		}
 	}
 
@@ -319,9 +353,10 @@ func TestSyntheticAnnexBKeyAndNonKey(t *testing.T) {
 		if len(f.HVCC) != 0 {
 			t.Fatalf("non-key frame eye %d must not carry HVCC", f.Eye)
 		}
-		types := annexBNALTypes(t, f.AU)
-		if !containsInt(types, 1) || containsInt(types, 19) {
-			t.Fatalf("non-key AU eye %d types=%v, want TRAIL(1) without IDR(19)", f.Eye, types)
+		nals := lengthPrefixedNALs(t, f.AU)
+		input := parseAnnexBNALs(enc.buildAU(f.Eye, f.PairID, f.PTSMicros, false))
+		if !slices.Equal(nalTypes(nals), []int{1}) || !slices.EqualFunc(nals, input, bytes.Equal) {
+			t.Fatalf("non-key AU eye %d has NALs %v, want the input's TRAIL_R slice", f.Eye, nalTypes(nals))
 		}
 	}
 
@@ -332,34 +367,110 @@ func TestSyntheticAnnexBKeyAndNonKey(t *testing.T) {
 	}
 }
 
-func TestSyntheticHVCCStructure(t *testing.T) {
-	col := &frameCollector{}
-	enc := newTestSynthetic(t, DefaultConfig(), col)
-	defer func() { _ = enc.close() }()
-	if err := enc.submitPair(1, 0); err != nil {
+func mustHex(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(strings.ReplaceAll(s, " ", ""))
+	if err != nil {
 		t.Fatal(err)
 	}
-	hvcc := col.snapshot()[0].HVCC
-	if len(hvcc) < 23 || hvcc[0] != 1 {
-		t.Fatalf("HVCC too short / bad version: %v", hvcc)
+	return b
+}
+
+// hvccArrays is the exact array section for one VPS, SPS and PPS NAL unit.
+func hvccArrays(vps, sps, pps []byte) []byte {
+	var out []byte
+	for i, nal := range [][]byte{vps, sps, pps} {
+		out = append(out, byte(0xA0+i), 0, 1, byte(len(nal)>>8), byte(len(nal)))
+		out = append(out, nal...)
 	}
-	if n := int(hvcc[22] & 0x3F); n != 3 {
-		t.Fatalf("HVCC numOfArrays = %d, want 3", n)
-	}
-	// Walk the three NAL arrays: completeness|type, count=1, length, payload.
-	off := 23
-	for _, wantType := range []int{32, 33, 34} {
-		if off+5 > len(hvcc) {
-			t.Fatal("HVCC truncated before array header")
+	return out
+}
+
+func TestSyntheticHVCCExactBytes(t *testing.T) {
+	for _, raster := range []Raster{Raster1680x1760, Raster1792x1792, Raster2048x2048, Raster2176x2176} {
+		cfg := DefaultConfig()
+		cfg.Raster = raster
+		col := &frameCollector{}
+		enc := newTestSynthetic(t, cfg, col)
+		defer func() { _ = enc.close() }()
+		if err := enc.submitPair(1, 0); err != nil {
+			t.Fatal(err)
 		}
-		if got := int(hvcc[off] & 0x3F); got != wantType {
-			t.Fatalf("HVCC array type = %d, want %d", got, wantType)
+		f := col.snapshot()[0]
+		// Main profile, level 5.1, 4:2:0, 8-bit, one temporal layer, 3 arrays.
+		want := mustHex(t, "01 01 60000000 900000000000 99 f000 fc fd f8 f8 0000 0f 03")
+		want = append(want, hvccArrays(syntheticVPS(), syntheticSPS(enc.width, enc.height), syntheticPPS())...)
+		if !bytes.Equal(f.HVCC, want) {
+			t.Fatalf("raster %v synthetic hvcC\n got %x\nwant %x", raster, f.HVCC, want)
 		}
-		nalLen := int(hvcc[off+3])<<8 | int(hvcc[off+4])
-		off += 5 + nalLen
+		// The Annex-B form must carry the very same NAL units, with a single header each.
+		if got := hvccFromAnnexBAU(enc.buildAU(0, 1, 0, true)); !bytes.Equal(got, f.HVCC) {
+			t.Fatalf("raster %v hvcC from AU\n got %x\nwant %x", raster, got, f.HVCC)
+		}
 	}
-	if off != len(hvcc) {
-		t.Fatalf("HVCC walk ended at %d, len=%d", off, len(hvcc))
+}
+
+// TestBuildHVCCFromX265ParameterSets uses parameter sets written by libx265
+// (1680x1760, 90 fps, Main, level 5.0). The expected header matches the hvcC
+// ffmpeg's MP4 muxer writes for them, except for numOfArrays (ffmpeg adds SEI).
+func TestBuildHVCCFromX265ParameterSets(t *testing.T) {
+	vps := mustHex(t, "40010c01ffff016000000300900000030000030096ba0240")
+	sps := mustHex(t, "420101016000000300900000030000030096a00348801b8596e92930bc05a020000003002000000b41")
+	pps := mustHex(t, "4401c0718312")
+	want := mustHex(t, "01 01 60000000 900000000000 96 f000 fc fd f8 f8 0000 0f 03")
+	want = append(want, hvccArrays(vps, sps, pps)...)
+	if got := buildHVCC(vps, sps, pps); !bytes.Equal(got, want) {
+		t.Fatalf("hvcC\n got %x\nwant %x", got, want)
+	}
+	for n := 0; n < 24; n++ { // cut before the bit depths
+		if got := buildHVCC(vps, sps[:n], pps); got != nil {
+			t.Fatalf("SPS truncated to %d bytes: got hvcC %x, want nil", n, got)
+		}
+	}
+}
+
+// TestBuildHVCCDerivesFieldsFromSPS uses a hand-built SPS whose fields all
+// differ from the usual stream: High tier Main 10, level 6.0, two temporal
+// layers with sub-layer profile and level, a conformance window, 10-bit luma
+// and 9-bit chroma.
+func TestBuildHVCCDerivesFieldsFromSPS(t *testing.T) {
+	bits := "0000" + "001" + "0" + // vps id, max_sub_layers_minus1=1, nesting=0
+		"00" + "1" + "00010" + // profile_space, tier=High, profile_idc=2
+		"00100000" + strings.Repeat("0", 24) + // compatibility
+		"10110000" + strings.Repeat("0", 40) + // constraints
+		"10110100" + // level_idc=180
+		"11" + strings.Repeat("0", 14) + // sub-layer 0 has profile and level
+		strings.Repeat("1", 88) + strings.Repeat("1", 8) +
+		"1" + "010" + // sps_id=0, chroma_format_idc=1
+		"00000100001" + "00000100001" + // width=height=32
+		"1" + "1" + "010" + "1" + "010" + // conformance window 0,1,0,1
+		"011" + "010" + // bit depths: luma 10, chroma 9
+		"1"
+	for len(bits)%8 != 0 {
+		bits += "0"
+	}
+	sps := []byte{0x42, 0x01}
+	zeros := 0
+	for i := 0; i < len(bits); i += 8 {
+		var v byte
+		for _, c := range bits[i : i+8] {
+			v = v<<1 | byte(c-'0')
+		}
+		if zeros >= 2 && v <= 3 { // emulation prevention
+			sps = append(sps, 3)
+			zeros = 0
+		}
+		if v == 0 {
+			zeros++
+		} else {
+			zeros = 0
+		}
+		sps = append(sps, v)
+	}
+	want := mustHex(t, "01 22 20000000 b00000000000 b4 f000 fc fd fa f9 0000 13 03")
+	want = append(want, hvccArrays(syntheticVPS(), sps, syntheticPPS())...)
+	if got := buildHVCC(syntheticVPS(), sps, syntheticPPS()); !bytes.Equal(got, want) {
+		t.Fatalf("hvcC\n got %x\nwant %x", got, want)
 	}
 }
 
@@ -392,7 +503,7 @@ func TestSyntheticForceIDRAndEpoch(t *testing.T) {
 		if len(f.HVCC) == 0 {
 			t.Fatal("forced key frame must carry HVCC")
 		}
-		if !containsInt(annexBNALTypes(t, f.AU), 19) {
+		if !containsInt(nalTypes(lengthPrefixedNALs(t, f.AU)), 19) {
 			t.Fatal("forced key AU missing IDR NAL")
 		}
 	}
@@ -560,10 +671,8 @@ func TestSyntheticConcurrentSubmitsRace(t *testing.T) {
 		t.Fatal("expected at least one admitted pair before close")
 	}
 	for _, f := range col.snapshot() {
-		for _, ntype := range annexBNALTypes(t, f.AU) {
-			if ntype < 0 || ntype > 63 {
-				t.Fatalf("bogus NAL type %d", ntype)
-			}
+		if types := nalTypes(lengthPrefixedNALs(t, f.AU)); len(types) != 1 || !isSliceNALType(types[0]) {
+			t.Fatalf("AU NAL types %v, want one slice", types)
 		}
 		if f.IsKey && len(f.HVCC) == 0 {
 			t.Fatalf("key frame pair=%d eye=%d missing HVCC", f.PairID, f.Eye)
@@ -571,8 +680,40 @@ func TestSyntheticConcurrentSubmitsRace(t *testing.T) {
 	}
 }
 
-// TestAnnexBScannerReconstructsAUs feeds synthetic AUs through the streaming
-// scanner one byte at a time (worst-case chunking) and expects exact AUs.
+// scanAnnexB runs stream through a fresh scanner in chunks of the given size.
+func scanAnnexB(stream []byte, chunk int) [][]byte {
+	scanner := &annexBScanner{}
+	var got [][]byte
+	for len(stream) > 0 {
+		n := min(chunk, len(stream))
+		got = append(got, scanner.push(stream[:n])...)
+		stream = stream[n:]
+	}
+	return append(got, scanner.flush()...)
+}
+
+// checkScan requires the concatenation of want to split back into exactly
+// want, both byte-at-a-time (worst-case chunking) and as one buffer.
+func checkScan(t *testing.T, want [][]byte) {
+	t.Helper()
+	stream := bytes.Join(want, nil)
+	for _, chunk := range []int{1, len(stream)} {
+		got := scanAnnexB(stream, chunk)
+		if len(got) != len(want) {
+			t.Fatalf("chunk %d: scanner produced %d AUs, want %d", chunk, len(got), len(want))
+		}
+		for i := range want {
+			if !bytes.Equal(got[i], want[i]) {
+				t.Fatalf("chunk %d: AU %d has NALs %v (%d bytes), want %v (%d bytes)", chunk, i,
+					annexBNALTypes(t, got[i]), len(got[i]), annexBNALTypes(t, want[i]), len(want[i]))
+			}
+		}
+	}
+}
+
+// TestAnnexBScannerReconstructsAUs feeds a key, delta, forced key, delta
+// sequence through the streaming scanner and expects the exact input AUs, with
+// an hvcC available for every key AU.
 func TestAnnexBScannerReconstructsAUs(t *testing.T) {
 	col := &frameCollector{}
 	enc := newTestSynthetic(t, DefaultConfig(), col)
@@ -583,43 +724,126 @@ func TestAnnexBScannerReconstructsAUs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_ = enc.submitPair(1, 0)     // key AU (eye0)
-	_ = enc.submitPair(2, 11111) // non-key AU (eye0)
-	_ = enc.submitPair(3, 22222) // non-key AU (eye0)
-	frames := col.snapshot()
 	var want [][]byte
-	for _, f := range frames {
-		if f.Eye == 0 {
-			want = append(want, f.AU)
+	for pair := uint64(1); pair <= 4; pair++ {
+		want = append(want, enc.buildAU(0, pair, int64(pair)*11111, pair%2 == 1))
+	}
+	checkScan(t, want)
+	for i, au := range want {
+		wantKey := i%2 == 0
+		if annexBAUIsKey(au) != wantKey {
+			t.Fatalf("AU %d: annexBAUIsKey = %v, want %v", i, !wantKey, wantKey)
+		}
+		if hvcc := hvccFromAnnexBAU(au); (len(hvcc) > 0) != wantKey {
+			t.Fatalf("AU %d: key=%v but hvcC is %d bytes", i, wantKey, len(hvcc))
 		}
 	}
-	if len(want) != 3 {
-		t.Fatalf("setup: got %d eye0 AUs, want 3", len(want))
+}
+
+func TestAnnexBScannerAUBoundaries(t *testing.T) {
+	// nal builds a NAL of the given type; the payload's first byte carries
+	// first_slice_segment_in_pic_flag for slices.
+	nal := func(nalType int, first byte) []byte {
+		return []byte{byte(nalType << 1), 0x01, first, 0x55, 0xAA}
+	}
+	au := func(nals ...[]byte) (out []byte) {
+		for _, n := range nals {
+			out = appendNAL(out, n)
+		}
+		return out
+	}
+	const first, cont = 0x80, 0x40
+	idr, trailR, trailN := nal(19, first), nal(1, first), nal(0, first)
+	vps, sps, pps := nal(32, 0x11), nal(33, 0x11), nal(34, 0x11)
+	aud, prefixSEI, suffixSEI := nal(35, 0x11), nal(39, 0x11), nal(40, 0x11)
+
+	cases := []struct {
+		name string
+		aus  [][]byte
+	}{
+		{"TRAIL_N is a slice", [][]byte{au(idr), au(trailN), au(trailN), au(trailR)}},
+		{"TRAIL_N then parameter sets", [][]byte{au(trailN), au(vps, sps, pps, idr)}},
+		{"multi-slice pictures", [][]byte{au(idr, nal(19, cont)), au(trailN, nal(0, cont)), au(trailR)}},
+		{"AUD leads every AU", [][]byte{au(aud, vps, sps, pps, idr), au(aud, trailR), au(aud, trailN)}},
+		{"VPS leads", [][]byte{au(trailR), au(vps, sps, pps, prefixSEI, idr), au(trailR)}},
+		{"SPS leads", [][]byte{au(trailR), au(sps, pps, idr)}},
+		{"PPS leads", [][]byte{au(trailR), au(pps, trailR)}},
+		{"prefix SEI leads", [][]byte{au(idr), au(prefixSEI, trailR), au(prefixSEI, trailN)}},
+		{"suffix SEI trails", [][]byte{au(vps, sps, pps, idr, suffixSEI), au(trailR, suffixSEI), au(prefixSEI, trailN, suffixSEI), au(aud, trailR)}},
+		{"EOS, EOB and filler trail", [][]byte{au(idr, nal(38, 0x11)), au(trailR, []byte{36 << 1, 0x01}, []byte{37 << 1, 0x01}), au(vps, sps, pps, idr)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { checkScan(t, tc.aus) })
 	}
 
-	var stream []byte
-	for _, au := range want {
-		stream = append(stream, au...)
-	}
-	scanner := &annexBScanner{}
-	var got [][]byte
-	for i := 0; i < len(stream); i++ {
-		got = append(got, scanner.push(stream[i:i+1])...)
-	}
-	got = append(got, scanner.flush()...)
-	if len(got) != len(want) {
-		t.Fatalf("scanner produced %d AUs, want %d", len(got), len(want))
-	}
-	for i := range want {
-		if !bytes.Equal(got[i], want[i]) {
-			t.Fatalf("AU %d mismatch:\n got %d bytes %x…\nwant %d bytes %x…", i, len(got[i]), got[i][:min(16, len(got[i]))], len(want[i]), want[i][:min(16, len(want[i]))])
+	// libx265 uses 3-byte start codes after an AU's first NAL; the scanner
+	// normalises them to 4 bytes without moving any boundary.
+	t.Run("3-byte start codes", func(t *testing.T) {
+		want := [][]byte{au(vps, sps, pps, prefixSEI, idr), au(trailR), au(vps, sps, pps, idr)}
+		var stream []byte
+		for _, a := range want {
+			stream = append(stream, a[:4]...)
+			stream = append(stream, bytes.ReplaceAll(a[4:], []byte{0, 0, 0, 1}, []byte{0, 0, 1})...)
 		}
-	}
-	if !annexBAUIsKey(got[0]) || annexBAUIsKey(got[1]) {
-		t.Fatal("annexBAUIsKey wrong on reconstructed AUs")
-	}
-	if hvcc := hvccFromAnnexBAU(got[0]); len(hvcc) < 17 {
-		t.Fatalf("hvccFromAnnexBAU produced %d bytes", len(hvcc))
+		for _, chunk := range []int{1, len(stream)} {
+			if got := scanAnnexB(stream, chunk); !slices.EqualFunc(got, want, bytes.Equal) {
+				t.Fatalf("chunk %d:\n got %x\nwant %x", chunk, got, want)
+			}
+		}
+	})
+}
+
+// TestFFmpegAccessUnitsAreLengthPrefixed drives the ffmpeg engine's delivery
+// path with an Annex-B stream and checks the NAL units its handler receives.
+func TestFFmpegAccessUnitsAreLengthPrefixed(t *testing.T) {
+	sps := syntheticSPS(1792, 1792)
+	vps, pps := syntheticVPS(), syntheticPPS()
+	otherPPS := []byte{0x44, 0x01, 0x55, 0x66}
+	sei := []byte{0x4E, 0x01, 0x05, 0x80}
+	// Slice data containing length-like and escaped start-code-like bytes.
+	idr := []byte{0x26, 0x01, 0x80, 0x00, 0x00, 0x03, 0x01, 0xAA}
+	idr2 := []byte{0x26, 0x01, 0x40, 0xBB, 0x00, 0x00, 0x03}
+	trail := append([]byte{0x02, 0x01, 0x80}, bytes.Repeat([]byte{0xCC}, 70000)...)
+
+	sc3, sc4 := []byte{0, 0, 1}, []byte{0, 0, 0, 1}
+	join := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+	stream := join(
+		sc4, vps, sc3, sps, sc3, pps, []byte{0, 0}, sc3, sei, sc3, idr, sc3, idr2,
+		[]byte{0, 0, 0}, sc4, trail, // trailing_zero_8bits before the start code
+		sc4, vps, sc4, sps, sc4, pps, sc4, idr,
+		sc4, otherPPS, sc3, trail, // not in any hvcC: must survive
+		sc4, sps, sc4, pps, sc4, idr, // no VPS, so no hvcC: nothing is dropped
+		// The hvcC holds one PPS, the last. The other is a prefix of it and must stay.
+		sc4, vps, sc4, sps, sc4, pps[:4], sc4, pps, sc4, idr,
+	)
+	want := [][][]byte{{sei, idr, idr2}, {trail}, {idr}, {otherPPS, trail}, {sps, pps, idr}, {pps[:4], idr}}
+	hvcc := buildHVCC(vps, sps, pps)
+	wantHVCC := [][]byte{hvcc, nil, hvcc, nil, nil, hvcc}
+
+	for _, chunk := range []int{1021, len(stream)} {
+		col := &frameCollector{}
+		enc := &ffmpegEncoder{onFrame: col.handler, eyes: [2]*ffmpegEye{{}, {}}}
+		var total uint64
+		for i, au := range scanAnnexB(stream, chunk) {
+			enc.eyes[1].pushMeta(ffmpegFrameJob{pairID: uint64(i)})
+			enc.onAccessUnit(1, au)
+		}
+		frames := col.snapshot()
+		if len(frames) != len(want) {
+			t.Fatalf("chunk %d: %d frames, want %d", chunk, len(frames), len(want))
+		}
+		for i, f := range frames {
+			if nals := lengthPrefixedNALs(t, f.AU); !slices.EqualFunc(nals, want[i], bytes.Equal) {
+				t.Fatalf("chunk %d frame %d: NAL types %v, want %v (or payloads differ)", chunk, i, nalTypes(nals), nalTypes(want[i]))
+			}
+			if !bytes.Equal(f.HVCC, wantHVCC[i]) {
+				t.Fatalf("chunk %d frame %d: hvcC %x, want %x", chunk, i, f.HVCC, wantHVCC[i])
+			}
+			total += uint64(len(f.AU))
+		}
+		if got := enc.stats().BytesEye[1]; got != total {
+			t.Fatalf("BytesEye = %d, want the delivered %d", got, total)
+		}
 	}
 }
 
@@ -692,10 +916,10 @@ func TestFFmpegSmokeLibX265(t *testing.T) {
 		t.Fatalf("engine = %T, want *ffmpegEncoder with libx265 present", core.engine)
 	}
 	// libx265 (even zerolatency) pipelines several frames before the first
-	// packet emerges, and the Annex-B scanner closes an AU only when the
-	// next AU's first slice arrives, so keep feeding pairs until key frames
-	// for both eyes have been emitted.
-	deadline := time.Now().Add(90 * time.Second)
+	// packet emerges, and the Annex-B scanner closes an AU only when the next
+	// AU starts, so keep feeding pairs until both eyes have emitted their
+	// second key frame, i.e. one full GOP.
+	deadline := time.Now().Add(3 * time.Minute)
 	var pairID uint64
 	for time.Now().Before(deadline) {
 		pairID++
@@ -711,24 +935,79 @@ func TestFFmpegSmokeLibX265(t *testing.T) {
 				keyByEye[f.Eye]++
 			}
 		}
-		if keyByEye[0] >= 1 && keyByEye[1] >= 1 {
+		if keyByEye[0] >= 2 && keyByEye[1] >= 2 {
+			for _, f := range frames {
+				types := nalTypes(lengthPrefixedNALs(t, f.AU))
+				for _, ps := range []int{32, 33, 34} { // VPS, SPS, PPS
+					if containsInt(types, ps) {
+						t.Fatalf("ffmpeg AU pair %d eye %d repeats hvcC parameter sets: NALs %v", f.PairID, f.Eye, types)
+					}
+				}
+				if (len(f.HVCC) > 0) != f.IsKey {
+					t.Fatalf("ffmpeg AU pair %d eye %d key=%v has a %d-byte hvcC", f.PairID, f.Eye, f.IsKey, len(f.HVCC))
+				}
+			}
+			hvccs := map[int][]byte{}
 			for _, f := range frames {
 				if !f.IsKey {
 					continue
 				}
-				if len(f.AU) == 0 || len(f.HVCC) == 0 {
-					t.Fatalf("ffmpeg key frame eye %d: AU=%d HVCC=%d bytes", f.Eye, len(f.AU), len(f.HVCC))
+				if first, ok := hvccs[f.Eye]; ok && !bytes.Equal(first, f.HVCC) {
+					t.Fatalf("eye %d hvcC changed mid-session:\n was %x\n now %x", f.Eye, first, f.HVCC)
 				}
-				if !bytes.HasPrefix(f.AU, []byte{0, 0, 0, 1}) {
-					t.Fatalf("ffmpeg key AU eye %d lacks Annex-B start code", f.Eye)
-				}
+				hvccs[f.Eye] = f.HVCC
 			}
+			for eye := 0; eye < 2; eye++ {
+				decodeWithFFmpeg(t, path, eye, frames)
+			}
+			t.Logf("checked %d AUs, key frames per eye %v", len(frames), keyByEye)
 			return
 		}
-		time.Sleep(25 * time.Millisecond)
 	}
 	ff := core.engine.(*ffmpegEncoder)
 	t.Fatalf("timed out waiting for ffmpeg frames: got %d stats=%+v eye0dead=%v eye0err=%v eye0stderr=%q eye1stderr=%q",
 		len(col.snapshot()), core.stats(), ff.eyes[0].dead(), ff.eyes[0].waitErr,
 		ff.eyes[0].stderr.String(), ff.eyes[1].stderr.String())
+}
+
+// decodeWithFFmpeg decodes one eye the way an hvc1 decoder sees it: parameter
+// sets from the first hvcC only, then each AU's NAL units. Every AU must decode.
+func decodeWithFFmpeg(t *testing.T, ffmpeg string, eye int, frames []EncodedFrame) {
+	t.Helper()
+	var stream []byte
+	aus := 0
+	for _, f := range frames {
+		if f.Eye != eye {
+			continue
+		}
+		if aus == 0 {
+			for off := 23; off < len(f.HVCC); { // one NAL unit per array
+				n := int(binary.BigEndian.Uint16(f.HVCC[off+3:]))
+				stream = appendNAL(stream, f.HVCC[off+5:off+5+n])
+				off += 5 + n
+			}
+		}
+		for _, nal := range lengthPrefixedNALs(t, f.AU) {
+			stream = appendNAL(stream, nal)
+		}
+		aus++
+	}
+	cmd := exec.Command(ffmpeg, "-v", "error", "-xerror", "-err_detect", "explode",
+		"-f", "hevc", "-i", "pipe:0", "-fps_mode", "passthrough", "-f", "framemd5", "pipe:1")
+	cmd.Stdin = bytes.NewReader(stream)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil || stderr.Len() > 0 {
+		t.Fatalf("eye %d: ffmpeg decode: %v: %s", eye, err, stderr.String())
+	}
+	decoded := 0
+	for _, line := range strings.Split(string(out), "\n") {
+		if line != "" && line[0] != '#' {
+			decoded++
+		}
+	}
+	if decoded != aus {
+		t.Fatalf("eye %d: ffmpeg decoded %d of %d AUs", eye, decoded, aus)
+	}
 }

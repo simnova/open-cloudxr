@@ -155,12 +155,14 @@ func computeWSAccept(key string) string {
 func (c *WSConn) ReadMessage() (byte, []byte, error) {
 	var msgOp byte
 	var out []byte
+	fragmented := false
 	for {
 		var hdr [2]byte
 		if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
 			return 0, nil, err
 		}
 		fin := (hdr[0] & 0x80) != 0
+		rsv := hdr[0] & 0x70
 		op := hdr[0] & 0x0F
 		masked := (hdr[1] & 0x80) != 0
 		n := uint64(hdr[1] & 0x7F)
@@ -178,7 +180,30 @@ func (c *WSConn) ReadMessage() (byte, []byte, error) {
 			}
 			n = binary.BigEndian.Uint64(ext[:])
 		}
-		if n > wsMaxPayload || uint64(len(out))+n > wsMaxPayload {
+		if rsv != 0 {
+			return 0, nil, fmt.Errorf("urlbridge: websocket frame has nonzero RSV bits 0x%x with no negotiated extension", rsv>>4)
+		}
+		switch op {
+		case wsOpCont, wsOpText, wsOpBinary, wsOpClose, wsOpPing, wsOpPong:
+		default:
+			return 0, nil, fmt.Errorf("urlbridge: websocket frame has reserved opcode 0x%x", op)
+		}
+		switch {
+		case op >= wsOpClose:
+			if !fin {
+				return 0, nil, fmt.Errorf("urlbridge: websocket control frame (opcode 0x%x) is fragmented", op)
+			}
+			if n > 125 {
+				return 0, nil, fmt.Errorf("urlbridge: websocket control frame (opcode 0x%x) payload %d bytes exceeds 125", op, n)
+			}
+		case op == wsOpCont:
+			if !fragmented {
+				return 0, nil, errors.New("urlbridge: websocket continuation frame without a fragmented message in progress")
+			}
+		case fragmented:
+			return 0, nil, errors.New("urlbridge: websocket new data frame during a fragmented message")
+		}
+		if op < wsOpClose && (n > wsMaxPayload || uint64(len(out))+n > wsMaxPayload) {
 			return 0, nil, errors.New("urlbridge: websocket payload exceeds cap")
 		}
 		var maskKey [4]byte
@@ -209,8 +234,10 @@ func (c *WSConn) ReadMessage() (byte, []byte, error) {
 		case wsOpText, wsOpBinary:
 			msgOp = op
 			out = append(out, chunk...)
+			fragmented = !fin
 		case wsOpCont:
 			out = append(out, chunk...)
+			fragmented = !fin
 		default:
 			continue
 		}
