@@ -108,3 +108,68 @@ func TestNormalizeTraceForScenePreservesIPDHeightAndClampsRadius(t *testing.T) {
 		t.Fatalf("excursion radius = %.3f m, want <= 2.0 m", m2r)
 	}
 }
+
+func TestParseAnchor(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    [4]float64
+		wantErr bool
+	}{
+		{
+			name:  "valid",
+			input: "1.5,1.6,-2.25,90",
+			want:  [4]float64{1.5, 1.6, -2.25, 90},
+		},
+		{
+			name:  "surrounding whitespace",
+			input: "  1.5 ,  1.6,\t-2.25 , 90  ",
+			want:  [4]float64{1.5, 1.6, -2.25, 90},
+		},
+		{
+			name:    "too few fields",
+			input:   "1.5,1.6,-2.25",
+			wantErr: true,
+		},
+		{
+			name:    "too many fields",
+			input:   "1.5,1.6,-2.25,90,42",
+			wantErr: true,
+		},
+		{
+			name:    "empty input",
+			input:   "",
+			wantErr: true,
+		},
+		{
+			name:    "invalid numeric field",
+			input:   "1.5,abc,-2.25,90",
+			wantErr: true,
+		},
+		{
+			name:    "empty numeric field",
+			input:   "1.5,, -2.25,90",
+			wantErr: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			x, y, z, yawDeg, err := parseAnchor(tc.input)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("parseAnchor(%q) = (%v, %v, %v, %v), want error", tc.input, x, y, z, yawDeg)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseAnchor(%q) error: %v", tc.input, err)
+			}
+			got := [4]float64{x, y, z, yawDeg}
+			for i := range got {
+				if math.Abs(got[i]-tc.want[i]) > 1e-9 {
+					t.Errorf("parseAnchor(%q)[%d] = %v, want %v", tc.input, i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}

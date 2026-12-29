@@ -682,8 +682,8 @@ func TestDispatchGating(t *testing.T) {
 
 	// Cache disabled: dispatch is a no-op for asset purposes.
 	bNoCache := newBridgeWithCache(t, "https://example.com/", nil)
-	bNoCache.dispatchCDPMessage(paused)
-	bNoCache.dispatchCDPMessage(willSend)
+	bNoCache.dispatchCDPMessage(nil, paused)
+	bNoCache.dispatchCDPMessage(nil, willSend)
 	if pending, _, _ := bNoCache.NetworkSnapshot(); pending != 0 {
 		t.Fatal("tracking active with cache disabled")
 	}
@@ -691,17 +691,17 @@ func TestDispatchGating(t *testing.T) {
 	// Cache enabled but Fetch not yet enabled: still gated (Start enables
 	// Fetch before navigation, so armed state precedes any event).
 	bCache := newBridgeWithCache(t, "https://example.com/", openCacheFor(t, "https://example.com"))
-	bCache.dispatchCDPMessage(willSend)
+	bCache.dispatchCDPMessage(nil, willSend)
 	if pending, _, _ := bCache.NetworkSnapshot(); pending != 0 {
 		t.Fatal("tracking active before fetchEnabled")
 	}
 	bCache.fetchEnabled.Store(true)
-	bCache.dispatchCDPMessage(willSend)
+	bCache.dispatchCDPMessage(nil, willSend)
 	if pending, _, _ := bCache.NetworkSnapshot(); pending != 1 {
 		t.Fatalf("pending=%d after armed dispatch, want 1", pending)
 	}
 	// Command responses (no method) are discarded harmlessly.
-	bCache.dispatchCDPMessage([]byte(`{"id":3,"result":{}}`))
+	bCache.dispatchCDPMessage(nil, []byte(`{"id":3,"result":{}}`))
 	if pending, _, _ := bCache.NetworkSnapshot(); pending != 1 {
 		t.Fatal("response message disturbed tracking")
 	}

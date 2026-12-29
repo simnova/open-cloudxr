@@ -35,12 +35,27 @@ export class ActorVoice {
     this.error = "";
     this.stop();
     try {
-      const [audio, track] = await Promise.all([
+      // A viseme-track failure costs lip detail, not the voice: fall back to
+      // an empty track (sample() then stays on 'sil'), but warn. A loaded
+      // track with a mismatched version is still dropped below.
+      const visemes = (async () => {
+        try {
+          const r = await fetch('/tts/visemes.json?v='+version);
+          if (r.ok === false || r.status >= 400) throw Error('No viseme track');
+          return {failed:false, track:await r.json()};
+        } catch (e) {
+          console.warn('Actor viseme track failed', e);
+          return {failed:true, track:null};
+        }
+      })();
+      const [audio, vis] = await Promise.all([
         fetch('/tts/current.wav?v='+version).then(r=>{if(!r.ok) throw Error('No speech audio');return r.arrayBuffer()}),
-        fetch('/tts/visemes.json?v='+version).then(r=>r.json()),
+        visemes,
         this.unlock(),
       ]);
-      if (track.ttsVersion !== version || version !== this.version) return;
+      if (version !== this.version) return;
+      if (!vis.failed && vis.track?.ttsVersion !== version) return;
+      const track = vis.track;
       const buffer = await this.context.decodeAudioData(audio);
       if (version !== this.version) return;
       const source = this.context.createBufferSource();
@@ -51,8 +66,8 @@ export class ActorVoice {
         source.disconnect();
         if (this.source === source) this.source = null;
       };
-      this.actor = track.actor || actor;
-      this.track = track.visemes || [];
+      this.actor = track?.actor || actor;
+      this.track = track?.visemes || [];
       this.frame = 0;
       this.source = source;
       this.start = this.context.currentTime + .025;

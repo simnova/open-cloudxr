@@ -12,7 +12,7 @@ package encoder
 //
 // Backend priority (highest first): NVIDIA NVENC (hevc_nvenc) -> Linux
 // VA-API (hevc_vaapi) -> Intel QSV (hevc_qsv) -> software libx265 -> pure-Go
-// synthetic Annex-B test-double (used when ffmpeg is unavailable, or when a
+// synthetic test-double (used when ffmpeg is unavailable, or when a
 // detected hardware encoder fails to initialise at runtime).
 
 import (
@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,9 +35,9 @@ var errSessionClosed = errors.New("encoder: session closed")
 type Backend int
 
 const (
-	// BackendSoftware is the pure-Go synthetic Annex-B test-double: it emits
-	// structurally valid HEVC access units (Annex-B start codes, VPS/SPS/PPS
-	// on key frames, HVCC) with deterministic filler payloads. It needs no
+	// BackendSoftware is the pure-Go synthetic test-double: it emits
+	// structurally valid length-prefixed HEVC access units (VPS/SPS/PPS in
+	// the key-frame HVCC) with deterministic filler payloads. It needs no
 	// ffmpeg and no GPU, which makes it the always-available fallback.
 	BackendSoftware Backend = iota
 	// BackendLibX265 encodes through an ffmpeg subprocess using libx265.
@@ -61,7 +62,7 @@ func (b Backend) String() string {
 	case BackendLibX265:
 		return "libx265 (ffmpeg software)"
 	default:
-		return "software (synthetic Annex-B test-double)"
+		return "software (synthetic test-double)"
 	}
 }
 
@@ -178,7 +179,7 @@ func (d backendDetector) detect() BackendInfo {
 	}
 	path, err := lookPath("ffmpeg")
 	if err != nil {
-		return BackendInfo{Backend: BackendSoftware, Detail: fmt.Sprintf("ffmpeg not found in PATH (%v); using synthetic Annex-B test-double", err)}
+		return BackendInfo{Backend: BackendSoftware, Detail: fmt.Sprintf("ffmpeg not found in PATH (%v); using synthetic test-double", err)}
 	}
 	list := d.listEncoders
 	if list == nil {
@@ -186,12 +187,12 @@ func (d backendDetector) detect() BackendInfo {
 	}
 	encs, err := list(path)
 	if err != nil {
-		return BackendInfo{Backend: BackendSoftware, FFmpegPath: path, Detail: fmt.Sprintf("ffmpeg present at %s but encoder enumeration failed (%v); using synthetic Annex-B test-double", path, err)}
+		return BackendInfo{Backend: BackendSoftware, FFmpegPath: path, Detail: fmt.Sprintf("ffmpeg present at %s but encoder enumeration failed (%v); using synthetic test-double", path, err)}
 	}
 	b := SelectBackend(encs)
 	detail := fmt.Sprintf("ffmpeg=%s backend=%s", path, b)
 	if b == BackendSoftware {
-		detail += " (no hevc_nvenc/hevc_vaapi/hevc_qsv/libx265 in ffmpeg build; using synthetic Annex-B test-double)"
+		detail += " (no hevc_nvenc/hevc_vaapi/hevc_qsv/libx265 in ffmpeg build; using synthetic test-double)"
 	}
 	return BackendInfo{Backend: b, FFmpegPath: path, Encoders: encs, Detail: detail}
 }
@@ -265,11 +266,11 @@ func FFmpegArgs(cfg Config, b Backend, width, height int) []string {
 
 // --- HEVC Annex-B helpers (synthetic test-double + ffmpeg stream parsing) ---
 
-// appendNAL appends one Annex-B NAL unit (4-byte start code + 2-byte HEVC NAL
-// header + RBSP payload) to dst. nalType is the 6-bit HEVC NAL unit type.
-func appendNAL(dst []byte, nalType int, payload []byte) []byte {
-	dst = append(dst, 0, 0, 0, 1, byte(nalType<<1), 0x01)
-	return append(dst, payload...)
+// appendNAL appends one NAL unit to dst behind a 4-byte Annex-B start code. nal
+// is a full NAL unit: its 2-byte HEVC header followed by the payload.
+func appendNAL(dst, nal []byte) []byte {
+	dst = append(dst, 0, 0, 0, 1)
+	return append(dst, nal...)
 }
 
 // nalTypeOf returns the 6-bit NAL unit type from a full NAL (header+payload).
@@ -281,49 +282,187 @@ func nalTypeOf(nal []byte) int {
 }
 
 // isSliceNALType reports whether a NAL type is a VCL slice segment type
-// (TRAIL through CRA). Parameter sets (32/33/34), AUD (35) and SEI are not
+// (TRAIL_N through CRA). Parameter sets (32/33/34), AUD (35) and SEI are not
 // slices.
-func isSliceNALType(t int) bool { return t >= 1 && t <= 21 }
+func isSliceNALType(t int) bool { return t >= 0 && t <= 21 }
 
-// syntheticVPS/SPS/PPS build structurally plausible parameter-set RBSPs.
-// They are a format test-double (correct NAL types, profile/level bytes and
-// embedded raster), not a bit-exact decodable parameter set.
-func syntheticVPS() []byte {
-	return []byte{0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0x95}
+// startsNextAU reports whether a non-VCL NAL type begins a new access unit when
+// it follows a slice (ITU-T H.265 7.4.2.4.4): VPS, SPS, PPS, AUD, prefix SEI and
+// the reserved/unspecified leading types. Suffix SEI (40), end-of-sequence and
+// filler data stay with the current access unit.
+func startsNextAU(t int) bool {
+	return (t >= 32 && t <= 35) || t == 39 || (t >= 41 && t <= 44) || (t >= 48 && t <= 55)
 }
 
+// syntheticVPS/SPS/PPS build structurally plausible full parameter-set NAL
+// units (2-byte header included). They are a format test-double (Main profile,
+// level 5.1, 4:2:0 8-bit and the raster), not a decodable parameter set.
+func syntheticVPS() []byte {
+	return []byte{0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x99, 0x95}
+}
+
+// syntheticSPS is syntactically valid up to and including the bit depths, the
+// last fields buildHVCC reads.
 func syntheticSPS(width, height int) []byte {
-	sps := []byte{0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0xA0, 0x04, 0x00}
-	var dims [4]byte
-	binary.BigEndian.PutUint16(dims[0:2], uint16(width))
-	binary.BigEndian.PutUint16(dims[2:4], uint16(height))
-	sps = append(sps, dims[:]...)
-	return append(sps, 0x0F, 0x12, 0xA8)
+	sps := []byte{0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x99}
+	ue := func(v int) string { // Exp-Golomb ue(v) as a string of bits
+		b := strconv.FormatInt(int64(v)+1, 2)
+		return strings.Repeat("0", len(b)-1) + b
+	}
+	// sps_id=0, chroma_format_idc=1, raster, no conformance window, 8-bit
+	// luma/chroma, then the stop bit and byte alignment.
+	bits := ue(0) + ue(1) + ue(width) + ue(height) + "0" + ue(0) + ue(0) + "1"
+	for len(bits)%8 != 0 {
+		bits += "0"
+	}
+	for i := 0; i < len(bits); i += 8 {
+		v, _ := strconv.ParseUint(bits[i:i+8], 2, 8) // always eight 0/1 digits
+		sps = append(sps, byte(v))
+	}
+	return sps
 }
 
 func syntheticPPS() []byte {
 	return []byte{0x44, 0x01, 0xC0, 0x72, 0xBC, 0x62, 0x40}
 }
 
+// spsConfig holds the SPS fields an HEVCDecoderConfigurationRecord repeats.
+type spsConfig struct {
+	profileTierLevel     [12]byte // general_profile_space .. general_level_idc
+	numTemporalLayers    byte
+	temporalIDNested     byte
+	chromaFormat         byte
+	bitDepthLumaMinus8   byte
+	bitDepthChromaMinus8 byte
+}
+
+// parseSPS reads the decoder-configuration fields from a full SPS NAL unit. It
+// reports false when the SPS is truncated or holds out-of-range values.
+func parseSPS(nal []byte) (cfg spsConfig, ok bool) {
+	if len(nal) < 2 || nalTypeOf(nal) != 33 {
+		return cfg, false
+	}
+	r := bitReader{data: unescapeRBSP(nal[2:])}
+	r.bits(4) // sps_video_parameter_set_id
+	maxSubLayersMinus1 := r.bits(3)
+	cfg.numTemporalLayers = byte(maxSubLayersMinus1 + 1)
+	cfg.temporalIDNested = byte(r.bits(1))
+	for i := range cfg.profileTierLevel {
+		cfg.profileTierLevel[i] = byte(r.bits(8))
+	}
+	if maxSubLayersMinus1 > 0 {
+		// Presence flags for 8 sub-layers (padded), then 88 profile bits and
+		// 8 level bits for each sub-layer that has them.
+		flags := r.bits(16)
+		for i := uint32(0); i < maxSubLayersMinus1; i++ {
+			if flags>>(15-2*i)&1 != 0 {
+				r.pos += 88
+			}
+			if flags>>(14-2*i)&1 != 0 {
+				r.pos += 8
+			}
+		}
+	}
+	r.ue() // sps_seq_parameter_set_id
+	chroma := r.ue()
+	if chroma == 3 {
+		r.bits(1) // separate_colour_plane_flag
+	}
+	r.ue()              // pic_width_in_luma_samples
+	r.ue()              // pic_height_in_luma_samples
+	if r.bits(1) != 0 { // conformance_window_flag
+		for i := 0; i < 4; i++ {
+			r.ue()
+		}
+	}
+	luma, chromaDepth := r.ue(), r.ue()
+	if r.bad || maxSubLayersMinus1 > 6 || chroma > 3 || luma > 7 || chromaDepth > 7 {
+		return cfg, false
+	}
+	cfg.chromaFormat = byte(chroma)
+	cfg.bitDepthLumaMinus8 = byte(luma)
+	cfg.bitDepthChromaMinus8 = byte(chromaDepth)
+	return cfg, true
+}
+
+// unescapeRBSP removes emulation-prevention bytes (the 03 of 00 00 03).
+func unescapeRBSP(b []byte) []byte {
+	out := make([]byte, 0, len(b))
+	zeros := 0
+	for _, v := range b {
+		if zeros >= 2 && v == 3 {
+			zeros = 0
+			continue
+		}
+		if v == 0 {
+			zeros++
+		} else {
+			zeros = 0
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+// bitReader reads MSB-first bits. Reading past the end yields zeros and sets bad.
+type bitReader struct {
+	data []byte
+	pos  int
+	bad  bool
+}
+
+func (r *bitReader) bits(n int) uint32 {
+	var v uint32
+	for ; n > 0; n-- {
+		v <<= 1
+		if r.pos >= len(r.data)*8 {
+			r.bad = true
+			continue
+		}
+		v |= uint32(r.data[r.pos/8]>>(7-r.pos%8)) & 1
+		r.pos++
+	}
+	return v
+}
+
+// ue reads an unsigned Exp-Golomb code.
+func (r *bitReader) ue() uint32 {
+	zeros := 0
+	for r.bits(1) == 0 {
+		zeros++
+		if r.bad || zeros > 31 {
+			r.bad = true
+			return 0
+		}
+	}
+	return 1<<zeros - 1 + r.bits(zeros)
+}
+
 // buildHVCC assembles an ISO/IEC 14496-15 HEVCDecoderConfigurationRecord from
-// VPS/SPS/PPS RBSP payloads (without their 2-byte NAL headers).
+// full VPS/SPS/PPS NAL units (2-byte headers included, as the arrays require).
+// Profile, tier, level, chroma format and bit depths come from the SPS; nil is
+// returned when the SPS cannot be parsed.
 func buildHVCC(vps, sps, pps []byte) []byte {
-	// configurationVersion=1, general_profile_space=0/tier=0/profile_idc=2
-	// (Main), compatibility 0x60000000, zero constraint flags, level_idc=153
-	// (5.1), min_spatial_segmentation 0xF000, parallelism/chroma 4:2:0,
-	// 8-bit luma/chroma, avgFrameRate=0, constantFrameRate=3 +
-	// numTemporalLayers=1 + temporalIdNested=1 + lengthSizeMinusOne=3 (0xCF),
-	// reserved=3 + numOfArrays=3 (0xC3). 23-byte fixed header.
-	out := []byte{0x01, 0x02, 0x60, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 153, 0xF0, 0x00, 0xFF, 0xFF, 0xF8, 0xF8, 0x00, 0x00, 0xCF, 0xC3}
-	for _, arr := range []struct {
-		nalType int
-		payload []byte
-	}{{32, vps}, {33, sps}, {34, pps}} {
-		out = append(out, byte(0x80|arr.nalType), 0, 1) // array_completeness=1, numNalus=1
-		var lb [2]byte
-		binary.BigEndian.PutUint16(lb[:], uint16(len(arr.payload)))
-		out = append(out, lb[:]...)
-		out = append(out, arr.payload...)
+	cfg, ok := parseSPS(sps)
+	if !ok {
+		return nil
+	}
+	out := []byte{1} // configurationVersion
+	out = append(out, cfg.profileTierLevel[:]...)
+	out = append(out,
+		0xF0, 0x00, // reserved(4) + min_spatial_segmentation_idc=0
+		0xFC,                          // reserved(6) + parallelismType=0 (unknown)
+		0xFC|cfg.chromaFormat,         // reserved(6) + chroma_format_idc
+		0xF8|cfg.bitDepthLumaMinus8,   // reserved(5) + bit_depth_luma_minus8
+		0xF8|cfg.bitDepthChromaMinus8, // reserved(5) + bit_depth_chroma_minus8
+		0x00, 0x00,                    // avgFrameRate=0 (unspecified)
+		cfg.numTemporalLayers<<3|cfg.temporalIDNested<<2|3, // constantFrameRate=0, lengthSizeMinusOne=3
+		3, // numOfArrays (full 8 bits)
+	)
+	for _, nal := range [][]byte{vps, sps, pps} {
+		out = append(out, byte(0x80|nalTypeOf(nal)), 0, 1) // array_completeness=1, numNalus=1
+		out = binary.BigEndian.AppendUint16(out, uint16(len(nal)))
+		out = append(out, nal...)
 	}
 	return out
 }
@@ -354,6 +493,7 @@ func syntheticSlicePayload(eye int, pairID uint64, pts int64, isKey bool, target
 		}
 		b[i] = v
 	}
+	b[len(b)-1] |= 0x80 // a NAL unit never ends in a zero byte
 	return b
 }
 
@@ -376,7 +516,7 @@ type pairEncoder interface {
 var _ pairEncoder = (*syntheticEncoder)(nil)
 var _ pairEncoder = (*ffmpegEncoder)(nil)
 
-// --- syntheticEncoder: pure-Go Annex-B test-double ---
+// --- syntheticEncoder: pure-Go test-double ---
 
 type syntheticEncoder struct {
 	cfg     Config
@@ -444,19 +584,21 @@ func (e *syntheticEncoder) sliceTargetBytes(eye int, isKey bool) int {
 	return perFrame
 }
 
+// buildAU returns the access unit in Annex-B form, parameter sets included;
+// submitPair converts it for delivery.
 func (e *syntheticEncoder) buildAU(eye int, pairID uint64, ptsMicros int64, isKey bool) []byte {
 	var buf []byte
 	if isKey {
-		buf = appendNAL(buf, 32, syntheticVPS())
-		buf = appendNAL(buf, 33, syntheticSPS(e.width, e.height))
-		buf = appendNAL(buf, 34, syntheticPPS())
+		buf = appendNAL(buf, syntheticVPS())
+		buf = appendNAL(buf, syntheticSPS(e.width, e.height))
+		buf = appendNAL(buf, syntheticPPS())
 	}
 	nalType := 1 // TRAIL_R
 	if isKey {
 		nalType = 19 // IDR_W_RADL
 	}
 	payload := syntheticSlicePayload(eye, pairID, ptsMicros, isKey, e.sliceTargetBytes(eye, isKey))
-	return appendNAL(buf, nalType, payload)
+	return appendNAL(buf, append([]byte{byte(nalType << 1), 0x01}, payload...))
 }
 
 func (e *syntheticEncoder) submitPair(pairID uint64, ptsMicros int64) error {
@@ -482,11 +624,12 @@ func (e *syntheticEncoder) submitPair(pairID uint64, ptsMicros int64) error {
 		isKey := e.frames[eye] == 0 || forced || (e.gop > 0 && e.frames[eye]%uint64(e.gop) == 0)
 		f := EncodedFrame{
 			Eye: eye, PairID: pairID, PTSMicros: ptsMicros,
-			IsKey: isKey, CodecEpoch: epoch, AU: e.buildAU(eye, pairID, ptsMicros, isKey),
+			IsKey: isKey, CodecEpoch: epoch,
 		}
 		if isKey {
 			f.HVCC = append([]byte(nil), e.hvcc...)
 		}
+		f.AU = lengthPrefixedAU(e.buildAU(eye, pairID, ptsMicros, isKey), f.HVCC)
 		frames[eye] = f
 		e.frames[eye]++
 		e.counters.AdmittedEye[eye]++
@@ -580,7 +723,7 @@ func (e *syntheticEncoder) startupReport() string {
 	e.mu.Lock()
 	b0, b1 := e.bitrateBps[0], e.bitrateBps[1]
 	e.mu.Unlock()
-	return fmt.Sprintf("cross-platform synthetic encoder: backend=%s raster=%dx%d fps=%d bitrate_bps=[%d %d] gop=%d (Annex-B test-double; no GPU renderer on this platform)",
+	return fmt.Sprintf("cross-platform synthetic encoder: backend=%s raster=%dx%d fps=%d bitrate_bps=[%d %d] gop=%d (synthetic test-double; no GPU renderer on this platform)",
 		e.backend, e.width, e.height, e.cfg.FPS, b0, b1, e.gop)
 }
 

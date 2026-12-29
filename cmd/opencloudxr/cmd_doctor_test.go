@@ -362,8 +362,8 @@ func TestCollectDoctorReportFastAndJSON(t *testing.T) {
 	if dt := time.Since(start); dt > 2*time.Second {
 		t.Fatalf("doctor exceeded 2s budget: %s", dt)
 	}
-	if len(rep.Checks) != 10 {
-		t.Fatalf("expected 10 checks, got %d", len(rep.Checks))
+	if len(rep.Checks) != 11 {
+		t.Fatalf("expected 11 checks, got %d", len(rep.Checks))
 	}
 	if rep.AssetCache == nil {
 		t.Fatal("report missing structured asset_cache status")
@@ -378,7 +378,7 @@ func TestCollectDoctorReportFastAndJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"overall"`, `"hardware"`, `"port-tcp"`, `"port-udp"`, `"chrome"`, `"macos"`, `"adb"`, `"tls"`, `"auth"`, `"asset-cache"`, `"asset_cache"`, `"entry_count"`, `"total_bytes"`, `"orphaned_temp_files"`, `"exists"`, `"writable"`} {
+	for _, want := range []string{`"overall"`, `"hardware"`, `"port-tcp"`, `"port-udp"`, `"chrome"`, `"macos"`, `"adb"`, `"tls"`, `"auth"`, `"metrics-auth"`, `"asset-cache"`, `"asset_cache"`, `"entry_count"`, `"total_bytes"`, `"orphaned_temp_files"`, `"exists"`, `"writable"`} {
 		if !strings.Contains(string(b), want) {
 			t.Fatalf("json missing %s: %s", want, b)
 		}
@@ -386,6 +386,9 @@ func TestCollectDoctorReportFastAndJSON(t *testing.T) {
 	h := formatDoctorHuman(rep)
 	if !strings.Contains(h, "[PASS]") && !strings.Contains(h, "[WARN]") && !strings.Contains(h, "[FAIL]") {
 		t.Fatalf("human output missing checklist rows:\n%s", h)
+	}
+	if !strings.Contains(h, "Metrics token") {
+		t.Fatalf("human output missing metrics-auth row:\n%s", h)
 	}
 	if !strings.Contains(h, "Asset cache") || !strings.Contains(h, "orphaned_temp_files: 0") {
 		t.Fatalf("human output missing asset-cache structured summary:\n%s", h)
@@ -558,6 +561,103 @@ func TestCheckAuthTokenFilePermissions(t *testing.T) {
 	c := checkAuth(doctorOptions{Token: got, TokenOrigin: origin, TokenFileMode: mode, TokenFileModeKnown: known})
 	if c.Status != doctorWarn || !strings.Contains(c.Detail, "chmod 600") {
 		t.Fatalf("world-readable token file = %s (%s), want WARN", c.Status, c.Detail)
+	}
+}
+
+func TestCheckMetricsAuthUnsetPasses(t *testing.T) {
+	c := checkMetricsAuth(doctorOptions{})
+	if c.ID != "metrics-auth" || c.Name != "Metrics token" {
+		t.Fatalf("unexpected check identity: %+v", c)
+	}
+	if c.Status != doctorPass {
+		t.Fatalf("unset metrics token = %s (%s), want PASS", c.Status, c.Detail)
+	}
+	for _, want := range []string{"falls back to session-token policy", "OPENCLOUDXR_METRICS_TOKEN"} {
+		if !strings.Contains(c.Detail, want) {
+			t.Fatalf("unset detail missing %q: %s", want, c.Detail)
+		}
+	}
+}
+
+func TestCheckMetricsAuthWarnsOnWeakToken(t *testing.T) {
+	const secret = "short-metrics"
+	c := checkMetricsAuth(doctorOptions{MetricsToken: secret, MetricsTokenOrigin: tokenOriginEnv})
+	if c.Status != doctorWarn {
+		t.Fatalf("weak metrics token = %s (%s), want WARN", c.Status, c.Detail)
+	}
+	if !strings.Contains(c.Detail, "at least 16") {
+		t.Fatalf("weak metrics detail missing length warning: %s", c.Detail)
+	}
+	if strings.Contains(c.Detail, secret) {
+		t.Fatalf("metrics token value leaked: %s", c.Detail)
+	}
+}
+
+func TestCheckMetricsAuthWarnsOnFlagSuppliedToken(t *testing.T) {
+	const secret = "0123456789abcdef-metrics"
+	c := checkMetricsAuth(doctorOptions{MetricsToken: secret, MetricsTokenOrigin: tokenOriginFlag})
+	if c.Status != doctorWarn {
+		t.Fatalf("flag metrics token = %s (%s), want WARN", c.Status, c.Detail)
+	}
+	for _, want := range []string{"--metrics-token", "OPENCLOUDXR_METRICS_TOKEN", "ps"} {
+		if !strings.Contains(c.Detail, want) {
+			t.Fatalf("flag metrics detail missing %q: %s", want, c.Detail)
+		}
+	}
+	if strings.Contains(c.Detail, secret) {
+		t.Fatalf("metrics token value leaked: %s", c.Detail)
+	}
+}
+
+func TestCheckMetricsAuthPassesWhenEnvSuppliedAndStrong(t *testing.T) {
+	const secret = "0123456789abcdef-metrics"
+	c := checkMetricsAuth(doctorOptions{MetricsToken: secret, MetricsTokenOrigin: tokenOriginEnv})
+	if c.Status != doctorPass {
+		t.Fatalf("env metrics token = %s (%s), want PASS", c.Status, c.Detail)
+	}
+	if !strings.Contains(c.Detail, "env") {
+		t.Fatalf("env metrics detail missing source: %s", c.Detail)
+	}
+	if strings.Contains(c.Detail, secret) {
+		t.Fatalf("metrics token value leaked: %s", c.Detail)
+	}
+}
+
+func TestCheckMetricsAuthWarnsWhenSameAsSessionToken(t *testing.T) {
+	const secret = "0123456789abcdef-shared"
+	c := checkMetricsAuth(doctorOptions{
+		Token:              secret,
+		TokenOrigin:        tokenOriginEnv,
+		MetricsToken:       secret,
+		MetricsTokenOrigin: tokenOriginEnv,
+	})
+	if c.Status != doctorWarn {
+		t.Fatalf("same-as-session metrics token = %s (%s), want WARN", c.Status, c.Detail)
+	}
+	for _, want := range []string{"matches session token", "read-only/session boundary"} {
+		if !strings.Contains(c.Detail, want) {
+			t.Fatalf("same-as-session detail missing %q: %s", want, c.Detail)
+		}
+	}
+	if strings.Contains(c.Detail, secret) {
+		t.Fatalf("metrics token value leaked: %s", c.Detail)
+	}
+}
+
+func TestInspectMetricsTokenPrecedence(t *testing.T) {
+	t.Setenv(envMetricsToken, "env-metrics-token-0123456789")
+	tok, origin := inspectMetricsToken("flag-metrics-token-0123456789")
+	if tok != "flag-metrics-token-0123456789" || origin != tokenOriginFlag {
+		t.Fatalf("flag precedence = (%q,%v)", tok, origin)
+	}
+	tok, origin = inspectMetricsToken("")
+	if tok != "env-metrics-token-0123456789" || origin != tokenOriginEnv {
+		t.Fatalf("env fallback = (%q,%v)", tok, origin)
+	}
+	t.Setenv(envMetricsToken, "")
+	tok, origin = inspectMetricsToken("")
+	if tok != "" || origin != tokenOriginNone {
+		t.Fatalf("unset = (%q,%v)", tok, origin)
 	}
 }
 
