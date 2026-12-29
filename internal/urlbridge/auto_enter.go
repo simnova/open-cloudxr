@@ -28,7 +28,9 @@ import (
 // autoEnterClickJS reports ACTIVE without clicking when a session is already
 // active, clicks the first plausible Enter-VR control otherwise, and reports
 // WAITING when none is clickable yet. Clicking a still-disabled button is a
-// no-op; the next retry (after assets load) does the real entry.
+// no-op; the next retry (after assets load) does the real entry. A plain button
+// or link, found only by its text, is clicked at most 30 times per page: it may
+// not be an Enter-VR control at all.
 const autoEnterClickJS = `(() => {
 		if (window.__opencloudxrBridgeStats && window.__opencloudxrBridgeStats().sessionActive) return 'ACTIVE';
 		const selectors = [
@@ -42,7 +44,10 @@ const autoEnterClickJS = `(() => {
 					el.click();
 					return 'CLICKED:' + sel;
 				}
-				if (/^(enter\s*(vr|ar|xr)|start\s*(vr|ar|xr)|vr|ar|webxr)$/i.test(txt) || /enter\s*(vr|ar|xr)|start\s*(vr|ar|xr)/i.test(txt)) {
+				if (/^(vr|ar|webxr)$/i.test(txt) || /\b(enter|start)\s*(vr|ar|xr)\b/i.test(txt)) {
+					const clicks = window.__opencloudxrAutoEnterClicks || 0;
+					if (el.disabled || clicks >= 30) continue;
+					window.__opencloudxrAutoEnterClicks = clicks + 1;
 					el.click();
 					return 'CLICKED:' + txt;
 				}

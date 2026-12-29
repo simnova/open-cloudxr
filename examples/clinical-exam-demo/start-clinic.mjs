@@ -24,6 +24,23 @@ export function selectSttService(env = process.env) {
   );
 }
 
+export function applyRoundsPreset(env = {}, exists = existsSync) {
+  const next = { ...env };
+  const isWhisper = selectSttService(next).script === "stt-mlx.py";
+  // Apple Silicon preset. Respect explicit model and stream overrides.
+  // Only Whisper rounds may be pointed at the local Whisper weights; giving
+  // that path to Parakeet would make it try to load the wrong model.
+  if (isWhisper && !next.STT_MODEL && exists(".models/whisper-base.en-mlx/weights.npz"))
+    next.STT_MODEL_PATH ||= ".models/whisper-base.en-mlx";
+  if (!next.CLINIC_LLM_MODEL && !next.CLINIC_GGUF) next.CLINIC_LLM_SIZE ||= "4b";
+  next.CLINIC_FAST_DIALOG ??= "1";
+  next.CLINIC_LOW_LATENCY ??= "1";
+  next.CLINIC_RASTER ||= "2176";
+  next.CLINIC_BITRATE ||= "15";
+  next.CLINIC_HOST_HZ ||= "72";
+  return next;
+}
+
 const isEntrypoint =
   !!process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
@@ -35,15 +52,12 @@ if (isEntrypoint) {
   const env = process.env;
   const rounds = process.argv.includes("--rounds");
   if (rounds) {
-    // Apple Silicon preset. Respect explicit model and stream overrides.
-    if (!env.STT_MODEL && existsSync(".models/whisper-base.en-mlx/weights.npz"))
-      env.STT_MODEL_PATH ||= ".models/whisper-base.en-mlx";
-    if (!env.CLINIC_LLM_MODEL && !env.CLINIC_GGUF) env.CLINIC_LLM_SIZE ||= "4b";
-    env.CLINIC_FAST_DIALOG ??= "1";
-    env.CLINIC_LOW_LATENCY ??= "1";
-    env.CLINIC_RASTER ||= "2176";
-    env.CLINIC_BITRATE ||= "15";
-    env.CLINIC_HOST_HZ ||= "72";
+    try {
+      Object.assign(env, applyRoundsPreset(env, existsSync));
+    } catch (error) {
+      console.error(error.message);
+      process.exit(1);
+    }
   }
   const loopback = (port) => "http://127.0.0.1:" + port;
   const local = {

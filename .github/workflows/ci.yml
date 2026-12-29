@@ -4,9 +4,61 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
+
+# A new commit on a pull request cancels that pull request's older run, so
+# outdated commits do not hold scarce macOS runners. Every push to main and every
+# merge-queue entry gets its own group and always runs to the end.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
+  # macOS runners are scarce, so a change uses one only when the Linux jobs cannot
+  # check it. Once main has a merge queue, that happens in the queue, on the code
+  # that will really be merged, and not on the pull request as well. Pushes to
+  # main always run everything.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      mac: ${{ steps.files.outputs.mac }}
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=2 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Decide whether the macOS job is needed
+        id: files
+        if: github.event_name != 'push'
+        shell: bash # with pipefail
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # If this lookup fails, carry on as if there were no queue.
+            queue=$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/$GITHUB_BASE_REF" \
+              --jq 'any(.[]; .type == "merge_queue")') || queue=unknown
+            echo "merge queue: $queue"
+            if [ "$queue" = true ]; then
+              echo "mac=false" | tee -a "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          # GITHUB_REF is a merge commit. Its first parent is the base branch, or
+          # the entry ahead in the merge queue, which is checked on its own.
+          git diff --no-renames --name-only HEAD^1 HEAD | tee /dev/stderr > "$RUNNER_TEMP/changed"
+          mac=$(scripts/needs-mac.sh < "$RUNNER_TEMP/changed")
+          echo "mac=$mac" | tee -a "$GITHUB_OUTPUT"
+
   build-and-test:
+    needs: changes
+    # Runs unless the check clearly said no, so a failed check never skips it.
+    if: ${{ !cancelled() && needs.changes.outputs.mac != 'false' }}
     runs-on: macos-15
     steps:
       - name: Checkout repository (SHA-256 compatible)
@@ -92,6 +144,14 @@ jobs:
 
       - name: Cross-compile pure-Go Linux and Windows targets
         run: make cross-build
+
+      # Also part of build-and-test, which is skipped when a pull request has
+      # no macOS-specific changes.
+      - name: Run WebXR JS parity tests
+        run: make test-js
+
+      - name: Run clinic smoke check (offline, no Quest/GPU hardware)
+        run: make clinic-smoke
 
   lint-and-security:
     runs-on: ubuntu-latest

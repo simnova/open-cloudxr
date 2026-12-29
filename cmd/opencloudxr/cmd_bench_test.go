@@ -263,6 +263,16 @@ func TestCompareBenchZeroBaseline(t *testing.T) {
 	}
 }
 
+// setUnmissableBaseline gives rep timings (1 s per operation) that no live run
+// can exceed. A multiple of an earlier run is not enough: one scheduler stall
+// on a shared runner once made the p99 more than ten times slower.
+func setUnmissableBaseline(rep *BenchReport) {
+	const usPerSec, nsPerSec = 1e6, 1e9
+	rep.Audio.MeanUs, rep.Audio.P99Us = usPerSec, usPerSec
+	rep.Wire.Q72FNsOp, rep.Wire.Q72ANsOp = nsPerSec, nsPerSec
+	rep.Wire.Q72INsOp, rep.Wire.Q72HNsOp = nsPerSec, nsPerSec
+}
+
 func TestBenchOutAndCompareRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "baseline.json")
@@ -277,14 +287,7 @@ func TestBenchOutAndCompareRoundTrip(t *testing.T) {
 	if err = json.Unmarshal(raw, &rep); err != nil {
 		t.Fatalf("parse --out file: %v", err)
 	}
-	// Compare against an inflated baseline (10x slower): the live run must
-	// pass deterministically despite machine timing jitter.
-	rep.Audio.MeanUs *= 10
-	rep.Audio.P99Us *= 10
-	rep.Wire.Q72FNsOp *= 10
-	rep.Wire.Q72ANsOp *= 10
-	rep.Wire.Q72INsOp *= 10
-	rep.Wire.Q72HNsOp *= 10
+	setUnmissableBaseline(&rep)
 	passBytes, _ := json.MarshalIndent(rep, "", "  ")
 	passPath := filepath.Join(dir, "pass-baseline.json")
 	if err = os.WriteFile(passPath, passBytes, 0o644); err != nil {
@@ -304,10 +307,8 @@ func TestBenchOutAndCompareRoundTrip(t *testing.T) {
 	if rep2.Comparison == nil || !rep2.Comparison.Passed {
 		t.Fatalf("expected passing comparison in output: %+v", rep2.Comparison)
 	}
-	// Craft a regressed baseline: 10x better (smaller) than the live run
-	// measured above, so current looks ~900% worse on every metric.
-	// (rep currently holds the 10x-inflated values; divide by 100.)
-	rep.Audio.MeanUs = rep.Audio.MeanUs / 100
+	// No machine can beat this mean, so the live run must look regressed.
+	rep.Audio.MeanUs = 1e-6
 	regBytes, _ := json.MarshalIndent(rep, "", "  ")
 	regPath := filepath.Join(dir, "regressed.json")
 	if err := os.WriteFile(regPath, regBytes, 0o644); err != nil {
@@ -774,12 +775,7 @@ func TestRunBenchMarkdownCompare(t *testing.T) {
 	if err = json.Unmarshal(raw, &rep); err != nil {
 		t.Fatalf("parse --out file: %v", err)
 	}
-	rep.Audio.MeanUs *= 10
-	rep.Audio.P99Us *= 10
-	rep.Wire.Q72FNsOp *= 10
-	rep.Wire.Q72ANsOp *= 10
-	rep.Wire.Q72INsOp *= 10
-	rep.Wire.Q72HNsOp *= 10
+	setUnmissableBaseline(&rep)
 	passBytes, err := json.MarshalIndent(rep, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -788,7 +784,7 @@ func TestRunBenchMarkdownCompare(t *testing.T) {
 	if err = os.WriteFile(passPath, passBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	rep.Audio.MeanUs = rep.Audio.MeanUs / 100
+	rep.Audio.MeanUs = 1e-6
 	regBytes, err := json.MarshalIndent(rep, "", "  ")
 	if err != nil {
 		t.Fatal(err)
