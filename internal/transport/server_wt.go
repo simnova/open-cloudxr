@@ -118,6 +118,7 @@ func (s *Server) KickSession() (uint64, bool) {
 	gen := s.sessGen
 	s.sessStartedAt.Store(0)
 	s.resetSessionLTRCounters()
+	s.dropWindow.reset(s.sessGen)
 	s.mu.Unlock()
 
 	_ = sess.CloseWithError(1, "kicked by clinician")
@@ -165,6 +166,7 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	sessGen := s.sessGen
 	s.sessStartedAt.Store(time.Now().UnixMilli())
 	s.resetSessionLTRCounters()
+	s.dropWindow.reset(s.sessGen)
 	s.sessFirstPose = false
 	s.hasPose = false
 	s.hasInput = false
@@ -229,6 +231,9 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 			// No link: clear the derived Wi-Fi badge so it cannot stay amber
 			// after the headset is gone. A takeover keeps the new session's state.
 			s.wifiHealth.reset()
+			// Likewise drop the last session's recent-drop window so an
+			// idle server never reports its final loss burst as current.
+			s.dropWindow.reset(sessGen)
 		}
 		s.log.Info("viewer disconnected", "remote", s.remoteForLog(sess.RemoteAddr().String()))
 	}()

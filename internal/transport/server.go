@@ -133,8 +133,10 @@ type StatusSnapshot struct {
 	// LTRUsable reports whether the controller's LTR arm is viable.
 	LTRUsable bool `json:"ltrUsable"`
 	// HealthSummary is the aggregated transport health tier computed in
-	// Status() from this snapshot's live WiFiHealth, FramesSent,
-	// FramesDropped, and LTR counters via ComputeHealthSummary.
+	// Status() from this snapshot's live WiFiHealth, the recent-window
+	// drop rate (drop_window.go, current session only), and the
+	// per-session LTR counters via ComputeHealthSummary. The top-level
+	// FramesSent/FramesDropped above stay lifetime totals.
 	HealthSummary HealthSummary `json:"healthSummary"`
 }
 
@@ -292,6 +294,10 @@ type Server struct {
 	// wifiHealth derives healthy/congested from the 10 Hz AIMD state with
 	// hysteresis. It is updated off the 90 Hz media hot path only.
 	wifiHealth *wifiHealthTracker
+	// dropWindow holds the recent (~10 s) window of lifetime frame
+	// counters sampled at the 10 Hz AIMD tick; the health drop rate is
+	// derived from it so the tier describes the stream now, per session.
+	dropWindow *dropWindow
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -423,6 +429,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		pairLimiter:    newPairingFailureLimiter(),
 		micStreamHub:   newMicStreamHub(),
 		wifiHealth:     newWiFiHealthTracker(),
+		dropWindow:     newDropWindow(),
 		bitrateCeilBps: uint32(cfg.BitrateMbpsPerEye) * 1_000_000,
 		sendCh: [2]chan encoder.EncodedFrame{
 			make(chan encoder.EncodedFrame, 16),
@@ -496,6 +503,29 @@ func (s *Server) resetSessionLTRCountersForGen(gen uint64) {
 	s.ltrSessionAck.Store(0)
 	s.ltrSessionFallback.Store(0)
 	s.ltrSessionGen.Store(gen)
+}
+
+// sampleDropWindow records the current lifetime frame counters in the
+// recent-drop window. Called once per 10 Hz AIMD tick (aimdTick), never on
+// the 90 Hz send path. The window itself clears on session generation
+// change, so the sample that first sees a new sessGen only establishes the
+// new session's baseline.
+func (s *Server) sampleDropWindow() {
+	if s == nil || s.dropWindow == nil {
+		return
+	}
+	sent := saturatingAdd(s.framesSent[0].Load(), s.framesSent[1].Load())
+	dropped := saturatingAdd(s.framesDropped[0].Load(), s.framesDropped[1].Load())
+	s.dropWindow.sample(s.currentSessGen(), sent, dropped)
+}
+
+// recentFrameDropRate returns the windowed drop rate for session gen
+// (0 for an idle, just-connected, or windowless server).
+func (s *Server) recentFrameDropRate(gen uint64) float64 {
+	if s == nil || s.dropWindow == nil {
+		return 0
+	}
+	return s.dropWindow.rate(gen)
 }
 
 // currentSessGen snapshots the active session generation under the lock.
@@ -777,13 +807,19 @@ func (s *Server) Status() StatusSnapshot {
 	// Snapshot the health inputs once so the nested HealthSummary always
 	// agrees with the top-level WiFiHealth/FramesSent/FramesDropped fields
 	// in this same snapshot, even if the live counters move right after.
+	// The drop rate graded is the recent-window rate for this session
+	// (drop_window.go), not the lifetime ratio of the counters snapshotted
+	// here; those lifetime totals are still echoed verbatim at top level
+	// and inside the summary.
 	wifiHealth := s.wifiHealth.get()
 	framesSent := [2]uint64{s.framesSent[0].Load(), s.framesSent[1].Load()}
 	framesDropped := [2]uint64{s.framesDropped[0].Load(), s.framesDropped[1].Load()}
+	windowedRate := s.recentFrameDropRate(sessGen)
 	healthSummary := ComputeHealthSummary(HealthSummaryInput{
 		WiFiHealth:    wifiHealth,
 		FramesSent:    saturatingAdd(framesSent[0], framesSent[1]),
 		FramesDropped: saturatingAdd(framesDropped[0], framesDropped[1]),
+		FrameDropRate: &windowedRate,
 		// HealthSummary is current-session: the per-session counters are
 		// reset on every sessGen++ so unacknowledged-recovery and
 		// fallback-rate signals describe this session, not process

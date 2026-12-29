@@ -496,9 +496,10 @@ func (s *Server) handleStreamHealth(w http.ResponseWriter, r *http.Request) {
 // never includes tokens, URLs, IPs, or session IDs.
 func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	st := s.Status()
-	// Tier/drop-rate come from the snapshot's own (current-session) summary
-	// so this scrape agrees with /api/status; the _total counters below use
-	// the lifetime atomics, which stay monotonic across sessions.
+	// Tier/drop-rate come from the snapshot's own (recent-window,
+	// current-session) summary so this scrape agrees with /api/status;
+	// the _total counters below use the lifetime atomics, which stay
+	// monotonic across sessions.
 	health := st.HealthSummary
 	ltrRecoveryTotal := s.ltrRecovery.Load()
 	ltrAckTotal := s.ltrAck.Load()
@@ -546,7 +547,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 			"# TYPE opencloudxr_ltr_acks_total counter\nopencloudxr_ltr_acks_total %d\n"+
 			"# HELP opencloudxr_ltr_fallbacks_total Total LTR recovery fallbacks to full IDR.\n"+
 			"# TYPE opencloudxr_ltr_fallbacks_total counter\nopencloudxr_ltr_fallbacks_total %d\n"+
-			"# HELP opencloudxr_frame_drop_rate Frame drop rate dropped/(sent+dropped) across both eyes.\n"+
+			"# HELP opencloudxr_frame_drop_rate Recent (~10s, current session) frame drop rate dropped/(sent+dropped) across both eyes; matches healthSummary.frameDropRate.\n"+
 			"# TYPE opencloudxr_frame_drop_rate gauge\nopencloudxr_frame_drop_rate %.6f\n"+
 			"# HELP opencloudxr_health_tier Aggregated transport health tier (0 healthy, 1 degraded, 2 critical).\n"+
 			"# TYPE opencloudxr_health_tier gauge\nopencloudxr_health_tier %d\n",
