@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -299,5 +300,33 @@ func TestPrefetchResultError(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPrefetchBrowserLostError(t *testing.T) {
+	if err := prefetchBrowserLostError(nil, 3); err != nil {
+		t.Fatalf("prefetchBrowserLostError(nil, 3) = %v, want nil", err)
+	}
+	// Even with assets already cached, a browser that died mid-load must
+	// fail with the cause, the cached count so far, and a rerun hint.
+	lost := errors.New("host Chromium stopped: process exited: exit status 3")
+	err := prefetchBrowserLostError(lost, 3)
+	if err == nil {
+		t.Fatal("prefetchBrowserLostError(lost, 3) = nil, want error")
+	}
+	for _, want := range []string{
+		"browser stopped before prefetch finished",
+		"process exited: exit status 3",
+		"3 assets cached so far",
+		"rerun prefetch",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q must contain %q", err.Error(), want)
+		}
+	}
+	// The zero-cached case still reports the count.
+	err = prefetchBrowserLostError(lost, 0)
+	if err == nil || !strings.Contains(err.Error(), "0 assets cached so far") {
+		t.Fatalf("prefetchBrowserLostError(lost, 0) = %v, want 0 assets cached so far", err)
 	}
 }

@@ -177,6 +177,17 @@ func prefetchResultError(stats assetcache.Stats, cachedEntries int) error {
 	return fmt.Errorf("prefetch: no asset was downloaded or confirmed; check that the URL is reachable and serves assets; %d older assets remain cached", cachedEntries)
 }
 
+// prefetchBrowserLostError reports a prefetch that ended because the host
+// browser stopped before loading finished. lostErr comes from
+// Bridge.LostError, whose cause text is already redacted (no bridge token);
+// no target URL is added here. Nil lostErr means the browser was not lost.
+func prefetchBrowserLostError(lostErr error, cachedEntries int) error {
+	if lostErr == nil {
+		return nil
+	}
+	return fmt.Errorf("prefetch: browser stopped before prefetch finished (%w); %d assets cached so far (rerun prefetch to continue)", lostErr, cachedEntries)
+}
+
 func runPrefetch(args []string) error {
 	opts, err := parsePrefetchFlags(args)
 	if err != nil {
@@ -218,6 +229,12 @@ func runPrefetch(args []string) error {
 		return fmt.Errorf("prefetch: start bridge: %w", err)
 	}
 
+	// Prefetch does not set Config.Relaunch: if the browser dies, the
+	// supervisor ends and this channel fires. A dead browser otherwise looks
+	// idle (no network, no cache activity), so the loop must stop on it
+	// promptly instead of reporting success.
+	browserLostCh := bridge.BrowserLost()
+
 	start := time.Now()
 	deadline := start.Add(opts.timeout)
 	lastChange := map[string]int64{}
@@ -228,6 +245,11 @@ loop:
 		if ctx.Err() != nil {
 			timedOut = true
 			break
+		}
+		select {
+		case <-browserLostCh:
+			break loop
+		default:
 		}
 		now := time.Now()
 		pending, total, lastEvent := bridge.NetworkSnapshot()
@@ -252,7 +274,10 @@ loop:
 			timedOut = true
 			break loop
 		}
-		time.Sleep(250 * time.Millisecond)
+		select {
+		case <-browserLostCh:
+		case <-time.After(250 * time.Millisecond):
+		}
 	}
 
 	_ = bridge.Close()
@@ -284,6 +309,9 @@ loop:
 			return fmt.Errorf("prefetch interrupted (%w); %d assets cached so far", ctx.Err(), cache.Len())
 		}
 		return fmt.Errorf("prefetch timed out after %s; %d assets cached so far (rerun prefetch or serve --url to continue)", opts.timeout, cache.Len())
+	}
+	if err := prefetchBrowserLostError(bridge.LostError(), cache.Len()); err != nil {
+		return err
 	}
 	if err := prefetchResultError(stats, cache.Len()); err != nil {
 		return err
