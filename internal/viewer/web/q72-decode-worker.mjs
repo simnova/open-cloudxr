@@ -50,6 +50,20 @@ export function deriveHevcCodec(hvcc) {
   return `hvc1.${spaceStr}${profile}.${hex}.L${level}.${tier ? "H" : "B"}0`;
 }
 
+// Byte-exact hvcC comparison. The codec string above carries only profile,
+// compatibility, tier and level, so two hvcC blobs with different SPS/PPS
+// (e.g. another raster at the same level from a restarted encoder) derive
+// the same string; the decoder must still be reconfigured with the new
+// description when the bytes differ.
+export function hvccBytesEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 // ---- Buffered chunk handling: retain remainder, never silently discard ----
 // Exact mirror of q72-viewer.mjs ChunkBuffer, with an injectable clock so all
 // deadlines use the synced Window clock inside the worker.
@@ -214,6 +228,7 @@ export class DecodeWorkerEngine {
     this.decoders = [null, null];
     this.configured = [false, false];
     this.configCodec = [null, null];
+    this.configHvcc = [null, null]; // hvcC bytes last configured per eye (copy)
     this.pendingDecode = [new Map(), new Map()]; // ts(us poseSeq) -> header, bounded
     this.keyHvcc = [new Map(), new Map()]; // poseSeq -> hvcc for paired-key config
     this.decodedCount = [0, 0];
@@ -456,7 +471,11 @@ export class DecodeWorkerEngine {
       try {
         const dec = this._ensureDecoder(h.eye);
         if (!dec) throw new Error("VideoDecoder unavailable in worker");
-        if (!this.configured[h.eye] || this.configCodec[h.eye] !== codec) {
+        if (
+          !this.configured[h.eye] ||
+          this.configCodec[h.eye] !== codec ||
+          !hvccBytesEqual(this.configHvcc[h.eye], hvcc)
+        ) {
           dec.configure({
             codec,
             description: hvcc,
@@ -466,6 +485,7 @@ export class DecodeWorkerEngine {
           });
           this.configured[h.eye] = true;
           this.configCodec[h.eye] = codec;
+          this.configHvcc[h.eye] = hvcc.slice();
           this.reconfigs++;
           didReconfigure = true;
         }
@@ -481,6 +501,8 @@ export class DecodeWorkerEngine {
           }
         }
         this.configured[h.eye] = false;
+        this.configCodec[h.eye] = null;
+        this.configHvcc[h.eye] = null;
         this._postEvent("drop", {
           eye: h.eye,
           poseSeq: h.poseSeq,
@@ -556,6 +578,8 @@ export class DecodeWorkerEngine {
     }
     this.decoders[eye] = dec;
     this.configured[eye] = false;
+    this.configCodec[eye] = null;
+    this.configHvcc[eye] = null;
     return dec;
   }
 
@@ -569,6 +593,8 @@ export class DecodeWorkerEngine {
     // (error callback != closed); reset clears queues deterministically.
     this.pendingDecode[eye].clear();
     this.configured[eye] = false;
+    this.configCodec[eye] = null;
+    this.configHvcc[eye] = null;
     this._setNeedKey();
     try {
       this.decoders[eye]?.reset();
