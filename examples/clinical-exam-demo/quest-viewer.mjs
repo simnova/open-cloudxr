@@ -617,6 +617,47 @@ export function buildAmStartArgs(serial, viewerUrl) {
   ];
 }
 
+// `adb shell am start` can print errors and still exit 0, so its output is
+// the only signal that the browser actually opened. Any trimmed line
+// starting with "Error" (stdout or stderr) is a failure. "Warning:" lines
+// are not failures — e.g. the intent was delivered to the already-running
+// browser instance. Device text is redacted before it is shown/recorded.
+// The "Error:"/"Warning:" prefix is kept apart from redactToken: passed
+// whole, such a line containing "?token=" parses as a URL with that scheme
+// and gets mangled/lowercased; the remainder is still passed through
+// redactToken, which strips token/access_token params and userinfo.
+function redactDeviceLine(line) {
+  const m = /^(?:Error|Warning):\s+/.exec(line);
+  if (!m) return redactToken(line);
+  return m[0] + redactToken(line.slice(m[0].length));
+}
+
+export function checkAmStartOutput(out, warnings) {
+  const errors = [];
+  const foundWarnings = [];
+  for (const stream of [out?.stdout ?? "", out?.stderr ?? ""]) {
+    for (const rawLine of String(stream).split("\n")) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (line.startsWith("Error")) {
+        errors.push(redactDeviceLine(line));
+      } else if (
+        line.startsWith("Warning:") ||
+        line.startsWith("Activity not started, intent has been delivered")
+      ) {
+        foundWarnings.push(redactDeviceLine(line));
+      }
+    }
+  }
+  if (errors.length > 0) {
+    throw new Error(
+      `Quest Browser did not open: ${errors.join("; ")}; ` +
+        `check that ${BROWSER_PKG} is installed and enabled`,
+    );
+  }
+  warnings.push(...foundWarnings);
+}
+
 // ------------------------------------------------------------------ plan + main
 
 export function validateOptions(opts) {
@@ -712,7 +753,8 @@ export async function planView(opts, deps = {}) {
       await execFn(adb, buildReverseArgs(serial, spec));
     }
     commands.push([adb, ...buildAmStartArgs(serial, viewerUrl)]);
-    await execFn(adb, buildAmStartArgs(serial, viewerUrl));
+    const amOut = await execFn(adb, buildAmStartArgs(serial, viewerUrl));
+    checkAmStartOutput(amOut, warnings);
   } else {
     // Dry run still resolves the serial/direction when adb answers, but
     // never executes mutating commands. Unavailable adb -> placeholder.
