@@ -113,15 +113,21 @@ func TestLogEncoderStartupReport(t *testing.T) {
 		return slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
 
-	// A synthetic fallback reaches the logger at warning level.
+	// Real report forms: the synthetic encoder, and a lower-priority encoder.
+	fallback := "cross-platform synthetic encoder: backend=software raster=64x64 fps=72 bitrate_bps=[1 2] gop=72 (synthetic test-double; no GPU renderer on this platform)"
 	var buf bytes.Buffer
-	fallback := "synthetic [detected backend failed (ffmpeg: no GPU); fell back to synthetic: hevc_nvenc init failed]"
-	logEncoderStartupReport(newLogger(&buf), fallback)
-	if !strings.Contains(buf.String(), "level=WARN") {
-		t.Fatalf("synthetic fallback must log at WARN, got:\n%s", buf.String())
-	}
-	if !strings.Contains(buf.String(), fallback) {
-		t.Fatalf("synthetic fallback report must reach the logger, got:\n%s", buf.String())
+	for _, report := range []string{
+		fallback,
+		"ffmpeg hevc: backend=libx265 [ffmpeg=/usr/bin/ffmpeg; rejected hevc_nvenc: no GPU]",
+	} {
+		buf.Reset()
+		logEncoderStartupReport(newLogger(&buf), report)
+		if !strings.Contains(buf.String(), "level=WARN") {
+			t.Fatalf("must log at WARN, got:\n%s", buf.String())
+		}
+		if !strings.Contains(buf.String(), report) {
+			t.Fatalf("report must reach the logger, got:\n%s", buf.String())
+		}
 	}
 
 	// An ordinary report reaches the logger at info level.

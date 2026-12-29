@@ -125,14 +125,15 @@ func advertisedWebTransportURL(ip net.IP, wtAddr string) string {
 
 // logEncoderStartupReport logs the encoder's StartupReport after a
 // successful encoder.Open so the selected backend is visible to the
-// operator. A synthetic fallback (Linux/Windows test-double) is logged
-// at warning level so serve --test-pattern never silently runs on it;
-// any other report is informational. An empty report logs nothing.
+// operator. The synthetic test-double (Linux/Windows) is logged at warning
+// level whatever led to it, so serve --test-pattern never silently runs on
+// it; so is a backend used because a better one was rejected. Any other
+// report is informational. An empty report logs nothing.
 func logEncoderStartupReport(logger *slog.Logger, report string) {
 	if logger == nil || strings.TrimSpace(report) == "" {
 		return
 	}
-	if strings.Contains(report, "fell back to synthetic") {
+	if strings.Contains(report, "synthetic") || strings.Contains(report, "; rejected ") {
 		logger.Warn("encoder startup report", "report", report)
 		return
 	}
