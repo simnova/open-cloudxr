@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -570,7 +571,9 @@ func runServe(args []string) error {
 	}
 	if *replayTrace != "" {
 		meta, samples, loadErr := transport.LoadTrace(*replayTrace)
-		if loadErr != nil {
+		if loadErr != nil && errors.Is(loadErr, transport.ErrTraceTruncated) {
+			fmt.Fprintf(os.Stderr, "warning: --replay-trace %s is truncated; recovered %d samples (continuing with incomplete trace)\n", *replayTrace, len(samples))
+		} else if loadErr != nil {
 			_ = srv.Shutdown(context.Background())
 			return fmt.Errorf("load --replay-trace: %w", loadErr)
 		}
