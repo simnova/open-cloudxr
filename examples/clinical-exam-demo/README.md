@@ -52,14 +52,14 @@ Prerequisites you install yourself first: an **arm64 Mac**, **Homebrew**,
 and the **Xcode command line tools** (`xcode-select --install`).
 
 Setup then installs anything missing automatically with Homebrew:
-Node.js 22+ (with npm), Go 1.26, `uv` (which provides standalone Python
+Node.js 22+ (with pnpm), Go 1.26, `uv` (which provides standalone Python
 3.13 environments), `ffmpeg`, `adb`, `espeak-ng`, `llama.cpp`, and Chrome.
 Set `DEMO_NO_BREW=1` to disable Homebrew installs (missing tools then fail
 loudly instead of being installed).
 
 Setup downloads **≈2.93 GB of pinned model files** (see
 `demo-models.json`: the Qwen3 LLM, MLX Whisper, and Kokoro voices) plus
-script/npm/Python dependencies, and copies the pinned assets in `assets/`
+script/pnpm/Python dependencies, and copies the pinned assets in `assets/`
 into the runtime locations: actor GLBs and `.cxrhair` grooms, equipment
 GLBs, and the bundled strand-hair modules. Hashes are pinned in
 `assets/sha256.json`; terms are in `assets/NOTICE.md`. **No OpenClinXR
