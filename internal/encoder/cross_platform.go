@@ -12,8 +12,8 @@ package encoder
 //
 // Backend priority (highest first): NVIDIA NVENC (hevc_nvenc) -> Linux
 // VA-API (hevc_vaapi) -> Intel QSV (hevc_qsv) -> software libx265 -> pure-Go
-// synthetic test-double (used when ffmpeg is unavailable, or when a
-// detected hardware encoder fails to initialise at runtime).
+// synthetic test-double (used when ffmpeg is unavailable, or when none of the
+// listed encoders works on this machine; see ffmpeg_probe.go).
 
 import (
 	"context"
@@ -24,7 +24,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 )
 
 // errSessionClosed is returned by cross-platform engines after Close. Its
@@ -133,20 +132,32 @@ func ParseFFmpegEncoders(out string) map[string]bool {
 // SelectBackend picks the highest-priority backend whose ffmpeg encoder name
 // is present in available. It returns BackendSoftware when none match.
 func SelectBackend(available map[string]bool) Backend {
-	for _, b := range backendPriority {
-		if available[b.ffmpegEncoderName()] {
-			return b
-		}
+	if listed := listedBackends(available); len(listed) > 0 {
+		return listed[0]
 	}
 	return BackendSoftware
 }
 
-// BackendInfo describes the detected cross-platform encode backend.
+// listedBackends returns every backend whose ffmpeg encoder name is present in
+// available, highest priority first.
+func listedBackends(available map[string]bool) []Backend {
+	var listed []Backend
+	for _, b := range backendPriority {
+		if available[b.ffmpegEncoderName()] {
+			listed = append(listed, b)
+		}
+	}
+	return listed
+}
+
+// BackendInfo describes the cross-platform encode backend. detect fills it from
+// the encoder list alone; firstWorking then settles on an encoder that works.
 type BackendInfo struct {
 	Backend    Backend
 	FFmpegPath string // resolved ffmpeg binary ("" when unavailable)
 	Encoders   map[string]bool
-	Detail     string // human-readable detection summary / fallback reason
+	Detail     string            // human-readable detection summary, rejections, fallback reason
+	Rejected   []RejectedBackend // listed encoders that did not work, in the order tried
 }
 
 // backendDetector abstracts ffmpeg discovery so tests can inject fakes.
@@ -159,12 +170,14 @@ func defaultBackendDetector() backendDetector {
 	return backendDetector{lookPath: exec.LookPath, listEncoders: probeFFmpegEncoders}
 }
 
-// probeFFmpegEncoders runs `ffmpeg -hide_banner -encoders` (bounded to 5s)
+// probeFFmpegEncoders runs `ffmpeg -hide_banner -encoders` (bounded by encoderListTimeout)
 // and parses the encoder list.
 func probeFFmpegEncoders(ffmpegPath string) (map[string]bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), encoderListTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, ffmpegPath, "-hide_banner", "-encoders").Output()
+	cmd := exec.CommandContext(ctx, ffmpegPath, "-hide_banner", "-encoders")
+	cmd.WaitDelay = probeReapGrace
+	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("ffmpeg -encoders: %w", err)
 	}
@@ -730,10 +743,9 @@ func (e *syntheticEncoder) startupReport() string {
 // --- crossSession: platform-neutral session core for !darwin ---
 
 type crossSession struct {
-	cfg      Config
-	info     BackendInfo
-	fallback string // non-empty when a detected ffmpeg backend failed and we fell back
-	engine   pairEncoder
+	cfg    Config
+	info   BackendInfo
+	engine pairEncoder
 
 	mu     sync.Mutex
 	closed bool
@@ -750,36 +762,23 @@ func openCrossPlatformWithDetector(cfg Config, onFrame FrameHandler, det backend
 	if onFrame == nil {
 		return nil, errors.New("encoder: frame handler is required")
 	}
-	info := det.detect()
-	if info.Backend == BackendSoftware {
-		eng, err := newSyntheticEncoder(cfg, BackendSoftware, onFrame)
-		if err != nil {
-			return nil, err
-		}
-		return &crossSession{cfg: cfg, info: info, engine: eng}, nil
+	var ff *ffmpegEncoder
+	info := det.detect().firstWorking(cfg, func(candidate BackendInfo) (err error) {
+		ff, err = newFFmpegEncoder(cfg, candidate, onFrame)
+		return err
+	})
+	if info.Backend != BackendSoftware {
+		return &crossSession{cfg: cfg, info: info, engine: ff}, nil
 	}
-	ff, err := newFFmpegEncoder(cfg, info, onFrame)
+	eng, err := newSyntheticEncoder(cfg, BackendSoftware, onFrame)
 	if err != nil {
-		// Detected but unusable at runtime (e.g. encoder listed but no GPU):
-		// fall back to the synthetic test-double rather than failing Open.
-		eng, serr := newSyntheticEncoder(cfg, BackendSoftware, onFrame)
-		if serr != nil {
-			return nil, serr
-		}
-		info.Backend = BackendSoftware
-		return &crossSession{cfg: cfg, info: info, fallback: err.Error(), engine: eng}, nil
+		return nil, err
 	}
-	return &crossSession{cfg: cfg, info: info, engine: ff}, nil
+	return &crossSession{cfg: cfg, info: info, engine: eng}, nil
 }
 
 func (s *crossSession) startupReport() string {
-	report := s.engine.startupReport()
-	if s.fallback != "" {
-		report += fmt.Sprintf(" [detected backend failed (%s); fell back to synthetic: %s]", s.info.Detail, s.fallback)
-	} else {
-		report += " [" + s.info.Detail + "]"
-	}
-	return report
+	return s.engine.startupReport() + " [" + s.info.Detail + "]"
 }
 
 func (s *crossSession) submitPair(pairID uint64, ptsMicros int64) error {

@@ -16,6 +16,7 @@ import {
   selectLlm,
   selectTts,
 } from "./clinic-profile.mjs";
+import { selectSttService } from "./start-clinic.mjs";
 
 const execFileAsync = promisify(execFile);
 const DEMO_DIR = dirname(fileURLToPath(import.meta.url));
@@ -43,6 +44,7 @@ export const SUPERVISOR_FILES = Object.freeze([
   "vendor.mjs",
 ]);
 export const DEFAULT_WHISPER_MODEL = "mlx-community/whisper-base.en-mlx";
+export const DEFAULT_PARAKEET_MODEL = "mlx-community/parakeet-tdt-0.6b-v3";
 // Staged runtime copies of the pinned bundles in assets/sha256.json, as
 // staged by demo-assets.mjs: actors/*.glb -> public/actors/{patient,nurse}.glb,
 // equipment/* -> public/xr-assets/medical-equipment/*,
@@ -273,6 +275,41 @@ export function findWhisperModel({ demoDir = DEMO_DIR, env = process.env, exists
   return null;
 }
 
+// The Parakeet model id/path the supervisor will load, mirroring
+// stt-parakeet.py resolve_model_id: PARAKEET_MODEL, then STT_MODEL_PATH,
+// then STT_MODEL, then the default repo. The first non-empty value wins;
+// there is no fallback to a later variable when it is missing locally,
+// because the clinic runs with HF_HUB_OFFLINE=1.
+export function resolveParakeetModelId(env = process.env) {
+  if (s(env?.PARAKEET_MODEL)) return { value: s(env.PARAKEET_MODEL), envVar: "PARAKEET_MODEL" };
+  if (s(env?.STT_MODEL_PATH)) return { value: s(env.STT_MODEL_PATH), envVar: "STT_MODEL_PATH" };
+  if (s(env?.STT_MODEL)) return { value: s(env.STT_MODEL), envVar: "STT_MODEL" };
+  return { value: DEFAULT_PARAKEET_MODEL, envVar: "default" };
+}
+
+// Locate the Parakeet model the supervisor will load: the resolved id/path
+// as a local directory, or as a Hugging Face cache snapshot for that repo.
+// Read-only (exists/readdir only): the doctor downloads nothing.
+export function findParakeetModel({ demoDir = DEMO_DIR, env = process.env, exists = existsSync, readdir = readdirSync } = {}) {
+  const ok = (p) => { try { return !!exists(p); } catch { return false; } };
+  const { value: model, envVar } = resolveParakeetModelId(env);
+  const localPath = resolveDemoPath(demoDir, model);
+  const localSource = envVar === "default" ? model : `${envVar}=${model}`;
+  const looksLocal = isAbsolute(model) || model.startsWith(".") || model.startsWith("/");
+  if (looksLocal) {
+    return ok(localPath) ? { path: localPath, source: localSource } : null;
+  }
+  if (ok(localPath)) return { path: localPath, source: localSource };
+  const cacheDir = join(hfHubRoot(env), `models--${model.replace(/\//g, "--")}`, "snapshots");
+  let snapshots = [];
+  try { snapshots = readdir(cacheDir); } catch { return null; }
+  for (const id of snapshots || []) {
+    const dir = join(cacheDir, id);
+    if (ok(dir)) return { path: dir, source: `HF cache ${model}` };
+  }
+  return null;
+}
+
 export function isPortFree(port, host = "127.0.0.1") {
   return new Promise((resolve) => {
     const server = createServer();
@@ -377,11 +414,30 @@ export async function runDoctor(opts = {}) {
       "Set DEMO_PROFILE=auto|high|balanced|light, or override CLINIC_RASTER (1680/1792/2048/2176), CLINIC_BITRATE (8-60) or CLINIC_HOST_HZ (60/72/90) explicitly.");
   }
 
-  const missingFiles = SUPERVISOR_FILES.filter((f) => {
+  // Check the STT service the clinic will actually start: reuse
+  // start-clinic's own selection (CLINIC_STT_BACKEND, whisper by default)
+  // instead of always requiring stt-mlx.py. An unknown backend is a failed
+  // check carrying selectSttService's message, never a thrown doctor.
+  let sttSelection = null;
+  let sttError = "";
+  try {
+    sttSelection = selectSttService(env);
+  } catch (err) {
+    sttError = err.message;
+  }
+  if (sttError) {
+    add("stt-selection", "STT backend selection", "fail", sttError,
+      'Set CLINIC_STT_BACKEND="whisper" or CLINIC_STT_BACKEND="parakeet" (see start-clinic.mjs). The doctor downloads nothing and starts nothing.');
+  }
+  const isParakeetStt = !!sttSelection && sttSelection.script === "stt-parakeet.py";
+  const supervisorFiles = sttSelection
+    ? SUPERVISOR_FILES.map((f) => (f === "stt-mlx.py" ? sttSelection.script : f))
+    : SUPERVISOR_FILES;
+  const missingFiles = supervisorFiles.filter((f) => {
     try { return !exists(join(demoDir, f)); } catch { return true; }
   });
   add("supervisor-files", "Supervisor files (start-clinic paths)", missingFiles.length ? "fail" : "pass",
-    missingFiles.length ? `missing: ${missingFiles.join(", ")}` : SUPERVISOR_FILES.join(", "),
+    missingFiles.length ? `missing: ${missingFiles.join(", ")}` : supervisorFiles.join(", "),
     "Run the doctor from the provisioned demo directory and restore missing files from this checkout (see README setup). The doctor downloads nothing.");
 
   const hostPath = resolveDemoPath(demoDir, s(env.CLINIC_HOST_BIN) || "../../bin/opencloudxr");
@@ -392,7 +448,9 @@ export async function runDoctor(opts = {}) {
   const sttPython = resolveDemoPath(demoDir, s(env.CLINIC_STT_PYTHON) || ".venv-mlx/bin/python");
   add("stt-python", "STT Python (.venv-mlx)", executable(sttPython) ? "pass" : "fail",
     sttPython,
-    "Provision the demo venv (uv venv .venv-mlx + requirements-mlx.txt, see STT-MLX.md) or set CLINIC_STT_PYTHON to a python with mlx-whisper.");
+    isParakeetStt
+      ? "Provision the demo venv (uv venv .venv-mlx + requirements-mlx.txt, see STT-MLX.md) or set CLINIC_STT_PYTHON to a python with parakeet-mlx."
+      : "Provision the demo venv (uv venv .venv-mlx + requirements-mlx.txt, see STT-MLX.md) or set CLINIC_STT_PYTHON to a python with mlx-whisper.");
 
   let ttsSelection = null;
   let ttsError = "";
@@ -441,28 +499,40 @@ export async function runDoctor(opts = {}) {
     kokoroComplete ? `${kokoroDir} complete (kokoro-v1_0.safetensors + voices/af_heart + voices/am_adam)` : `${kokoroDir} incomplete or missing`,
     "Run make demo-setup from the repository root to provision the missing local models. Or provision .models/kokoro-8bit with kokoro-v1_0.safetensors and voices/{af_heart,am_adam}.safetensors (see SPEECH.md), or keep the legacy Kokoro venv working.");
 
-  const whisper = findWhisperModel({ demoDir, env, exists, readdir });
-  const whisperRepo = s(env.STT_MODEL) || DEFAULT_WHISPER_MODEL;
-  let whisperDetail;
-  if (whisper) {
-    whisperDetail = `${whisper.path} [${whisper.source}]`;
+  if (isParakeetStt) {
+    // Parakeet selected: a missing Whisper model is not a failure. Look for
+    // the Parakeet model read-only (local dir or HF cache snapshot); the
+    // clinic runs with HF_HUB_OFFLINE=1, so a missing model cannot be
+    // downloaded at startup and the doctor downloads nothing either.
+    const parakeet = findParakeetModel({ demoDir, env, exists, readdir });
+    const parakeetRepo = resolveParakeetModelId(env).value;
+    add("parakeet-model", "Parakeet STT model (parakeet-tdt-0.6b-v3)", parakeet ? "pass" : "fail",
+      parakeet ? `${parakeet.path} [${parakeet.source}]` : `no local model found for ${parakeetRepo}`,
+      `Pre-download ${parakeetRepo} once into a local directory or the Hugging Face cache while online, or copy it to a local directory and set PARAKEET_MODEL, STT_MODEL_PATH, or STT_MODEL to that directory: start-clinic.mjs runs with HF_HUB_OFFLINE=1, so the model must already be present locally and cannot be downloaded at startup. The doctor downloads nothing.`);
   } else {
-    const localDir = join(demoDir, ".models", "whisper-base.en-mlx");
-    let localMissing = [];
-    try {
-      if (exists(localDir)) {
-        localMissing = LOCAL_WHISPER_REQUIRED_FILES.filter((f) => {
-          try { return !exists(join(localDir, f)); } catch { return true; }
-        });
-      }
-    } catch { localMissing = []; }
-    whisperDetail = localMissing.length
-      ? `.models/whisper-base.en-mlx incomplete (missing: ${localMissing.join(", ")}); no complete model found for ${whisperRepo}`
-      : `no local model found for ${whisperRepo}`;
+    const whisper = findWhisperModel({ demoDir, env, exists, readdir });
+    const whisperRepo = s(env.STT_MODEL) || DEFAULT_WHISPER_MODEL;
+    let whisperDetail;
+    if (whisper) {
+      whisperDetail = `${whisper.path} [${whisper.source}]`;
+    } else {
+      const localDir = join(demoDir, ".models", "whisper-base.en-mlx");
+      let localMissing = [];
+      try {
+        if (exists(localDir)) {
+          localMissing = LOCAL_WHISPER_REQUIRED_FILES.filter((f) => {
+            try { return !exists(join(localDir, f)); } catch { return true; }
+          });
+        }
+      } catch { localMissing = []; }
+      whisperDetail = localMissing.length
+        ? `.models/whisper-base.en-mlx incomplete (missing: ${localMissing.join(", ")}); no complete model found for ${whisperRepo}`
+        : `no local model found for ${whisperRepo}`;
+    }
+    add("whisper-model", "Whisper STT model (whisper-base.en-mlx)", whisper ? "pass" : "fail",
+      whisperDetail,
+      `Run make demo-setup from the repository root to provision the missing local models, including .models/whisper-base.en-mlx with both weights.npz and config.json. Or pre-fetch ${whisperRepo} into the local HF cache (see STT-MLX.md), or copy it to .models/whisper-base.en-mlx and set STT_MODEL_PATH=.models/whisper-base.en-mlx. Runtime stays offline.`);
   }
-  add("whisper-model", "Whisper STT model (whisper-base.en-mlx)", whisper ? "pass" : "fail",
-    whisperDetail,
-    `Run make demo-setup from the repository root to provision the missing local models, including .models/whisper-base.en-mlx with both weights.npz and config.json. Or pre-fetch ${whisperRepo} into the local HF cache (see STT-MLX.md), or copy it to .models/whisper-base.en-mlx and set STT_MODEL_PATH=.models/whisper-base.en-mlx. Runtime stays offline.`);
 
   const missingStaged = STAGED_BUNDLED_FILES.filter((f) => {
     try { return !exists(join(demoDir, f)); } catch { return true; }

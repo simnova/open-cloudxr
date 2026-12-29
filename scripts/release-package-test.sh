@@ -172,6 +172,71 @@ check_contains "$NOTES_RC" 'Metal scene loader rejects' 'v9.9.9-rc.1 notes conta
 check_not_contains "$NOTES_RC" '90 Hz Pareto-frontier streaming engine' 'v9.9.9-rc.1 notes contain no text from another version ([0.2.0])'
 check_not_contains "$NOTES_RC" 'First alpha release' 'v9.9.9-rc.1 notes do not say First alpha release'
 
+printf '\n== empty changelog sections ==\n'
+check_empty_section_fails() {
+	# check_empty_section_fails <label> <tag> <changelog>
+	local label="$1" tag="$2" changelog="$3"
+	local out="$TMP_DIR/notes-empty-section.md"
+	local err="$TMP_DIR/notes-empty-section.err"
+	rm -f "$out" "$err"
+	if bash "$SCRIPT" notes "$tag" "$out" "$changelog" 2>"$err"; then
+		fail "$label exits non-zero"
+	else
+		pass "$label exits non-zero"
+	fi
+	check_contains "$err" "empty changelog section for $tag" "$label prints the empty changelog section message"
+	if [ -e "$out" ]; then
+		fail "$label leaves no output file"
+	else
+		pass "$label leaves no output file"
+	fi
+}
+
+printf '## [1.2.3] - 2026-12-01\n' > "$TMP_DIR/changelog-empty-final.md"
+check_empty_section_fails "empty final section" "v1.2.3" "$TMP_DIR/changelog-empty-final.md"
+
+printf '## [1.2.3] - 2026-12-01\n\n   \n\t \n' > "$TMP_DIR/changelog-blank.md"
+check_empty_section_fails "section with only blank lines or whitespace" "v1.2.3" "$TMP_DIR/changelog-blank.md"
+
+printf '## [1.2.3] - 2026-12-01\n\n### Added\n\n### Fixed\n' > "$TMP_DIR/changelog-subheadings.md"
+check_empty_section_fails "section with only sub-headings" "v1.2.3" "$TMP_DIR/changelog-subheadings.md"
+
+printf '## [1.2.3] - 2026-12-01\n\n## [1.2.2] - 2026-11-01\n\n- Old change\n' > "$TMP_DIR/changelog-empty-before-next.md"
+check_empty_section_fails "empty section followed by another version" "v1.2.3" "$TMP_DIR/changelog-empty-before-next.md"
+
+printf '## [Unreleased]\n\n## [1.0.0] - 2026-01-01\n\n- Old change\n' > "$TMP_DIR/changelog-empty-unreleased.md"
+check_empty_section_fails "prerelease falling back to empty [Unreleased]" "v1.2.3-rc.1" "$TMP_DIR/changelog-empty-unreleased.md"
+
+printf '## [Unreleased]\n\n- Unreleased change\n\n## [1.2.3-rc.1] - 2026-12-01\n\n' > "$TMP_DIR/changelog-empty-prerelease.md"
+check_empty_section_fails "prerelease with empty own section" "v1.2.3-rc.1" "$TMP_DIR/changelog-empty-prerelease.md"
+
+printf '## [1.2.3] - 2026-12-01\n\n- One change\n' > "$TMP_DIR/changelog-one-bullet.md"
+NOTES_ONE_BULLET="$TMP_DIR/notes-one-bullet.md"
+if bash "$SCRIPT" notes v1.2.3 "$NOTES_ONE_BULLET" "$TMP_DIR/changelog-one-bullet.md"; then
+	pass "section with one bullet exits 0"
+else
+	fail "section with one bullet exits 0"
+fi
+check_contains "$NOTES_ONE_BULLET" 'One change' 'section with one bullet is in the notes'
+
+printf '## [1.2.3] - 2026-12-01\n\nJust one prose line.\n' > "$TMP_DIR/changelog-one-prose.md"
+NOTES_ONE_PROSE="$TMP_DIR/notes-one-prose.md"
+if bash "$SCRIPT" notes v1.2.3 "$NOTES_ONE_PROSE" "$TMP_DIR/changelog-one-prose.md"; then
+	pass "section with one prose line exits 0"
+else
+	fail "section with one prose line exits 0"
+fi
+check_contains "$NOTES_ONE_PROSE" 'Just one prose line.' 'section with one prose line is in the notes'
+
+printf '## [1.2.3] - 2026-12-01\n\n### Added\n\n- One change\n' > "$TMP_DIR/changelog-subheading-bullet.md"
+NOTES_SUBHEADING_BULLET="$TMP_DIR/notes-subheading-bullet.md"
+if bash "$SCRIPT" notes v1.2.3 "$NOTES_SUBHEADING_BULLET" "$TMP_DIR/changelog-subheading-bullet.md"; then
+	pass "section with a sub-heading and a bullet exits 0"
+else
+	fail "section with a sub-heading and a bullet exits 0"
+fi
+check_contains "$NOTES_SUBHEADING_BULLET" 'One change' 'sub-heading with a bullet is in the notes'
+
 printf '\n== workflow ==\n'
 if grep -E 'tar .*THIRD_PARTY_LICENSES\.txt' "$WORKFLOW" >/dev/null 2>&1; then
 	pass "workflow tar command includes THIRD_PARTY_LICENSES.txt"

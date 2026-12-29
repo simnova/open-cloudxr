@@ -3,9 +3,13 @@ package main
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/pem"
+	"math/big"
 	"net"
 	"os"
 	"path/filepath"
@@ -1084,4 +1088,414 @@ func TestInitClinicCADaysLimit(t *testing.T) {
 			t.Fatalf("CA NotAfter %s overflowed into the past", ca.NotAfter)
 		}
 	})
+}
+
+// snapshotClinicPresent captures every clinic file that exists (data or
+// absence), so refusal tests can prove nothing changed even when the setup
+// deliberately removed or replaced a file.
+func snapshotClinicPresent(t *testing.T, dir string) map[string][]byte {
+	t.Helper()
+	snap := map[string][]byte{}
+	for _, name := range clinicFileNames {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			if errorsIsNotExist(err) {
+				continue
+			}
+			continue
+		}
+		snap[name] = append([]byte(nil), data...)
+	}
+	return snap
+}
+
+func errorsIsNotExist(err error) bool {
+	return os.IsNotExist(err)
+}
+
+func assertClinicPresentUnchanged(t *testing.T, dir string, before map[string][]byte) {
+	t.Helper()
+	after := snapshotClinicPresent(t, dir)
+	for _, name := range clinicFileNames {
+		bData, bOK := before[name]
+		aData, aOK := after[name]
+		if bOK != aOK {
+			t.Fatalf("%s presence changed: before=%v after=%v", name, bOK, aOK)
+		}
+		if bOK && !bytes.Equal(bData, aData) {
+			t.Fatalf("%s changed bytes", name)
+		}
+	}
+}
+
+func setupRenewLeafDir(t *testing.T) string {
+	t.Helper()
+	t.Setenv(transport.AdvertiseIPEnv, "")
+	dir := clinicDir(t)
+	_, stderr, err := runInitClinicCapture("--dir", dir,
+		"--dns", "clinic.test,mac-clinic.lan",
+		"--ip", "192.168.99.7,10.99.0.5",
+		"--advertise-ip", "192.168.99.10")
+	if err != nil {
+		t.Fatalf("setup init-clinic: %v (stderr: %s)", err, stderr)
+	}
+	return dir
+}
+
+func TestInitClinicRenewLeafKeepsCAAndTokensAndSANs(t *testing.T) {
+	dir := setupRenewLeafDir(t)
+	before := snapshotClinicFiles(t, dir)
+	oldCA := parseClinicCert(t, filepath.Join(dir, "ca.crt"))
+	oldLeaf := parseClinicCert(t, filepath.Join(dir, "server.crt"))
+
+	stdout, stderr, err := runInitClinicCapture("--dir", dir, "--renew-leaf",
+		"--leaf-days", "30",
+		"--dns", "new-clinic.test",
+		"--ip", "192.168.99.50",
+		"--advertise-ip", "192.168.99.60")
+	if err != nil {
+		t.Fatalf("--renew-leaf: %v (stderr: %s)", err, stderr)
+	}
+
+	after := snapshotClinicFiles(t, dir)
+	for _, name := range []string{"ca.crt", "ca.key", "session.token", "metrics.token"} {
+		if !bytes.Equal(before[name], after[name]) {
+			t.Fatalf("--renew-leaf changed %s, want byte-identical", name)
+		}
+	}
+	for _, name := range []string{"server.crt", "server.key"} {
+		if bytes.Equal(before[name], after[name]) {
+			t.Fatalf("--renew-leaf did not replace %s", name)
+		}
+	}
+	assertClinicMode(t, filepath.Join(dir, "server.crt"), 0o644)
+	assertClinicMode(t, filepath.Join(dir, "server.key"), 0o600)
+
+	newLeaf := parseClinicCert(t, filepath.Join(dir, "server.crt"))
+	newKey := parseClinicKey(t, filepath.Join(dir, "server.key"))
+	assertKeyMatchesCert(t, "server.key", newLeaf, newKey)
+	if err := newLeaf.CheckSignatureFrom(oldCA); err != nil {
+		t.Fatalf("new leaf not signed by old CA: %v", err)
+	}
+	verifyClinicLeaf(t, oldCA, newLeaf, "localhost")
+	verifyClinicLeaf(t, oldCA, newLeaf, "clinic.test")
+	verifyClinicLeaf(t, oldCA, newLeaf, "192.168.99.7")
+
+	for _, dns := range oldLeaf.DNSNames {
+		if !clinicCertHasDNS(newLeaf, dns) {
+			t.Fatalf("renewed leaf lost old DNS SAN %q (DNSNames=%v)", dns, newLeaf.DNSNames)
+		}
+	}
+	for _, ip := range oldLeaf.IPAddresses {
+		if !clinicCertHasIP(newLeaf, ip.String()) {
+			t.Fatalf("renewed leaf lost old IP SAN %s (IPAddresses=%v)", ip, newLeaf.IPAddresses)
+		}
+	}
+	if !clinicCertHasDNS(newLeaf, "new-clinic.test") {
+		t.Fatalf("renewed leaf missing new --dns SAN (DNSNames=%v)", newLeaf.DNSNames)
+	}
+	if !clinicCertHasIP(newLeaf, "192.168.99.50") {
+		t.Fatalf("renewed leaf missing new --ip SAN (IPAddresses=%v)", newLeaf.IPAddresses)
+	}
+	if !clinicCertHasIP(newLeaf, "192.168.99.60") {
+		t.Fatalf("renewed leaf missing new --advertise-ip SAN (IPAddresses=%v)", newLeaf.IPAddresses)
+	}
+	if !clinicCertHasIP(newLeaf, "192.168.99.10") {
+		t.Fatalf("renewed leaf lost original --advertise-ip SAN (IPAddresses=%v)", newLeaf.IPAddresses)
+	}
+
+	// Output must not instruct a CA reinstall and must leak no secret.
+	combined := stdout + stderr
+	for _, secret := range []string{
+		string(before["session.token"]), string(before["metrics.token"]),
+		string(before["ca.key"]), string(after["server.key"]),
+	} {
+		if secret != "" && strings.Contains(combined, secret) {
+			t.Fatal("--renew-leaf output leaked a token or private key")
+		}
+	}
+	if strings.Contains(combined, "BEGIN PRIVATE KEY") {
+		t.Fatal("--renew-leaf output leaked PEM private-key material")
+	}
+	lower := strings.ToLower(combined)
+	if strings.Contains(lower, "install a certificate") || strings.Contains(lower, "reinstall") || strings.Contains(lower, "copy only ca.crt") {
+		t.Fatalf("--renew-leaf output must not tell operator to reinstall the CA:\n%s", combined)
+	}
+	if !strings.Contains(stdout, filepath.Join(dir, "server.crt")) {
+		t.Fatalf("renew summary missing server.crt path:\n%s", stdout)
+	}
+}
+
+func TestInitClinicRenewLeafClampsToCAExpiry(t *testing.T) {
+	t.Setenv(transport.AdvertiseIPEnv, "")
+	dir := clinicDir(t)
+	_, stderr, err := runInitClinicCapture("--dir", dir, "--ca-days", "10", "--leaf-days", "5")
+	if err != nil {
+		t.Fatalf("setup init-clinic: %v (stderr: %s)", err, stderr)
+	}
+	before := snapshotClinicFiles(t, dir)
+	ca := parseClinicCert(t, filepath.Join(dir, "ca.crt"))
+
+	stdout, stderr, err := runInitClinicCapture("--dir", dir, "--renew-leaf", "--leaf-days", "90")
+	if err != nil {
+		t.Fatalf("--renew-leaf clamped: %v (stderr: %s)", err, stderr)
+	}
+	leaf := parseClinicCert(t, filepath.Join(dir, "server.crt"))
+	if leaf.NotAfter.After(ca.NotAfter) {
+		t.Fatalf("renewed leaf outlives CA: leaf %s CA %s", leaf.NotAfter, ca.NotAfter)
+	}
+	if !leaf.NotAfter.Equal(ca.NotAfter) {
+		t.Fatalf("clamped leaf expiry = %s, want CA expiry %s", leaf.NotAfter, ca.NotAfter)
+	}
+	wantDate := ca.NotAfter.UTC().Format(time.RFC3339)
+	if !strings.Contains(stdout, wantDate) {
+		t.Fatalf("clamped renew output missing actual expiry %q:\n%s", wantDate, stdout)
+	}
+	after := snapshotClinicFiles(t, dir)
+	for _, name := range []string{"ca.crt", "ca.key", "session.token", "metrics.token"} {
+		if !bytes.Equal(before[name], after[name]) {
+			t.Fatalf("clamped renew changed %s", name)
+		}
+	}
+	verifyClinicLeaf(t, ca, leaf, "localhost")
+}
+
+func writeExpiredClinicCA(t *testing.T, dir string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(12345),
+		Subject:               pkix.Name{Organization: []string{"opencloudxr"}, CommonName: "expired clinic CA"},
+		NotBefore:             now.Add(-48 * time.Hour),
+		NotAfter:              now.Add(-24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		MaxPathLen:            0,
+		MaxPathLenZero:        true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM, err := marshalClinicKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ca.crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ca.key"), keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInitClinicRenewLeafRefusalsLeaveFilesUnchanged(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(t *testing.T, dir string)
+		args    func(dir string) []string
+		wantErr []string
+	}{
+		{
+			name:    "renew-leaf with force",
+			args:    func(dir string) []string { return []string{"--dir", dir, "--renew-leaf", "--force"} },
+			wantErr: []string{"--renew-leaf", "--force"},
+		},
+		{
+			name:    "renew-leaf with explicit ca-days",
+			args:    func(dir string) []string { return []string{"--dir", dir, "--renew-leaf", "--ca-days", "825"} },
+			wantErr: []string{"--renew-leaf", "--ca-days"},
+		},
+		{
+			name: "missing ca.crt",
+			mutate: func(t *testing.T, dir string) {
+				t.Helper()
+				if err := os.Remove(filepath.Join(dir, "ca.crt")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			args:    func(dir string) []string { return []string{"--dir", dir, "--renew-leaf"} },
+			wantErr: []string{"ca.crt", "missing"},
+		},
+		{
+			name: "missing ca.key",
+			mutate: func(t *testing.T, dir string) {
+				t.Helper()
+				if err := os.Remove(filepath.Join(dir, "ca.key")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			args:    func(dir string) []string { return []string{"--dir", dir, "--renew-leaf"} },
+			wantErr: []string{"ca.key", "missing"},
+		},
+		{
+			name: "ca.key mismatches ca.crt",
+			mutate: func(t *testing.T, dir string) {
+				t.Helper()
+				data := mustReadClinic(t, filepath.Join(dir, "server.key"))
+				if err := os.WriteFile(filepath.Join(dir, "ca.key"), data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			args:    func(dir string) []string { return []string{"--dir", dir, "--renew-leaf"} },
+			wantErr: []string{"does not match"},
+		},
+		{
+			name: "ca.crt is not a CA",
+			mutate: func(t *testing.T, dir string) {
+				t.Helper()
+				leaf := mustReadClinic(t, filepath.Join(dir, "server.crt"))
+				key := mustReadClinic(t, filepath.Join(dir, "server.key"))
+				if err := os.WriteFile(filepath.Join(dir, "ca.crt"), leaf, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "ca.key"), key, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			args:    func(dir string) []string { return []string{"--dir", dir, "--renew-leaf"} },
+			wantErr: []string{"not a CA"},
+		},
+		{
+			name: "expired CA",
+			mutate: func(t *testing.T, dir string) {
+				t.Helper()
+				writeExpiredClinicCA(t, dir)
+			},
+			args:    func(dir string) []string { return []string{"--dir", dir, "--renew-leaf"} },
+			wantErr: []string{"expired", "--force", "headset reinstall"},
+		},
+		{
+			name: "missing server.crt",
+			mutate: func(t *testing.T, dir string) {
+				t.Helper()
+				if err := os.Remove(filepath.Join(dir, "server.crt")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			args:    func(dir string) []string { return []string{"--dir", dir, "--renew-leaf"} },
+			wantErr: []string{"server.crt", "missing"},
+		},
+		{
+			name: "unreadable server.crt",
+			mutate: func(t *testing.T, dir string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(dir, "server.crt"), []byte("not a pem"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			args:    func(dir string) []string { return []string{"--dir", dir, "--renew-leaf"} },
+			wantErr: []string{"server.crt"},
+		},
+		{
+			name:    "public --ip rejected",
+			args:    func(dir string) []string { return []string{"--dir", dir, "--renew-leaf", "--ip", "8.8.8.8"} },
+			wantErr: []string{"public"},
+		},
+		{
+			name:    "invalid --dns rejected",
+			args:    func(dir string) []string { return []string{"--dir", dir, "--renew-leaf", "--dns", "bad_name.local"} },
+			wantErr: []string{"--dns"},
+		},
+		{
+			name:    "public --advertise-ip rejected",
+			args:    func(dir string) []string { return []string{"--dir", dir, "--renew-leaf", "--advertise-ip", "8.8.8.8"} },
+			wantErr: []string{"--advertise-ip", "public"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := setupRenewLeafDir(t)
+			if tc.mutate != nil {
+				tc.mutate(t, dir)
+			}
+			before := snapshotClinicPresent(t, dir)
+			stdout, stderr, err := runInitClinicCapture(tc.args(dir)...)
+			if err == nil {
+				t.Fatalf("%s: --renew-leaf must be rejected", tc.name)
+			}
+			for _, want := range tc.wantErr {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("%s error = %v, want substring %q", tc.name, err, want)
+				}
+			}
+			if stdout != "" {
+				t.Fatalf("%s: refused renew printed summary to stdout: %q", tc.name, stdout)
+			}
+			if strings.Contains(stderr, "BEGIN PRIVATE KEY") {
+				t.Fatalf("%s: refused renew leaked key material", tc.name)
+			}
+			assertClinicPresentUnchanged(t, dir, before)
+		})
+	}
+
+	t.Run("missing directory creates nothing", func(t *testing.T) {
+		t.Setenv(transport.AdvertiseIPEnv, "")
+		dir := clinicDir(t)
+		_, _, err := runInitClinicCapture("--dir", dir, "--renew-leaf")
+		if err == nil {
+			t.Fatal("--renew-leaf in a missing directory must be rejected")
+		}
+		if !strings.Contains(err.Error(), "ca.crt") {
+			t.Fatalf("missing-directory error = %v, want ca.crt named", err)
+		}
+		if _, serr := os.Stat(dir); !os.IsNotExist(serr) {
+			t.Fatalf("--renew-leaf created %s (stat err=%v); nothing may be written", dir, serr)
+		}
+	})
+}
+
+func TestInitClinicRenewLeafRollbackRestoresCertWhenKeyReplaceFails(t *testing.T) {
+	dir := setupRenewLeafDir(t)
+	before := snapshotClinicFiles(t, dir)
+
+	// Replace server.key with a directory: staging both temp files still
+	// succeeds and the server.crt rename succeeds, but renaming a file
+	// over the server.key directory fails, so server.crt must be restored.
+	if err := os.Remove(filepath.Join(dir, "server.key")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "server.key"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, _, err := runInitClinicCapture("--dir", dir, "--renew-leaf")
+	if err == nil {
+		t.Fatal("--renew-leaf with server.key as a directory must fail")
+	}
+	if !strings.Contains(err.Error(), "server.key") {
+		t.Fatalf("rollback error = %v, want server.key named", err)
+	}
+	if stdout != "" {
+		t.Fatalf("failed renew printed summary to stdout: %q", stdout)
+	}
+	gotCert := mustReadClinic(t, filepath.Join(dir, "server.crt"))
+	if !bytes.Equal(before["server.crt"], gotCert) {
+		t.Fatal("server.crt was not restored after the server.key replacement failed")
+	}
+	for _, name := range []string{"ca.crt", "ca.key", "session.token", "metrics.token"} {
+		got := mustReadClinic(t, filepath.Join(dir, name))
+		if !bytes.Equal(before[name], got) {
+			t.Fatalf("%s changed despite the failed renew", name)
+		}
+	}
+	if info, serr := os.Stat(filepath.Join(dir, "server.key")); serr != nil || !info.IsDir() {
+		t.Fatalf("server.key directory disturbed: info=%v err=%v", info, serr)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != len(clinicFileNames) {
+		t.Fatalf("unexpected files after rollback (temp leak?): %v", entries)
+	}
+	// The restored pair still matches: old cert verifies and keys live.
+	oldCA := parseClinicCert(t, filepath.Join(dir, "ca.crt"))
+	oldLeaf := parseClinicCert(t, filepath.Join(dir, "server.crt"))
+	verifyClinicLeaf(t, oldCA, oldLeaf, "localhost")
 }

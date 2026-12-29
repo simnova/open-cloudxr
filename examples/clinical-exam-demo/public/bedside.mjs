@@ -1,6 +1,7 @@
 import {createClinic} from "./clinical-scene.mjs";
 import * as THREE from "three";
 import {ActorVoice} from "./bedside-audio.mjs";
+import {RoomSync} from "./room-sync.mjs";
 import {computeGazeActor} from "./vendor/gaze.mjs";
 
 const el = id => document.getElementById(id);
@@ -19,44 +20,27 @@ const clinic = await createClinic(scene, renderer, {
   shadows: new URLSearchParams(location.search).get("quality") !== "light",
 });
 const voice = new ActorVoice();
-let session, space, target, link, state, lastVersion, lastMotionVersion, activeLiveMotion = null, lastSent, lastReport = 0;
+let session, space, target, link, state, lastSent, lastReport = 0;
 let yaw = 0, pitch = -.11;
 const frame = {time:0, dt:0, head, gazeActor:"", speaking:false, state:null, liveMotion:null};
+const roomSync = new RoomSync(voice, () => frame.time);
 const host = !!window.__opencloudxrShimInstalled;
 const status = el('status'), caption = el('caption');
 
 function sync() {
   state = link.state;
-  const version = state.ttsVersion;
-  // Joining a room must not replay a completed conversation.
-  if (version > 0 && lastVersion !== undefined && version !== lastVersion) {
-    voice.play(version, state.activeActor, state.activeActor === "nurse" ? .32 : -.24).catch(() => {});
-  }
-  lastVersion = version ?? 0;
-  const mVer = state.motionVersion ?? 0;
-  if (mVer > 0 && lastMotionVersion !== undefined && mVer !== lastMotionVersion) {
-    fetch(`/motion/current.json?v=${mVer}`, { cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((clip) => {
-        if (clip && clip.tracks && clip.motionVersion === mVer) {
-          activeLiveMotion = { ...clip, startedAt: frame.time };
-        }
-      })
-      .catch(() => {});
-  }
-  lastMotionVersion = mVer;
+  roomSync.update(state);
   caption.textContent = state.activeLine || "";
 }
 async function connect() {
   try {
     const client = new Colyseus.Client((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
     link = await client.joinOrCreate("exam");
-    lastVersion = lastMotionVersion = lastSent = undefined;
-    activeLiveMotion = null;
+    lastSent = undefined;
     link.onStateChange(sync);
     link.onLeave(() => {
       state = link = null;
-      voice.stop();
+      roomSync.left();
       setTimeout(connect, 1200);
     });
     link.onMessage("examinee_utterance", () => {});
@@ -87,7 +71,7 @@ document.querySelector('form').onsubmit = e => {
   const input = el('question'), text = input.value.trim();
   if (!text || !link) return;
   voice.unlock().catch(console.warn);
-  link.send("examinee_utterance", {text, gazeActor:el("target").value || frame.gazeActor});
+  link.send("examinee_utterance", {text, gazeActor:el("target").value || frame.gazeActor, encounterId:roomSync.encounter});
   input.value = "";
 };
 
@@ -111,10 +95,9 @@ function update(now) {
   }
   voice.sample(state, frame, clinic.heads, forward);
   frame.anim = state?.[frame.activeActor + 'Anim'] || "idle";
-  if (activeLiveMotion && frame.time > activeLiveMotion.startedAt + activeLiveMotion.duration + 0.5) {
-    activeLiveMotion = null;
-  }
-  frame.liveMotion = activeLiveMotion;
+  const motion = roomSync.liveMotion;
+  if (motion && frame.time > motion.startedAt + motion.duration + 0.5) roomSync.liveMotion = null;
+  frame.liveMotion = roomSync.liveMotion;
   clinic.update(frame);
   const label = voice.error || (!state ? "Connecting…" :
     [frame.gazeActor || "Look at a speaker", state.voiceStage || "offline"].join(" · "));
@@ -213,7 +196,7 @@ button.onclick = async () => {
       target = new THREE.WebGLRenderTarget(layer.framebufferWidth,layer.framebufferHeight,{colorSpace:renderer.outputColorSpace});
       target.isXRRenderTarget = true;
     }
-    session.addEventListener("squeezestart", () => link?.send("advance"));
+    session.addEventListener("squeezestart", () => link?.send("advance", {encounterId:roomSync.encounter}));
     lastSent = undefined;
     session.requestAnimationFrame(stereo);
   } catch (error) {

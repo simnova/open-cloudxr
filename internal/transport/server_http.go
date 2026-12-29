@@ -351,7 +351,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 // existing tests) any origin is accepted for backward compatibility. An empty
 // Origin is always allowed so non-browser tests/CLI clients keep working.
 func (s *Server) originAllowed(origin string) bool {
-	if !s.tokenSet && !s.cert.CATrusted {
+	if !s.tokenSet && !s.cert.Load().CATrusted {
 		return true
 	}
 	origin = strings.TrimSpace(origin)
@@ -387,13 +387,13 @@ func (s *Server) allowedViewerHost(host string) bool {
 			return true
 		}
 	}
-	if s.cert != nil && s.cert.TLSCert.Leaf != nil {
-		for _, dns := range s.cert.TLSCert.Leaf.DNSNames {
+	if cert := s.cert.Load(); cert != nil && cert.TLSCert.Leaf != nil {
+		for _, dns := range cert.TLSCert.Leaf.DNSNames {
 			if strings.EqualFold(dns, host) {
 				return true
 			}
 		}
-		for _, ip := range s.cert.TLSCert.Leaf.IPAddresses {
+		for _, ip := range cert.TLSCert.Leaf.IPAddresses {
 			if strings.EqualFold(ip.String(), host) {
 				return true
 			}
@@ -422,10 +422,10 @@ func (s *Server) checkOrigin(r *http.Request) bool {
 // whenever token auth or CA TLS is active. HSTS is only meaningful (and only
 // emitted) when the viewer is actually served over CA HTTPS.
 func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
-	if !s.tokenSet && !s.cert.CATrusted {
+	if !s.tokenSet && !s.cert.Load().CATrusted {
 		return next
 	}
-	caHTTPS := s.cert.CATrusted
+	caHTTPS := s.cert.Load().CATrusted
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Cache-Control", "no-store")
@@ -940,10 +940,10 @@ func (s *Server) buildHTTPServer() {
 		Handler:           httpHandler,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	if s.cert.CATrusted {
+	if s.cert.Load().CATrusted {
 		s.httpSrv.TLSConfig = &tls.Config{
-			Certificates: []tls.Certificate{s.cert.TLSCert},
-			NextProtos:   []string{"http/1.1"},
+			GetCertificate: s.getCertificate,
+			NextProtos:     []string{"http/1.1"},
 		}
 	}
 }

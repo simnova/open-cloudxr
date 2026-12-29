@@ -52,6 +52,9 @@ func runProbe(args []string) error {
 		prof.HEVC1792.Available && prof.HEVC1792.MaxAllowedFrameQPSt == 0,
 		prof.HEVC1792.Available && prof.HEVC1792.EnableLTRStatus == 0)
 	fmt.Printf("  Media Topology:    %s\n", prof.Topology.Verdict)
+	for _, r := range prof.RejectedEncoders {
+		fmt.Printf("    Rejected:        %s: %s\n", r.Encoder, r.Reason)
+	}
 	fmt.Printf("    Plain HEVC p50:  solo=%.2f ms  dual=(%.2f ms, %.2f ms)  [%s]\n",
 		prof.Topology.Plain.SoloP50Ms, prof.Topology.Plain.DualS1P50Ms, prof.Topology.Plain.DualS2P50Ms, prof.Topology.Plain.Verdict)
 	fmt.Printf("    LLRC rtvc  p50:  solo=%.2f ms  dual=(%.2f ms, %.2f ms)  [%s]\n",

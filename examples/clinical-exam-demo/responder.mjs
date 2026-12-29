@@ -20,8 +20,37 @@ export const DEFAULT_SCRIPT = JSON.parse(
 export const MAX_HISTORY = 6;
 export const MAX_TURN_CHARS = 200;
 
+// Several short patterns read as one: true when any of them matches.
+const anyOf = (...patterns) => ({
+  test: (text) => patterns.some((pattern) => pattern.test(text)),
+});
 const VITALS_RE = /(blood\s*pressure|\bvitals?\b|\bpulse\b|heart\s*rate|\bbp\b)/i;
-const PAIN_RE = /(pain|pressure|ache|aching|hurt|sore|chest|tightness)/i;
+// Whole words only, so "ache" inside "teacher" (or "headache") and other
+// embedded substrings never count as a pain ask.
+const PAIN_RE =
+  /\b(?:pains?|painful|pressure|aching|achy|aches?|hurt|hurts|hurting|sore|soreness|chest|tight|tightness)\b/i;
+// Unknown-history topics, mirroring clinical-prompts.mjs: the case chart
+// has no answer for these, so the scripted patient must defer rather than
+// invent a yes/no (or fall through to the onset line).
+const UNKNOWN_HISTORY_RE = anyOf(
+  /smok\w*|tobacco|cigarettes?|vap\w*|alcohol|caffeine/i,
+  /nausea|vomit\w*|dizz\w*|faint\w*|syncope|diabete\w*/i,
+  /family\s+history|surger\w*|procedures?/i,
+  /aspirin|nitro\w*|ibuprofen|tylenol/i,
+);
+// Pain places the case does not cover. A mention of one of these defers
+// unless the question also mentions a covered place/symptom (chest,
+// pressure, jaw, neck, arm, shoulder), in which case the pain line stands.
+// "back" counts only as a body part: "did the pain come back?" is a pain ask.
+const UNCOVERED_PLACE_RE = anyOf(
+  /\b(?:headaches?|stomachaches?|backaches?|bellyaches?)\b/i,
+  /\b(?:heads?|stomach|belly|abdomen|legs?)\b/i,
+  /\b(?:your|the|lower|upper)\s+back\b/i,
+  /\bback\s+(?:pains?|aches?|hurts?|hurting|sore)\b/i,
+);
+const COVERED_MENTION_RE =
+  /\b(?:chest|pressure|jaw|neck|arms?|shoulders?)\b/i;
+const UNKNOWN_DEFERRAL = { text: "I do not have that information.", anim: "nod" };
 const BREATH_RE = /(breath|breathing|shortness|winded|wheeze|oxygen)/i;
 const SWEAT_RE = /(sweat\w*|diaphor\w*|clammy|perspir\w*)/i;
 const MEDS_RE =
@@ -82,11 +111,15 @@ function parseRespondArgs(text, phase, history) {
 
 // respond(text, phase, history?) -> { text, anim }
 // Keyword matches win in this order: blood-pressure meds, vitals, summary
-// phase, pain / severity / radiate, breath, sweat, allergy, meds,
-// onset-duration, intro phase, vitals phase, history-grounded fallback,
-// then the history default. (Blood-pressure meds precede vitals so
-// "blood pressure pills" is a meds ask; allergy precedes meds so an
-// explicit allergy/reaction ask is not shadowed by "medications"/"drugs".)
+// phase, unknown-history / uncovered-place deferral, pain / severity /
+// radiate, breath, sweat, allergy, meds, onset-duration, intro phase,
+// vitals phase, history-grounded fallback, then the history default.
+// (Blood-pressure meds precede vitals so "blood pressure pills" is a meds
+// ask; allergy precedes meds so an explicit allergy/reaction ask is not
+// shadowed by "medications"/"drugs". The deferral precedes pain, meds and
+// onset so an uncharted topic — smoking, aspirin, a headache — is never
+// answered with a charted finding or the timing line, and never charts a
+// false finding downstream.)
 //
 // History only refines ambiguous follow-ups (pronouns, "how long?", "and
 // that?"); it never changes a direct keyword hit, so existing callers see
@@ -100,6 +133,16 @@ export function createResponder(script = DEFAULT_SCRIPT) {
     if (BP_MEDS_RE.test(t)) return pick(script.history.meds);
     if (VITALS_RE.test(t)) return pick(script.vitals);
     if (ph === "summary") return pick(script.summary);
+    // Unknown history / uncovered pain place: defer, never invent a yes/no
+    // or a finding. Checked before pain, meds and onset (and allergy) so
+    // e.g. "Do you take aspirin?" and "Do you have a headache?" cannot fall
+    // through to the lisinopril, penicillin, pain or timing lines.
+    if (
+      UNKNOWN_HISTORY_RE.test(t) ||
+      (UNCOVERED_PLACE_RE.test(t) && !COVERED_MENTION_RE.test(t))
+    ) {
+      return { ...UNKNOWN_DEFERRAL };
+    }
     if (PAIN_RE.test(t) || SEVERITY_RE.test(t)) return pick(script.history.pain);
     // Radiation / jaw follow-ups belong to the pain story. A bare "does it
     // spread?" is only meaningful after pain context; without any pain

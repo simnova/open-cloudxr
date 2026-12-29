@@ -1,5 +1,5 @@
 // track2_mic_stream_test.go -- Track 2: GET /api/mic/stream auth-gated
-// real-time Quest 3 microphone PCM stream (hub fan-out, 48k->16k boxcar
+// real-time Quest 3 microphone PCM stream (hub fan-out, 48k->16k FIR
 // downsampling, clinician-mute silence, slow-consumer drops, races).
 // Deterministic PCM is fed via Server.PublishMicPCM / Q72M datagrams, so
 // no live headset is needed. Nothing here touches the 90 Hz video path.
@@ -274,7 +274,7 @@ func TestOpenCloudXRTrack2MicStreamAuthRatesAndLimits(t *testing.T) {
 
 // Test (b): authenticated streams at 48000 and 16000 carry the exact
 // Content-Type, even-length PCM16LE chunks, sample-accurate bytes, and
-// 3:1 boxcar downsampling (incl. leftover carry across chunks). The
+// 3:1 FIR downsampling (incl. leftover carry across chunks). The
 // ocx_session cookie carrier authenticates too.
 func TestOpenCloudXRTrack2MicStreamPCMAndDownsampling(t *testing.T) {
 	srv := startPhase6Server(t, ServerConfig{Token: ocxTrack2MicToken})
@@ -302,30 +302,34 @@ func TestOpenCloudXRTrack2MicStreamPCMAndDownsampling(t *testing.T) {
 	s48.closeStream()
 	ocxTrack2MicWaitSubscribers(t, srv, 0)
 
-	// --- 16 kHz via ?rate=16000: exact 3-sample boxcar groups ---
+	// --- 16 kHz via ?rate=16000: FIR decimation (mic_resample.go) ---
 	s16 := ocxTrack2MicOpen(t, base, "?rate=16000", ocxTrack2MicBearer(ocxTrack2MicToken))
 	if got := s16.resp.Header.Get("Content-Type"); got != "audio/L16; rate=16000; channels=1" {
 		t.Fatalf("16k Content-Type = %q", got)
 	}
 	ocxTrack2MicWaitSubscribers(t, srv, 1)
+	// From a fresh subscriber the FIR history starts at zero, so these
+	// exact outputs are its startup transient for this input sequence
+	// (3-sample groups no longer map to per-group averages).
 	inGroups := []int16{
-		3000, 3000, 3000, // -> 3000
-		-3000, -3000, -3000, // -> -3000
-		0, 3, 6, // -> 3
-		1, 2, 2, // -> 1 (5/3 truncates toward zero)
-		-1, -2, -2, // -> -1 (-5/3 truncates toward zero)
-		32767, 32767, 32767, // -> 32767
-		-32768, -32768, -32768, // -> -32768
+		3000, 3000, 3000,
+		-3000, -3000, -3000,
+		0, 3, 6,
+		1, 2, 2,
+		-1, -2, -2,
+		32767, 32767, 32767,
+		-32768, -32768, -32768,
 	}
-	want16 := []int16{3000, -3000, 3, 1, -1, 32767, -32768}
+	want16 := []int16{-1, 2, -4, 7, -10, 7, 2}
 	srv.PublishMicPCM(inGroups)
-	ocxTrack2MicRequireSamples(t, ocxTrack2MicDecode(t, s16.readExact(t, len(want16)*2)), want16, "16k boxcar")
+	ocxTrack2MicRequireSamples(t, ocxTrack2MicDecode(t, s16.readExact(t, len(want16)*2)), want16, "16k FIR")
 
-	// Leftover carry across chunks: [100,200] emits nothing yet, the next
-	// samples complete groups (100+200+300)/3=200 and (600+900+1200)/3=900.
+	// Leftover carry across chunks: [100,200] emits nothing yet; the
+	// next samples make the following two outputs due, with values from
+	// the continuing FIR history.
 	srv.PublishMicPCM([]int16{100, 200})
 	srv.PublishMicPCM([]int16{300, 600, 900, 1200})
-	ocxTrack2MicRequireSamples(t, ocxTrack2MicDecode(t, s16.readExact(t, 4)), []int16{200, 900}, "16k carry")
+	ocxTrack2MicRequireSamples(t, ocxTrack2MicDecode(t, s16.readExact(t, 4)), []int16{-6, -3}, "16k carry")
 	s16.closeStream()
 	ocxTrack2MicWaitSubscribers(t, srv, 0)
 
@@ -469,10 +473,23 @@ func TestOpenCloudXRTrack2MicStreamMuteSilenceAndQ72M(t *testing.T) {
 	srv.PublishMicPCM([]int16{1111, 2222, 3333, 4444, 5555, 6666})
 	ocxTrack2MicRequireSamples(t, ocxTrack2MicDecode(t, s16.readExact(t, 4)), []int16{0, 0}, "muted 16k carry silence")
 	ocxTrack2MicPostMute(t, base, ocxTrack2MicToken, false)
-	// Timeline: 2 muted zero-carry samples + first live sample complete a
-	// group -> (0+0+3000)/3 = 1000.
+	// Timeline/count unchanged: 2 muted carry samples + first live sample
+	// make an output due. The mute cleared the FIR history, so the value
+	// is only the first (edge) tap's contribution of the 3000 sample
+	// (~1) -- any pre-mute 9000 tail leaking through would be far larger.
 	srv.PublishMicPCM([]int16{3000, 3000, 3000})
-	ocxTrack2MicRequireSamples(t, ocxTrack2MicDecode(t, s16.readExact(t, 2)), []int16{1000}, "post-mute 16k phase")
+	ocxTrack2MicRequireSamples(t, ocxTrack2MicDecode(t, s16.readExact(t, 2)), []int16{1}, "post-mute 16k phase")
+	// Live PCM fully resumes once the cleared history refills: a sustained
+	// 3000 settles back to exactly 3000 at DC (unity DC gain).
+	settle := make([]int16, 240)
+	for i := range settle {
+		settle[i] = 3000
+	}
+	srv.PublishMicPCM(settle)
+	settled := ocxTrack2MicDecode(t, s16.readExact(t, 160))
+	if len(settled) == 0 || settled[len(settled)-1] != 3000 {
+		t.Fatalf("post-mute settled 16k = %v, want last sample 3000", settled)
+	}
 	s16.closeStream()
 	ocxTrack2MicWaitSubscribers(t, srv, 0)
 }
@@ -713,20 +730,20 @@ func TestOpenCloudXRTrack2MicStreamConcurrentMutePublishRace(t *testing.T) {
 		t.Fatal("publishers/churn did not finish (deadlock?)")
 	}
 
-	// Post-unmute marker: every reader (48k verbatim, 16k boxcarred) must
-	// observe it -- proving live PCM resumes across the whole fan-out.
-	marker := make([]int16, 48)
+	// Post-unmute marker: every reader (48k verbatim, 16k FIR-decimated)
+	// must observe it -- proving live PCM resumes across the whole
+	// fan-out. The marker is a sustained constant, long enough for the
+	// 63-tap FIR to settle, so the settled 16k marker is the same value
+	// repeated (a per-sample alternating marker sits in the FIR stop
+	// band and would correctly be filtered out).
+	marker := make([]int16, 480)
 	for i := range marker {
-		if i%2 == 0 {
-			marker[i] = 30000
-		} else {
-			marker[i] = -30000
-		}
+		marker[i] = 23456
 	}
 	marker48 := ocxTrack2MicEncode(marker)
-	down16 := make([]int16, 0, len(marker)/3)
-	for g := 0; g+2 < len(marker); g += 3 {
-		down16 = append(down16, int16((int32(marker[g])+int32(marker[g+1])+int32(marker[g+2]))/3))
+	down16 := make([]int16, 32)
+	for i := range down16 {
+		down16[i] = 23456
 	}
 	marker16 := ocxTrack2MicEncode(down16)
 

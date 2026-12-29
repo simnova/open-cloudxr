@@ -52,14 +52,14 @@ Prerequisites you install yourself first: an **arm64 Mac**, **Homebrew**,
 and the **Xcode command line tools** (`xcode-select --install`).
 
 Setup then installs anything missing automatically with Homebrew:
-Node.js 22+ (with npm), Go 1.26, `uv` (which provides standalone Python
+Node.js 22+ (with pnpm), Go 1.26, `uv` (which provides standalone Python
 3.13 environments), `ffmpeg`, `adb`, `espeak-ng`, `llama.cpp`, and Chrome.
 Set `DEMO_NO_BREW=1` to disable Homebrew installs (missing tools then fail
 loudly instead of being installed).
 
 Setup downloads **≈2.93 GB of pinned model files** (see
 `demo-models.json`: the Qwen3 LLM, MLX Whisper, and Kokoro voices) plus
-script/npm/Python dependencies, and copies the pinned assets in `assets/`
+script/pnpm/Python dependencies, and copies the pinned assets in `assets/`
 into the runtime locations: actor GLBs and `.cxrhair` grooms, equipment
 GLBs, and the bundled strand-hair modules. Hashes are pinned in
 `assets/sha256.json`; terms are in `assets/NOTICE.md`. **No OpenClinXR
@@ -111,6 +111,24 @@ appears by their shoulder, then speak: ask Robert “Where does it hurt and
 how bad is it?”, then turn to Maria for “What are his latest vital signs?”.
 If it stays silent, check the marker, the microphone, and Wi-Fi. After
 restarting the host, reopen the viewer to refresh its connection details.
+
+### Between learners
+
+The clinic keeps one encounter until you reset it. Before the next learner
+starts, run this on the Mac:
+
+```sh
+curl -fsS -X POST http://127.0.0.1:2567/hook/reset
+```
+
+It clears the chart, ECG request, transcript, dialogue history, stored speech
+and motion, and stops a reply that is still playing. Replies still being
+generated for the previous learner are discarded. Open pages stay connected.
+The reset itself logs and saves nothing. It does not delete recordings or
+evidence files made with `make demo-record`.
+
+Joining, leaving or losing the network never resets the encounter, so a
+headset that reconnects continues where it was.
 
 ## How the demo is used
 
@@ -205,6 +223,7 @@ dialogue (thinking strictly off, hidden-truth guardrail, scripted fallback)
 `visemes.mjs` · `voice-bridge.mjs` · `start-clinic.mjs` supervisor ·
 `clinic-profile.mjs` · `demo-doctor.mjs` · `demo-launch.mjs` foreground
 launcher · `quest-viewer.mjs` · `public/bedside.mjs` default scene ·
+`public/room-sync.mjs` room state to playback ·
 `public/basic.html` original procedural scene · `public/clinical-cast.mjs` +
 `clinical-room.mjs` · `public/bedside-audio.mjs` · `test/` offline + harness
 tests · `assets/` pinned runtime assets (see `assets/NOTICE.md`).

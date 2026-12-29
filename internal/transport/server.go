@@ -69,6 +69,10 @@ type ServerConfig struct {
 	// LTR refresh was requested (caller marks eyeNeedsIDR for that eye only,
 	// no epoch bump / no IDR request). Nil or false falls back to normal IDR.
 	OnEyeLTRRecovery func(eye int) bool
+
+	// Test seams for certificate renewal; zero values select the defaults.
+	certClock         func() time.Time
+	certCheckInterval time.Duration
 }
 
 // StatusSnapshot is served at GET /api/status for the WebXR viewer and tooling.
@@ -148,13 +152,19 @@ type pairSnapshot struct {
 // Server hosts both the embedded WebXR viewer (HTTP/1.1) and the low-latency
 // stereo HEVC WebTransport server (HTTP/3 over QUIC).
 type Server struct {
-	cfg     ServerConfig
-	log     *slog.Logger
-	cert    *EphemeralCert
-	httpSrv *http.Server
-	httpLn  net.Listener
-	wtSrv   *webtransport.Server
-	udpConn *net.UDPConn
+	cfg  ServerConfig
+	log  *slog.Logger
+	cert atomic.Pointer[EphemeralCert] // current certificate; see cert_rotation.go
+	// certExpiry* dedupe the one-time CA expiry warnings in cert_rotation.go,
+	// keyed by the active certificate's identity; guarded by certExpiryMu.
+	certExpiryMu            sync.Mutex
+	certExpiryID            string
+	certExpiryNearWarned    bool
+	certExpiryExpiredWarned bool
+	httpSrv                 *http.Server
+	httpLn                  net.Listener
+	wtSrv                   *webtransport.Server
+	udpConn                 *net.UDPConn
 	// tokenHash is sha256(cfg.Token), precomputed once at startup so the
 	// 90 Hz-adjacent auth checks never hash the configured secret again.
 	// The raw token is never stored beyond cfg and never logged/emitted.
@@ -248,7 +258,12 @@ type Server struct {
 	audioMicVoicedPackets atomic.Uint64
 	audioMicBytesWritten  atomic.Uint64
 	hapticsSent           atomic.Uint64
-	targetBitrateBps      atomic.Uint32
+	// hapticSeq is the server-wide Q72H sequence authority: SendHaptic
+	// overwrites every caller-supplied Seq with the next value from this
+	// counter (starting at 1) so the viewer's per-hand monotonic check can
+	// never be starved by a restarted page or unrelated caller counter.
+	hapticSeq        atomic.Uint32
+	targetBitrateBps atomic.Uint32
 	// bitrateCeilBps is the operator-configured per-eye ceiling and
 	// bitrateGen increments on every override. Both are guarded by mu so
 	// the AIMD loop can never publish a value computed against a stale
@@ -313,6 +328,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.AuthSource == "" {
 		cfg.AuthSource = "none"
 	}
+	if cfg.certClock == nil {
+		cfg.certClock = time.Now
+	}
+	if cfg.certCheckInterval <= 0 {
+		cfg.certCheckInterval = defaultCertCheckInterval
+	}
 
 	var cert *EphemeralCert
 	if (cfg.CertFile != "") != (cfg.KeyFile != "") {
@@ -322,12 +343,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.CertFile != "" {
 		cert, err = LoadCertFile(cfg.CertFile, cfg.KeyFile)
 	} else {
-		endpoints := DiscoverLANEndpoints()
-		ips := make([]net.IP, 0, len(endpoints))
-		for _, ep := range endpoints {
-			ips = append(ips, ep.IP)
-		}
-		cert, err = GenerateEphemeralCert(ips, 7)
+		cert, err = mintLANCert(cfg.certClock())
 	}
 	if err != nil {
 		return nil, err
@@ -398,7 +414,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	srv := &Server{
 		cfg:            cfg,
 		log:            cfg.Logger,
-		cert:           cert,
 		ctrl:           ctrl,
 		fovPol:         fovPol,
 		trace:          traceRec,
@@ -422,6 +437,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		},
 		poseNotify: make(chan struct{}, 1),
 	}
+	srv.cert.Store(cert)
 	srv.targetBitrateBps.Store(uint32(cfg.BitrateMbpsPerEye) * 1_000_000)
 	srv.renderScalePct.Store(100)
 	if cfg.Token != "" {
@@ -530,7 +546,7 @@ func (s *Server) sessGenStale(gen uint64) bool {
 }
 
 // CertFingerprint returns the 64-char hex SHA-256 hash pinned by WebTransport clients.
-func (s *Server) CertFingerprint() string { return s.cert.FingerprintHex }
+func (s *Server) CertFingerprint() string { return s.cert.Load().FingerprintHex }
 
 // PoseNotify returns a non-blocking signal channel woken on each incoming headset pose
 // (and on initial viewer connect) so the host render loop can phase-lock to VSYNC.
@@ -601,13 +617,13 @@ func (s *Server) WTAddr() string {
 // (startup banner, QR code) authenticates seamlessly -- unless
 // ServerConfig.RedactTokenInBanner is set (token-file/env credential or
 // --no-trace), in which case the URLs keep wt=/hash= but omit ?token=.
-// /api/status always uses pairingURLs(false) so the raw token never appears in
+// /api/status always passes includeToken=false so the raw token never appears in
 // status JSON.
 func (s *Server) PairingURLs() []string {
-	return s.pairingURLs(s.tokenSet && !s.cfg.RedactTokenInBanner)
+	return s.pairingURLs(s.cert.Load(), s.tokenSet && !s.cfg.RedactTokenInBanner)
 }
 
-func (s *Server) pairingURLs(includeToken bool) []string {
+func (s *Server) pairingURLs(cert *EphemeralCert, includeToken bool) []string {
 	var httpPort, wtPort int
 	if s.httpLn != nil {
 		httpPort = portOf(s.httpLn.Addr())
@@ -622,10 +638,10 @@ func (s *Server) pairingURLs(includeToken bool) []string {
 	eps := DiscoverLANEndpoints()
 	urls := make([]string, 0, len(eps)+1)
 	for _, ep := range eps {
-		urls = append(urls, pairingURL(ep.IP.String(), httpPort, wtPort, s.cert.FingerprintHex, s.cert.CATrusted, token))
+		urls = append(urls, pairingURL(ep.IP.String(), httpPort, wtPort, cert.FingerprintHex, cert.CATrusted, token))
 	}
 	if len(urls) == 0 {
-		urls = append(urls, pairingURL("127.0.0.1", httpPort, wtPort, s.cert.FingerprintHex, s.cert.CATrusted, token))
+		urls = append(urls, pairingURL("127.0.0.1", httpPort, wtPort, cert.FingerprintHex, cert.CATrusted, token))
 	}
 	return urls
 }
@@ -655,7 +671,11 @@ func (s *Server) Start(parent context.Context) error {
 	s.buildHTTPServer()
 	s.buildWebTransportServer()
 
-	s.wg.Add(4)
+	s.wg.Add(5)
+	go func() {
+		defer s.wg.Done()
+		s.certRenewalLoop()
+	}()
 	go func() {
 		defer s.wg.Done()
 		s.aimdLoop()
@@ -663,7 +683,7 @@ func (s *Server) Start(parent context.Context) error {
 	go func() {
 		defer s.wg.Done()
 		var err error
-		if s.cert.CATrusted {
+		if s.cert.Load().CATrusted {
 			// CA mode: HTTPS on the TCP viewer port with the same
 			// tls.Certificate also used for WebTransport (:4433).
 			err = s.httpSrv.ServeTLS(httpLn, "", "")
@@ -761,12 +781,14 @@ func (s *Server) Status() StatusSnapshot {
 		host = eps[0].IP.String()
 	}
 
+	// One snapshot, so certHash and the pairing URLs agree across a renewal.
+	cert := s.cert.Load()
 	var urls []string
 	if s.httpLn != nil && s.udpConn != nil {
 		// Status JSON must never contain the raw token: pairing URLs here
 		// omit ?token= (Server.PairingURLs() used for the startup banner /
 		// QR flow *does* include it, per spec).
-		urls = s.pairingURLs(false)
+		urls = s.pairingURLs(cert, false)
 	}
 
 	activeURL := ""
@@ -778,7 +800,7 @@ func (s *Server) Status() StatusSnapshot {
 	}
 
 	certMode := "pin"
-	if s.cert.CATrusted {
+	if cert.CATrusted {
 		certMode = "ca"
 	}
 
@@ -809,9 +831,9 @@ func (s *Server) Status() StatusSnapshot {
 
 	return StatusSnapshot{
 		Version:                "0.1.0",
-		CertHash:               s.cert.FingerprintHex,
+		CertHash:               cert.FingerprintHex,
 		CertMode:               certMode,
-		CaTrusted:              s.cert.CATrusted,
+		CaTrusted:              cert.CATrusted,
 		WebTransportURL:        WebTransportURL(host, wtPort),
 		PairingURLs:            urls,
 		ActiveURL:              activeURL,

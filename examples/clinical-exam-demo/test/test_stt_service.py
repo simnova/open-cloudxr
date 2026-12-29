@@ -28,6 +28,8 @@ for path in (DEMO_DIR, HERE):
     if path not in sys.path:
         sys.path.insert(0, path)
 
+import numpy as np
+
 import stt_service
 from stt_service import SttHttpError
 
@@ -277,6 +279,67 @@ class RequestPipelineTests(unittest.TestCase):
             self.assertNotIn("def parse_multipart", src, name)
             self.assertNotIn("def decode_wav_mono16k", src, name)
             self.assertNotIn("def raw_pcm_to_float_mono", src, name)
+
+
+class SilenceGateTests(unittest.TestCase):
+    """is_silence: short-window gating, not whole-clip RMS."""
+
+    RATE = 16000
+
+    def _tone(self, n, rms, freq=200):
+        # 200 Hz completes whole cycles in every 20 ms (320-sample) window,
+        # so each full window sits exactly at the requested RMS.
+        t = np.arange(n, dtype=np.float64) / self.RATE
+        return (rms * np.sqrt(2.0) * np.sin(2 * np.pi * freq * t)).astype(np.float32)
+
+    def _burst_pattern(self):
+        # Five 80 ms bursts at RMS 0.022 separated by 360 ms pauses, with
+        # 160 ms of leading silence: a 2000 ms utterance whose whole-clip
+        # RMS (~0.0099) falls under the old 0.01 gate.
+        burst = self._tone(int(0.080 * self.RATE), 0.022)
+        pause = np.zeros(int(0.360 * self.RATE), dtype=np.float32)
+        preroll = np.zeros(int(0.160 * self.RATE), dtype=np.float32)
+        parts = [preroll]
+        for i in range(5):
+            parts.append(burst)
+            if i < 4:
+                parts.append(pause)
+        return np.concatenate(parts)
+
+    def test_quiet_bursts_with_pauses_are_not_silence(self):
+        audio = self._burst_pattern()
+        self.assertEqual(audio.size, int(2.0 * self.RATE))
+        # The old whole-clip gate would have discarded this utterance.
+        self.assertLess(stt_service.rms_energy(audio), 0.01)
+        self.assertFalse(stt_service.is_silence(audio))
+
+    def test_digital_zeros_and_low_noise_are_silence(self):
+        self.assertTrue(stt_service.is_silence(np.zeros(16000, dtype=np.float32)))
+        rng = np.random.default_rng(0)
+        noise = rng.normal(0.0, 0.003, size=16000).astype(np.float32)
+        self.assertAlmostEqual(stt_service.rms_energy(noise), 0.003, places=3)
+        self.assertTrue(stt_service.is_silence(noise))
+
+    def test_single_click_in_silence_is_silence(self):
+        audio = np.zeros(16000, dtype=np.float32)
+        # 10 ms click inside a single 20 ms window, loud in that window.
+        audio[8000:8160] = 0.9
+        self.assertTrue(stt_service.is_silence(audio))
+
+    def test_steady_audio_still_passes(self):
+        self.assertFalse(stt_service.is_silence(self._tone(16000, 0.02)))
+        # Steady audio above today's 0.01 gate keeps passing.
+        self.assertFalse(stt_service.is_silence(self._tone(16000, 0.015)))
+
+    def test_empty_and_shorter_than_one_window_do_not_raise(self):
+        self.assertTrue(stt_service.is_silence(np.array([], dtype=np.float32)))
+        self.assertTrue(stt_service.is_silence(np.zeros(10, dtype=np.float32)))
+        self.assertFalse(stt_service.is_silence(np.full(100, 0.5, dtype=np.float32)))
+
+    def test_threshold_argument_still_applies_per_window(self):
+        audio = self._burst_pattern()
+        self.assertTrue(stt_service.is_silence(audio, threshold=0.03))
+        self.assertFalse(stt_service.is_silence(audio, threshold=0.01))
 
 
 class HttpContractTests(unittest.TestCase):

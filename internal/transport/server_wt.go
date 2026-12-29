@@ -22,8 +22,8 @@ func (s *Server) buildWebTransportServer() {
 		H3: &http3.Server{
 			Handler: wtMux,
 			TLSConfig: &tls.Config{
-				Certificates: []tls.Certificate{s.cert.TLSCert},
-				NextProtos:   []string{"h3"},
+				GetCertificate: s.getCertificate,
+				NextProtos:     []string{"h3"},
 			},
 			QUICConfig: &quic.Config{
 				EnableDatagrams:                true,
@@ -41,12 +41,28 @@ func (s *Server) buildWebTransportServer() {
 
 // SendHaptic transmits a 20-byte Q72H controller haptic pulse datagram to the
 // connected headset without heap allocations.
+//
+// The server is the sole authority for the Q72H sequence number: h.Seq is
+// overwritten from one server-wide atomic counter (starting at 1) and any
+// caller-supplied Seq is ignored. The viewer drops a pulse whose seq is not
+// higher than the last one seen for that hand, so numbering pulses here —
+// rather than in the page shim, the dashboard test-pulse handler, or any
+// other caller, each of which restarts or derives its counter independently
+// (e.g. a --url page reload restarting at 0) — guarantees every delivered
+// pulse is strictly increasing for the lifetime of the server. The counter
+// wraps past math.MaxUint32 to 1, skipping 0.
 func (s *Server) SendHaptic(h HapticDatagram) bool {
 	s.mu.RLock()
 	sess := s.sess
 	s.mu.RUnlock()
 	if sess == nil {
 		return false
+	}
+	for {
+		h.Seq = s.hapticSeq.Add(1)
+		if h.Seq != 0 {
+			break
+		}
 	}
 	pkt, err := EncodeQ72H(h)
 	if err != nil {

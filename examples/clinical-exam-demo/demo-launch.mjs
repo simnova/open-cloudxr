@@ -115,22 +115,31 @@ export function parseAdbForwardList(text) {
 
 // "skip" when the exact mapping already exists on this serial (reuse, never
 // removed by us), "create" when the local spec is free, hard error on any
-// other mapping occupying the local spec (never steal ports).
+// other mapping occupying the local spec (never steal ports). The local
+// side of an adb forward is a port on this host, shared by every device, so
+// a mapping owned by another serial occupies the spec just as much as one
+// owned by this serial; only an exact serial+remote match (or a serial-less
+// entry, which cannot be attributed to another device) may be reused.
 export function forwardDecision(list, serial, local, remote) {
-  const mine = (Array.isArray(list) ? list : []).filter(
-    (e) => (e.serial === serial || e.serial == null) && e.local === local,
+  const occupants = (Array.isArray(list) ? list : []).filter((e) => e.local === local);
+  const exact = occupants.some(
+    (e) => (e.serial === serial || e.serial == null) && e.remote === remote,
   );
-  if (mine.some((e) => e.remote === remote)) return "skip";
-  if (mine.length > 0) {
+  const foreign = occupants.filter((e) => e.serial != null && e.serial !== serial);
+  if (exact && foreign.length === 0) return "skip";
+  if (occupants.length > 0) {
+    const owners = [...new Set(occupants.map((e) => e.serial ?? serial))].join(", ");
     throw new Error(
-      `adb forward ${local} is occupied by ${mine.map((e) => e.remote).join(", ")} on ${serial}; refusing to steal it`,
+      `adb forward ${local} is occupied by ${occupants.map((e) => e.remote).join(", ")} on ${owners}; refusing to steal it`,
     );
   }
   return "create";
 }
 
 export function buildForwardArgs(serial, local = FORWARD_LOCAL, remote = FORWARD_REMOTE) {
-  return ["-s", serial, "forward", local, remote];
+  // --no-rebind: if another device claims the local port between the list
+  // and this call, adb refuses instead of replacing that mapping.
+  return ["-s", serial, "forward", "--no-rebind", local, remote];
 }
 export function buildForwardRemoveArgs(serial, local = FORWARD_LOCAL) {
   return ["-s", serial, "forward", "--remove", local];
@@ -456,15 +465,16 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       state.ownedForward = null;
       tasks.push((async () => {
         // Remove only the mapping we created: if the local spec now
-        // points somewhere else, it changed hands and is no longer ours
-        // to remove. A mapping that is simply gone is fine to remove
+        // points somewhere else, or now belongs to a different serial
+        // (even with the same remote), it changed hands and is no longer
+        // ours to remove. A mapping that is simply gone is fine to remove
         // again (a no-op if adb already dropped it), but a different
-        // remote — or a list we cannot obtain — means hands off.
+        // serial/remote — or a list we cannot obtain — means hands off.
         let changed = false;
         try {
           const list = await execFn(ADB, ["-s", serial, "forward", "--list"]);
           changed = parseAdbForwardList(list.stdout).some(
-            (e) => (e.serial === serial || e.serial == null) && e.local === local && e.remote !== remote,
+            (e) => e.local === local && ((e.serial != null && e.serial !== serial) || e.remote !== remote),
           );
         } catch { changed = true; }
         if (!changed) await execFn(ADB, buildForwardRemoveArgs(serial, local)).catch(() => {});
