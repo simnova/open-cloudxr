@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import socket
 import threading
 import time
 
@@ -29,6 +30,36 @@ DEFAULT_STEPS = 15
 FAST_STEPS = 8  # --fast live mode: ~530 ms burst latency on M1 Max
 MIN_STEPS = 6  # lowest per-request step count MotionEngine.generate accepts
 MAX_STEPS = 40
+
+# This sidecar is loopback-only (see module docstring): /generate runs
+# unauthenticated GPU inference, so a non-loopback bind is always refused.
+# There is intentionally no remote opt-in flag or environment variable.
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def is_loopback_host(host) -> bool:
+    """True only for the loopback bind addresses allowed by this sidecar."""
+    if not isinstance(host, str):
+        return False
+    return host in LOOPBACK_HOSTS or host.lower() == "localhost"
+
+
+# Alias matching stt_service.is_loopback, for sibling parity.
+is_loopback = is_loopback_host
+
+
+def refuse_non_loopback(host) -> bool:
+    """True when host must be refused (anything other than loopback)."""
+    return not is_loopback_host(host)
+
+
+def _require_loopback_host(host) -> None:
+    if refuse_non_loopback(host):
+        raise SystemExit(
+            f"refusing non-loopback host {host!r} "
+            "(motion-mlx is loopback only; use 127.0.0.1, localhost, or ::1)"
+        )
+
 
 # Canonical SOMA77 joint indices matching nvidia/Kimodo-SOMA-RP-v1.2
 SOMA = {
@@ -261,6 +292,25 @@ def make_handler(engine: MotionEngine):
     return Handler
 
 
+def _http_server_class_for_host(host):
+    """Server class for a (validated loopback) host.
+
+    ThreadingHTTPServer is IPv4-only, so ::1 needs an AF_INET6 subclass to
+    actually bind. The subclass derives from the module-global
+    ThreadingHTTPServer at call time so tests can patch it with a fake class.
+    """
+    if host != "::1":
+        return ThreadingHTTPServer
+    if not isinstance(ThreadingHTTPServer, type):
+        # A test double patched in place of the class: use it as-is.
+        return ThreadingHTTPServer
+
+    class ThreadingHTTPServerV6(ThreadingHTTPServer):
+        address_family = socket.AF_INET6
+
+    return ThreadingHTTPServerV6
+
+
 def main():
     p = argparse.ArgumentParser(description="Resident kimodo-mlx near-realtime motion sidecar")
     p.add_argument("--host", default="127.0.0.1")
@@ -274,6 +324,9 @@ def main():
     p.add_argument("--no-warmup", action="store_true")
     args = p.parse_args()
 
+    # Refuse before constructing/loading the engine or binding any socket.
+    _require_loopback_host(args.host)
+
     engine = MotionEngine(models_dir=str(Path(args.models_dir)), precision=args.precision,
                           default_steps=args.steps, fast=args.fast)
     print(f"[motion-mlx] Loading Kimodo-SOMA-RP-v1.2 + Qwen3-0.6B ({args.precision}, steps={engine.default_steps})...", flush=True)
@@ -281,7 +334,7 @@ def main():
     engine.load(warmup=not args.no_warmup)
     print(f"[motion-mlx] Ready in {time.perf_counter() - t0:.2f}s on http://{args.host}:{args.port}", flush=True)
 
-    srv = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
+    srv = _http_server_class_for_host(args.host)((args.host, args.port), make_handler(engine))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
