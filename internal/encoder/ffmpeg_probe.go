@@ -19,14 +19,17 @@ import (
 	"time"
 )
 
-// Time limits for Open. In the worst case it takes about 33 s:
+// Time limits for Open. In the worst case it takes about 47 s:
 //
 //	 5.5 s  list the encoders (encoderListTimeout + probeReapGrace)
-//	17   s  try the encoders (openBudget, plus the reap time of the last probe)
-//	10.2 s  start both live eyes of the last encoder and shut them down again
+//	17   s  probe until openBudget is used up, plus the reap time of that probe
+//	10.2 s  start both live eyes of that encoder and shut them down again
+//	14.2 s  probe and start the last encoder, which always gets its turn
 //
-// That needs every step to hang. One hung encoder costs probeTimeout, and a
-// working or cleanly failing one costs only the time ffmpeg takes to run.
+// That needs nearly every step to hang. One hung encoder costs probeTimeout, and
+// a working or cleanly failing one costs only the time ffmpeg takes to run. The
+// one step without a hard limit is a listing process that the OS cannot kill;
+// listing encoders does not touch the GPU.
 const (
 	encoderListTimeout = 5 * time.Second
 	// probeTimeout is how long one encoder may take to encode the probe frames.
@@ -51,14 +54,25 @@ type RejectedBackend struct {
 // When none works, the result has BackendSoftware. Encoders after the accepted
 // one are never started.
 func (info BackendInfo) firstWorking(cfg Config, start func(BackendInfo) error) BackendInfo {
+	return info.firstWorkingBy(time.Now().Add(openBudget), cfg, start)
+}
+
+// firstWorkingBy is firstWorking with a deadline for all but the last encoder.
+// That one (normally libx265) is always tried, so slow failures before it cannot
+// lead to the synthetic pattern while a listed encoder works.
+func (info BackendInfo) firstWorkingBy(deadline time.Time, cfg Config, start func(BackendInfo) error) BackendInfo {
 	if info.Backend == BackendSoftware {
 		return info // nothing to try; Detail already says why
 	}
-	deadline := time.Now().Add(openBudget)
 	info.Rejected = nil
-	for _, b := range listedBackends(info.Encoders) {
+	listed := listedBackends(info.Encoders)
+	for i, b := range listed {
 		info.Backend = b
-		err := info.probe(cfg, min(probeTimeout, time.Until(deadline)))
+		timeout := probeTimeout
+		if i < len(listed)-1 {
+			timeout = min(timeout, time.Until(deadline))
+		}
+		err := info.probe(cfg, timeout)
 		if err == nil && start != nil {
 			err = start(info)
 		}

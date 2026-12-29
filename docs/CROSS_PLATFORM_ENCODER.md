@@ -174,7 +174,8 @@ when the first frame arrives. The live eye processes start after the probe has p
 receive probe frames.
 
 - **Time:** a probe is killed after 3 s, then the next encoder is tried. `Open` takes at most
-  about 33 s when every step hangs; the constants in `ffmpeg_probe.go` give the breakdown.
+  about 47 s when nearly every step hangs; `ffmpeg_probe.go` gives the breakdown. The last
+  listed encoder is always tried, however long the earlier ones took.
 - **Reporting:** `StartupReport()` names the encoder in use and gives the reason for each
   rejected one. The synthetic case says `fell back to synthetic test-double`.
   `opencloudxr probe` runs the same check at the default raster and lists rejections (JSON:

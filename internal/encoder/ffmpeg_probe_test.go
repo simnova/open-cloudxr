@@ -227,6 +227,19 @@ func TestLiveStartFailureTriesNextEncoder(t *testing.T) {
 	fake.started(t)
 }
 
+// TestLastEncoderTriedAfterDeadline: slow failures must not cost libx265 its turn.
+func TestLastEncoderTriedAfterDeadline(t *testing.T) {
+	fake := newFakeFFmpeg(t, map[string]string{"hevc_nvenc": fakeWorks, "libx265": fakeWorks})
+	info := fake.det.detect().firstWorkingBy(time.Now(), DefaultConfig(), nil)
+	if info.Backend != BackendLibX265 {
+		t.Errorf("backend = %v, want libx265", info.Backend)
+	}
+	checkRejections(t, []string{"hevc_nvenc|not tried"}, info.Rejected, info.Detail)
+	if got := fake.started(t); !slices.Equal(got, []string{"libx265"}) {
+		t.Errorf("started %v, want only libx265", got)
+	}
+}
+
 func TestCrossCapabilityProfileNamesWorkingEncoder(t *testing.T) {
 	fake := newFakeFFmpeg(t, map[string]string{"hevc_nvenc": fakeExitsAtOnce, "libx265": fakeWorks})
 	prof := crossCapabilityProfile(fake.det.detect().firstWorking(DefaultConfig(), nil))
