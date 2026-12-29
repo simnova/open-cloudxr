@@ -2,13 +2,14 @@
 // WebTransport server: connect, decode, feedback, reconnect, takeover, stop.
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
+import { consumeEyeStream as consumeInWorker, DecodeWorkerEngine } from "../web/q72-decode-worker.mjs";
 import {
   consumeEyeStream,
   Q72Viewer,
   readFrameStream,
   readPairStream,
 } from "../web/q72-viewer.mjs";
-import { decodePose, encodeFrameHeader, POSE_LEN, RTT_LEN } from "../web/q72-wire.mjs";
+import { decodeLtrAck, decodePose, encodeFrameHeader, POSE_LEN, RTT_LEN } from "../web/q72-wire.mjs";
 
 const PIN_OLD = "aa".repeat(32);
 const PIN_LIVE = "bb".repeat(32);
@@ -25,7 +26,7 @@ function concat(...parts) {
   return out;
 }
 
-function record(poseSeq, eye, { isKey = true, prev = 0, epoch = 1 } = {}) {
+function record(poseSeq, eye, { isKey = true, prev = 0, epoch = 1, ltrToken } = {}) {
   const mat = new Float32Array(16);
   mat[0] = mat[5] = mat[10] = mat[15] = 1;
   const au = new Uint8Array([0, 0, 0, 1, 0x26, poseSeq & 255, eye]);
@@ -40,6 +41,8 @@ function record(poseSeq, eye, { isKey = true, prev = 0, epoch = 1 } = {}) {
     hvccLen: isKey ? HVCC.length : 0,
     auLen: au.length,
     epoch,
+    hasLtrToken: ltrToken !== undefined,
+    ltrToken,
     camToWorld: mat,
     proj: mat,
   });
@@ -124,7 +127,27 @@ class FakeDecoder {
   }
 }
 
-const GLOBALS = ["WebTransport", "VideoDecoder", "EncodedVideoChunk", "fetch", "document", "requestAnimationFrame"];
+// Runs the real decode engine behind the Worker message interface.
+class FakeWorker {
+  static all = [];
+  static refuseStreams = false; // a browser that cannot transfer streams
+  constructor() {
+    this.terminated = false;
+    this.engine = new DecodeWorkerEngine((data) => {
+      if (!this.terminated) this.onmessage({ data });
+    });
+    FakeWorker.all.push(this);
+  }
+  postMessage(msg) {
+    if (msg.type === "stream" && FakeWorker.refuseStreams) throw new DOMException("not transferable", "DataCloneError");
+    this.engine.handleMessage(msg);
+  }
+  terminate() {
+    this.terminated = true;
+  }
+}
+
+const GLOBALS = ["WebTransport", "VideoDecoder", "EncodedVideoChunk", "fetch", "document", "requestAnimationFrame", "window", "Worker"];
 let saved;
 let viewers;
 let status;
@@ -294,6 +317,57 @@ test("the pair-stream diagnostic mode decodes pairs and drops mismatched ones", 
   assert.deepEqual([...v.decodedCount], [1, 1]);
 });
 
+async function startWorkerViewer() {
+  Object.defineProperty(globalThis, "window", { value: {}, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "Worker", { value: FakeWorker, configurable: true, writable: true });
+  FakeWorker.all = [];
+  FakeWorker.refuseStreams = false;
+  const startXR = Q72Viewer.prototype.startXR;
+  Q72Viewer.prototype.startXR = async () => {}; // no headset here
+  try {
+    return await startViewer({ mode: "xr" });
+  } finally {
+    Q72Viewer.prototype.startXR = startXR;
+  }
+}
+
+test("the decode worker pairs frames, and each decoded reference is acknowledged", async () => {
+  const { v, t } = await startWorkerViewer();
+  sendPair(t, 1, { ltrToken: 41 });
+  await until("a pair from the worker", () => v.pairedCount === 1);
+  assert.deepEqual([...v.decodedCount], [1, 1]);
+  assert.equal(v.asm.needKey, false);
+  await until("both acks", () => t.sentWithMagic("Q72L").length === 2);
+  const acks = t.sentWithMagic("Q72L").map((d) => decodeLtrAck(d));
+  assert.deepEqual(acks.map((a) => [a.eye, a.token]), [[0, 41n], [1, 41n]]);
+
+  t.streams.enqueue(byteStream(concat(Q72S, record(2, 0).subarray(0, 90))));
+  await until("the key frame request", () => v.asm.needKey);
+  sendPair(t, 3);
+  await until("video again", () => v.pairedCount === 2);
+});
+
+test("a reconnect replaces the decode worker", async () => {
+  const { v, t } = await startWorkerViewer();
+  sendPair(t, 1);
+  await until("the first pair", () => v.pairedCount === 1);
+  t.serverClose({ closeCode: 0, reason: "network" });
+  await until("the reconnect", () => FakeTransport.all.length === 2 && v.uniReader);
+  assert.equal(FakeWorker.all[0].terminated, true);
+  sendPair(FakeTransport.all[1], 9, { epoch: 2 });
+  await until("video after the reconnect", () => v.pairedCount === 2);
+  assert.equal(FakeWorker.all.length, 2);
+});
+
+test("video still plays when streams cannot be handed to a worker", async () => {
+  const { v, t, logs } = await startWorkerViewer();
+  FakeWorker.refuseStreams = true;
+  sendPair(t, 1);
+  await until("a pair decoded on the main thread", () => v.pairedCount === 1);
+  assert.equal(FakeWorker.all[0].terminated, true);
+  assert.ok(logs.some((l) => l.includes("main-thread decode fallback")));
+});
+
 test("stream readers accept exact records and refuse malformed ones", async () => {
   const one = record(7, 1);
   const frame = await readFrameStream(byteStream(one));
@@ -319,6 +393,9 @@ test("stream readers accept exact records and refuse malformed ones", async () =
     [(s) => consumeEyeStream(s, () => assert.fail("bad frame delivered")), extra, {}, /trailing bytes/],
     [(s) => consumeEyeStream(s, () => assert.fail("bad frame delivered")), one, { open: true }, /no FIN/],
     [(s) => consumeEyeStream(s, () => {}, { budgetMs: 40 }), one.subarray(0, 60), { open: true }, /read-timeout/],
+    [(s) => consumeInWorker(s, () => assert.fail("bad frame delivered")), extra, {}, /trailing bytes/],
+    [(s) => consumeInWorker(s, () => assert.fail("bad frame delivered")), one, { open: true }, /no FIN/],
+    [(s) => consumeInWorker(s, () => {}, { budgetMs: 40 }), one.subarray(0, 60), { open: true }, /read-timeout/],
   ];
   for (const [read, bytes, how, want] of cases) await assert.rejects(read(byteStream(bytes, how)), want);
 });

@@ -345,7 +345,8 @@ export class DecodeWorkerEngine {
     this.running = false;
     for (const s of this._activeStreams) {
       try {
-        s.cancel?.("reset");
+        // A stream still being read is locked: cancel() rejects, never throws.
+        s.cancel?.("reset")?.catch?.(() => {});
       } catch {
         /* noop */
       }
