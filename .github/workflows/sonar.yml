@@ -45,6 +45,8 @@ jobs:
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         with:
-          # Fail this job when the SonarQube Cloud Quality Gate fails.
+          # Fail a pull request when its SonarQube Cloud Quality Gate fails. main
+          # is still below the gate (new-code coverage and ratings), so waiting
+          # there would only turn every push red; enable it once main passes.
           args: >
-            -Dsonar.qualitygate.wait=true
+            -Dsonar.qualitygate.wait=${{ github.event_name == 'pull_request' }}

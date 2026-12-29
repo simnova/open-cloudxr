@@ -64,4 +64,6 @@ jobs:
 
       - name: Snyk Open Source (clinical-exam-demo, advisory)
         continue-on-error: true
-        run: snyk test --org="${SNYK_ORG}" --file=examples/clinical-exam-demo/pnpm-lock.yaml --severity-threshold=medium
+        working-directory: examples/clinical-exam-demo
+        # Snyk rejects --file here because pnpm-workspace.yaml sits beside the lockfile.
+        run: snyk test --org="${SNYK_ORG}" --all-projects --severity-threshold=medium
