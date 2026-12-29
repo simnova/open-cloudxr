@@ -107,9 +107,14 @@ let stdoutEpipe = false;
 let stdoutClosed = false;
 let abandonStdout = false;
 
+// A reader that has gone away. Writing to a closed pipe gives EPIPE. When stdout
+// is a socket, as it is under Node's child_process, macOS can give ENOTCONN and
+// Linux ECONNRESET.
+const READER_GONE = new Set(["EPIPE", "ENOTCONN", "ECONNRESET"]);
+
 function recordStdoutError(err) {
   if (!err) return;
-  if (err.code === "EPIPE") {
+  if (READER_GONE.has(err.code)) {
     stdoutEpipe = true;
   } else if (!stdoutError) {
     stdoutError = err;
