@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"log/slog"
 	"net"
 	"reflect"
 	"strings"
@@ -103,5 +105,19 @@ func TestAdvertisedWebTransportURLIPv6(t *testing.T) {
 	}
 	if got := advertisedWebTransportURL(nil, ":4433"); got != "" {
 		t.Fatalf("nil advertised WT = %q, want empty", got)
+	}
+}
+
+func TestRendererLinkLogsTransitionsOnce(t *testing.T) {
+	var buf bytes.Buffer
+	link := rendererLink{logger: slog.New(slog.NewTextHandler(&buf, nil))}
+	for _, delivered := range []bool{false, false, true, true, false, false, false, true, true} {
+		link.note(delivered)
+	}
+	if n := strings.Count(buf.String(), "is not connected"); n != 1 {
+		t.Fatalf("logged %d losses, want 1:\n%s", n, buf.String())
+	}
+	if n := strings.Count(buf.String(), "taking poses again"); n != 1 {
+		t.Fatalf("logged %d recoveries, want 1:\n%s", n, buf.String())
 	}
 }
