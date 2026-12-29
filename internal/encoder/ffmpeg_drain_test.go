@@ -14,16 +14,19 @@ import (
 )
 
 const (
-	fakeFFmpegEnv = "OPENCLOUDXR_TEST_FAKE_FFMPEG"
-	// The output must exceed one 32 KiB reader buffer, so that some is still in
-	// the pipe when the process exits, and fit in that buffer plus a 64 KiB pipe.
-	fakeFFmpegAUs   = 400
+	fakeFFmpegEnv   = "OPENCLOUDXR_TEST_FAKE_FFMPEG"
 	fakeFFmpegAULen = 120
+	// More than one 32 KiB reader buffer, so some is still in the pipe at exit.
+	fakeFFmpegEOFAUs = 400
+	// Fits in the smallest pipe (4 KiB on Windows), so the process can exit
+	// while nothing is being read.
+	fakeFFmpegPendingAUs = 20
 )
 
 // init turns the test binary into the fake ffmpeg when startEye runs it. It
 // must act before the testing package parses the ffmpeg arguments.
 func init() {
+	aus := fakeFFmpegEOFAUs
 	switch os.Getenv(fakeFFmpegEnv) {
 	case "":
 		return
@@ -31,9 +34,10 @@ func init() {
 		_, _ = io.Copy(io.Discard, os.Stdin)
 	case "at-first-frame": // like an encoder that dies mid-session
 		_, _ = io.ReadFull(os.Stdin, make([]byte, 1))
+		aus = fakeFFmpegPendingAUs
 	}
 	var out bytes.Buffer
-	for i := 0; i < fakeFFmpegAUs; i++ {
+	for i := 0; i < aus; i++ {
 		out.Write(fakeFFmpegAU(i))
 	}
 	_, _ = os.Stdout.Write(out.Bytes())
@@ -64,7 +68,7 @@ func newFakeFFmpegEncoder(t *testing.T, mode string, onFrame FrameHandler) *ffmp
 	return enc
 }
 
-func checkAllFakeAUs(t *testing.T, frames []EncodedFrame) {
+func checkAllFakeAUs(t *testing.T, frames []EncodedFrame, perEye int) {
 	t.Helper()
 	var next [2]int
 	for _, f := range frames {
@@ -73,8 +77,8 @@ func checkAllFakeAUs(t *testing.T, frames []EncodedFrame) {
 		}
 		next[f.Eye]++
 	}
-	if next != [2]int{fakeFFmpegAUs, fakeFFmpegAUs} {
-		t.Fatalf("delivered %v access units per eye, want %d each", next, fakeFFmpegAUs)
+	if next != [2]int{perEye, perEye} {
+		t.Fatalf("delivered %v access units per eye, want %d each", next, perEye)
 	}
 }
 
@@ -95,7 +99,7 @@ func TestFFmpegCloseDeliversOutputWrittenAtExit(t *testing.T) {
 		if err := enc.close(); err != nil {
 			t.Fatalf("close: %v", err)
 		}
-		checkAllFakeAUs(t, col.snapshot())
+		checkAllFakeAUs(t, col.snapshot(), fakeFFmpegEOFAUs)
 	}
 }
 
@@ -127,5 +131,5 @@ func TestFFmpegExitNoticedWhileOutputPending(t *testing.T) {
 	if err := enc.close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	checkAllFakeAUs(t, col.snapshot())
+	checkAllFakeAUs(t, col.snapshot(), fakeFFmpegPendingAUs)
 }
