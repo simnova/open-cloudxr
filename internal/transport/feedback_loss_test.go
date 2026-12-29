@@ -237,3 +237,140 @@ func TestFirstFeedbackAfterReconnectKeepsRecoverySlope(t *testing.T) {
 		prev = bps
 	}
 }
+
+// reconnect installs a new session the way handleWebTransport does.
+func (f *flSim) reconnect() {
+	f.srv.mu.Lock()
+	f.srv.sessGen++
+	f.srv.resetFeedbackLocked()
+	f.srv.mu.Unlock()
+}
+
+// congest backs the current session off to the congested floor.
+func (f *flSim) congest() {
+	f.t.Helper()
+	f.warm()
+	var bps uint32
+	for i := 0; i < 150; i++ {
+		f.feedback(10, controller.LossDecoderError)
+		bps, _ = f.tick()
+	}
+	if bps != uint32(controller.BFloorCongested) {
+		f.t.Fatalf("congested session settled at %d, want %g", bps, controller.BFloorCongested)
+	}
+}
+
+// A new session starts at the operator ceiling and stays there when its first
+// feedback arrives, whatever the previous session had backed off to.
+func TestNewSessionStartsAtCeilingWithoutSpike(t *testing.T) {
+	linkDown := func(f *flSim) {
+		f.t.Helper()
+		// Poses and feedback both stop, so tick without NoteAlive.
+		for i := 0; i < 5; i++ {
+			f.now += 100
+			f.srv.aimdTick(f.st, f.now)
+		}
+		if got := f.srv.ctrl.State(); got != controller.StateLinkDown {
+			f.t.Fatalf("state = %s, want LINK_DOWN", got)
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		before  func(*flSim)
+		ceiling uint32 // operator override before the reconnect; 0 keeps the default
+		noFb    int    // ticks before the first feedback
+	}{
+		{"quick takeover", (*flSim).congest, 0, 5},
+		{"feedback before first tick", (*flSim).congest, 0, 0},
+		{"after LINK_DOWN", func(f *flSim) { f.congest(); linkDown(f) }, 0, 5},
+		{"after LINK_DOWN, feedback before first tick", func(f *flSim) { f.congest(); linkDown(f) }, 0, 0},
+		{"lowered operator ceiling", (*flSim).congest, 10_000_000, 5},
+		{"previous session only had QUIC drops", func(f *flSim) {
+			for i := 0; i < 10; i++ {
+				f.srv.netDrops[0].Add(1)
+				f.tick()
+			}
+		}, 0, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFLSim(t)
+			tc.before(f)
+			want := uint32(flMbps * 1_000_000)
+			if tc.ceiling != 0 {
+				want = tc.ceiling
+				f.srv.applyOperatorBitrate(tc.ceiling)
+				// Back off again below the new ceiling.
+				for i := 0; i < 50; i++ {
+					f.feedback(10, controller.LossDecoderError)
+					f.tick()
+				}
+			}
+			if low := f.srv.targetBitrateBps.Load(); low >= want {
+				t.Fatalf("previous session at %d, want it below %d", low, want)
+			}
+			f.reconnect()
+			for i := 0; i < 50; i++ {
+				if i >= tc.noFb {
+					f.feedback(10, 0)
+				}
+				if bps, backoff := f.tick(); bps != want || backoff {
+					t.Fatalf("new session tick %d = (%d, %v), want %d", i, bps, backoff, want)
+				}
+			}
+		})
+	}
+}
+
+// The new session must still back off on its own loss, from its own rate.
+func TestNewSessionBacksOffOnItsOwnLoss(t *testing.T) {
+	f := newFLSim(t)
+	f.congest()
+	f.reconnect()
+	prev, _ := f.tick()
+	for i := 0; i < 20; i++ {
+		f.feedback(10, controller.LossDecoderError)
+		bps, backoff := f.tick()
+		if !backoff || bps >= prev {
+			t.Fatalf("loss tick %d = (%d, %v), want below %d", i, bps, backoff, prev)
+		}
+		prev = bps
+	}
+}
+
+// QUIC drops on the previous link, whether or not a tick has seen them yet,
+// must not back off the new session or make it more sensitive to RTT.
+func TestNewSessionInheritsNoNetDrops(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		sample bool // a tick sees the drop before the takeover
+		noFb   int  // ticks before the first feedback
+	}{
+		{"unseen drop, no feedback yet", false, 5},
+		{"unseen drop, feedback first", false, 0},
+		{"recent drop", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFLSim(t)
+			f.warm()
+			f.srv.netDrops[0].Add(1)
+			if tc.sample {
+				f.tick()
+			}
+			f.reconnect()
+			for i := 0; i < 20; i++ {
+				if i >= tc.noFb {
+					// 80 ms above the session minimum backs off only
+					// within 3 s of a drop.
+					rtt := 10.0
+					if i > tc.noFb {
+						rtt = 90
+					}
+					f.feedback(rtt, 0)
+				}
+				if bps, backoff := f.tick(); bps != flMbps*1_000_000 || backoff {
+					t.Fatalf("new session tick %d = (%d, %v), want full rate", i, bps, backoff)
+				}
+			}
+		})
+	}
+}
