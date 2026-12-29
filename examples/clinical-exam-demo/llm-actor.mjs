@@ -336,6 +336,28 @@ const STAGE_DIRECTION_PHRASE_VERBS = {
   holding: ["his", "her", "their", "chest", "head", "hand", "hands"],
 };
 
+// Many of the verbs above also name symptoms ("a *pressing* pain", "I keep
+// *coughing*", "it *presses* on my chest"). When the sentence around the
+// span needs the word, it is emphasis and must be spoken.
+const SPAN_ACTION_COMPLEMENTS = new Set([
+  "his", "her", "their", "my", "chest", "head", "hand", "hands", "arm", "jaw", "throat",
+  "at", "to", "toward", "towards", "up", "down", "forward", "back", "away",
+  "slightly", "slowly", "heavily", "softly", "nervously",
+]);
+const SYMPTOM_SUBJECT_BEFORE_RE =
+  /\b(?:it|that|this|which|pain|pressure|ache|tightness|chest)\s+$/i;
+const PREDICATE_AFTER_RE =
+  /^\s+(?:is|are|was|were|isn['’]t|doesn['’]t|hurts?|makes?|feels?|gets?|helps?|seems?|and|or)\b/;
+
+function isSpokenVerb(words, before, after) {
+  if (SPAN_ACTION_COMPLEMENTS.has(words[1] ?? "")) return false;
+  const first = words[0];
+  // "nods", "presses": spoken only as the verb of a symptom.
+  if (/[^s]s$/.test(first)) return SYMPTOM_SUBJECT_BEFORE_RE.test(before);
+  // "pressing", "cough", "coughed": spoken inside a sentence, or as its subject.
+  return /[a-z0-9]\s+$/i.test(before) || (first.endsWith("ing") && PREDICATE_AFTER_RE.test(after));
+}
+
 // Extract the animation from the raw LLM text, then remove EVERY
 // bracketed stage direction so none is ever spoken. The live model
 // emits bare tags like [point_chest] / [nod] (not just [anim:...]), so the
@@ -373,7 +395,14 @@ function extractAnimTag(text, fallbackAnim) {
         if (/\b(?:not|no|never)\b|n't/i.test(inner)) return pad;
         const words = inner.toLowerCase().match(/[a-z']+/g) ?? [];
         const first = words[0] ?? "";
-        if (STAGE_DIRECTION_LEADING_VERBS.has(first)) return dropped;
+        if (STAGE_DIRECTION_LEADING_VERBS.has(first)) {
+          const spoken = isSpokenVerb(
+            words,
+            full.slice(0, offset),
+            full.slice(offset + match.length),
+          );
+          return spoken ? pad : dropped;
+        }
         const complements = STAGE_DIRECTION_PHRASE_VERBS[first];
         if (Array.isArray(complements) && complements.includes(words[1] ?? "")) return dropped;
         return pad;

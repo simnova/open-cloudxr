@@ -155,3 +155,31 @@ test("diagnosis word inside emphasis is still redacted (**NSTEMI**)", async () =
   assert.match(result.text, /\ba heart problem\b/);
   assert.equal(calls, 1, "must need only one model call");
 });
+
+test("symptom words that double as action verbs are spoken when the sentence needs them", async () => {
+  for (const [reply, expected] of [
+    ["It is a *pressing* pain in my chest.", "It is a pressing pain in my chest."],
+    ["I keep *coughing* at night.", "I keep coughing at night."],
+    ["*Swallowing* hurts a little.", "Swallowing hurts a little."],
+    ["It *presses* on my chest.", "It presses on my chest."],
+    ["I get **shaking** chills with the chest pressure.", "I get shaking chills with the chest pressure."],
+  ]) {
+    const { result } = await ask({ actor: "patient", text: "How does it feel?", reply });
+    assert.ok(result, `expected a spoken reply for: ${reply}`);
+    assert.equal(result.text, expected);
+  }
+});
+
+test("action spans are still dropped wherever they appear", async () => {
+  const spoken = "I still feel pressure in my chest since yesterday afternoon.";
+  for (const reply of [
+    "*coughing* I still feel pressure in my chest since yesterday afternoon.",
+    "I still feel pressure in my chest since yesterday afternoon. *clutching chest*",
+    "I still feel pressure in my chest *touches chest* since yesterday afternoon.",
+    "I still feel pressure in my chest *clutching his chest* since yesterday afternoon.",
+  ]) {
+    const { result } = await ask({ actor: "patient", text: "what brings you in?", reply });
+    assert.ok(result, `expected a spoken reply for: ${reply}`);
+    assert.equal(result.text, spoken);
+  }
+});
