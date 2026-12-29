@@ -12,6 +12,7 @@
 //
 // Run: npm start            (PORT env overrides the default 2567)
 // Test: createExamServer() + listen(0) binds an ephemeral port.
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -112,6 +113,7 @@ export class ExamState extends Schema {
     this.replySource = "";
     this.motionVersion = 0;
     this.motionActor = "";
+    this.encounterId = "";
   }
 }
 type("string")(ExamState.prototype, "examPhase");
@@ -143,6 +145,8 @@ type("string")(ExamState.prototype, "replySource");
 // Live Kimodo-MLX on-demand motion clip mirror (GET /motion/current.json).
 type("number")(ExamState.prototype, "motionVersion");
 type("string")(ExamState.prototype, "motionActor");
+// Changes only on an operator reset, so a page can stop the old playback.
+type("string")(ExamState.prototype, "encounterId");
 
 // ---------------------------------------------------------------- WAV utils
 
@@ -230,13 +234,24 @@ export function computeLipAmps(buffer, fps = 30) {
 
 // ------------------------------------------------------------ state holder
 
+// One learner's encounter. Work captures the object when it starts; a reset
+// aborts the signal, and aborted work must not touch the holder again. The id
+// is random so it also differs after a server restart.
+function newEncounter() {
+  const controller = new AbortController();
+  return { id: randomUUID(), controller, signal: controller.signal };
+}
+
 export function createExamHolder() {
   const state = new ExamState();
+  const encounter = newEncounter();
+  state.encounterId = encounter.id;
   state.transcript = new ArraySchema();
   state.lipAmps = new ArraySchema();
   if (!state.lastLlmStats) state.lastLlmStats = new LlmStats();
   return {
     state,
+    encounter,
     rooms: new Set(),
     wav: null,
     // Current viseme track alongside the WAV: null until first
@@ -297,10 +312,63 @@ function setLastLlmStats(state, stats) {
 // Enqueue fn behind holder.turnChain so concurrent utterance turns run one
 // at a time (snapshot history -> reply -> push history -> transcript). The
 // chain never rejects; each caller still receives its own result/error.
+// A reset resolves the turn to null at once, queued or running, so callers
+// (and the bridge's turn lock) do not wait on the old learner's model call.
 export function runTurn(holder, fn) {
-  const run = holder.turnChain.then(() => fn(), () => fn());
+  const { signal } = holder.encounter;
+  const step = () => (signal.aborted ? null : fn());
+  const run = holder.turnChain.then(step, step);
   holder.turnChain = run.catch(() => {});
-  return run;
+  return new Promise((resolve, reject) => {
+    const onReset = () => resolve(null);
+    signal.addEventListener("abort", onReset, { once: true });
+    run.then(resolve, reject).finally(() => signal.removeEventListener("abort", onReset));
+  });
+}
+
+// Start a clean encounter for the next learner. Only an explicit operator
+// action calls this: joins and leaves also happen on network drops. State is
+// changed in place so connected rooms see it. ttsVersion, motionVersion and
+// utteranceSeq keep counting because clients compare them.
+export function resetEncounter(holder) {
+  const { state } = holder;
+  holder.encounter.controller.abort();
+  holder.encounter = newEncounter();
+  holder.turnChain = Promise.resolve();
+  clearTimeout(holder.timer);
+  holder.timer = null;
+  holder.timerActor = null;
+  holder.wav = null;
+  holder.visemeTrack = null;
+  holder.motionClip = null;
+  holder.pendingTts = [];
+  holder.history = [];
+  holder.findings.clear();
+  holder.transcriptTotal = 0;
+
+  state.transcript.clear();
+  state.lipAmps.clear();
+  const fresh = new ExamState();
+  for (const key of [
+    "examPhase", "chartVitals", "ecgRequested", "activeLine", "activeActor",
+    "actorState", "currentAnim", "patientState", "patientAnim", "nurseState",
+    "nurseAnim", "motionActor",
+  ]) state[key] = fresh[key];
+  setReplySource(holder, "");
+  setLastLlmStats(state, { provider: "", model: "", ttftMs: 0, tokPerSec: 0 });
+  // "listening" and "offline" describe the microphone; other stages belong
+  // to the old learner's turn.
+  const { stage, engine } = holder.voice;
+  if (stage === "listening" || stage === "offline") {
+    setVoiceStatus(holder, { stage, engine });
+  } else {
+    holder.voice = { stage: "", actor: "", engine: "", updatedAt: 0 };
+    state.voiceStage = state.voiceActor = state.voiceEngine = "";
+  }
+  // Connected headsets keep reporting gaze; anything else is cleared.
+  recomputeGaze(holder);
+  state.encounterId = holder.encounter.id;
+  return holder.encounter.id;
 }
 
 // ------------------------------------------------------------- history store
@@ -564,9 +632,10 @@ function speakLine(holder, text, anim, durationMs, actor = "patient") {
 // Sets 'thinking' first, waits briefly, then speaks the scripted line.
 export async function applyPatientReply(holder, clinicianText, { thinkingDelayMs = THINKING_MS } = {}) {
   return runTurn(holder, async () => {
-    const { state } = holder;
+    const { state, encounter } = holder;
     setActorThinking(holder, "patient");
     if (thinkingDelayMs > 0) await sleep(thinkingDelayMs);
+    if (encounter.signal.aborted) return null;
     const reply = respond(clinicianText, state.examPhase);
     appendTranscript(holder, "patient", reply.text);
     pushHistory(holder, "patient", clinicianText, reply.text);
@@ -584,8 +653,9 @@ export function applyActorReply(holder, examineeText, opts = {}) {
 }
 
 // Called inside the per-room turn chain. Never enqueue a nested turn.
+// Returns null when the encounter was reset while the reply was pending.
 async function generateReply(holder, text, opts) {
-  const { state } = holder;
+  const { state, encounter: { signal } } = holder;
   const gazeActor = normalizeGazeActor(opts.gazeActor ?? opts.gaze) ||
     normalizeGazeActor(state.gazeActor) || undefined;
   const lastActor = normalizeGazeActor(opts.lastActor) || undefined;
@@ -597,11 +667,16 @@ async function generateReply(holder, text, opts) {
   setActorThinking(holder, actor);
   const reply = await replyWithFallback({
     text, phase, actor, gazeActor, lastActor, history: getHistory(holder),
+    // A reset also frees the local model for the next learner.
+    fetchImpl: (url, init) => fetch(url, {
+      ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal,
+    }),
   });
   const delay = opts.thinkingDelayMs ?? THINKING_MS;
   // Scripted lines keep the short thinking beat; live LLM streams already
   // take real time and deterministic replays answer instantly.
   if (reply.source === "scripted" && delay > 0) await sleep(delay);
+  if (signal.aborted) return null;
   appendTranscript(holder, reply.actor, reply.text);
   pushHistory(holder, reply.actor, text, reply.text);
   setReplySource(holder, reply.source);
@@ -681,6 +756,7 @@ export async function triggerLiveMotion(holder, actor, prompt, opts = {}) {
   const baseUrl = String(opts.motionUrl ?? process.env.MOTION_LOCAL_URL ?? "").trim().replace(/\/+$/, "");
   if (!baseUrl || !prompt) return null;
   const url = `${baseUrl}/generate`;
+  const { signal } = holder.encounter;
   try {
     const res = await fetch(url, {
       method: "POST",
@@ -691,19 +767,20 @@ export async function triggerLiveMotion(holder, actor, prompt, opts = {}) {
         duration: opts.duration ?? 3.2,
         steps: opts.steps ?? (Number(process.env.MOTION_STEPS) || 8),
       }),
-      signal: AbortSignal.timeout(opts.timeoutMs ?? 8000),
+      signal: AbortSignal.any([AbortSignal.timeout(opts.timeoutMs ?? 8000), signal]),
     });
     if (!res.ok) return null;
     const data = await res.json();
-    if (!data?.ok || !data?.tracks) return null;
+    if (signal.aborted || !data?.ok || !data?.tracks) return null;
     return applyMotion(holder, { ...data, actor });
   } catch {
     return null;
   }
 }
 
+// Resolves to { reply: null, dropped: true } when a reset overtakes the turn.
 export async function applyUtterance(holder, role, text, opts = {}) {
-  return runTurn(holder, async () => {
+  const result = await runTurn(holder, async () => {
     const cleanText = String(text ?? "").slice(0, 2000);
     const { state } = holder;
     const gaze = normalizeGazeActor(opts?.gazeActor ?? opts?.gaze);
@@ -737,6 +814,7 @@ export async function applyUtterance(holder, role, text, opts = {}) {
       }
     }
     const reply = await generateReply(holder, cleanText, opts);
+    if (!reply) return null;
     if (hasMotionUrl && reply.actor !== preMotionActor) {
       const motionPrompt = extractMotionPrompt(reply.actor, cleanText);
       if (motionPrompt) {
@@ -756,6 +834,7 @@ export async function applyUtterance(holder, role, text, opts = {}) {
     }
     return { reply };
   });
+  return result ?? { reply: null, dropped: true };
 }
 
 export function applyAdvance(holder) {
@@ -831,6 +910,7 @@ export function applySpeak(holder, { actor = "patient", text = "", anim = "nod",
 // ------------------------------------------------------------------- room
 
 function broadcastExaminee(holder, payload, result) {
+  if (result?.dropped) return;
   const message = {
     role: "examinee",
     text: String(payload?.text ?? ""),
@@ -1003,13 +1083,20 @@ export function createRequestHandler(holder) {
     try {
       const url = new URL(req.url || "/", "http://localhost");
       const pathname = decodeURIComponent(url.pathname);
-      const { state } = holder;
+      const { state, encounter } = holder;
+      // Late work for an earlier learner: the caller named another encounter,
+      // or a reset arrived while this request was being read or answered.
+      // 409 tells the voice bridge to drop the line without retrying.
+      const isStale = (body) => encounter.signal.aborted ||
+        (body?.encounterId !== undefined && body.encounterId !== encounter.id);
+      const sendStale = () => sendJson(res, 409, { ok: false, error: "encounter was reset" });
 
       if (req.method === "GET" && pathname === "/health") {
         refreshVoiceStatus(holder);
         if (holder.gazeClients?.size) recomputeGaze(holder);
         sendJson(res, 200, {
           ok: true,
+          encounterId: encounter.id,
           phase: state.examPhase,
           findings: Object.fromEntries(holder.findings),
           actorState: state.actorState,
@@ -1035,18 +1122,21 @@ export function createRequestHandler(holder) {
 
       if (req.method === "POST" && pathname === "/hook/utterance") {
         const body = await readJsonBody(req);
+        if (isStale(body)) return sendStale();
         const { reply } = await applyUtterance(holder, body?.role, body?.text, {
           source: body?.source,
           updateLiveGaze: body?.source !== "voice-bridge" && !holder.gazeClients?.size,
           gazeActor: body?.gazeActor ?? body?.gaze,
           lastActor: body?.lastActor,
         });
-        sendJson(res, 200, { ok: true, reply });
+        if (isStale(body)) return sendStale();
+        sendJson(res, 200, { ok: true, reply, encounterId: encounter.id });
         return;
       }
 
       if (req.method === "POST" && pathname === "/hook/voice-status") {
         const body = await readJsonBody(req);
+        if (isStale(body)) return sendStale();
         const stage = String(body?.stage ?? "");
         const actor = String(body?.actor ?? "");
         const engine = body?.engine !== undefined ? String(body.engine) : "";
@@ -1069,19 +1159,29 @@ export function createRequestHandler(holder) {
       if (req.method === "GET" && pathname === "/hook/pending-tts") {
         const queue = holder.pendingTts || [];
         const jobs = queue.splice(0, url.searchParams.get("limit") === "1" ? 1 : queue.length);
-        sendJson(res, 200, { ok: true, jobs });
+        sendJson(res, 200, { ok: true, jobs, encounterId: encounter.id });
         return;
       }
 
       if (req.method === "POST" && pathname === "/hook/advance") {
-        await readJsonBody(req).catch(() => ({}));
+        const body = await readJsonBody(req).catch(() => ({}));
+        if (isStale(body)) return sendStale();
         const phase = applyAdvance(holder);
         sendJson(res, 200, { ok: true, phase, currentAnim: state.currentAnim });
         return;
       }
 
+      // Operator action between learners. Nothing about the old encounter is
+      // logged or stored.
+      if (req.method === "POST" && pathname === "/hook/reset") {
+        resetEncounter(holder);
+        sendJson(res, 200, { ok: true, phase: state.examPhase });
+        return;
+      }
+
       if (req.method === "POST" && pathname === "/hook/speak") {
         const body = await readJsonBody(req);
+        if (isStale(body)) return sendStale();
         const result = applySpeak(holder, body ?? {});
         sendJson(res, 200, {
           ok: true,
@@ -1136,6 +1236,7 @@ export function createRequestHandler(holder) {
 
       if (req.method === "POST" && pathname === "/hook/motion") {
         const body = await readJsonBody(req);
+        if (isStale(body)) return sendStale();
         if (body?.tracks) {
           const saved = applyMotion(holder, body);
           sendJson(res, 200, { ok: true, ...saved });
@@ -1148,6 +1249,7 @@ export function createRequestHandler(holder) {
           duration: body?.duration,
           steps: body?.steps,
         });
+        if (isStale(body)) return sendStale();
         if (!saved) {
           sendJson(res, 503, { ok: false, error: "MOTION_LOCAL_URL unavailable or generation failed" });
           return;

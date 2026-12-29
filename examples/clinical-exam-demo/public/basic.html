@@ -1192,6 +1192,7 @@ let room = null;
 let roomState = null;
 let connected = false;
 let lastTtsVersion = 0;
+let lastEncounterId;
 let prevActorState = "";
 let speakStartMs = 0;
 // Head-gaze target ('patient' | 'nurse' | '') and the last value sent to
@@ -1274,6 +1275,13 @@ function syncHud() {
       transcriptEl.innerHTML = html || '<div class="role-clinician">No dialogue yet.</div>';
     }
   }
+  if (lastEncounterId !== undefined && roomState.encounterId !== lastEncounterId) {
+    // The operator started a new encounter: silence the previous one.
+    audioEl.pause();
+    audioEl.removeAttribute("src");
+    visemeTrack = [];
+  }
+  lastEncounterId = roomState.encounterId;
   const v = roomState.ttsVersion || 0;
   if (v !== lastTtsVersion && v > 0) {
     lastTtsVersion = v;
