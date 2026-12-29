@@ -79,7 +79,7 @@ static int mark_boundary_vertices(const uint32_t *idx, uint32_t indexCount, uint
         if (cap > UINT32_MAX / 2u) { cap = indexCount * 2u; break; }
         cap *= 2u;
     }
-    uint64_t *keys = malloc((size_t)cap * sizeof(uint64_t));
+    uint64_t *keys = calloc(cap, sizeof(uint64_t));
     uint32_t *counts = calloc(cap, sizeof(uint32_t));
     if (!keys || !counts) {
         free(keys);
@@ -159,8 +159,9 @@ static void build_draw(const float *verts, uint32_t numVerts,
     for (int k = 0; k < 3; k++) diag += (dr->aabbMax[k] - dr->aabbMin[k]) * (dr->aabbMax[k] - dr->aabbMin[k]);
     diag = sqrtf(diag);
     uint32_t prevTris = dr->indexCount / 3;
-    float cell = LOD_FIRST_CELL;
-    for (int step = 0; step < LOD_STEPS && cell < diag * 0.25f; step++, cell *= 2.0f) {
+    for (int step = 0; step < LOD_STEPS; step++) {
+        const float cell = LOD_FIRST_CELL * (float)(1u << step);
+        if (!(cell < diag * 0.25f)) break;
         // 1. Assign vertices to cells.
         const float inv = 1.0f / cell;
         if (diag * inv >= 2097151.0f) continue; // cell index must fit 21 bits
