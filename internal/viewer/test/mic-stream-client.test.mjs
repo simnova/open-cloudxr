@@ -43,8 +43,8 @@ async function startMock(handler) {
   };
 }
 
-function spawnClient(args) {
-  const child = spawn(process.execPath, [scriptPath, ...args], {
+function spawnClient(args, nodeArgs = []) {
+  const child = spawn(process.execPath, [...nodeArgs, scriptPath, ...args], {
     stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, OPENCLOUDXR_TOKEN: TOKEN },
   });
@@ -200,6 +200,43 @@ test(
     }
   },
 );
+
+// Which error a vanished reader causes depends on the platform and on timing, so
+// force each one instead of waiting for it to happen.
+for (const [errorCode, wantExit] of [
+  ["EPIPE", 0],
+  ["ENOTCONN", 0],
+  ["ECONNRESET", 0],
+  ["EIO", 1],
+]) {
+  test(
+    `stdout write failing with ${errorCode} exits ${wantExit}`,
+    { timeout: 15000 },
+    async () => {
+      const mock = await startMock(async (req, res) => {
+        res.writeHead(200, { "content-type": CONTENT_TYPE });
+        await pumpForever(res, Buffer.alloc(4096, 0x2a));
+      });
+      const preload = `process.stdout._write = (chunk, encoding, done) =>
+        done(Object.assign(new Error("write ${errorCode}"), { code: "${errorCode}" }));`;
+      const client = spawnClient(
+        ["--raw", `--url=${mock.baseUrl}`],
+        [`--import=data:text/javascript,${encodeURIComponent(preload)}`],
+      );
+      client.child.stdout.resume();
+      try {
+        const { code, signal } = await waitForExit(client, 8000);
+        assert.equal(signal, null, client.stderr());
+        assert.equal(code, wantExit, client.stderr());
+        assert.equal(client.stderr().includes("mic stream error"), wantExit === 1);
+        assertNoLeakOrStack(client.stderr());
+      } finally {
+        killIfRunning(client.child);
+        await mock.close();
+      }
+    },
+  );
+}
 
 test(
   "stalled consumer: --duration still exits on time and server sends stay bounded",

@@ -161,11 +161,24 @@ export function computeLipAmps30(buffer, fps = 30) {
   const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
   const w = parseWavInfo(buf);
   if (w.bitsPerSample !== 16) return [];
-  const frameBytes = Math.max(w.channels * 2, Math.round((w.sampleRate / fps) * w.channels * 2));
+  if (!(w.sampleRate > 0) || !(fps > 0)) return [];
+  const frameBytes = Math.max(1, w.channels * 2);
+  const totalFrames = Math.floor(w.dataLength / frameBytes);
   const rmsValues = [];
   let peak = 0;
-  for (let start = w.dataOffset; start < w.dataOffset + w.dataLength; start += frameBytes) {
-    const end = Math.min(start + frameBytes, w.dataOffset + w.dataLength);
+  // Window boundaries in whole sample frames, derived from the window
+  // index so rounding cannot drift from the client's floor(t * fps)
+  // lookup (rounding the window to whole bytes starts every second
+  // window mid-sample at e.g. 16 kHz, where 16000/30 is not integral).
+  for (let i = 0; ; i++) {
+    const startFrame = Math.round((i * w.sampleRate) / fps);
+    if (startFrame >= totalFrames) break;
+    const endFrame = Math.min(
+      Math.round(((i + 1) * w.sampleRate) / fps),
+      totalFrames,
+    );
+    const start = w.dataOffset + startFrame * frameBytes;
+    const end = w.dataOffset + endFrame * frameBytes;
     let sumSq = 0;
     let n = 0;
     for (let p = start; p + 1 < end; p += 2) {

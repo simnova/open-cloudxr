@@ -1,6 +1,7 @@
 #!/bin/sh
 # Pre-commit quality gates (modeled on simnova/intent-means).
-# Fast-fail in order; scopes checks to staged paths so commits stay brisk.
+# Fast-fail in order, and only for what the staged files can affect, so commits
+# stay quick. CI still runs everything, in full.
 # Install: make hooks  (or: git config core.hooksPath .githooks)
 
 set -u
@@ -9,11 +10,30 @@ ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 1
 cd "$ROOT" || exit 1
 
 AGENT_RUN="node $ROOT/scripts/agent-run.mjs"
-STAGED=$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null || true)
+# Deleted files count, and a moved file counts at both its old and new path.
+STAGED=$(git diff --cached --name-only --no-renames 2>/dev/null || true)
 [ -z "$STAGED" ] && exit 0
 
 has_staged() {
   printf '%s\n' "$STAGED" | grep -Eq "$1"
+}
+
+# True when the tool really runs. A version-manager shim can be on PATH without
+# a usable tool behind it. Says so when a check cannot run.
+have() {
+  if "$@" >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "==> SKIPPED: $1 is not installed or not set up, so this check did not run" >&2
+  return 1
+}
+
+check_gofmt() {
+  unformatted=$(gofmt -l cmd internal) || return 1
+  [ -z "$unformatted" ] && return 0
+  echo "Run gofmt -w on:" >&2
+  echo "$unformatted" >&2
+  return 1
 }
 
 total_start=$(date +%s)
@@ -34,30 +54,73 @@ run_step() {
   fi
 }
 
-if has_staged '\.(go|m|h|metal)$|^go\.(mod|sum)$'; then
+GO_FILES='\.(go|c|m|h)$|^go\.(mod|sum)$'
+
+if has_staged "$GO_FILES"; then
+  run_step "gofmt" check_gofmt
+  run_step "go.mod tidy" go mod tidy -diff
   run_step "go vet" go vet ./...
-  if command -v golangci-lint >/dev/null 2>&1; then
+  if have golangci-lint version; then
     run_step "golangci-lint" golangci-lint run
   fi
-  run_step "go test" $AGENT_RUN go-test -- go test ./...
+  run_step "Linux and Windows builds" make -s cross-build
+fi
+
+if has_staged '\.metal$'; then
+  run_step "Metal shaders" make -s lint-metal
+fi
+
+# Packages also embed browser files and shaders, so go by path, not extension.
+PACKAGES=$(printf '%s\n' "$STAGED" | grep -Ev '\.md$|^internal/viewer/test/' | scripts/affected-go-packages.sh) || {
+  echo "Could not work out which Go packages to test" >&2
+  exit 1
+}
+if [ -n "$PACKAGES" ]; then
+  # Benchmark-command tests time this machine for over a minute, so they run
+  # here only when that command changes. CI always runs them.
+  SKIP_BENCH='-skip=^Test(Run|Execute)?Bench'
+  if has_staged '^cmd/opencloudxr/cmd_bench|^go\.(mod|sum)$'; then
+    SKIP_BENCH=''
+  fi
+  # shellcheck disable=SC2086 # one argument per package
+  run_step "go test -race (affected packages)" $AGENT_RUN go-test -- go test -race $SKIP_BENCH $PACKAGES
 fi
 
 if has_staged '\.(mjs|js|json)$'; then
-  if command -v biome >/dev/null 2>&1; then
+  if have biome --version; then
     run_step "biome lint" $AGENT_RUN biome -- biome lint .
   fi
 fi
 
-if has_staged '^internal/viewer/'; then
-  run_step "viewer tests" $AGENT_RUN node-test -- node --test internal/viewer/test/*.test.mjs
+if has_staged '^internal/viewer/(web|test)/|^internal/urlbridge/webxr_shim\.js$|^examples/[^/]*\.mjs$|^scripts/'; then
+  run_step "viewer tests" make -s test-js
 fi
 
-if has_staged '^examples/clinical-exam-demo/'; then
-  if command -v pnpm >/dev/null 2>&1; then
-    if has_staged '^examples/clinical-exam-demo/(package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml)$'; then
+DEMO='^examples/clinical-exam-demo/'
+if printf '%s\n' "$STAGED" | grep -v '\.md$' | grep -q "$DEMO"; then
+  if have pnpm --version; then
+    if has_staged "$DEMO(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml)\$"; then
       run_step "pnpm audit" sh -c "cd examples/clinical-exam-demo && $AGENT_RUN audit -- pnpm audit --audit-level=high"
     fi
     run_step "demo tests" sh -c "cd examples/clinical-exam-demo && $AGENT_RUN node-test -- node --test test/*.test.mjs"
+  fi
+fi
+
+if has_staged "$DEMO.*\\.py\$"; then
+  run_step "demo Python tests" python3 -m unittest discover -q -s examples/clinical-exam-demo/test -p 'test_*.py'
+fi
+
+if has_staged '^tools/.*\.py$'; then
+  run_step "tools Python tests" python3 -m unittest discover -q -s tools -p 'test_*.py'
+fi
+
+if has_staged '^\.github/workflows/'; then
+  if have actionlint -version; then
+    if have shellcheck --version; then
+      run_step "actionlint" actionlint
+    else
+      run_step "actionlint" actionlint -shellcheck=
+    fi
   fi
 fi
 
