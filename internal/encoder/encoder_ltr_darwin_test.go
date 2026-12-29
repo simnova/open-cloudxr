@@ -193,3 +193,85 @@ func TestLTRRecovery(t *testing.T) {
 	}
 	t.Logf("size check OK: minIDR=%d maxLTR=%d ratio=%.2fx", minIDR, maxLTR, float64(minIDR)/float64(maxLTR))
 }
+
+// A key frame drops every earlier reference, so an acknowledgement from before
+// it must not make the next recovery refer to a frame the decoder has discarded.
+func TestLTRKeyframeForgetsEarlierAcks(t *testing.T) {
+	tokens := make(chan EncodedFrame, 256)
+	sess, err := Open(Config{
+		Raster:            Raster1792x1792,
+		BitrateMbpsPerEye: 15,
+		FPS:               90,
+		LowLatencyRTVC:    true,
+		EnableLTR:         true,
+	}, func(f EncodedFrame) {
+		if f.Status == 0 && f.HasLTRToken && f.Eye == 0 {
+			tokens <- EncodedFrame{PairID: f.PairID, IsKey: f.IsKey, LTRToken: f.LTRToken}
+		}
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer sess.Close()
+
+	pair := uint64(0)
+	submit := func(n int) {
+		t.Helper()
+		for range n {
+			pair++
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				err := sess.SubmitSyntheticPair(pair, int64(pair)*11111)
+				if err == nil {
+					break
+				}
+				if err != ErrBusy || time.Now().After(deadline) {
+					t.Fatalf("SubmitSyntheticPair(%d): %v", pair, err)
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
+	}
+	next := func(what string) EncodedFrame {
+		t.Helper()
+		select {
+		case f := <-tokens:
+			t.Logf("%s: pair=%d key=%v token=%d", what, f.PairID, f.IsKey, f.LTRToken)
+			return f
+		case <-time.After(3 * time.Second):
+			t.Fatalf("no token frame: %s", what)
+			return EncodedFrame{}
+		}
+	}
+
+	submit(4)
+	old := next("before the key frame")
+	if !sess.AckLTRToken(0, old.LTRToken) {
+		t.Fatal("ack before the key frame refused")
+	}
+	submit(2)
+	if !sess.RequestLTRRecovery(0) {
+		t.Fatal("recovery refused after an ack")
+	}
+
+	sess.RequestKeyframe()
+	keyPair := pair + 1
+	submit(4)
+	fresh := next("drain")
+	for fresh.PairID < keyPair {
+		fresh = next("drain")
+	}
+	if sess.RequestLTRRecovery(0) {
+		t.Fatal("recovery accepted with only an ack from before the key frame")
+	}
+	if sess.AckLTRToken(0, old.LTRToken) {
+		t.Fatal("late ack from before the key frame accepted")
+	}
+	if !sess.AckLTRToken(0, fresh.LTRToken) {
+		t.Fatal("ack after the key frame refused")
+	}
+	submit(2)
+	if !sess.RequestLTRRecovery(0) {
+		t.Fatal("recovery refused after a fresh ack")
+	}
+}
