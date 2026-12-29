@@ -345,3 +345,44 @@ test("(C26) negation stays in its clause: \"I don't smoke, but I take lisinopril
     assert.deepEqual(r.timeline, [{ label: "Meds", value: "Lisinopril" }], answer);
   }
 });
+
+const chart = (question, answer) =>
+  caseProgress([{ actor: "patient", question, answer }]).timeline;
+
+test("(C27) a denial covers every item in its comma list", () => {
+  for (const [question, answer] of [
+    ["Any sweating?", "No chest pain, sweating, or nausea."],
+    ["Any sweating?", "No, sweating or chills."],
+    ["Any sweating?", "I haven't had any fever, sweating or chills."],
+    ["Any sweating?", "I haven’t had any fever, sweating or chills."],
+    ["Does it spread to your jaw or arm?", "No, it doesn't go to my arm, jaw, or back."],
+    ["Any shortness of breath?", "No sweating, wheeze, or dizziness."],
+    ["Any drug allergies?", "No allergies to latex, penicillin, or sulfa."],
+    ["What medications do you take?", "I don't take aspirin, lisinopril, or anything else."],
+  ]) {
+    assert.deepEqual(chart(question, answer), [], answer);
+  }
+});
+
+test("(C28) a denial does not hide a finding stated after it", () => {
+  const sweating = [{ label: "Sweating", value: "Present" }];
+  for (const answer of [
+    "No, just sweating a little.",
+    "No nausea, some sweating.",
+    "No fever, I'm sweating though.",
+    "No chest pain, but sweating a lot.",
+    "I can't sleep, sweating all night.",
+    "No relief, sweating all night.",
+  ]) {
+    assert.deepEqual(chart("Any sweating?", answer), sweating, answer);
+  }
+  assert.deepEqual(chart("Any drug allergies?", "No allergies except penicillin."), [
+    { label: "Allergy", value: "Penicillin" },
+  ]);
+  assert.deepEqual(chart("Do you take any pills?", "Nothing other than lisinopril."), [
+    { label: "Meds", value: "Lisinopril" },
+  ]);
+  assert.deepEqual(chart("When did it start?", "Not yesterday, today."), [
+    { label: "Onset", value: "Today" },
+  ]);
+});

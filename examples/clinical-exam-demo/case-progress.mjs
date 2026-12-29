@@ -98,22 +98,57 @@ const A_ALLERGY_RE = /penicillin/i;
 const NEGATION_RE =
   /\b(no|not|never|without|none|nothing|nor|deny|denies|denied|negative for)\b|n[’']t\b/i;
 
-// Clause boundaries: sentence/clause punctuation and contrastive "but".
+// Statement boundaries: sentence punctuation and contrast words. Negation
+// never crosses these, so "No allergies except penicillin" counts penicillin.
+const STATEMENT_SPLIT_RE =
+  /[.;:!?—]+|\b(?:but|except(?:\s+for)?|other\s+than|apart\s+from|aside\s+from|besides)\b/i;
+
+// A denial of a noun list: "No chest pain, sweating, or nausea".
+const LIST_DENIAL_RE = /\b(?:no|without|deny|denies|denied|negative for)\s+\w/i;
+// "No relief, sweating all night" complains; it does not deny sweating.
+const NOT_A_DENIAL_RE = /\bno\s+(?:relief|change|better|improvement|idea|doubt)\b/i;
+// A comma clause that makes its own statement ("I'm sweating", "just a
+// little sweating", "today") instead of continuing the list before it.
+const OWN_STATEMENT_RE =
+  /^(?:and\s+)?(?:i|it|he|she|we|they|you|my|the|there|that|this|yes|yeah|just|only|mostly|mainly|now|although|though|however|still|sometimes|actually|also|maybe|some|a\s+(?:little|bit|lot)|today|yesterday)\b/i;
+
+// Comma clauses of each statement, each marked denied when an earlier
+// clause's negation carries over the list it belongs to. "No X, Y, or Z"
+// always carries; "not"/"n't"/"never" carry only when an "or"/"nor" shows
+// the clauses are one list, so "I can't sleep, sweating all night" still
+// counts sweating.
 function clausesOf(text) {
-  return String(text)
-    .split(/[.,;:!?—]+|\bbut\b/i)
-    .map((clause) => clause.trim())
-    .filter(Boolean);
+  const out = [];
+  for (const statement of String(text).split(STATEMENT_SPLIT_RE)) {
+    const clauses = (statement ?? "")
+      .split(",")
+      .map((clause) => clause.trim())
+      .filter(Boolean);
+    let carry = false;
+    clauses.forEach((clause, i) => {
+      if (i > 0 && OWN_STATEMENT_RE.test(clause)) carry = false;
+      out.push({ text: clause, denied: carry });
+      if (carry || !NEGATION_RE.test(clause) || NOT_A_DENIAL_RE.test(clause)) return;
+      const rest = clauses.slice(i + 1);
+      const end = rest.findIndex((c) => OWN_STATEMENT_RE.test(c));
+      const list = end < 0 ? rest : rest.slice(0, end);
+      carry =
+        LIST_DENIAL_RE.test(clause) ||
+        list.some((c) => /\b(?:or|nor)\b/i.test(c));
+    });
+  }
+  return out;
 }
 
-// Clauses in which the evidence occurs without a preceding negation cue.
-// Evidence merely mentioned in a denied clause ("I'm not sweating",
-// "I don't take lisinopril") never counts as a positive finding.
+// Clauses in which the evidence occurs without a negation that covers it.
+// Evidence merely mentioned in a denial ("I'm not sweating", "No chest
+// pain, sweating, or nausea") never counts as a positive finding.
 function positiveClauses(text, evidenceRe) {
   const flags = evidenceRe.flags.includes("g") ? evidenceRe.flags : `${evidenceRe.flags}g`;
   const re = new RegExp(evidenceRe.source, flags);
   const positives = [];
-  for (const clause of clausesOf(text)) {
+  for (const { text: clause, denied } of clausesOf(text)) {
+    if (denied) continue;
     re.lastIndex = 0;
     for (let match; (match = re.exec(clause)) !== null; ) {
       if (!NEGATION_RE.test(clause.slice(0, match.index))) {
@@ -205,9 +240,11 @@ export function caseProgress(turns) {
     const chestEvidenceClauses = positiveClauses(answer, A_CHEST_RE);
     const chestClauses = chestEvidenceClauses.length
       ? chestEvidenceClauses
-      : clausesOf(answer).filter(
-          (clause) => A_CHEST_RE.test(clause) && /6\s*(of|out of|\/)\s*10/i.test(clause),
-        );
+      : clausesOf(answer)
+          .map((clause) => clause.text)
+          .filter(
+            (clause) => A_CHEST_RE.test(clause) && /6\s*(of|out of|\/)\s*10/i.test(clause),
+          );
     if (
       (Q_CHEST_RE.test(question) || Q_BROAD_RE.test(question)) &&
       chestClauses.length &&
