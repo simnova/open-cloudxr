@@ -142,8 +142,14 @@ function explicitAddressee(text) {
   return "";
 }
 
+// Leading/trailing word boundaries on the terms that occur inside
+// unrelated English words: "disorders"/"border"/"disordered" (order),
+// "impulse" (pulse), "revitalized"/"vitality" (vital), and
+// "charter"/"chartreuse"/"flowchart" (chart) are patient history, not
+// nurse chart/vitals topics. Related forms (pulses/pulseless, charted/
+// charting) stay nurse topics.
 const NURSE_RE =
-  /(blood\s*pressure|\bbp\b|vitals?|heart\s*rate|pulse|spo2|oxygen\s*saturation|temperature|\becg\b|\bekg\b|chart|\blabs?\b|test\s*results?|results?\b.*\border|\border.*results?|orders?\b|ordered\b)/i;
+  /(blood\s*pressure|\bbp\b|\bvitals?\b|heart\s*rate|\bpulse|spo2|oxygen\s*saturation|temperature|\becg\b|\bekg\b|\bchart(?:s|ed|ing)?\b|\blabs?\b|test\s*results?|results?\b.*\border|\border.*results?|\borders?\b|\bordered\b)/i;
 const PATIENT_RE =
   /(pain|pressure|radiat\w*|chest|ache|sore|hurt|symptom|history|sweat\w*|diaphoresis|jaw|medication|medicine|\bmeds?\b|lisinopril|penicillin|allerg\w*|breath\w*|shortness of breath|winded)/i;
 
