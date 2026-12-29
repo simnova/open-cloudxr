@@ -65,5 +65,7 @@ jobs:
       - name: Snyk Open Source (clinical-exam-demo, advisory)
         continue-on-error: true
         working-directory: examples/clinical-exam-demo
-        # Snyk rejects --file here because pnpm-workspace.yaml sits beside the lockfile.
+        # Snyk rejects --file here because pnpm-workspace.yaml sits beside the lockfile,
+        # and --file combined with --all-projects is an invalid flag combination
+        # (SNYK-CLI-0004). Run --all-projects alone from this directory instead.
         run: snyk test --org="${SNYK_ORG}" --all-projects --severity-threshold=medium
