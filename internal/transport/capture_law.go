@@ -159,6 +159,7 @@ func (l *CaptureLaw) ObservePose(c2wL [16]float32, sampleMs float64, now time.Ti
 			// snap-turns, or tracking resets — never on continuous whip-pans across a Wi-Fi pose gap.
 			if stepDist > 0.50 || angDeg > 45.0 || angDps > 850.0 || stepMps > 6.5 {
 				// Discrete snap-turn, teleport, or sitting<->standing jump: zero derivatives immediately.
+				l.smoothedRateDps = 0
 				l.smoothedVel = [3]float64{}
 				l.smoothedLatMps = 0
 				l.smoothedYawDps = 0
@@ -237,6 +238,7 @@ func (l *CaptureLaw) ObservePose(c2wL [16]float32, sampleMs float64, now time.Ti
 				}
 			}
 		} else if dt >= 0.25 {
+			l.smoothedRateDps = 0
 			l.smoothedVel = [3]float64{}
 			l.smoothedLatMps = 0
 			l.smoothedYawDps = 0
