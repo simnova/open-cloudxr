@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened]
+  merge_group:
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
@@ -17,7 +18,11 @@ jobs:
     name: Snyk SCA & Code SAST
     runs-on: ubuntu-latest
     # Fork PRs do not receive repository secrets such as SNYK_TOKEN.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Merge-queue entries were scanned as pull requests; a skipped job counts as
+    # passed, so this check can be required without holding up the queue.
+    if: >-
+      github.event_name != 'merge_group' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     env:
       SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
       SNYK_ORG: "1bba1810-90d1-4e80-9b9b-d92f47a79060"

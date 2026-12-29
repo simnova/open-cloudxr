@@ -4,17 +4,20 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
 
 # A new commit on a pull request cancels that pull request's older run, so
-# outdated commits do not hold scarce macOS runners. Every push to main gets its
-# own group and always runs to the end.
+# outdated commits do not hold scarce macOS runners. Every push to main and every
+# merge-queue entry gets its own group and always runs to the end.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
-  # macOS runners are scarce, so a pull request uses one only when it changes
-  # something the Linux jobs cannot check. Pushes to main always run everything.
+  # macOS runners are scarce, so a change uses one only when the Linux jobs cannot
+  # check it. Once main has a merge queue, that happens in the queue, on the code
+  # that will really be merged, and not on the pull request as well. Pushes to
+  # main always run everything.
   changes:
     runs-on: ubuntu-latest
     outputs:
@@ -31,10 +34,23 @@ jobs:
 
       - name: Decide whether the macOS job is needed
         id: files
-        if: github.event_name == 'pull_request'
+        if: github.event_name != 'push'
         shell: bash # with pipefail
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # GITHUB_REF is the merge commit; its first parent is the base branch.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # If this lookup fails, carry on as if there were no queue.
+            queue=$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/$GITHUB_BASE_REF" \
+              --jq 'any(.[]; .type == "merge_queue")') || queue=unknown
+            echo "merge queue: $queue"
+            if [ "$queue" = true ]; then
+              echo "mac=false" | tee -a "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          # GITHUB_REF is a merge commit. Its first parent is the base branch, or
+          # the entry ahead in the merge queue, which is checked on its own.
           git diff --no-renames --name-only HEAD^1 HEAD | tee /dev/stderr > "$RUNNER_TEMP/changed"
           mac=$(scripts/needs-mac.sh < "$RUNNER_TEMP/changed")
           echo "mac=$mac" | tee -a "$GITHUB_OUTPUT"
