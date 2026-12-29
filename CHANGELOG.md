@@ -6,6 +6,7 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- On Linux/Windows, when a listed ffmpeg encoder does not work on the machine, the next one is tried (NVENC → VA-API → QSV → libx265). The synthetic test pattern is used only when none works; before, one failure was enough. Each encoder must first encode three frames in a separate ffmpeg process, so one that fails only when frames arrive is also skipped. The startup report and `opencloudxr probe` list why each encoder was rejected.
 - `POST /api/trace/save` accepts only a plain `.jsonl`/`.jsonl.gz` file name inside the snapshot directory (400 otherwise, 409 if it exists) and enforces the viewer Origin check (403), so API callers can no longer choose an arbitrary host path to overwrite; malformed JSON is 400.
 - The Linux/Windows encoder (ffmpeg and synthetic) now delivers access units with 4-byte length prefixes, as `EncodedFrame.AU` documents and the viewer's hvcC-configured decoder expects. It used to send Annex-B start codes. VPS/SPS/PPS are now only in the hvcC, not repeated in key access units.
 - The Linux/Windows ffmpeg HEVC path now attaches a valid hvcC to every key frame, not only the first. The access-unit splitter used to put a GOP key frame's VPS/SPS/PPS into the preceding delta frame. The hvcC now holds full NAL units and takes its profile, tier, level, chroma format and bit depths from the SPS.

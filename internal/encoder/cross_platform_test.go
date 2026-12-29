@@ -866,8 +866,8 @@ func TestOpenCrossPlatformFallsBackWhenFFmpegUnusable(t *testing.T) {
 	if _, ok := core.engine.(*syntheticEncoder); !ok {
 		t.Fatalf("engine = %T, want *syntheticEncoder fallback", core.engine)
 	}
-	if core.fallback == "" {
-		t.Fatal("fallback reason must be recorded")
+	if len(core.info.Rejected) != 1 || core.info.Rejected[0].Reason == "" {
+		t.Fatalf("Rejected = %+v, want hevc_nvenc with a reason", core.info.Rejected)
 	}
 	if err := core.submitPair(1, 0); err != nil {
 		t.Fatalf("fallback submit: %v", err)
