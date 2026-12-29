@@ -189,6 +189,19 @@ extract_section() {
 	' "$changelog" > "$out"
 }
 
+section_has_content() {
+	local file="$1"
+	awk '
+		/^[[:space:]]*$/ { next }
+		/^## \[/ { next }
+		/^[[:space:]]*#+[[:space:]]/ { next }
+		/^[[:space:]]*###/ { next }
+		/^[[:space:]]*#+$/ { next }
+		{ found = 1 }
+		END { exit(found ? 0 : 1) }
+	' "$file"
+}
+
 write_notes() {
 	local tag="$1"
 	local output="$2"
@@ -220,7 +233,7 @@ write_notes() {
 				;;
 		esac
 	fi
-	[ -s "$section" ] || die "empty changelog section for $tag"
+	section_has_content "$section" || die "empty changelog section for $tag"
 
 	{
 		printf '## OpenCloudXR %s\n\n' "$tag"
