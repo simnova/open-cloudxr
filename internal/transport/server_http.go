@@ -181,15 +181,41 @@ func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 // handleAuthStatus is the only always-open API: it reports whether a
 // credential is required and whether this request already carries a valid one
 // (header, bearer, ?token=, or a live ocx_session cookie). It exposes nothing
-// else.
+// else, and it stays always reachable (200, exactly those two booleans).
+//
+// The per-IP failed-auth limiter still applies, without ever changing the
+// shape or status of this response: a wrong explicit credential (X-OpenCloudXR-Token
+// header, Authorization: Bearer, or ?token=) counts as a failure, exactly as
+// authorize() would count it, so this route cannot be used for unlimited
+// token guesses. A request with no credential, or only a stale ocx_session
+// cookie, neither counts nor resets -- normal page loads from a browser
+// holding an expired cookie must never lock a clinician out, and must not
+// launder away earlier failures either. A successful check (valid explicit
+// token or live cookie) resets the count as authorize() does, and a blocked
+// IP always reports "ok": false, even with the right token. With no token
+// configured the limiter is skipped entirely, as before.
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	ok := s.checkToken(r)
+	if s.tokenSet && s.authLimiter != nil {
+		ip := clientIP(r)
+		switch {
+		case s.authLimiter.blocked(ip):
+			ok = false
+		case ok:
+			s.authLimiter.success(ip)
+		case len(requestTokenCandidates(r)) > 0:
+			s.authLimiter.fail(ip)
+		}
+		// Otherwise: no explicit credential (none at all, or only a stale
+		// ocx_session cookie) -- do not count, and do not reset.
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{
 		"authRequired": s.tokenSet,
-		"ok":           s.checkToken(r),
+		"ok":           ok,
 	})
 }
 
@@ -834,7 +860,9 @@ func (s *Server) buildHTTPServer() {
 	// that middleware writes an "unauthorized" body on 401, but this
 	// endpoint must return a bare 401 (empty body) before any PCM byte.
 	// handleMicStream gates itself with checkToken (session token /
-	// Bearer / ocx_session cookie; metrics token rejected) instead.
+	// Bearer / ocx_session cookie; metrics token rejected) plus the same
+	// authLimiter authorize() uses (bare 429, empty body, when blocked)
+	// instead.
 	httpMux.HandleFunc("/api/mic/stream", s.handleMicStream)
 	httpMux.Handle("/api/session/kick", s.requireToken(http.HandlerFunc(s.handleKick)))
 	httpMux.Handle("/api/render-scale", s.requireToken(http.HandlerFunc(s.handleRenderScale)))
