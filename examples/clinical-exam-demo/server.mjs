@@ -197,19 +197,25 @@ export function wavDurationMs(buffer) {
 export function computeLipAmps(buffer, fps = 30) {
   const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
   const w = parseWav(buf);
+  if (!(w.sampleRate > 0) || !(fps > 0)) return [];
   const bytesPerSample = Math.max(1, w.bitsPerSample / 8);
-  const frameBytes = Math.max(
-    bytesPerSample * w.channels,
-    Math.round((w.sampleRate / fps) * bytesPerSample * w.channels),
-  );
+  const frameBytes = Math.max(1, bytesPerSample * w.channels);
+  const totalFrames = Math.floor(w.dataLength / frameBytes);
   const rmsValues = [];
   let peak = 0;
-  for (
-    let start = w.dataOffset;
-    start < w.dataOffset + w.dataLength;
-    start += frameBytes
-  ) {
-    const end = Math.min(start + frameBytes, w.dataOffset + w.dataLength);
+  // Window boundaries in whole sample frames, derived from the window
+  // index so rounding cannot drift from the client's floor(t * fps)
+  // lookup (rounding the window to whole bytes starts every second
+  // window mid-sample at e.g. 16 kHz, where 16000/30 is not integral).
+  for (let i = 0; ; i++) {
+    const startFrame = Math.round((i * w.sampleRate) / fps);
+    if (startFrame >= totalFrames) break;
+    const endFrame = Math.min(
+      Math.round(((i + 1) * w.sampleRate) / fps),
+      totalFrames,
+    );
+    const start = w.dataOffset + startFrame * frameBytes;
+    const end = w.dataOffset + endFrame * frameBytes;
     let sumSq = 0;
     let n = 0;
     if (w.bitsPerSample === 16) {
