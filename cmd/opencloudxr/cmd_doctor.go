@@ -954,20 +954,80 @@ func checkADB(timeout time.Duration) doctorCheck {
 		return doctorCheck{ID: "adb", Name: "ADB headset",
 			Status: doctorWarn, Detail: strings.TrimSpace("adb query failed: " + stderr + " " + err.Error())}
 	}
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	n := 0
-	for _, ln := range lines[1:] {
+	return adbDoctorCheck(string(out))
+}
+
+// parseADBDevices parses `adb devices -l` output into a usable count and
+// the states of attached-but-unusable devices. Only the exact state in
+// the second column ("device") counts as usable: later fields such as
+// "device:<name>" on a recovery line, or the developer.android.com URL
+// on a Linux "no permissions" line, must not count. Header and daemon
+// start-up lines are skipped wherever they appear. Serials (the first
+// column) are never retained.
+func parseADBDevices(out string) (usable int, unusable []string) {
+	for _, ln := range strings.Split(out, "\n") {
 		ln = strings.TrimSpace(ln)
-		if ln == "" || strings.HasPrefix(ln, "*") || strings.HasPrefix(ln, "List ") {
+		if ln == "" || strings.HasPrefix(ln, "*") || strings.HasPrefix(ln, "List of devices") {
 			continue
 		}
-		if strings.Contains(ln, "device") && !strings.Contains(ln, "offline") && !strings.Contains(ln, "unauthorized") {
-			n++
+		fields := strings.Fields(ln)
+		if len(fields) < 2 {
+			continue
+		}
+		state := fields[1]
+		// Linux reports this state as two words.
+		if state == "no" && len(fields) >= 3 && fields[2] == "permissions" {
+			state = "no permissions"
+		}
+		if state == "device" {
+			usable++
+		} else {
+			unusable = append(unusable, state)
 		}
 	}
-	if n > 0 {
-		return doctorCheck{ID: "adb", Name: "ADB headset",
-			Status: doctorPass, Detail: fmt.Sprintf("%d device(s) connected", n)}
+	return usable, unusable
+}
+
+// formatADBUnusableStates renders unusable states (deduplicated, in
+// first-seen order) with a short next step for the known states. Other
+// states are named as-is. It never includes device serials.
+func formatADBUnusableStates(states []string) string {
+	seen := make(map[string]bool, len(states))
+	parts := make([]string, 0, len(states))
+	for _, state := range states {
+		if seen[state] {
+			continue
+		}
+		seen[state] = true
+		switch state {
+		case "unauthorized":
+			parts = append(parts, "unauthorized (accept the USB debugging prompt in the headset)")
+		case "offline":
+			parts = append(parts, "offline (reconnect the cable)")
+		case "no permissions":
+			parts = append(parts, "no permissions (fix the udev rules)")
+		default:
+			parts = append(parts, state)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// adbDoctorCheck grades raw `adb devices -l` output. It is informational
+// only and never returns FAIL.
+func adbDoctorCheck(out string) doctorCheck {
+	usable, unusable := parseADBDevices(out)
+	if usable > 0 {
+		detail := fmt.Sprintf("%d device(s) connected", usable)
+		if len(unusable) > 0 {
+			detail += fmt.Sprintf("; %d device(s) not usable: %s", len(unusable), formatADBUnusableStates(unusable))
+		}
+		return doctorCheck{ID: "adb", Name: "ADB headset", Status: doctorPass, Detail: detail}
+	}
+	if len(unusable) > 0 {
+		return doctorCheck{ID: "adb", Name: "ADB headset", Status: doctorWarn,
+			Detail: fmt.Sprintf("no usable headset attached (%d device(s) not usable: %s; optional, Quest Browser pairing needs no ADB)",
+				len(unusable), formatADBUnusableStates(unusable))}
 	}
 	return doctorCheck{ID: "adb", Name: "ADB headset",
 		Status: doctorWarn, Detail: "no headset attached (optional; Quest Browser pairing needs no ADB)"}
