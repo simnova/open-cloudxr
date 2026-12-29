@@ -157,8 +157,7 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	s.captureLaw.Reset()
 	s.lastPredShift = [3]float32{}
 	s.lastOverscan = [2]float32{}
-	s.hasLastFb = false
-	s.lastFb = controller.Feedback{}
+	s.resetFeedbackLocked()
 	s.prevSeq = [2]uint32{}
 	s.eyeNeedsIDR = [2]bool{true, true}
 	s.soloCount = [2]uint8{}
@@ -403,8 +402,7 @@ func (s *Server) onDatagram(sess *webtransport.Session, sessGen uint64, dg []byt
 			return
 		}
 		s.feedbackPackets.Add(1)
-		s.lastFb = fb
-		s.hasLastFb = true
+		s.noteFeedbackLocked(fb, nowMs)
 		s.captureLaw.ObserveRTT(fb.RttMs())
 		s.captureLaw.ObservePhotonAge(fb.AgeAtDrawMs())
 		s.ctrl.OnFeedback(fb, nowMs)

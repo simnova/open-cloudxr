@@ -598,6 +598,16 @@ func (c *Controller) SetTargetBitrate(bps float64) {
 	c.bEye = bps
 }
 
+// LowerBitrate lowers the live B_eye to bps (never below BFloorCongested),
+// leaving the ceiling alone so AIMD recovers from there at its normal slope
+// after the usual hold. It never raises B_eye.
+func (c *Controller) LowerBitrate(bps, nowMs float64) {
+	if bps = math.Max(bps, BFloorCongested); bps < c.bEye {
+		c.bEye = bps
+		c.lastDecreaseMs = nowMs
+	}
+}
+
 func (c *Controller) enterState(s CtrlState, nowMs float64) {
 	c.state = s
 	c.stateMs = nowMs
