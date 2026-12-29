@@ -197,19 +197,25 @@ export function wavDurationMs(buffer) {
 export function computeLipAmps(buffer, fps = 30) {
   const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
   const w = parseWav(buf);
+  if (!(w.sampleRate > 0) || !(fps > 0)) return [];
   const bytesPerSample = Math.max(1, w.bitsPerSample / 8);
-  const frameBytes = Math.max(
-    bytesPerSample * w.channels,
-    Math.round((w.sampleRate / fps) * bytesPerSample * w.channels),
-  );
+  const frameBytes = Math.max(1, bytesPerSample * w.channels);
+  const totalFrames = Math.floor(w.dataLength / frameBytes);
   const rmsValues = [];
   let peak = 0;
-  for (
-    let start = w.dataOffset;
-    start < w.dataOffset + w.dataLength;
-    start += frameBytes
-  ) {
-    const end = Math.min(start + frameBytes, w.dataOffset + w.dataLength);
+  // Window boundaries in whole sample frames, derived from the window
+  // index so rounding cannot drift from the client's floor(t * fps)
+  // lookup (rounding the window to whole bytes starts every second
+  // window mid-sample at e.g. 16 kHz, where 16000/30 is not integral).
+  for (let i = 0; ; i++) {
+    const startFrame = Math.round((i * w.sampleRate) / fps);
+    if (startFrame >= totalFrames) break;
+    const endFrame = Math.min(
+      Math.round(((i + 1) * w.sampleRate) / fps),
+      totalFrames,
+    );
+    const start = w.dataOffset + startFrame * frameBytes;
+    const end = w.dataOffset + endFrame * frameBytes;
     let sumSq = 0;
     let n = 0;
     if (w.bitsPerSample === 16) {
@@ -633,16 +639,72 @@ const MOTION_PATTERNS = [
   { re: /\b(?:lean\s+forward|sit\s+forward|bend\s+forward)\b/i, patient: "A seated person leans forward carefully from the waist, pauses, and eases back upright.", nurse: "A standing person leans forward attentively and returns upright." },
   { re: /\b(?:deep\s+breath|breathe\s+deeply|inhale\s+deeply)\b/i, patient: "A seated person takes a slow deep breath lifting their chest and shoulders, then exhales slowly.", nurse: "A standing person takes a calm deep breath and relaxes their shoulders." },
   { re: /\b(?:turn\s+your\s+head|look\s+left\s+and\s+right|look\s+side\s+to\s+side)\b/i, patient: "A seated person turns their head slowly to the left, then to the right, and returns to center.", nurse: "A standing person turns their head smoothly left, then right, and back to center." },
-  { re: /\b(?:wave|say\s+hello)\b/i, patient: "A seated person raises their right hand in a small polite wave and lowers it back.", nurse: "A standing person gives a warm small bedside wave with their right hand." },
+  { re: /\b(?:wave\b(?!\s+of\b)|say\s+hello\b)/i, patient: "A seated person raises their right hand in a small polite wave and lowers it back.", nurse: "A standing person gives a warm small bedside wave with their right hand." },
   { re: /\b(?:point|show\s+me)\b.*\b(?:monitor|chart|screen)\b/i, patient: "A seated person gestures slightly toward the bedside monitor.", nurse: "A standing nurse gestures with their right hand toward the bedside monitor while explaining." },
 ];
 
+// A movement counts only when the clause actually directs it: an
+// imperative ("Raise both arms", "Please take a deep breath.") or a
+// polite request ("Can you raise your right arm?"). History questions,
+// subordinate mentions ("when you take a deep breath"), and negated
+// instructions ("Do not raise...") leave the motion verb away from the
+// clause head, so they never match.
+const MOTION_VERB_RE = /^(?:raise|lift|shrug|lean|sit|bend|take|breathe|inhale|turn|look|wave|say|point|show)\b/i;
+const MOTION_FILLER_RE = /^(?:let's|let\s+us|go\s+ahead(?:\s+and)?|please|kindly|now|right\s+now|okay|ok|alright|all\s+right|well|then|next|first|finally|just|slowly|gently|carefully|and|so|also|again|try\s+(?:to|and))\b[\s,.:;-]*/i;
+
+function stripMotionFillers(text) {
+  let out = String(text ?? "").trim();
+  let prev;
+  do {
+    prev = out;
+    out = out.replace(MOTION_FILLER_RE, "").trim();
+  } while (out !== prev);
+  return out.replace(/^[,.:;-]+/, "").trim();
+}
+
+// If clause is a directive, return its main action (starting at the
+// motion verb, cut before any subordinate/purpose clause); else "".
+function motionDirectiveMainClause(clause) {
+  const text = stripMotionFillers(clause);
+  if (!text) return "";
+  let rest = null;
+  // Speech-to-text often drops the comma after a greeting or name ("Okay Mr
+  // Jones can you raise your right arm"), so a few words may come first, but
+  // not question or subordinating words ("How long can you raise...").
+  const lead = String.raw`^(?:(?!(?:how|when|whenever|if|what|why|where|which|who|that|before|after|while|does|did|do|not|never)\b)[\w'.-]+\s+){0,4}?`;
+  const polite = text.match(new RegExp(String.raw`${lead}(?:can|could|will|would)\s+you\s+`, "i"));
+  const declarative = text.match(
+    /^i(?:\s+need|\s+want|\s+like|\s+would\s+like|'d\s+like|(?:'m|\s+am)\s+going\s+to\s+(?:ask|have|get)|'ll\s+(?:ask|have|get))\s+you(?:\s+to)?\s+/i,
+  );
+  if (polite) {
+    // Motion verb must directly follow "you" (modulo fillers), so
+    // "Can you tell me when you take a deep breath?" is not a request
+    // to move, and "Can you not raise..." is a negated one.
+    rest = stripMotionFillers(text.slice(polite[0].length));
+  } else if (declarative) {
+    rest = stripMotionFillers(text.slice(declarative[0].length));
+  } else if (MOTION_VERB_RE.test(text)) {
+    rest = text;
+  }
+  if (!rest || !MOTION_VERB_RE.test(rest)) return "";
+  return rest
+    .split(/\s+\b(?:when|while|if|since|because|before|after)\b/i)[0]
+    .split(/\s+so\s+(?:i|we|you)\b/i)[0]
+    .trim();
+}
+
 export function extractMotionPrompt(actor, text) {
-  const s = String(text ?? "").trim();
+  const s = String(text ?? "").trim().replace(/[’‘]/g, "'");
   if (!s) return "";
   const role = actor === "nurse" ? "nurse" : "patient";
-  for (const pat of MOTION_PATTERNS) {
-    if (pat.re.test(s)) return pat[role];
+  // Clauses in utterance order, so a request followed by a question
+  // ("Take a deep breath. Does that hurt?") still triggers.
+  for (const clause of s.split(/[.!?;,:\n]+/)) {
+    const main = motionDirectiveMainClause(clause);
+    if (!main) continue;
+    for (const pat of MOTION_PATTERNS) {
+      if (pat.re.test(main)) return pat[role];
+    }
   }
   return "";
 }

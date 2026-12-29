@@ -143,6 +143,9 @@ struct q72e {
   int64_t pendingAckToken[2];
   int ackedLtrValid[2];
   int pendingLtrRefresh[2];
+  // A key frame drops every earlier reference: acks for older tokens are void.
+  int ltrKeyInFlight[2];     // forced key submitted, not yet output
+  int64_t ltrMinToken[2];    // first token usable since the last key
   uint64_t lastCompletedPair[2];
   int64_t lastLtrToken[2];
   int lastHasLtrToken[2];
@@ -529,9 +532,16 @@ static void q72e_output(void *ref, void *srcFrame, OSStatus status,
           }
         }
       }
+      if (isKey) {
+        e->ltrKeyInFlight[eye] = 0;
+        // Tokens count up; a key without one voids everything seen so far.
+        e->ltrMinToken[eye] = ltrHasTok ? ltrTokVal : e->lastLtrToken[eye] + 1;
+        e->ackedLtrValid[eye] = 0;
+        if (e->pendingAckToken[eye] < e->ltrMinToken[eye]) e->pendingAckValid[eye] = 0;
+      }
       e->lastCompletedPair[eye] = pair;
       e->lastHasLtrToken[eye] = ltrHasTok;
-      e->lastLtrToken[eye] = ltrTokVal;
+      if (ltrHasTok) e->lastLtrToken[eye] = ltrTokVal;
       e->lastIsLtrRefresh[eye] = s->wantLtrRefresh;
     }
     if (e->stillPulseEnabled) {
@@ -1103,6 +1113,12 @@ static int q72e_encode_eye(struct q72e *e, int eye, uint64_t pair, int64_t pts,
   int64_t ltrAckToken = 0;
   int ltrDoRefresh = 0;
   if (e->ltrEnabled) {
+    if (forceKey) {
+      e->ltrKeyInFlight[eye] = 1;
+      e->ackedLtrValid[eye] = 0;
+      e->pendingAckValid[eye] = 0;
+      e->pendingLtrRefresh[eye] = 0; // the key frame repairs the loss itself
+    }
     if (e->pendingAckValid[eye]) {
       ltrDoAck = 1;
       ltrAckToken = e->pendingAckToken[eye];
@@ -1197,7 +1213,7 @@ static int q72e_encode_eye(struct q72e *e, int eye, uint64_t pair, int64_t pts,
     return (es == kVTVideoEncoderNotReadyErr) ? 1 : -101;
   }
   pthread_mutex_lock(&e->lock);
-  if (ltrDoAck) e->ackedLtrValid[eye] = 1;
+  if (ltrDoAck && ltrAckToken >= e->ltrMinToken[eye]) e->ackedLtrValid[eye] = 1;
   e->admittedEye[eye]++;
   pthread_mutex_unlock(&e->lock);
   return 0;
@@ -1555,7 +1571,7 @@ int q72e_live_set_max_qp(q72e_t e, int eye, int maxQp) {
 int q72e_ack_ltr_token(q72e_t e, int eye, int64_t token) {
   if (!e || eye < 0 || eye > 1) return -1;
   pthread_mutex_lock(&e->lock);
-  if (e->bad || !e->ltrEnabled) {
+  if (e->bad || !e->ltrEnabled || e->ltrKeyInFlight[eye] || token < e->ltrMinToken[eye]) {
     pthread_mutex_unlock(&e->lock);
     return -1;
   }
