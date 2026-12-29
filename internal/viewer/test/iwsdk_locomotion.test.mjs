@@ -377,6 +377,187 @@ describe('IWSDKInputLocomotor & Q72I wire encoding', () => {
     assert.ok(Math.abs(worldHead[14] - loc.teleZ) < 1e-5, `head world Z ${worldHead[14]} != teleZ ${loc.teleZ}`);
   });
 
+  // --- Teleport must never commit because the right controller dropped out ---
+  // Shared XR-frame helpers: head offset [1, 1], right controller aiming at
+  // ring (1, -0.6). A real release therefore lands the rig at (0, -1.6).
+  const headOffsetLocal = () => {
+    const m = id4();
+    m[12] = 1;
+    m[13] = 1.6;
+    m[14] = 1;
+    return m;
+  };
+  const makeRightControllerFrame = (rightStickY) => {
+    const gripMat = id4();
+    gripMat[12] = 1; gripMat[13] = 1; gripMat[14] = 0.4;
+    const aimMat = id4();
+    aimMat[12] = 1; aimMat[13] = 1; aimMat[14] = 0.4;
+    aimMat[8] = 0;
+    aimMat[9] = Math.SQRT1_2;
+    aimMat[10] = Math.SQRT1_2;
+    return {
+      session: {
+        inputSources: [{
+          handedness: 'right',
+          targetRaySpace: { id: 'ray' },
+          gripSpace: { id: 'grip' },
+          gamepad: {
+            axes: [0, 0, 0, rightStickY],
+            buttons: Array.from({ length: 8 }, () => ({ value: 0, pressed: false, touched: false })),
+          },
+        }],
+      },
+      getPose(space) {
+        const m = space.id === 'grip' ? gripMat : aimMat;
+        return { transform: { matrix: m, position: { x: m[12], y: m[13], z: m[14] } } };
+      },
+    };
+  };
+  const makeRightHandFrame = () => {
+    const aimMat = id4();
+    aimMat[12] = 1; aimMat[13] = 1; aimMat[14] = 0.4;
+    aimMat[8] = 0;
+    aimMat[9] = Math.SQRT1_2;
+    aimMat[10] = Math.SQRT1_2;
+    const joints = new Map([
+      ['middle-finger-metacarpal', { id: 'palm' }],
+      ['wrist', { id: 'palm' }],
+      ['thumb-tip', { id: 'thumb' }],
+      ['index-finger-tip', { id: 'index' }],
+      ['middle-finger-tip', { id: 'middle' }],
+      ['ring-finger-tip', { id: 'ring' }],
+      ['pinky-finger-tip', { id: 'pinky' }],
+    ]);
+    const jointPos = {
+      palm: { x: 1, y: 1, z: 0.4 },
+      thumb: { x: 1.02, y: 1.05, z: 0.35 },
+      index: { x: 1.01, y: 1.06, z: 0.35 },
+      middle: { x: 1.03, y: 1.09, z: 0.34 },
+      ring: { x: 1.05, y: 1.08, z: 0.34 },
+      pinky: { x: 1.07, y: 1.06, z: 0.34 },
+    };
+    return {
+      session: {
+        inputSources: [{
+          handedness: 'right',
+          targetRaySpace: { id: 'ray' },
+          hand: joints,
+        }],
+      },
+      getPose() {
+        return { transform: { matrix: aimMat, position: { x: aimMat[12], y: aimMat[13], z: aimMat[14] } } };
+      },
+      getJointPose(j) {
+        return { transform: { position: jointPos[j.id] } };
+      },
+    };
+  };
+  const makeEmptyFrame = () => ({
+    session: { inputSources: [] },
+    getPose() { return null; },
+  });
+  const aimRightStickAtRing = (loc, headLocal) => {
+    loc.updateFromXRFrame(makeRightControllerFrame(-0.9), {}, headLocal, 1000);
+    assert.equal(loc.teleAiming, true);
+    assert.ok(Math.abs(loc.teleX - 1) < 1e-5, `teleX ${loc.teleX} != 1`);
+    assert.ok(Math.abs(loc.teleZ - (-0.6)) < 1e-5, `teleZ ${loc.teleZ} != -0.6`);
+    assert.equal(loc.rigX, 0);
+    assert.equal(loc.rigZ, 0);
+  };
+
+  it('cancels aim without moving rig when right source vanishes while aiming', () => {
+    const loc = new IWSDKInputLocomotor();
+    const headLocal = headOffsetLocal();
+    aimRightStickAtRing(loc, headLocal);
+
+    // Controller sleeps/disconnects: next XR frame has no input sources.
+    loc.updateFromXRFrame(makeEmptyFrame(), {}, headLocal, 1016);
+    assert.equal(loc.teleAiming, false);
+    assert.equal(loc.rigX, 0);
+    assert.equal(loc.rigZ, 0);
+  });
+
+  it('cancels aim without moving rig when right source becomes a hand while aiming', () => {
+    const loc = new IWSDKInputLocomotor();
+    const headLocal = headOffsetLocal();
+    aimRightStickAtRing(loc, headLocal);
+
+    // Headset switches to hand tracking: right source is now a hand, no gamepad.
+    loc.updateFromXRFrame(makeRightHandFrame(), {}, headLocal, 1016);
+    assert.equal(loc.hands[1].mode, 2);
+    assert.equal(loc.teleAiming, false);
+    assert.equal(loc.rigX, 0);
+    assert.equal(loc.rigZ, 0);
+  });
+
+  it('returning centred controller after a dropout cancel does not commit the old target', () => {
+    const loc = new IWSDKInputLocomotor();
+    const headLocal = headOffsetLocal();
+    aimRightStickAtRing(loc, headLocal);
+
+    loc.updateFromXRFrame(makeEmptyFrame(), {}, headLocal, 1016);
+    assert.equal(loc.teleAiming, false);
+    assert.equal(loc.rigX, 0);
+    assert.equal(loc.rigZ, 0);
+
+    // Controller returns with a centred stick: must not commit the old ring.
+    loc.updateFromXRFrame(makeRightControllerFrame(0), {}, headLocal, 1032);
+    assert.equal(loc.teleAiming, false);
+    assert.equal(loc.rigX, 0);
+    assert.equal(loc.rigZ, 0);
+  });
+
+  it('real thumbstick release with controller sampled still lands head on the ring', () => {
+    const loc = new IWSDKInputLocomotor();
+    const headLocal = headOffsetLocal();
+    aimRightStickAtRing(loc, headLocal);
+
+    loc.updateFromXRFrame(makeRightControllerFrame(0), {}, headLocal, 1016);
+    assert.equal(loc.teleAiming, false);
+    assert.ok(Math.abs(loc.rigX - 0) < 1e-5, `rigX ${loc.rigX} != 0`);
+    assert.ok(Math.abs(loc.rigZ - (-1.6)) < 1e-5, `rigZ ${loc.rigZ} != -1.6`);
+    const worldHead = loc.worldMatrix(headLocal);
+    assert.ok(Math.abs(worldHead[12] - loc.teleX) < 1e-5, `head world X ${worldHead[12]} != teleX ${loc.teleX}`);
+    assert.ok(Math.abs(worldHead[14] - loc.teleZ) < 1e-5, `head world Z ${worldHead[14]} != teleZ ${loc.teleZ}`);
+  });
+
+  it('stepLocomotion rightStickSampled:false cancels aim, omitted flag keeps legacy release-commit', () => {
+    const loc = new IWSDKInputLocomotor();
+    loc.stepLocomotion({
+      dtSec: 0.011,
+      headForwardXZ: [0, -1],
+      rightStickY: -0.9,
+      rightStickSampled: true,
+      aimOrigin: [0, 1.2, 0],
+      aimDir: [0, -0.4, -0.9165151],
+    });
+    assert.equal(loc.teleAiming, true);
+
+    // Unsampled frame (controller gone): cancel, no rig movement.
+    loc.stepLocomotion({
+      dtSec: 0.011,
+      headForwardXZ: [0, -1],
+      rightStickY: 0,
+      rightStickSampled: false,
+    });
+    assert.equal(loc.teleAiming, false);
+    assert.equal(loc.rigX, 0);
+    assert.equal(loc.rigZ, 0);
+
+    // Legacy direct caller (flag omitted): release still commits.
+    loc.stepLocomotion({
+      dtSec: 0.011,
+      headForwardXZ: [0, -1],
+      rightStickY: -0.9,
+      aimOrigin: [0, 1.2, 0],
+      aimDir: [0, -0.4, -0.9165151],
+    });
+    assert.equal(loc.teleAiming, true);
+    loc.stepLocomotion({ dtSec: 0.011, headForwardXZ: [0, -1], rightStickY: 0 });
+    assert.equal(loc.teleAiming, false);
+    assert.ok(Math.abs(loc.rigZ - (-2.749545)) < 1e-3);
+  });
+
   it('composeRigMat4 preserves orthogonality and stays exact with rotational reprojection', () => {
     const local = id4();
     local[12] = 0.032; local[13] = 1.6; local[14] = -0.1;

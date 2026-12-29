@@ -185,8 +185,19 @@ export class IWSDKInputLocomotor {
   // Step locomotion directly from stick axes + head world forward (pure, unit-testable).
   // Optional headLocalXZ pivots snap/smooth turns in-place around the user's standing head
   // rather than swinging them sideways around the Guardian floor origin.
-  stepLocomotion({ dtSec, headForwardXZ, headLocalXZ = null, leftStickX = 0, leftStickY = 0, rightStickX = 0, rightStickY = 0, aimOrigin, aimDir }) {
+  stepLocomotion({ dtSec, headForwardXZ, headLocalXZ = null, leftStickX = 0, leftStickY = 0, rightStickX = 0, rightStickY = 0, rightStickSampled, aimOrigin, aimDir, ...extraInputs }) {
     const dt = Math.min(Math.max(dtSec || 0, 0), 0.1);
+    // Distinguishes a real release (right gamepad sampled this frame, stick
+    // centred) from a controller dropout (no gamepad this frame, stick unset
+    // at 0). Omitted by legacy direct callers: default to sampled (old
+    // behaviour). A couple of intuitive aliases for the same flag are accepted.
+    const sampledInput =
+      rightStickSampled ??
+      extraInputs.rightGamepadSampled ??
+      extraInputs.rightControllerSampled ??
+      extraInputs.teleStickSampled ??
+      extraInputs.stickSampled;
+    const rightStickWasSampled = sampledInput === undefined ? true : !!sampledInput;
 
     // 1. Slide locomotion (left stick, head-yaw directed on floor plane)
     const lx = Math.abs(leftStickX) > this.deadzone ? leftStickX : 0;
@@ -234,7 +245,13 @@ export class IWSDKInputLocomotor {
 
     // 3. Floor Teleport (push right stick forward to aim landing ring, release to teleport)
     const pushingTele = rightStickY < -0.65;
-    if (pushingTele) {
+    if (!rightStickWasSampled) {
+      // Right controller missing this frame (slept, disconnected, or the
+      // source is now a hand): cancel the aim without moving the rig. Only a
+      // sampled release may commit, so a returning centred stick cannot jump
+      // to this stale target either (teleAiming stays false from here).
+      this.teleAiming = false;
+    } else if (pushingTele) {
       if (aimOrigin && aimDir && aimDir[1] < -0.05) {
         const tFloor = -aimOrigin[1] / aimDir[1];
         if (tFloor > 0.2 && tFloor < 16.0) {
@@ -385,6 +402,11 @@ export class IWSDKInputLocomotor {
     let leftStickY = 0;
     let rightStickX = 0;
     let rightStickY = 0;
+    // True only when a right controller gamepad was actually sampled this
+    // frame. A missing source/gamepad (or a right hand) leaves this false so
+    // stepLocomotion cancels any teleport aim instead of reading the centred
+    // default stick (0) as a release.
+    let rightStickSampled = false;
 
     const session = frame?.session;
     if (session && refSpace) {
@@ -406,7 +428,8 @@ export class IWSDKInputLocomotor {
         }
 
         if (src.hand && typeof frame.getJointPose === 'function') {
-          // Articulated WebXR Hand Tracking mode
+          // Articulated WebXR Hand Tracking mode (no thumbstick gamepad)
+          if (idx === 1) rightStickSampled = false;
           out.mode = 2;
           const wrist = src.hand.get('middle-finger-metacarpal') || src.hand.get('wrist');
           const wp = wrist ? frame.getJointPose(wrist, refSpace) : null;
@@ -469,7 +492,11 @@ export class IWSDKInputLocomotor {
             } else {
               rightStickX = ax;
               rightStickY = ay;
+              rightStickSampled = true;
             }
+          } else if (idx === 1) {
+            // Right controller source present but no gamepad this frame.
+            rightStickSampled = false;
           }
         }
       }
@@ -495,6 +522,7 @@ export class IWSDKInputLocomotor {
       leftStickY,
       rightStickX,
       rightStickY,
+      rightStickSampled,
       aimOrigin: teleGripAbs ? transformPoint(this.rigX, this.rigZ, this.rigYaw, ...teleGripAbs) : null,
       aimDir: teleAimAbs ? transformDir(this.rigYaw, ...teleAimAbs) : null,
     });
