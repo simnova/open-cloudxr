@@ -76,13 +76,21 @@ function stubFetch(status, { httpStatus = 200 } = {}) {
 }
 
 // adb stub: canned devices + reverse list + Quest model, records every invocation.
-function stubExec({ devices = "List of devices attached\nABCD1234\tdevice\n", reverse = "", model = "Quest 3\n" } = {}) {
+function stubExec({
+  devices = "List of devices attached\nABCD1234\tdevice\n",
+  reverse = "",
+  model = "Quest 3\n",
+  amStart = { stdout: "", stderr: "" },
+} = {}) {
   const calls = [];
   const fn = async (file, args) => {
     calls.push([file, ...args]);
     if (args[0] === "devices") return { stdout: devices, stderr: "" };
     if (args.includes("getprop")) return { stdout: model, stderr: "" };
     if (args.includes("reverse") && args.includes("--list")) return { stdout: reverse, stderr: "" };
+    if (args.includes("am") && args.includes("start")) {
+      return { stdout: amStart.stdout ?? "", stderr: amStart.stderr ?? "" };
+    }
     return { stdout: "", stderr: "" };
   };
   return { fn, calls };
@@ -625,4 +633,98 @@ test("adb reverse lists are scoped to the requested Quest even with a USB transp
     assert.equal(reverseDecision(parse("tcp:8080"), "QUEST", "tcp:8080"), "skip");
     assert.throws(() => reverseDecision(parse("tcp:9999"), "QUEST", "tcp:8080"), /occupied/);
   }
+});
+
+test("(qv29) am start Error lines on stdout fail instead of reporting executed", async () => {
+  const cases = [
+    "Error: Activity not started, unable to resolve Intent { act=android.intent.action.VIEW }\n",
+    "Starting: Intent { act=android.intent.action.VIEW }\nError type 3\nError: Activity class does not exist.\n",
+  ];
+  for (const stdout of cases) {
+    const { fn } = stubExec({ amStart: { stdout, stderr: "" } });
+    await assert.rejects(
+      planView({ ...BASE_OPTS, dryRun: false }, { fetchFn: stubFetch(liveStatus()), execFn: fn }),
+      (err) => {
+        assert.match(err.message, /Quest Browser did not open/);
+        assert.match(err.message, /check that com\.oculus\.browser is installed and enabled/);
+        return true;
+      },
+    );
+  }
+  // The second shape keeps its informative line in the thrown error.
+  const { fn } = stubExec({ amStart: { stdout: cases[1], stderr: "" } });
+  await assert.rejects(
+    planView({ ...BASE_OPTS, dryRun: false }, { fetchFn: stubFetch(liveStatus()), execFn: fn }),
+    /Error: Activity class does not exist\./,
+  );
+});
+
+test("(qv30) am start Error on stderr fails; Warning lines resolve as warnings; Starting is clean", async () => {
+  const stderrExec = stubExec({
+    amStart: { stdout: "Starting: Intent { act=android.intent.action.VIEW }\n", stderr: "Error: Activity class does not exist.\n" },
+  });
+  await assert.rejects(
+    planView({ ...BASE_OPTS, dryRun: false }, { fetchFn: stubFetch(liveStatus()), execFn: stderrExec.fn }),
+    (err) => {
+      assert.match(err.message, /Quest Browser did not open/);
+      assert.match(err.message, /Error: Activity class does not exist\./);
+      assert.match(err.message, /com\.oculus\.browser is installed and enabled/);
+      return true;
+    },
+  );
+
+  const warningLine =
+    "Warning: Activity not started, intent has been delivered to currently running top-most instance.";
+  const warnExec = stubExec({
+    amStart: { stdout: `Starting: Intent { act=android.intent.action.VIEW }\n${warningLine}\n`, stderr: "" },
+  });
+  const warnPlan = await planView(
+    { ...BASE_OPTS, dryRun: false },
+    { fetchFn: stubFetch(liveStatus()), execFn: warnExec.fn },
+  );
+  assert.ok(
+    warnPlan.warnings.some((w) => w.includes("Activity not started, intent has been delivered")),
+    `warning must be listed, got: ${JSON.stringify(warnPlan.warnings)}`,
+  );
+
+  const okExec = stubExec({
+    amStart: { stdout: "Starting: Intent { act=android.intent.action.VIEW }\n", stderr: "" },
+  });
+  const okPlan = await planView(
+    { ...BASE_OPTS, dryRun: false },
+    { fetchFn: stubFetch(liveStatus()), execFn: okExec.fn },
+  );
+  assert.deepEqual(okPlan.warnings, [], "normal Starting output adds no warning");
+});
+
+test("(qv31) tokens in am start device output are redacted from errors and warnings", async () => {
+  const secret = "supersecret-device-token";
+  const errExec = stubExec({
+    amStart: {
+      stdout: `Error: Activity not started, unable to resolve Intent { act=android.intent.action.VIEW } ?token=${secret}\n`,
+      stderr: "",
+    },
+  });
+  await assert.rejects(
+    planView({ ...BASE_OPTS, dryRun: false }, { fetchFn: stubFetch(liveStatus()), execFn: errExec.fn }),
+    (err) => {
+      assert.match(err.message, /Quest Browser did not open/);
+      assert.ok(!err.message.includes(secret), "token leaked into the thrown error");
+      return true;
+    },
+  );
+
+  const warnExec = stubExec({
+    amStart: {
+      stdout: `Warning: Activity not started, intent has been delivered to currently running top-most instance. ?token=${secret}\n`,
+      stderr: "",
+    },
+  });
+  const plan = await planView(
+    { ...BASE_OPTS, dryRun: false },
+    { fetchFn: stubFetch(liveStatus()), execFn: warnExec.fn },
+  );
+  assert.ok(plan.warnings.some((w) => w.includes("Warning:")));
+  assert.ok(!plan.warnings.join("\n").includes(secret), "token leaked into plan warnings");
+  assert.ok(!formatPlan(plan).includes(secret), "token leaked into formatted plan");
 });
