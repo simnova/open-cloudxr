@@ -48,7 +48,12 @@
 //	  6M floor (at most 10 s below the 8M floor, then the run fails). Undo only
 //	  after 30 s nominal. No oscillation on fair.
 //	Link-down: no feedback for > 200 ms -> LINK_DOWN: oX = 1.45, oY = 1.40,
-//	  B increases frozen, hold last good pair; resume -> WARMUP.
+//	  B increases frozen, hold last good pair; resume -> WARMUP with the
+//	  overscan re-warm above, but B preserved at min(current B_eye, BInit)
+//	  (clamped) so a backed-off session does not jump to BInit on a link
+//	  that just stalled; AIMD then climbs at the normal 5%/s after a fresh
+//	  decrease hold. Only first start (ProbeComplete) and a new session
+//	  (StartSession) start at BInit.
 package controller
 
 import "math"
@@ -553,18 +558,24 @@ func SiblingCancelAllowedFor(isRecoveryAU, isPulseAU bool) bool {
 }
 
 // ProbeComplete transitions BOOT_PROBE -> WARMUP (B = 15e6, o = 1.23).
+// First start of a session begins at BInit; a same-session LINK_DOWN
+// re-warm does not (see OnFeedback).
 func (c *Controller) ProbeComplete(nowMs float64) {
 	if c.state != StateBootProbe {
 		return
 	}
-	c.enterWarmup(nowMs)
+	c.enterWarmup(nowMs, c.cfg.BInit)
 }
 
-func (c *Controller) enterWarmup(nowMs float64) {
+// enterWarmup enters WARMUP at the caller-chosen bEye (clamped to
+// [min(BFloor, BFloorCongested), BCeilMax] as before) and resets the
+// overscan re-warm state. ProbeComplete passes BInit; the LINK_DOWN exit
+// passes min(current B_eye, BInit) so a backed-off rate survives a stall.
+func (c *Controller) enterWarmup(nowMs, bEye float64) {
 	c.state = StateWarmup
 	c.stateMs = nowMs
 	c.warmupMs = nowMs
-	c.bEye = clamp(c.cfg.BInit, math.Min(c.cfg.BFloor, BFloorCongested), c.cfg.BCeilMax)
+	c.bEye = clamp(bEye, math.Min(c.cfg.BFloor, BFloorCongested), c.cfg.BCeilMax)
 	c.oX = OFixed
 	c.oY = OFixed
 	c.lastOMs = nowMs // hold WARMUP o=1.23: zero fall budget on the next sample
@@ -609,9 +620,11 @@ func (c *Controller) LowerBitrate(bps, nowMs float64) {
 }
 
 // StartSession restarts rate control for a new headset session: B_eye returns
-// to BInit, the same rate a LINK_DOWN re-warm uses, and the previous link's
-// decrease hold and oscillation lock are dropped so the new link can back off
-// immediately. Overscan and controller state are left alone.
+// to BInit, and the previous link's decrease hold and oscillation lock are
+// dropped so the new link can back off immediately. This differs from a
+// same-session LINK_DOWN re-warm, which preserves min(current B_eye, BInit):
+// a new session has no backed-off rate worth inheriting from the old link.
+// Overscan and controller state are left alone.
 func (c *Controller) StartSession() {
 	c.bEye = c.cfg.BInit
 	c.lastTickMs = -1
@@ -649,8 +662,18 @@ func (c *Controller) OnFeedback(fb Feedback, nowMs float64) {
 		return
 	}
 	// Link-down exit takes precedence: any fresh datagram re-warms.
+	// Same session, so preserve the backed-off rate: resume at
+	// min(current B_eye, BInit) (clamped in enterWarmup) instead of
+	// jumping back to BInit on a link that just stalled; AIMD climbs
+	// back at its normal 5%/s. A session already at BInit resumes at
+	// BInit. Overscan re-warm is unchanged.
 	if c.state == StateLinkDown {
-		c.enterWarmup(nowMs)
+		resumeB := math.Min(c.bEye, c.cfg.BInit)
+		c.enterWarmup(nowMs, resumeB)
+		// Fresh decrease hold: >200 ms of silence is itself congestion
+		// evidence, so do not probe upward immediately on resume; the
+		// usual HoldAfterDecrease pause applies, then the 5%/s slope.
+		c.lastDecreaseMs = nowMs
 	}
 	c.hasFb = true
 	c.lastFbMs = nowMs

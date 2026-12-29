@@ -18,6 +18,13 @@ const (
 	reverbLenL  = 1187 // prime lengths (~24.7 ms / 26.3 ms) for smooth stone courtyard tail
 	reverbLenR  = 1261
 	micRingCap  = 8192
+
+	// Loopback backlog bounds at 48 kHz: a burst or stall must not leave the
+	// monitor tens of milliseconds late, since balanced push/mix rates would
+	// otherwise never drain it. Past the high-water mark the oldest samples
+	// are dropped down to the target, keeping the newest audio.
+	micLoopbackHighWaterSamples = 1920 // 40 ms
+	micLoopbackTargetSamples    = 960  // 20 ms
 )
 
 // TorchEmitter is one 3D spatialized fire/torch voice in world space.
@@ -153,7 +160,21 @@ func (e *SpatialEngine) PushMicSamples(mono []int16) {
 		e.micWrite = (e.micWrite + 1) % micRingCap
 		e.micCount++
 	}
+	e.trimMicLoopbackBacklogLocked()
 	e.mu.Unlock()
+}
+
+// trimMicLoopbackBacklogLocked drops the oldest queued mic samples down to
+// micLoopbackTargetSamples when the backlog exceeds the high-water mark, so
+// mic monitoring latency stays bounded after a burst. The newest samples are
+// kept. The caller must hold e.mu.
+func (e *SpatialEngine) trimMicLoopbackBacklogLocked() {
+	if e.micCount <= micLoopbackHighWaterSamples {
+		return
+	}
+	drop := e.micCount - micLoopbackTargetSamples
+	e.micRead = (e.micRead + drop) % micRingCap
+	e.micCount = micLoopbackTargetSamples
 }
 
 // MixStereo10ms renders exactly 480 interleaved stereo PCM16 frames (960 int16s)
@@ -161,6 +182,7 @@ func (e *SpatialEngine) PushMicSamples(mono []int16) {
 func (e *SpatialEngine) MixStereo10ms(dst *[FrameSamples10ms * 2]int16) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.trimMicLoopbackBacklogLocked()
 
 	lPos := e.listenerPos
 	lRight := e.listenerRight
