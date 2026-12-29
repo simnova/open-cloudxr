@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   # Gate job: 'release-macos-arm64' needs this job, so a skipped or failed
-  # 'make clinic-gate' (the same shared target ci.yml runs) can never
+  # 'make clinic-gate' (ci.yml covers the same steps across its jobs) can never
   # publish a release. Go + Node are both set up because clinic-gate runs
   # 'make test' (Go race tests + Node viewer/client checks); the gate
   # script itself only needs runners' preinstalled bash, curl, and openssl,
