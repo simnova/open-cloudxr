@@ -213,8 +213,8 @@ func TestHandleTraceSaveConfiguredDirAndExplicitPath(t *testing.T) {
 		t.Fatalf("configured dir mode = %#o, want 0700", got)
 	}
 
-	explicit := filepath.Join(base, "explicit", "custom.jsonl.gz")
-	body := strings.NewReader(`{"path":` + string(mustJSONString(t, explicit)) + `}`)
+	explicit := filepath.Join(cfgDir, "custom.jsonl.gz")
+	body := strings.NewReader(`{"path":` + string(mustJSONString(t, "custom.jsonl.gz")) + `}`)
 	rr2 := httptest.NewRecorder()
 	srv.handleTraceSave(rr2, httptest.NewRequest(http.MethodPost, "/api/trace/save", body))
 	if rr2.Code != http.StatusOK {
@@ -300,8 +300,9 @@ func TestSaveSnapshotAndHandleTraceSaveErrors(t *testing.T) {
 		t.Fatalf("configured invalid dir status = %d, want 500", rr.Code)
 	}
 
-	// Explicit path under a regular file -> SaveSnapshot fails -> 500.
-	body := strings.NewReader(`{"path":` + string(mustJSONString(t, filepath.Join(blocker, "explicit.jsonl.gz"))) + `}`)
+	// Explicit plain name with the configured snapshot dir under a regular
+	// file -> MkdirAll fails -> 500.
+	body := strings.NewReader(`{"path":` + string(mustJSONString(t, "explicit.jsonl.gz")) + `}`)
 	rr2 := httptest.NewRecorder()
 	srv.handleTraceSave(rr2, httptest.NewRequest(http.MethodPost, "/api/trace/save", body))
 	if rr2.Code != http.StatusInternalServerError {
