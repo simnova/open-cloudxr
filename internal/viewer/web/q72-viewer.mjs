@@ -1395,6 +1395,16 @@ export class Q72Viewer {
     if (dropped) this.log(`eye${eye} superseded close poseSeq=${h.poseSeq}`);
     this.asm.decoded(h);
     this.decodedCount[eye]++;
+    // LTR ack only after successful decode (post-DPB), mirroring the decode
+    // worker: a frame that fails to decode must never be acked as usable.
+    if (h.hasLtrToken) {
+      try {
+        const w = this.dgWriter;
+        if (w) Promise.resolve(w.write(encodeLtrAck({ eye, token: h.ltrToken }))).catch(() => {});
+      } catch {
+        /* ignore */
+      }
+    }
     // Per-eye stall telemetry: latest decoder OUTPUT per eye (scalar stores only).
     this.eyeDecodedAtMs[eye] = now;
     this.eyeDecodedPoseSeq[eye] = h.poseSeq;
@@ -2135,14 +2145,6 @@ export class Q72Viewer {
     const map = this.pendingDecode[h.eye];
     if (map.size >= PENDING_CAP) map.delete(map.keys().next().value);
     map.set(ts, h);
-    if (h.hasLtrToken) {
-      try {
-        const w = this.dgWriter;
-        if (w) Promise.resolve(w.write(encodeLtrAck({ eye: h.eye, token: h.ltrToken }))).catch(() => {});
-      } catch {
-        /* ignore */
-      }
-    }
     try {
       dec.decode(new EncodedVideoChunk({ type: chunkType, timestamp: ts, duration: 11111, data: h._au }));
     } catch (e) {

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseWavInfo, synthesizeSpeechClauses, wavDurationSec } from "../speech-output.mjs";
-import { selectSttService } from "../start-clinic.mjs";
+import { applyRoundsPreset, selectSttService } from "../start-clinic.mjs";
 
 function makeWav(samples, sampleRate = 24000, channels = 1) {
   const dataBytes = samples.length * 2;
@@ -69,6 +69,78 @@ test("selectSttService selects parakeet when opted in", () => {
 test("selectSttService rejects unknown backend", () => {
   assert.throws(
     () => selectSttService({ CLINIC_STT_BACKEND: "nope" }),
+    /CLINIC_STT_BACKEND must be "whisper" or "parakeet"/,
+  );
+});
+
+const whisperWeightsPresent = () => true;
+const whisperWeightsAbsent = () => false;
+
+test("applyRoundsPreset does not give the Whisper model to parakeet rounds", () => {
+  const out = applyRoundsPreset({ CLINIC_STT_BACKEND: "parakeet" }, whisperWeightsPresent);
+  assert.equal(out.STT_MODEL_PATH, undefined);
+  // Every other preset value is unchanged.
+  assert.equal(out.CLINIC_LLM_SIZE, "4b");
+  assert.equal(out.CLINIC_FAST_DIALOG, "1");
+  assert.equal(out.CLINIC_LOW_LATENCY, "1");
+  assert.equal(out.CLINIC_RASTER, "2176");
+  assert.equal(out.CLINIC_BITRATE, "15");
+  assert.equal(out.CLINIC_HOST_HZ, "72");
+});
+
+test("applyRoundsPreset sets the Whisper model for whisper/unset rounds when weights exist", () => {
+  for (const env of [{}, { CLINIC_STT_BACKEND: "whisper" }, { CLINIC_STT_BACKEND: " WHISPER " }]) {
+    assert.equal(applyRoundsPreset(env, whisperWeightsPresent).STT_MODEL_PATH, ".models/whisper-base.en-mlx");
+  }
+  assert.equal(applyRoundsPreset({}, whisperWeightsAbsent).STT_MODEL_PATH, undefined);
+  assert.equal(
+    applyRoundsPreset({ CLINIC_STT_BACKEND: "parakeet" }, whisperWeightsAbsent).STT_MODEL_PATH,
+    undefined,
+  );
+});
+
+test("applyRoundsPreset never overwrites a user STT_MODEL_PATH or STT_MODEL", () => {
+  for (const backend of ["whisper", "parakeet"]) {
+    assert.equal(
+      applyRoundsPreset({ CLINIC_STT_BACKEND: backend, STT_MODEL_PATH: "user/path" }, whisperWeightsPresent)
+        .STT_MODEL_PATH,
+      "user/path",
+    );
+    const withModel = applyRoundsPreset(
+      { CLINIC_STT_BACKEND: backend, STT_MODEL: "user-model" },
+      whisperWeightsPresent,
+    );
+    assert.equal(withModel.STT_MODEL, "user-model");
+    assert.equal(withModel.STT_MODEL_PATH, undefined);
+    const withBoth = applyRoundsPreset(
+      { CLINIC_STT_BACKEND: backend, STT_MODEL: "user-model", STT_MODEL_PATH: "user/path" },
+      whisperWeightsPresent,
+    );
+    assert.equal(withBoth.STT_MODEL, "user-model");
+    assert.equal(withBoth.STT_MODEL_PATH, "user/path");
+  }
+});
+
+test("applyRoundsPreset is pure, preserves other overrides, and rejects invalid backend", () => {
+  const env = {
+    CLINIC_STT_BACKEND: "parakeet",
+    CLINIC_LLM_MODEL: "user-llm",
+    CLINIC_RASTER: "2048",
+    CLINIC_HOST_HZ: "90",
+  };
+  const out = applyRoundsPreset(env, whisperWeightsPresent);
+  assert.deepEqual(env, {
+    CLINIC_STT_BACKEND: "parakeet",
+    CLINIC_LLM_MODEL: "user-llm",
+    CLINIC_RASTER: "2048",
+    CLINIC_HOST_HZ: "90",
+  });
+  assert.notEqual(out, env);
+  assert.equal(out.CLINIC_LLM_SIZE, undefined);
+  assert.equal(out.CLINIC_RASTER, "2048");
+  assert.equal(out.CLINIC_HOST_HZ, "90");
+  assert.throws(
+    () => applyRoundsPreset({ CLINIC_STT_BACKEND: "nope" }, whisperWeightsPresent),
     /CLINIC_STT_BACKEND must be "whisper" or "parakeet"/,
   );
 });

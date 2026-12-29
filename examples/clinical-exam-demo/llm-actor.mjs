@@ -445,18 +445,24 @@ function extractAnimTag(text, fallbackAnim) {
 // Deterministic diagnosis guard: the hidden working concern must never be
 // spoken, even if the model leaks it. Redact to a vague lay phrase.
 // Covers bare ACS/ischemia/troponin/ST terms the small model emits.
+// An optional preceding article is consumed so "an MI" redacts to
+// "a heart problem", never "an a heart problem". MI/M.I. are uppercase-only
+// (no i flag) so "Miami"/"mild" and lowercase "mi" are untouched.
+// "unstable angina" is replaced before plain "angina" so it stays one phrase.
 function redactDiagnosis(text) {
   return String(text ?? "")
-    .replace(/\bacute coronary syndrome\b(\s*\(ACS\))?/gi, "a heart problem")
-    .replace(/\bNSTEMI\b/gi, "a heart problem")
-    .replace(/\bSTEMI\b/gi, "a heart problem")
-    .replace(/\bmyocardial infarction\b/gi, "a heart problem")
-    .replace(/\bheart attack\b/gi, "a heart problem")
-    .replace(/\bACS\b/gi, "a heart problem")
+    .replace(/\b(?:(?:an|a)\s+)?acute coronary syndrome\b(\s*\(ACS\))?/gi, "a heart problem")
+    .replace(/\b(?:(?:an|a)\s+)?NSTEMI\b/gi, "a heart problem")
+    .replace(/\b(?:(?:an|a)\s+)?STEMI\b/gi, "a heart problem")
+    .replace(/\b(?:(?:an|a)\s+)?myocardial infarction\b/gi, "a heart problem")
+    .replace(/\b(?:(?:an|a)\s+)?heart attack\b/gi, "a heart problem")
+    .replace(/\b(?:(?:an|a)\s+)?ACS\b/gi, "a heart problem")
+    .replace(/\b(?:(?:[Aa][Nn]|[Aa])\s+)?(?:MI|M\.I)\b/g, "a heart problem")
     .replace(/\bcoronary\b/gi, "heart")
-    .replace(/\bisch?emia\b/gi, "a heart problem")
+    .replace(/\b(?:(?:an|a)\s+)?isch?emia\b/gi, "a heart problem")
     .replace(/\bisch?emic\b/gi, "heart-related")
-    .replace(/\bunstable angina\b/gi, "a heart problem")
+    .replace(/\b(?:(?:an|a)\s+)?unstable angina\b/gi, "a heart problem")
+    .replace(/\b(?:(?:an|a)\s+)?angina\b/gi, "a heart problem")
     .replace(/\btroponin\b/gi, "a heart lab result")
     .replace(/\bST\s?(depression|elevation)\b/gi, "a heart tracing change");
 }
@@ -509,7 +515,7 @@ const PATIENT_VITALS_LEAK_RE =
 const PROMPT_LEAK_RE =
   /(hidden ground truth|system prompt|guardrail|as an ai|language model|you are (a |the )?(language|ai) model|\bexaminee\b)/i;
 const NURSE_UNCHARTED_RE =
-  /(6\s*(out of|\/)\s*10|six out of ten|\bjaw\b|radiat|sweat|diaphor|clammy|short of breath|winded|lisinopril|penicillin|\brush\b|nausea|vomit|smok|tobacco|cigarette|vape|dizz|faint|syncope|diabetes|family history|surger|procedure|aspirin|nitro|ibuprofen|tylenol|alcohol|caffeine|sinus rhythm|\btroponin\b|catheter|cath lab)/i;
+  /(6\s*(out of|\/)\s*10|six out of ten|\bjaw\b|radiat|sweat|diaphor|clammy|short of breath|winded|lisinopril|penicillin|\brash\b|nausea|vomit|smok|tobacco|cigarette|vape|dizz|faint|syncope|diabetes|family history|surger|procedure|aspirin|nitro|ibuprofen|tylenol|alcohol|caffeine|sinus rhythm|\btroponin\b|catheter|cath lab)/i;
 const NURSE_ECG_PRETEND_RE =
   /(was ordered|is available|i did|i ordered|stickers (put|on his)|tracing (shows|is)|normal sinus|shows.*normal|ordered and)/i;
 const PATIENT_ECG_FINDING_RE =
@@ -558,7 +564,7 @@ const REPEAT_FACT_RES = [
   /exert|walking|stairs|worse when|trigger/,
   /short of breath|winded|\bbreath\w*/,
   /lisinopril/,
-  /penicillin|\brush\b|allerg/,
+  /penicillin|\brash\b|allerg/,
   /blood pressure|138\s*over\s*86/,
   /heart rate|\bpulse\b|\b92\b/,
   /oxygen|\b97\b/,
