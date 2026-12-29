@@ -119,6 +119,18 @@ type Bridge struct {
 	ctrlSeq    atomic.Uint32
 	renderCtrl renderCtrlState
 	poseBuf    [536]byte // 352B base + 24B Touch v3 stick/buttons + 160B articulated hand tips
+
+	// Auto-enter-VR loop state (auto_enter.go). autoEnterMu guards the loop
+	// registration (context, cancel, generation) and the settings override;
+	// cdpMu guards the pending CDP responses the loop waits on. Zero
+	// settings select the defaults in autoEnterSettings.normalized.
+	autoEnterMu     sync.Mutex
+	autoEnterCtx    context.Context
+	autoEnterCancel context.CancelFunc
+	autoEnterGen    uint64
+	autoEnter       autoEnterSettings
+	cdpMu           sync.Mutex
+	cdpPending      map[cdpCallKey]chan cdpEvalResult
 }
 
 // RewriteTargetURL normalizes well-known WebXR share/embed URLs (such as
@@ -278,12 +290,8 @@ func (b *Bridge) Navigate(ctx context.Context, rawURL string) (string, error) {
 	}
 	b.log.Info("urlbridge hot-switched external WebXR URL", "url", rewritten)
 	if b.cfg.AutoEnterVR {
-		s.spawn(func() {
-			loopCtx, cancel := context.WithCancel(ctx)
-			defer cancel()
-			defer context.AfterFunc(s.ctx, cancel)()
-			autoEnterVRLoop(loopCtx, s)
-		})
+		// Replaces (cancels) any loop still running for the previous page.
+		b.startAutoEnterLoop(s)
 	}
 	return rewritten, nil
 }
@@ -826,16 +834,20 @@ func (b *Bridge) preparePage(s *chromeSession, cdpPort int) error {
 
 	// Optionally auto-click the external site's "Enter VR" button
 	if b.cfg.AutoEnterVR {
-		s.spawn(func() { autoEnterVRLoop(s.ctx, s) })
+		b.startAutoEnterLoop(s)
 	}
 	return nil
 }
 
 // dispatchCDPMessage routes one incoming CDP message. Command responses
-// (no "method") are discarded — chromeSession.call is fire-and-forget and no caller
-// waits on a response. Event handling is deliberately cheap and never
-// blocks the pump: Fetch.requestPaused work is handed to a goroutine.
+// (no "method") are discarded except ones an auto-enter evaluate is waiting
+// on (see auto_enter.go) — chromeSession.call is otherwise fire-and-forget.
+// Event handling is deliberately cheap and never blocks the pump:
+// Fetch.requestPaused work is handed to a goroutine.
 func (b *Bridge) dispatchCDPMessage(s *chromeSession, msg []byte) {
+	if b.handleCDPResponse(s, msg) {
+		return
+	}
 	// Log console messages from our shim for live visibility
 	if strings.Contains(string(msg), "[opencloudxr-urlbridge]") {
 		b.log.Info("urlbridge page", "cdp", truncate(b.redact(string(msg)), 240))
@@ -902,44 +914,6 @@ func chromeLaunchArgs(cfg Config, cdpPort int, userDir string) []string {
 	}
 	args = append(args, "about:blank")
 	return args
-}
-
-func autoEnterVRLoop(ctx context.Context, s *chromeSession) {
-	const clickJS = `(() => {
-		if (window.__opencloudxrBridgeStats && window.__opencloudxrBridgeStats().sessionActive) return 'ACTIVE';
-		const selectors = [
-			'#VRButton', '#ARButton', '#XRButton', '.webxr-button', '.babylonVRiconbtn',
-			'.a-enter-vr-button', '.sse-vrMode', '[data-vr-button]', 'button', 'a'
-		];
-		for (const sel of selectors) {
-			for (const el of document.querySelectorAll(sel)) {
-				const txt = (el.textContent || el.getAttribute('aria-label') || el.title || '').trim();
-				if (sel !== 'button' && sel !== 'a') {
-					el.click();
-					return 'CLICKED:' + sel;
-				}
-				if (/^(enter\s*(vr|ar|xr)|start\s*(vr|ar|xr)|vr|ar|webxr)$/i.test(txt) || /enter\s*(vr|ar|xr)|start\s*(vr|ar|xr)/i.test(txt)) {
-					el.click();
-					return 'CLICKED:' + txt;
-				}
-			}
-		}
-		return 'WAITING';
-	})()`
-
-	ticker := time.NewTicker(900 * time.Millisecond)
-	defer ticker.Stop()
-	for i := 0; i < 30; i++ {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			_ = s.call("Runtime.evaluate", map[string]any{
-				"expression":  clickJS,
-				"userGesture": true,
-			})
-		}
-	}
 }
 
 // Close stops the supervisor, terminates the host Chromium instance and cleans
