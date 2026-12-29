@@ -25,6 +25,10 @@ export const AUDIO_FLAG = Object.freeze({
 // (50/100/200 ms at 5/10/20 ms framing) so a huge jump cannot flood the worklet.
 const MAX_PLC_FRAMES = 10;
 
+// Minimum interval between Opus decoder (re)creations after an error, so a
+// decoder that always fails cannot churn one new decoder per packet.
+const OPUS_DECODER_RECOVERY_MS = 1000;
+
 const MAGIC_Q72A = new Uint8Array([0x51, 0x37, 0x32, 0x41]); // 'Q72A'
 const MAGIC_Q72M = new Uint8Array([0x51, 0x37, 0x32, 0x4d]); // 'Q72M'
 
@@ -594,6 +598,7 @@ export class Q72AudioEngine {
     this.rxPackets = 0;
     this.rxReordered = 0;
     this.rxPlcInserted = 0;
+    this.rxOpusRecoveries = 0;
     this.lastRxSeq = 0;
     this.lastTailL = 0;
     this.lastTailR = 0;
@@ -607,6 +612,8 @@ export class Q72AudioEngine {
     this.workletUrl = null;
     this._generation = 0;
     this._lastResumeTryMs = 0;
+    this._opusDecCreatedMs = -Infinity;
+    this._opusDecStopped = false;
     // Raw Q72A packets held while AudioContext is not running (max 60 ms).
     this._preRoll = [];
   }
@@ -706,9 +713,19 @@ export class Q72AudioEngine {
 
   initOpusDecoder() {
     if (typeof globalThis.AudioDecoder !== 'function') return;
+    this._opusDecStopped = false;
+    // Record the attempt time up front so even a throwing constructor or
+    // configure() cannot be retried per packet by the recovery path.
+    this._opusDecCreatedMs = performance.now();
+    let dec;
     try {
-      this.opusDec = new AudioDecoder({
+      dec = new AudioDecoder({
         output: (audioData) => {
+          if (dec !== this.opusDec) {
+            // Stale callback from a replaced decoder: close, never post.
+            try { audioData.close(); } catch { /* noop */ }
+            return;
+          }
           try {
             const frames = audioData.numberOfFrames;
             const ch = audioData.numberOfChannels;
@@ -733,16 +750,39 @@ export class Q72AudioEngine {
             audioData.close();
           }
         },
-        error: (e) => this.onLog(`audio opus decode err: ${e?.message || e}`),
+        error: (e) => this._onOpusDecoderError(dec, e),
       });
-      this.opusDec.configure({
+      this.opusDec = dec;
+      dec.configure({
         codec: 'opus',
         sampleRate: AUDIO_SAMPLE_RATE,
         numberOfChannels: 2,
       });
     } catch {
-      this.opusDec = null;
+      if (!dec || this.opusDec === dec) this.opusDec = null;
     }
+  }
+
+  // WebCodecs closes a decoder when its error callback fires, so the closed
+  // decoder is discarded and replaced (rate-limited) instead of silently
+  // skipping every later Opus packet for the rest of the session.
+  _onOpusDecoderError(dec, e) {
+    if (dec !== this.opusDec) return; // stale: a decoder already replaced it
+    this.onLog(`audio opus decode err: ${e?.message || e}`);
+    this.opusDec = null;
+    this._tryRecreateOpusDecoder();
+  }
+
+  _tryRecreateOpusDecoder() {
+    if (this._opusDecStopped) return false;
+    if (performance.now() - this._opusDecCreatedMs < OPUS_DECODER_RECOVERY_MS) return false;
+    const prev = this.opusDec;
+    this.initOpusDecoder();
+    if (this.opusDec && this.opusDec !== prev) {
+      this.rxOpusRecoveries++;
+      return true;
+    }
+    return false;
   }
 
   onDownlinkDatagram(u8) {
@@ -847,18 +887,27 @@ export class Q72AudioEngine {
       return;
     }
 
-    if (pkt.codec === AUDIO_CODEC.OPUS && this.opusDec && this.opusDec.state === 'configured') {
-      try {
-        this.opusDec.decode(
-          new EncodedAudioChunk({
-            type: 'key',
-            timestamp: Math.round((pkt.rtpTs * 1_000_000) / AUDIO_SAMPLE_RATE),
-            duration: Math.round((pkt.samplesPerCh * 1_000_000) / AUDIO_SAMPLE_RATE),
-            data: pkt.payload,
-          }),
-        );
-      } catch {
-        /* ignore corrupt opus frame */
+    if (pkt.codec === AUDIO_CODEC.OPUS) {
+      if (this.opusDec && this.opusDec.state === 'closed') {
+        // Dead decoder (its error callback may not have run yet, or recovery
+        // was rate-limited): discard it so this packet can replace it.
+        this.opusDec = null;
+      }
+      if (!this.opusDec) this._tryRecreateOpusDecoder();
+      if (this.opusDec && this.opusDec.state === 'configured') {
+        try {
+          this.opusDec.decode(
+            new EncodedAudioChunk({
+              type: 'key',
+              timestamp: Math.round((pkt.rtpTs * 1_000_000) / AUDIO_SAMPLE_RATE),
+              duration: Math.round((pkt.samplesPerCh * 1_000_000) / AUDIO_SAMPLE_RATE),
+              data: pkt.payload,
+            }),
+          );
+        } catch {
+          /* ignore corrupt opus frame */
+          if (this.opusDec && this.opusDec.state === 'closed') this.opusDec = null;
+        }
       }
     }
   }
@@ -1077,6 +1126,9 @@ export class Q72AudioEngine {
 
   async stop() {
     this.running = false;
+    // Set before closing the decoder so no error callback (or later packet)
+    // can recreate one after teardown; initOpusDecoder() clears it on restart.
+    this._opusDecStopped = true;
     this.stopMic();
     try { this.playNode?.disconnect(); } catch { /* noop */ }
     this.playNode = null;
