@@ -20,6 +20,10 @@ export const DEFAULT_SCRIPT = JSON.parse(
 export const MAX_HISTORY = 6;
 export const MAX_TURN_CHARS = 200;
 
+// Several short patterns read as one: true when any of them matches.
+const anyOf = (...patterns) => ({
+  test: (text) => patterns.some((pattern) => pattern.test(text)),
+});
 const VITALS_RE = /(blood\s*pressure|\bvitals?\b|\bpulse\b|heart\s*rate|\bbp\b)/i;
 // Whole words only, so "ache" inside "teacher" (or "headache") and other
 // embedded substrings never count as a pain ask.
@@ -28,14 +32,22 @@ const PAIN_RE =
 // Unknown-history topics, mirroring clinical-prompts.mjs: the case chart
 // has no answer for these, so the scripted patient must defer rather than
 // invent a yes/no (or fall through to the onset line).
-const UNKNOWN_HISTORY_RE =
-  /(smok\w*|tobacco|cigarettes?|vap\w*|nausea|vomit\w*|dizz\w*|faint\w*|syncope|diabete\w*|family\s+history|surger\w*|procedures?|aspirin|nitro\w*|ibuprofen|tylenol|alcohol|caffeine)/i;
+const UNKNOWN_HISTORY_RE = anyOf(
+  /smok\w*|tobacco|cigarettes?|vap\w*|alcohol|caffeine/i,
+  /nausea|vomit\w*|dizz\w*|faint\w*|syncope|diabete\w*/i,
+  /family\s+history|surger\w*|procedures?/i,
+  /aspirin|nitro\w*|ibuprofen|tylenol/i,
+);
 // Pain places the case does not cover. A mention of one of these defers
 // unless the question also mentions a covered place/symptom (chest,
 // pressure, jaw, neck, arm, shoulder), in which case the pain line stands.
 // "back" counts only as a body part: "did the pain come back?" is a pain ask.
-const UNCOVERED_PLACE_RE =
-  /\b(?:headaches?|stomachaches?|backaches?|bellyaches?|heads?|stomach|belly|abdomen|legs?|(?:your|the|lower|upper)\s+back|back\s+(?:pains?|aches?|hurts?|hurting|sore))\b/i;
+const UNCOVERED_PLACE_RE = anyOf(
+  /\b(?:headaches?|stomachaches?|backaches?|bellyaches?)\b/i,
+  /\b(?:heads?|stomach|belly|abdomen|legs?)\b/i,
+  /\b(?:your|the|lower|upper)\s+back\b/i,
+  /\bback\s+(?:pains?|aches?|hurts?|hurting|sore)\b/i,
+);
 const COVERED_MENTION_RE =
   /\b(?:chest|pressure|jaw|neck|arms?|shoulders?)\b/i;
 const UNKNOWN_DEFERRAL = { text: "I do not have that information.", anim: "nod" };
