@@ -150,13 +150,19 @@ type pairSnapshot struct {
 // Server hosts both the embedded WebXR viewer (HTTP/1.1) and the low-latency
 // stereo HEVC WebTransport server (HTTP/3 over QUIC).
 type Server struct {
-	cfg     ServerConfig
-	log     *slog.Logger
-	cert    atomic.Pointer[EphemeralCert] // current certificate; see cert_rotation.go
-	httpSrv *http.Server
-	httpLn  net.Listener
-	wtSrv   *webtransport.Server
-	udpConn *net.UDPConn
+	cfg  ServerConfig
+	log  *slog.Logger
+	cert atomic.Pointer[EphemeralCert] // current certificate; see cert_rotation.go
+	// certExpiry* dedupe the one-time CA expiry warnings in cert_rotation.go,
+	// keyed by the active certificate's identity; guarded by certExpiryMu.
+	certExpiryMu            sync.Mutex
+	certExpiryID            string
+	certExpiryNearWarned    bool
+	certExpiryExpiredWarned bool
+	httpSrv                 *http.Server
+	httpLn                  net.Listener
+	wtSrv                   *webtransport.Server
+	udpConn                 *net.UDPConn
 	// tokenHash is sha256(cfg.Token), precomputed once at startup so the
 	// 90 Hz-adjacent auth checks never hash the configured secret again.
 	// The raw token is never stored beyond cfg and never logged/emitted.
