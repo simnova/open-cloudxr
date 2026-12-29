@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened]
+  merge_group:
   workflow_dispatch:
 
 jobs:
@@ -12,7 +13,11 @@ jobs:
     name: SonarQube Cloud Analysis
     runs-on: ubuntu-latest
     # Fork PRs do not receive repository secrets such as SONAR_TOKEN.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Merge-queue entries were scanned as pull requests; a skipped job counts as
+    # passed, so this check can be required without holding up the queue.
+    if: >-
+      github.event_name != 'merge_group' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     steps:
       - name: Checkout repository with full history (SHA-256 compatible)
         env:
