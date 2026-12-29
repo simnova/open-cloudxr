@@ -34,6 +34,7 @@ func TestMain(m *testing.M) {
 type fakeEvent struct {
 	PID     int            `json:"pid,omitempty"`
 	UserDir string         `json:"userDir,omitempty"`
+	ID      int            `json:"id,omitempty"`
 	Method  string         `json:"method,omitempty"`
 	Params  map[string]any `json:"params,omitempty"`
 }
@@ -64,6 +65,13 @@ func runFakeChrome(ctrl string) {
 	_ = os.WriteFile(userDir+"/Preferences", []byte("{}"), 0o600)
 	report(fakeEvent{PID: os.Getpid(), UserDir: userDir})
 
+	// Runtime.evaluate replies, enabled by an "evalafter <n>" control
+	// command: the first n evaluates answer WAITING, later ones ACTIVE
+	// (n < 0 answers WAITING forever). Off by default, matching a browser
+	// that never answers CDP commands — the supervisor tests rely on that.
+	var evalMu sync.Mutex
+	evalRespond, evalAfter, evalSeen := false, -1, 0
+
 	var cdp *WSConn
 	mux := http.NewServeMux()
 	mux.HandleFunc("/json", func(w http.ResponseWriter, _ *http.Request) {
@@ -85,6 +93,25 @@ func runFakeChrome(ctrl string) {
 			var ev fakeEvent
 			_ = json.Unmarshal(msg, &ev)
 			report(ev)
+			if ev.Method == "Runtime.evaluate" {
+				evalMu.Lock()
+				respond := evalRespond
+				val := "WAITING"
+				if respond {
+					evalSeen++
+					if evalAfter >= 0 && evalSeen > evalAfter {
+						val = "ACTIVE"
+					}
+				}
+				evalMu.Unlock()
+				if respond {
+					resp, _ := json.Marshal(map[string]any{
+						"id":     ev.ID,
+						"result": map[string]any{"result": map[string]any{"type": "string", "value": val}},
+					})
+					_ = ws.WriteText(resp)
+				}
+			}
 		}
 	})
 
@@ -92,6 +119,17 @@ func runFakeChrome(ctrl string) {
 	for lines.Scan() {
 		cmd, arg, _ := strings.Cut(lines.Text(), " ")
 		switch cmd {
+		case "evalafter":
+			n, convErr := strconv.Atoi(arg)
+			if convErr == nil {
+				evalMu.Lock()
+				evalRespond, evalAfter, evalSeen = true, n, 0
+				evalMu.Unlock()
+			}
+		case "evaloff":
+			evalMu.Lock()
+			evalRespond = false
+			evalMu.Unlock()
 		case "serve":
 			ln, lnErr := net.Listen("tcp", "127.0.0.1:"+port)
 			if lnErr != nil {

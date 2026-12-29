@@ -68,7 +68,7 @@ func requireNoBridgeGoroutines(t *testing.T) {
 		stacks := string(buf[:runtime.Stack(buf, true)])
 		leaked := ""
 		for _, g := range strings.Split(stacks, "\n\n")[1:] { // [0] is this goroutine
-			if strings.Contains(g, "/urlbridge/supervisor.go") || strings.Contains(g, "/urlbridge/bridge.go") {
+			if strings.Contains(g, "/urlbridge/supervisor.go") || strings.Contains(g, "/urlbridge/bridge.go") || strings.Contains(g, "/urlbridge/auto_enter.go") {
 				leaked = g
 			}
 		}
