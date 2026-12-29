@@ -16,6 +16,27 @@ test("(live-motion1) extractMotionPrompt maps exam action cues and ignores norma
   assert.equal(extractMotionPrompt("nurse", "What are his latest vital signs?"), "");
 });
 
+test("(live-motion1b) extractMotionPrompt ignores movements merely mentioned in history questions or negations", () => {
+  assert.equal(extractMotionPrompt("patient", "Does it hurt when you take a deep breath?"), "");
+  assert.equal(extractMotionPrompt("patient", "Does the pain get better when you lean forward?"), "");
+  assert.equal(extractMotionPrompt("patient", "Did you feel a wave of nausea?"), "");
+  assert.equal(extractMotionPrompt("patient", "Have you been able to lift your left arm since the pain started?"), "");
+  assert.equal(extractMotionPrompt("patient", "Do not raise your right arm."), "");
+  assert.equal(extractMotionPrompt("patient", "Can you tell me when it hurts to take a deep breath?"), "");
+  assert.equal(extractMotionPrompt("patient", "Please do not raise your right arm."), "");
+});
+
+test("(live-motion1c) extractMotionPrompt still triggers on real exam requests", () => {
+  assert.match(extractMotionPrompt("patient", "Please take a deep breath."), /deep breath/i);
+  assert.match(extractMotionPrompt("patient", "Can you raise your right arm for me?"), /raises their right arm/i);
+  assert.match(extractMotionPrompt("patient", "Can you lean forward so I can listen to your lungs?"), /leans forward/i);
+  assert.match(extractMotionPrompt("nurse", "Can you point to the monitor?"), /monitor/i);
+  assert.match(extractMotionPrompt("patient", "Raise both arms"), /raises both arms/i);
+  assert.match(extractMotionPrompt("patient", "Wave to me"), /small polite wave/i);
+  assert.match(extractMotionPrompt("patient", "Take a deep breath. Does that hurt?"), /deep breath/i);
+  assert.match(extractMotionPrompt("patient", "Could you please take a deep breath?"), /deep breath/i);
+});
+
 test("(live-motion2) liveMotionEnvelope has smooth fade-in, hold, fade-out, and NaN safety", () => {
   assert.equal(liveMotionEnvelope(-0.5, 3.0), 0);
   assert.equal(liveMotionEnvelope(0, 3.0), 0);
