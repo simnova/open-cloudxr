@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -120,6 +121,22 @@ func advertisedWebTransportURL(ip net.IP, wtAddr string) string {
 		}
 	}
 	return transport.WebTransportURL(ip.String(), port)
+}
+
+// logEncoderStartupReport logs the encoder's StartupReport after a
+// successful encoder.Open so the selected backend is visible to the
+// operator. A synthetic fallback (Linux/Windows test-double) is logged
+// at warning level so serve --test-pattern never silently runs on it;
+// any other report is informational. An empty report logs nothing.
+func logEncoderStartupReport(logger *slog.Logger, report string) {
+	if logger == nil || strings.TrimSpace(report) == "" {
+		return
+	}
+	if strings.Contains(report, "fell back to synthetic") {
+		logger.Warn("encoder startup report", "report", report)
+		return
+	}
+	logger.Info("encoder startup report", "report", report)
 }
 
 // resolveSceneOptions validates --lod-error-px for serve and bench.
@@ -551,6 +568,7 @@ func runServe(args []string) error {
 			return fmt.Errorf("open VideoToolbox encoder: %w", err)
 		}
 		defer func() { _ = enc.Close() }()
+		logEncoderStartupReport(logger, enc.StartupReport())
 
 		useScene := false
 		if *scenePath != "" {

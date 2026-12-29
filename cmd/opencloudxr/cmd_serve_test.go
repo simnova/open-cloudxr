@@ -108,6 +108,45 @@ func TestAdvertisedWebTransportURLIPv6(t *testing.T) {
 	}
 }
 
+func TestLogEncoderStartupReport(t *testing.T) {
+	newLogger := func(buf *bytes.Buffer) *slog.Logger {
+		return slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+
+	// A synthetic fallback reaches the logger at warning level.
+	var buf bytes.Buffer
+	fallback := "synthetic [detected backend failed (ffmpeg: no GPU); fell back to synthetic: hevc_nvenc init failed]"
+	logEncoderStartupReport(newLogger(&buf), fallback)
+	if !strings.Contains(buf.String(), "level=WARN") {
+		t.Fatalf("synthetic fallback must log at WARN, got:\n%s", buf.String())
+	}
+	if !strings.Contains(buf.String(), fallback) {
+		t.Fatalf("synthetic fallback report must reach the logger, got:\n%s", buf.String())
+	}
+
+	// An ordinary report reaches the logger at info level.
+	buf.Reset()
+	normal := "videotoolbox hevc 1792x1792 [hardware encoder selected]"
+	logEncoderStartupReport(newLogger(&buf), normal)
+	if !strings.Contains(buf.String(), "level=INFO") {
+		t.Fatalf("ordinary report must log at INFO, got:\n%s", buf.String())
+	}
+	if !strings.Contains(buf.String(), normal) {
+		t.Fatalf("ordinary report must reach the logger, got:\n%s", buf.String())
+	}
+	if strings.Contains(buf.String(), "level=WARN") {
+		t.Fatalf("ordinary report must not log at WARN, got:\n%s", buf.String())
+	}
+
+	// An empty report (and a nil logger) logs nothing and cannot panic.
+	buf.Reset()
+	logEncoderStartupReport(newLogger(&buf), "")
+	logEncoderStartupReport(nil, fallback)
+	if buf.Len() != 0 {
+		t.Fatalf("empty report must log nothing, got:\n%s", buf.String())
+	}
+}
+
 func TestRendererLinkLogsTransitionsOnce(t *testing.T) {
 	var buf bytes.Buffer
 	link := rendererLink{logger: slog.New(slog.NewTextHandler(&buf, nil))}
