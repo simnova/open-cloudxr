@@ -22,7 +22,8 @@ test('Mac pan follows render time, retains stereo translations, and releases ori
   assert.ok(Math.abs(right[12]-left[12])<1e-6);
   assert.ok(Math.abs(left[14]-right[14]-.063)<1e-6);
   const live=eye(0);
-  camera(start+1300,live,lp,right,rp);
+  // 1 ms past the release: start+1300 can round below start+1000+300.
+  camera(start+1301,live,lp,right,rp);
   assert.deepEqual(live,eye(0));
 });
 

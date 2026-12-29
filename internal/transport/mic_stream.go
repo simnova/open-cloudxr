@@ -358,13 +358,29 @@ func (s *Server) publishQ72MToMicStream(hdr AudioHeader, payload []byte, muted b
 // there. Unlike requireToken (which writes an "unauthorized" body via
 // http.Error), an unauthenticated request here gets a bare
 // WriteHeader(401) with an EMPTY body, so no byte can ever be mistaken for
-// audio. The viewer Origin allowlist is enforced whenever an Origin
+// audio. The same per-IP failed-auth limiter as authorize() applies: a
+// failure counts against authLimiter, a success resets it, and a blocked
+// IP gets a bare 429 (Retry-After, EMPTY body) before any subscriber slot
+// is taken. With no token configured the limiter is skipped entirely.
+// The viewer Origin allowlist is enforced whenever an Origin
 // header is present (403, also empty). Rates other than 16000/48000 are
 // 400; methods other than GET are 405; a full subscriber registry is 503.
 func (s *Server) handleMicStream(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if s.tokenSet && s.authLimiter != nil && s.authLimiter.blocked(ip) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(authFailWindow.Seconds())))
+		w.WriteHeader(http.StatusTooManyRequests) // empty body on purpose
+		return
+	}
 	if !s.checkToken(r) {
+		if s.tokenSet && s.authLimiter != nil {
+			s.authLimiter.fail(ip)
+		}
 		w.WriteHeader(http.StatusUnauthorized) // empty body on purpose
 		return
+	}
+	if s.tokenSet && s.authLimiter != nil {
+		s.authLimiter.success(ip)
 	}
 	if !s.checkViewerOrigin(r) {
 		w.WriteHeader(http.StatusForbidden)

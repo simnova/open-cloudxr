@@ -279,6 +279,15 @@
 
   let currentBitrateBps = BITRATE_BPS;
   let pendingBitrateBps = 0;
+  // Once configureForcesKey is known, a reconfigure forces an IDR, so only
+  // apply increases that are >=20% over current and >=5 s after the last
+  // applied change; deferred targets are remembered (latest wins) instead.
+  // A final step smaller than 20% may stay unapplied.
+  const BITRATE_UP_MIN_RATIO = 1.20;
+  const BITRATE_UP_MIN_INTERVAL_MS = 5000;
+  let lastBitrateAppliedAt = null;
+  let deferredBitrateBps = 0;
+  let deferredBitrateTimer = null;
   let renderScalePct = 100;
   let pendingScalePct = 0;
   let renderW = EYE_W;
@@ -1183,6 +1192,31 @@
     schedulePumpImmediate();
   }
 
+  function clearDeferredBitrate() {
+    deferredBitrateBps = 0;
+    if (deferredBitrateTimer !== null) {
+      try { clearTimeout(deferredBitrateTimer); } catch { /* noop */ }
+      deferredBitrateTimer = null;
+    }
+  }
+
+  // Single one-shot wakeup at last-applied + interval. Frame pumping
+  // continues meanwhile; the callback only promotes the remembered target
+  // to pending so pumpNextFrame revalidates it in the usual place.
+  function scheduleDeferredBitrate() {
+    if (!deferredBitrateBps || deferredBitrateTimer !== null || lastBitrateAppliedAt === null) return;
+    const delay = Math.max(0, lastBitrateAppliedAt + BITRATE_UP_MIN_INTERVAL_MS - performance.now());
+    deferredBitrateTimer = setTimeout(() => {
+      deferredBitrateTimer = null;
+      if (!deferredBitrateBps) return;
+      // A still-unprocessed pending target arrived after the deferred one
+      // and is newer, so it wins; otherwise promote the deferred target.
+      if (!pendingBitrateBps) pendingBitrateBps = deferredBitrateBps;
+      deferredBitrateBps = 0;
+      schedulePump();
+    }, delay);
+  }
+
   function pumpNextFrame() {
     pumpScheduled = false;
     if (!activeSession) return;
@@ -1210,9 +1244,29 @@
       const nextBps = pendingBitrateBps;
       pendingBitrateBps = 0;
       const ratio = nextBps / Math.max(1, currentBitrateBps);
-      const shouldApply = !configureForcesKey || ratio <= 0.85;
+      const now = performance.now();
+      let shouldApply = !configureForcesKey || ratio <= 0.85;
+      if (!shouldApply && ratio >= BITRATE_UP_MIN_RATIO) {
+        if (lastBitrateAppliedAt === null || now - lastBitrateAppliedAt >= BITRATE_UP_MIN_INTERVAL_MS) {
+          shouldApply = true;
+        } else {
+          // Defer without stalling this pump: remember the latest target
+          // (a newer one replaces it) and wake once at the 5 s deadline.
+          deferredBitrateBps = nextBps;
+          scheduleDeferredBitrate();
+        }
+      } else if (!shouldApply && deferredBitrateBps > 0) {
+        // A newer sub-threshold target supersedes a deferred increase; it
+        // is revalidated at wakeup and may stay unapplied if still <20% up.
+        deferredBitrateBps = nextBps;
+        scheduleDeferredBitrate();
+      }
+      // Otherwise: a small step (0.85 < ratio < 1.20) is discarded for now;
+      // a final step smaller than 20% may stay unapplied.
       if (shouldApply && encoders[0].state === 'configured' && encoders[1].state === 'configured') {
         currentBitrateBps = nextBps;
+        lastBitrateAppliedAt = now;
+        clearDeferredBitrate();
         probeBitrateReconfig = !configureForcesKey;
         try {
           encoders[0].configure({ ...baseEncCfg, bitrate: nextBps });

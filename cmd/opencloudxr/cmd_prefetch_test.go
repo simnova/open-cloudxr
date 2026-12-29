@@ -245,3 +245,59 @@ func TestPrefetchIdleLogic(t *testing.T) {
 		t.Fatal("min-observe disabled + quiet: want idle")
 	}
 }
+
+func TestPrefetchResultError(t *testing.T) {
+	cases := []struct {
+		name          string
+		stats         assetcache.Stats
+		cachedEntries int
+		wantErrSubstr []string
+	}{
+		{
+			name:          "nothing cached",
+			stats:         assetcache.Stats{},
+			cachedEntries: 0,
+			wantErrSubstr: []string{"no asset was downloaded or confirmed", "reachable", "0 older assets remain cached"},
+		},
+		{
+			name:          "stale cache with origin down",
+			stats:         assetcache.Stats{Misses: 12},
+			cachedEntries: 42,
+			wantErrSubstr: []string{"no asset was downloaded or confirmed", "reachable", "42 older assets remain cached"},
+		},
+		{
+			name:          "new downloads",
+			stats:         assetcache.Stats{DownloadedNew: 3},
+			cachedEntries: 3,
+		},
+		{
+			name:          "revalidated only",
+			stats:         assetcache.Stats{Revalidated: 5},
+			cachedEntries: 5,
+		},
+		{
+			name:          "updated only",
+			stats:         assetcache.Stats{Updated: 2},
+			cachedEntries: 7,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := prefetchResultError(tc.stats, tc.cachedEntries)
+			if len(tc.wantErrSubstr) == 0 {
+				if err != nil {
+					t.Fatalf("prefetchResultError(%+v, %d) = %v, want nil", tc.stats, tc.cachedEntries, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("prefetchResultError(%+v, %d) = nil, want error containing %v", tc.stats, tc.cachedEntries, tc.wantErrSubstr)
+			}
+			for _, sub := range tc.wantErrSubstr {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("error %q must contain %q", err.Error(), sub)
+				}
+			}
+		})
+	}
+}

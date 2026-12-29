@@ -75,6 +75,11 @@ export const STAGED_BUNDLED_FILES = Object.freeze([
 // The local .models/whisper-base.en-mlx copy staged by make demo-setup
 // (demo-models.json) is only usable with BOTH of these files present.
 export const LOCAL_WHISPER_REQUIRED_FILES = Object.freeze(["weights.npz", "config.json"]);
+// A Hugging Face cache snapshot is only usable with config.json AND at
+// least one weights file (the default mlx-community snapshot uses
+// weights.npz). A partial snapshot from an interrupted download must not
+// pass as a usable model.
+const HF_WHISPER_WEIGHT_FILES = Object.freeze(["weights.npz", "weights.safetensors", "model.safetensors"]);
 const HOST_HZ_VALUES = [60, 72, 90];
 const SECRET_KEY_RE = /(TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL)/i;
 
@@ -237,7 +242,8 @@ function hfHubRoot(env) {
 // snapshot for STT_MODEL (default whisper-base.en-mlx). Read-only. The
 // local .models copy needs BOTH weights.npz and config.json; a partial
 // copy left by an interrupted setup must not shadow a complete HF-cache
-// snapshot (run make demo-setup to re-provision the local models).
+// snapshot (run make demo-setup to re-provision the local models). An HF
+// cache snapshot likewise needs config.json AND a weights file.
 export function findWhisperModel({ demoDir = DEMO_DIR, env = process.env, exists = existsSync, readdir = readdirSync } = {}) {
   const ok = (p) => { try { return !!exists(p); } catch { return false; } };
   const local = join(demoDir, ".models", "whisper-base.en-mlx");
@@ -260,7 +266,7 @@ export function findWhisperModel({ demoDir = DEMO_DIR, env = process.env, exists
   try { snapshots = readdir(cacheDir); } catch { return null; }
   for (const id of snapshots || []) {
     const dir = join(cacheDir, id);
-    if (ok(dir) && (ok(join(dir, "config.json")) || ok(join(dir, "weights.safetensors")) || ok(join(dir, "model.safetensors")))) {
+    if (ok(dir) && ok(join(dir, "config.json")) && HF_WHISPER_WEIGHT_FILES.some((f) => ok(join(dir, f)))) {
       return { path: dir, source: `HF cache ${repo}` };
     }
   }

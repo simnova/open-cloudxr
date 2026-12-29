@@ -85,11 +85,33 @@ func (l *CaptureLaw) ObservePhotonAge(ageMs float64) {
 	}
 }
 
+// finiteFloat32 reports whether v is neither NaN nor +/-Inf (exponent != all-ones).
+func finiteFloat32(v float32) bool {
+	return math.Float32bits(v)&0x7f800000 != 0x7f800000
+}
+
+// finiteFloat64 reports whether v is neither NaN nor +/-Inf (exponent != all-ones).
+func finiteFloat64(v float64) bool {
+	return math.Float64bits(v)&0x7ff0000000000000 != 0x7ff0000000000000
+}
+
 // ObservePose updates 6-DoF linear velocity, signed per-axis yaw/pitch/roll
 // rates, and angular acceleration from one incoming left-eye c2w matrix.
 // Prefers Quest's monotonic sensor sampleMs delta over host arrival wall time
 // to keep Wi-Fi arrival jitter out of velocity estimates.
+//
+// A pose with any non-finite c2w entry or sampleMs is ignored entirely
+// (state unchanged): one bad frame must not permanently poison the smoothed
+// derivatives, which have no NaN recovery path without Reset.
 func (l *CaptureLaw) ObservePose(c2wL [16]float32, sampleMs float64, now time.Time) {
+	if !finiteFloat64(sampleMs) {
+		return
+	}
+	for i := range c2wL {
+		if !finiteFloat32(c2wL[i]) {
+			return
+		}
+	}
 	fwd := norm3Vec(-float64(c2wL[8]), -float64(c2wL[9]), -float64(c2wL[10]))
 	right := norm3Vec(float64(c2wL[0]), float64(c2wL[1]), float64(c2wL[2]))
 	up := norm3Vec(float64(c2wL[4]), float64(c2wL[5]), float64(c2wL[6]))

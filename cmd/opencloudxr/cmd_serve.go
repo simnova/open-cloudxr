@@ -310,6 +310,7 @@ func runServe(args []string) error {
 			BitrateMbpsPerEye: *bitrate,
 			Visible:           *visibleChrome,
 			AutoEnterVR:       *autoEnterVR,
+			Relaunch:          true,
 			AssetCache:        assetCache,
 			Logger:            logger,
 			OnFrame: func(f encoder.EncodedFrame) {
@@ -536,7 +537,7 @@ func runServe(args []string) error {
 			return fmt.Errorf("start URL bridge: %w", startErr)
 		}
 		defer func() { _ = bridge.Close() }()
-		go runURLBridgeLoop(ctx, srv, bridge)
+		go runURLBridgeLoop(ctx, srv, bridge, logger)
 	} else if *testPattern || *scenePath != "" {
 		ecfg := encoder.DefaultConfig()
 		ecfg.Raster = encRaster
@@ -675,7 +676,29 @@ func runServe(args []string) error {
 	return srv.Shutdown(shutCtx)
 }
 
-func runURLBridgeLoop(ctx context.Context, srv *transport.Server, bridge *urlbridge.Bridge) {
+// rendererLink logs when the --url page stops or resumes taking poses. It says
+// nothing before the first page connects, which can take a while.
+type rendererLink struct {
+	logger *slog.Logger
+	seen   bool
+	down   bool
+}
+
+func (l *rendererLink) note(delivered bool) {
+	if delivered {
+		if l.down {
+			l.logger.Info("url renderer is taking poses again")
+		}
+		l.seen, l.down = true, false
+		return
+	}
+	if l.seen && !l.down {
+		l.down = true
+		l.logger.Warn("url renderer is not connected; the headset gets no new frames")
+	}
+}
+
+func runURLBridgeLoop(ctx context.Context, srv *transport.Server, bridge *urlbridge.Bridge, logger *slog.Logger) {
 	const (
 		targetPeriod    = time.Second / 90
 		minPoseInterval = 8500 * time.Microsecond
@@ -686,6 +709,7 @@ func runURLBridgeLoop(ctx context.Context, srv *transport.Server, bridge *urlbri
 	poseCh := srv.PoseNotify()
 	lastSubmit := time.Time{}
 	nextTick := start
+	link := rendererLink{logger: logger}
 	for {
 		// Pause GPU rendering & HEVC encoding while no headset is connected so the
 		// Mac stays cool/quiet and never contends with offline replay or other apps.
@@ -739,7 +763,7 @@ func runURLBridgeLoop(ctx context.Context, srv *transport.Server, bridge *urlbri
 		elapsed := now.Sub(start)
 		lC2W, lProj, rC2W, rProj := srv.PrepareStereoPair(pairID)
 		scene := srv.DemoSceneParams(float32(elapsed.Seconds()))
-		bridge.PushPose(pairID, uint32(pairID), lC2W, lProj, rC2W, rProj, &scene.Hands)
+		link.note(bridge.PushPose(pairID, uint32(pairID), lC2W, lProj, rC2W, rProj, &scene.Hands))
 		if srv.PosesReceived() > 0 {
 			nextTick = now.Add(fallbackPeriod)
 		} else {
