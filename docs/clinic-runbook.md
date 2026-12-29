@@ -93,6 +93,23 @@ Expected banner: the viewer URL is printed **without** any credential. With `--t
 
 ---
 
+### 1.4 Certificate renewal on a long-running server
+
+- **With `--cert` / `--key`:** the server does not issue its own replacement. Replace both files
+  before the certificate expires (`init-clinic` leaves last 90 days by default). The server
+  checks them every minute and uses the new pair for new connections, with no restart. The log
+  shows `server certificate reloaded from disk`.
+- If the new pair is missing, mismatched, expired, or not valid yet, the server keeps the current
+  certificate and logs `server certificate not updated`. Fix the files; the server retries.
+- `init-clinic --force` replaces **every** file in the directory, including the clinic CA and both
+  tokens. Install the new `ca.crt` on the headset before it reconnects. The running server keeps
+  the old tokens until it restarts.
+- **Without `--cert` / `--key`:** the server replaces its 7-day pinned certificate 24 hours before
+  expiry. The hash in the startup banner is then out of date; use the dashboard QR code.
+- A connected headset stays connected in both cases.
+
+---
+
 ## 2. Desktop dashboard unlock
 
 1. On the Mac (or a clinician workstation on the same network), open

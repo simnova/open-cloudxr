@@ -22,8 +22,8 @@ func (s *Server) buildWebTransportServer() {
 		H3: &http3.Server{
 			Handler: wtMux,
 			TLSConfig: &tls.Config{
-				Certificates: []tls.Certificate{s.cert.TLSCert},
-				NextProtos:   []string{"h3"},
+				GetCertificate: s.getCertificate,
+				NextProtos:     []string{"h3"},
 			},
 			QUICConfig: &quic.Config{
 				EnableDatagrams:                true,
