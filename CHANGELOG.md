@@ -6,6 +6,7 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- `prefetch` and `serve --url` can use the same asset cache at the same time. Changes to the cache now happen under a cross-process file lock and re-read `index.json` first. Before, opening the cache deleted the other process's running downloads, and one cache hit could drop every asset the other process had stored. If the lock is unavailable, assets load from the network.
 - The Linux/Windows ffmpeg encoder no longer loses its last frames when a session closes. Output still in the pipe when ffmpeg exited could be dropped or cut short.
 - `serve --ltr-recovery` no longer repairs a loss from a frame that a later key frame made unusable. Viewer acknowledgements from before a key frame are now dropped; until a new one arrives, a loss requests a key frame.
 - `POST /api/trace/save` accepts only a plain `.jsonl`/`.jsonl.gz` file name inside the snapshot directory (400 otherwise, 409 if it exists) and enforces the viewer Origin check (403), so API callers can no longer choose an arbitrary host path to overwrite; malformed JSON is 400.
