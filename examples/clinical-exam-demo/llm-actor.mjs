@@ -81,6 +81,16 @@ export {
 export const DEFAULT_MODEL = "qwen3-8b";
 export const PROVIDER = "local-llama";
 
+// Timeouts shared with the voice bridge: the bridge gives a POST to the
+// exam server (examPost in voice-bridge.mjs, e.g. POST /hook/utterance)
+// EXAM_POST_TIMEOUT_MS before it treats the turn as uncertain (and, by
+// design, does not retry). The LLM total budget must stay clearly below
+// that so a slow local model degrades to the scripted reply *within* the
+// bridge window — the scripted line is queued for speech — instead of a
+// late LLM answer the bridge has already abandoned in silence.
+export const EXAM_POST_TIMEOUT_MS = 15000;
+export const DEFAULT_LLM_TOTAL_TIMEOUT_MS = 10000;
+
 // Deterministic exact replay for pure explicit repeats only: return the last
 // same-speaker validated answer verbatim instead of risking a new model
 // invention (paraphrase drift, renumbered vitals, added symptoms). Bare
@@ -914,6 +924,12 @@ async function readChatCompletion(resp, startedAt) {
 // same input object as text; only the last MAX_HISTORY turns are sent.
 // Returns null when the endpoint is unconfigured, unreachable, errors, or
 // produces no speakable text (caller falls back to the scripted responder).
+// timeoutMs is ONE total budget (default DEFAULT_LLM_TOTAL_TIMEOUT_MS,
+// below the bridge's EXAM_POST_TIMEOUT_MS) shared by the first and the
+// corrective generation, including reading the stream: whichever phase
+// is running when the deadline passes is aborted, the corrective
+// generation is skipped when no time is left, and null is returned so
+// the scripted fallback is spoken instead of silence.
 // Output validation: if the first generation fails validateActorOutput
 // (e.g. nurse first-person symptoms), one short corrective re-generation
 // with an explicit role reminder is attempted before giving up. A give-up
@@ -930,7 +946,7 @@ export async function chatWithActor({
   baseUrl,
   model,
   fetchImpl = fetch,
-  timeoutMs = 30000,
+  timeoutMs = DEFAULT_LLM_TOTAL_TIMEOUT_MS,
 } = {}) {
   const cfg = getLlmConfig(env);
   const effectiveBase = baseUrl !== undefined ? String(baseUrl ?? "").trim() : cfg.baseUrl;
@@ -960,7 +976,22 @@ export async function chatWithActor({
     userText = userText ? `${userText} /no_think` : "/no_think";
   }
 
+  // One total budget for the whole turn: the deadline is fixed here and
+  // every generation (first + corrective) and every stream read races
+  // against the time remaining to it, so a slow model can never push the
+  // turn past timeoutMs in total. A non-positive/non-finite timeoutMs
+  // falls back to the default budget.
+  const requestedBudgetMs = Number(timeoutMs);
+  const totalBudgetMs =
+    Number.isFinite(requestedBudgetMs) && requestedBudgetMs > 0
+      ? requestedBudgetMs
+      : DEFAULT_LLM_TOTAL_TIMEOUT_MS;
+  const deadlineAt = performance.now() + totalBudgetMs;
+  const remainingMs = () => deadlineAt - performance.now();
+  const budgetExhausted = () => new Error("llm total budget exhausted");
+
   async function runOnce(messages) {
+    if (remainingMs() <= 0) return null;
     const fast = isFastDialogEnabled(env);
     const body = {
       model: effectiveModel,
@@ -980,21 +1011,44 @@ export async function chatWithActor({
       body.temperature = 0;
     }
     const startedAt = performance.now();
+    const controller = new AbortController();
+    // Race one phase of this generation against the shared deadline.
+    // The timer aborts the fetch signal (real fetch then cancels the
+    // request/body) and rejects the race even if a fetchImpl ignores
+    // the signal or the stream stalls after the first chunk, so the
+    // turn returns null at the deadline instead of hanging. The timer
+    // is cleared as soon as the phase settles first.
+    const withinBudget = async (promise) => {
+      const remaining = remainingMs();
+      if (remaining <= 0) throw budgetExhausted();
+      let timer;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          try { controller.abort(budgetExhausted()); } catch { /* already gone */ }
+          reject(budgetExhausted());
+        }, remaining);
+      });
+      try {
+        return await Promise.race([promise, timeout]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
     let resp;
     try {
-      resp = await fetchImpl(url, {
+      resp = await withinBudget(fetchImpl(url, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "text/event-stream, application/json" },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+        signal: controller.signal,
+      }));
     } catch {
       return null;
     }
     if (!resp || !resp.ok) return null;
     let result;
     try {
-      result = await readChatCompletion(resp, startedAt);
+      result = await withinBudget(readChatCompletion(resp, startedAt));
     } catch {
       return null;
     }
@@ -1031,6 +1085,9 @@ export async function chatWithActor({
   const first = await runOnce(firstMessages);
   if (!first) return null;
   if (!first.invalid) return first;
+  // No useful time left in the shared budget: skip the corrective
+  // generation entirely so the caller falls back to the scripted line.
+  if (remainingMs() <= 0) return null;
   // One short corrective re-generation with an explicit role reminder;
   // never silently substitute canned text and still label it llm.
   const retryMessages = [
