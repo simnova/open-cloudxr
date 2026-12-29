@@ -38,8 +38,12 @@ jobs:
       - name: Run Go race tests and WebXR JS parity tests
         run: make test
 
-      - name: Run 90 Hz hot-path zero-alloc benchmarks
-        run: make bench-go
+      # With 'make test' above and the cross-builds in demo-and-cross-build,
+      # this covers everything in 'make clinic-gate', which release.yml still
+      # runs in full. Benchmarks are left out because their timings depend on
+      # the runner; 'make test' enforces the zero-allocation limits.
+      - name: Run clinic smoke check (offline, no Quest/GPU hardware)
+        run: make clinic-smoke
 
   demo-and-cross-build:
     runs-on: ubuntu-latest
@@ -125,29 +129,3 @@ jobs:
           version: "2.6.12"
 
       - run: biome lint
-
-  # Shared offline gate: the exact same 'make clinic-gate' target that
-  # release.yml gates publishing on. No duplicated step list, and no
-  # GPU/encoder hardware, Quest hardware, or perf benchmarks are invoked.
-  clinic-gate:
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository (SHA-256 compatible)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          git init --object-format=sha256
-          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --no-tags --depth=1 origin "${GITHUB_REF}"
-          git checkout --detach FETCH_HEAD
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.26"
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-
-      - name: Run clinic gate (offline, no Quest/GPU hardware)
-        run: make clinic-gate

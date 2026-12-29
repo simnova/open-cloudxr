@@ -121,6 +121,17 @@ const VOCATIVE_PATIENT_RE =
   /^\s*(hey\s+|ok\s+|okay\s+|so\s+|now\s+|excuse me\s+)?patient\s*[,:-]/i;
 const DIRECTIVE_RE =
   /\b(ask|tell|question for|directed to|address)\b[^.?!]{0,40}\b(the\s+)?(nurse|patient)\b/i;
+// A question about a past exchange ("Did you tell the nurse ...?") only
+// MENTIONS the other role; it is not a directive to that role. The aux +
+// pronoun ... ask/tell ... role sequence must not win over the gaze lock,
+// so a DIRECTIVE_RE hit for the same role is ignored when this matches.
+const PAST_EXCHANGE_RE =
+  /\b(?:did|have|had)\b[^.?!]{0,40}?\b(?:you|he|she|they)\b[^.?!]{0,40}?\b(?:ask|tell)\b[^.?!]{0,40}?\b(?:the\s+)?(nurse|patient)\b/i;
+// A trailing role name right after a determiner/possessive is a noun in
+// the sentence ("... been a patient?", "... tell the nurse?"), not a
+// trailing vocative ("... vitals nurse").
+const TRAILING_NOUN_RE =
+  /\b(?:the|a|an|your|his|her)\s+(?:nurse|patient)\s*[.?!]?\s*$/i;
 
 function explicitAddressee(text) {
   const t = String(text ?? "");
@@ -128,17 +139,22 @@ function explicitAddressee(text) {
   if (VOCATIVE_PATIENT_RE.test(t)) return "patient";
   // Quest STT often drops commas and puts the name at the end
   // ("what are his vitals nurse"). Treat a trailing role name as an
-  // addressee; mid-sentence discussion ("what did the nurse say ...")
-  // is not trailing and still falls through to topic/gaze below.
-  if (/\bnurse\s*[.?!]?\s*$/i.test(t)) return "nurse";
-  if (/\bpatient\s*[.?!]?\s*$/i.test(t)) return "patient";
+  // addressee unless it is a noun after the/a/an/your/his/her; mid-sentence
+  // discussion ("what did the nurse say ...") is not trailing and still
+  // falls through to topic/gaze below.
+  if (/\bnurse\s*[.?!]?\s*$/i.test(t) && !TRAILING_NOUN_RE.test(t)) return "nurse";
+  if (/\bpatient\s*[.?!]?\s*$/i.test(t) && !TRAILING_NOUN_RE.test(t)) return "patient";
   // Leading bare vocative without punctuation ("nurse what are his vitals",
   // "nurse how long ..."): STT drops the comma. Only matches at the start,
   // so mid-sentence discussion never hijacks routing.
   if (/^\s*(hey\s+|ok\s+|okay\s+|so\s+|now\s+|excuse me\s+)?nurse\b/i.test(t)) return "nurse";
   if (/^\s*(hey\s+|ok\s+|okay\s+|so\s+|now\s+|excuse me\s+)?patient\b/i.test(t)) return "patient";
   const m = t.match(DIRECTIVE_RE);
-  if (m) return m[3].toLowerCase() === "nurse" ? "nurse" : "patient";
+  if (m) {
+    const role = m[3].toLowerCase() === "nurse" ? "nurse" : "patient";
+    const past = t.match(PAST_EXCHANGE_RE);
+    if (!past || past[1].toLowerCase() !== role) return role;
+  }
   return "";
 }
 
