@@ -568,6 +568,15 @@ func benchNsToMops(ns float64) float64 {
 	return 1000.0 / ns
 }
 
+// benchAudioBudgetP99Us is the 10 ms real-time budget of one audio frame.
+const benchAudioBudgetP99Us = 10_000.0
+
+// benchAudioLimitP99Us is the enforced limit. Only tests change it: whether a
+// shared CI machine meets the real budget says nothing about the code.
+var benchAudioLimitP99Us = benchAudioBudgetP99Us
+
+func audioRealtimeOK(p99Us float64) bool { return p99Us < benchAudioLimitP99Us }
+
 func executeBenchRuns(opts benchOptions, runs int) BenchReport {
 	if runs <= 1 {
 		return executeBench(opts)
@@ -693,7 +702,7 @@ func aggregateBenchRuns(reps []BenchReport) BenchReport {
 			P95Us:       medP95,
 			P99Us:       medP99,
 			HeadroomPct: headroom,
-			RealtimeOK:  medP99 < 10_000.0,
+			RealtimeOK:  audioRealtimeOK(medP99),
 		}
 		stats.Metrics = append(stats.Metrics,
 			runMetricStats("audio.mean_us", "us", meanVals),
@@ -1024,7 +1033,7 @@ func runAudioBench(blocks int) BenchAudio {
 		P95Us:       p95,
 		P99Us:       p99,
 		HeadroomPct: headroom,
-		RealtimeOK:  p99 < 10_000.0,
+		RealtimeOK:  audioRealtimeOK(p99),
 	}
 }
 
