@@ -649,7 +649,7 @@ func (c *Cache) Get(rawURL string) (Entry, []byte, bool) {
 		}
 	}
 	if err != nil {
-		if c.deleteEntry(rawURL, entry.SHA256) {
+		if c.deleteCorruptEntry(rawURL, entry.SHA256) {
 			atomic.AddInt64(&c.stats.integrityFailures, 1)
 		}
 		atomic.AddInt64(&c.stats.misses, 1)
@@ -718,7 +718,7 @@ func (c *Cache) GetEntry(rawURL string) (Entry, bool) {
 			err = c.VerifyEntry(entry)
 		}
 		if err != nil {
-			if c.deleteEntry(rawURL, entry.SHA256) {
+			if c.deleteCorruptEntry(rawURL, entry.SHA256) {
 				atomic.AddInt64(&c.stats.integrityFailures, 1)
 			}
 			atomic.AddInt64(&c.stats.misses, 1)
@@ -770,7 +770,7 @@ func (c *Cache) peekVerifiedEntry(rawURL string) (Entry, bool) {
 			err = c.VerifyEntry(entry)
 		}
 		if err != nil {
-			if c.deleteEntry(rawURL, entry.SHA256) {
+			if c.deleteCorruptEntry(rawURL, entry.SHA256) {
 				atomic.AddInt64(&c.stats.integrityFailures, 1)
 			}
 			return Entry{}, false
@@ -931,18 +931,34 @@ func (c *Cache) fileReferencedLocked(file string) bool {
 	return false
 }
 
-// deleteEntry removes rawURL's entry after a reader failed to verify it, and
-// reports whether it did. The reader checked without holding c.mu, so the blob
-// may have been evicted and stored again since: check it once more under the
-// lock, where neither can happen, and keep a healthy entry.
+// deleteEntry removes an entry (only if it still has the expected content
+// hash) together with its blob file when no remaining entry references
+// that blob, and persists the index. It reports whether the entry was
+// actually deleted.
 func (c *Cache) deleteEntry(rawURL, wantSHA string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e, ok := c.index[rawURL]
-	if !ok || (wantSHA != "" && e.SHA256 != wantSHA) {
+	return c.deleteEntryLocked(rawURL, wantSHA)
+}
+
+// deleteCorruptEntry is deleteEntry for a reader that failed to verify the
+// blob; true means a genuine integrity failure. The reader checked without
+// holding c.mu, so the blob may have been evicted and stored again since:
+// check it once more under the lock, where neither can happen, and keep a
+// healthy entry.
+func (c *Cache) deleteCorruptEntry(rawURL, wantSHA string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.index[rawURL]; ok && c.VerifyEntry(e) == nil {
 		return false
 	}
-	if c.VerifyEntry(e) == nil {
+	return c.deleteEntryLocked(rawURL, wantSHA)
+}
+
+// deleteEntryLocked is deleteEntry for a caller that holds c.mu.
+func (c *Cache) deleteEntryLocked(rawURL, wantSHA string) bool {
+	e, ok := c.index[rawURL]
+	if !ok || (wantSHA != "" && e.SHA256 != wantSHA) {
 		return false
 	}
 	delete(c.index, rawURL)

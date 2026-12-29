@@ -408,7 +408,7 @@ func TestConcurrentOpenRace(t *testing.T) {
 
 // A reader that failed to verify a blob must not delete the entry when the
 // blob was evicted and stored again before the delete.
-func TestDeleteEntryKeepsBlobStoredAgain(t *testing.T) {
+func TestDeleteCorruptEntryKeepsBlobStoredAgain(t *testing.T) {
 	body := raceBody("again-", 100)
 	srv, _, _ := assetServer(t, map[string][]byte{"/a.glb": body}, true)
 	c, err := Open(t.TempDir(), srv.URL, Options{})
@@ -423,7 +423,7 @@ func TestDeleteEntryKeepsBlobStoredAgain(t *testing.T) {
 	if !ok {
 		t.Fatal("entry not indexed")
 	}
-	if c.deleteEntry(url, entry.SHA256) {
+	if c.deleteCorruptEntry(url, entry.SHA256) {
 		t.Fatal("deleted an entry whose blob is healthy")
 	}
 	if _, got, hit := c.Get(url); !hit || string(got) != string(body) {
