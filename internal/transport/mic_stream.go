@@ -70,13 +70,11 @@ type micSubscriber struct {
 	rate int
 	ch   chan []byte
 
-	// Downsample leftover-carry for 16 kHz subscribers: the trailing
-	// carryN (< 3) samples of the 48 kHz timeline not yet emitted as one
-	// 16 kHz sample. Guarded exclusively by micStreamHub.mu (Publish,
-	// Subscribe and Unsubscribe all run under it) -- HTTP handlers only
-	// ever read from ch, never touch these fields.
-	carry  [2]int16
-	carryN int
+	// 48k->16k FIR decimator state (filter history + carry), used only
+	// by 16 kHz subscribers. Guarded exclusively by micStreamHub.mu
+	// (Publish, Subscribe and Unsubscribe all run under it) -- HTTP
+	// handlers only ever read from ch, never touch these fields.
+	decimator micDecimator
 }
 
 // Chan returns the subscriber's receive channel (PCM16LE chunks).
@@ -86,59 +84,16 @@ func (sub *micSubscriber) Chan() <-chan []byte { return sub.ch }
 func (sub *micSubscriber) Rate() int { return sub.rate }
 
 // encodeDownsampledLocked downsamples one 48 kHz frame to this 16 kHz
-// subscriber via a clean 3-sample boxcar average (int32 sum / 3, Go
-// truncation toward zero), carrying any 1-2 leftover samples into the next
-// chunk. It must be called with the hub lock held; it updates the carry
-// even if the caller then drops the chunk for a slow consumer, so the
-// 48k->16k phase stays aligned to the capture timeline regardless of drops.
-//
-// Muted frames emit pure silence: sample *values* (including any live
-// leftover-carry samples from before the mute) never contribute, only the
-// sample *count* advances the timeline. The output length therefore
-// matches floor((carryN+len(pcm))/3) samples, all zero, and any leftover
-// carry becomes zero (silence) samples. Clinician mute can never leak a
-// pre-mute tail sample into a muted chunk.
+// subscriber with the linear-phase FIR decimator in mic_resample.go
+// (63-tap Kaiser low-pass, then every third sample). It must be called
+// with the hub lock held; it updates the decimator state even if the
+// caller then drops the chunk for a slow consumer, so the 48k->16k
+// phase stays aligned to the capture timeline regardless of drops.
+// Muted frames emit pure silence and clear the filter history: no live
+// sample from before the mute ever contributes to a muted chunk or to
+// any chunk after it.
 func (sub *micSubscriber) encodeDownsampledLocked(pcm48k []int16, muted bool) []byte {
-	if muted {
-		total := sub.carryN + len(pcm48k)
-		sub.carry = [2]int16{}
-		sub.carryN = total % 3
-		outN := total / 3
-		if outN == 0 {
-			return nil
-		}
-		return make([]byte, outN*2) // all-zero silence
-	}
-
-	total := sub.carryN + len(pcm48k)
-	outN := total / 3
-	if outN == 0 {
-		// Whole frame is leftover (< 3 samples incl. previous carry).
-		for _, s := range pcm48k {
-			sub.carry[sub.carryN] = s
-			sub.carryN++
-		}
-		return nil
-	}
-
-	out := make([]byte, outN*2)
-	var group [3]int16
-	groupN := copy(group[:], sub.carry[:sub.carryN])
-	outIdx := 0
-	for _, s := range pcm48k {
-		group[groupN] = s
-		groupN++
-		if groupN == 3 {
-			avg := int16((int32(group[0]) + int32(group[1]) + int32(group[2])) / 3)
-			binary.LittleEndian.PutUint16(out[outIdx*2:], uint16(avg))
-			outIdx++
-			groupN = 0
-		}
-	}
-	sub.carry = [2]int16{}
-	sub.carryN = groupN
-	copy(sub.carry[:], group[:groupN])
-	return out
+	return sub.decimator.downsample(pcm48k, muted)
 }
 
 // micStreamHub is the non-blocking PCM fan-out hub. The subscriber registry
@@ -238,9 +193,10 @@ func (h *micStreamHub) DroppedChunks() uint64 {
 
 // Publish fans one 48 kHz mono PCM frame out to every subscriber, encoding
 // PCM16LE (even byte length guaranteed). At 16 kHz each subscriber gets a
-// 3:1 boxcar-downsampled chunk. When muted is true the emitted bytes are
-// all-zero silence of the matching (downsampled) sample count, so a stream
-// stays open and silent and live PCM resumes on the first unmuted frame.
+// 3:1 FIR-downsampled chunk (see mic_resample.go). When muted is true the
+// emitted bytes are all-zero silence of the matching (downsampled) sample
+// count, so a stream stays open and silent and live PCM resumes on the
+// first unmuted frame.
 //
 // Concurrency contract: an atomic fast-path returns with zero allocations
 // when there are no subscribers. Otherwise the hub lock is held only for
