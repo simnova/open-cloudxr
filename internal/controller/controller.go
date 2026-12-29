@@ -608,6 +608,20 @@ func (c *Controller) LowerBitrate(bps, nowMs float64) {
 	}
 }
 
+// StartSession restarts rate control for a new headset session: B_eye returns
+// to BInit, the same rate a LINK_DOWN re-warm uses, and the previous link's
+// decrease hold and oscillation lock are dropped so the new link can back off
+// immediately. Overscan and controller state are left alone.
+func (c *Controller) StartSession() {
+	c.bEye = c.cfg.BInit
+	c.lastTickMs = -1
+	c.lastDecreaseMs = -1e18
+	c.flipTimes = nil
+	c.lastSign = 0
+	c.oscLockUntil = -1
+	c.belowFloorSince = -1
+}
+
 func (c *Controller) enterState(s CtrlState, nowMs float64) {
 	c.state = s
 	c.stateMs = nowMs

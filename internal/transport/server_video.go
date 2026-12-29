@@ -192,13 +192,21 @@ func (s *Server) aimdTick(st *aimdState, nowMs float64) (uint32, bool, bool) {
 		s.mu.Unlock()
 		return 0, false, false
 	}
+	ceilBps := s.operatorCeilingLocked()
 	if s.sessGen != st.lastSessGen {
 		// New headset session: the previous client's Wi-Fi RTT floor
 		// must not pin this session's congestion baseline.
 		st.minRttMs = 0
 		st.lastSessGen = s.sessGen
+		// Nor may its congested bitrate. The no-feedback rate and the
+		// controller both start at the operator ceiling (the controller's
+		// BInit), so the first feedback does not change the rate.
+		st.curBps = ceilBps
+		st.pacedNoFb = false
+		if s.ctrl != nil {
+			s.ctrl.StartSession()
+		}
 	}
-	ceilBps := s.operatorCeilingLocked()
 	gen := s.bitrateGen
 	if !st.synced || st.syncedGen != gen || st.syncedCeilBps != ceilBps {
 		// An operator override landed since the last tick (or this state
