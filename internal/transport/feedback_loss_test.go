@@ -321,6 +321,54 @@ func TestNewSessionStartsAtCeilingWithoutSpike(t *testing.T) {
 	}
 }
 
+// A short stall inside one session is not a new session: after backing
+// off to the congested floor, a LINK_DOWN resume in the same session
+// keeps the backed-off rate (publishing only the usual 5%/s recovery)
+// instead of jumping back to the operator ceiling. Contrast
+// TestNewSessionStartsAtCeilingWithoutSpike, where a reconnect does
+// restart at the ceiling via StartSession.
+func TestSameSessionLinkDownResumePreservesBackedOffRate(t *testing.T) {
+	f := newFLSim(t)
+	f.congest() // same session now published at the congested floor
+	// Poses and feedback both stop, so tick without NoteAlive until the
+	// controller enters LINK_DOWN.
+	for i := 0; i < 10; i++ {
+		f.now += 100
+		f.srv.aimdTick(f.st, f.now)
+	}
+	f.srv.mu.Lock()
+	state := f.srv.ctrl.State()
+	f.srv.mu.Unlock()
+	if state != controller.StateLinkDown {
+		t.Fatalf("state = %s, want LINK_DOWN", state)
+	}
+	// Resume in the same session (no sessGen bump / reconnect): the
+	// first published rate stays at the backed-off floor, and the
+	// recovery afterwards obeys the 5%/s slope.
+	prev := uint32(controller.BFloorCongested)
+	for i := 0; i < 100; i++ {
+		f.feedback(10, 0)
+		bps, backoff := f.tick()
+		if backoff {
+			t.Fatalf("resume tick %d: unexpected backoff", i)
+		}
+		if i == 0 && bps != prev {
+			t.Fatalf("resume tick = %d, want backed-off %d, not the ceiling", bps, prev)
+		}
+		flAssertSlope(t, i, prev, bps)
+		if bps > flMbps*1_000_000 {
+			t.Fatalf("resume tick %d = %d exceeds the operator ceiling", i, bps)
+		}
+		prev = bps
+	}
+	if prev <= uint32(controller.BFloorCongested) {
+		t.Error("rate never rose after the same-session resume")
+	}
+	if prev >= flMbps*1_000_000 {
+		t.Fatalf("rate recovered to %d within 10 s of a stall at the floor, want a 5%%/s climb", prev)
+	}
+}
+
 // The new session must still back off on its own loss, from its own rate.
 func TestNewSessionBacksOffOnItsOwnLoss(t *testing.T) {
 	f := newFLSim(t)
