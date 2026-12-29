@@ -146,7 +146,7 @@ Keep `/dashboard` open on the desktop. It is the single control surface for the 
 |---|---|---|
 | **Session uptime** | Live timer since the headset connected. Use it to pace the visit. | `/api/status` |
 | **Auth / TLS badge** | Confirms the session is authenticated and the HTTPS posture is active. | `/api/status` |
-| **Wi-Fi badge** | **Healthy** = at least 8 Mbps/eye. **Congested** = AIMD backs off to a **4 Mbps/eye floor** so the link converges instead of failing. | `/api/status` |
+| **Wi-Fi badge** | **Healthy** = at least 8 Mbps/eye, or at your bitrate ceiling if you set it lower. **Congested** = AIMD backs off to a **4 Mbps/eye floor** so the link converges instead of failing. | `/api/status` |
 | **Quest Mic RMS** | Live input-level bar from the headset microphone. | `/api/status` |
 | **Mute (1 click)** | Silences the Quest mic. Muted samples are dropped before the host mic sink. | `POST /api/mic` |
 | **Mic stream (STT)** | Live Quest mic PCM for OpenClinXR STT / voice agents (see `examples/mic-stream-client.mjs`); muted = silence, socket stays open. Session auth only — metrics token gets `401`. | `GET /api/mic/stream?rate=16000` |
