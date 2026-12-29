@@ -52,8 +52,21 @@ function expandDigits(text) {
 // for whitespace/punctuation runs). English rules:
 //   th->TH, sh/ch/j->CH, f/v->FF, p/b/m->PP, s/z->SS, t/d->DD,
 //   k/g->kk, n/l->nn, r->RR, oo/u/w->ou, o->oh, ee/e->E, i/y->ih, a->aa
+//   ph->FF (except across an "up-" + h- compound), gh->FF in the small
+//   cough/rough/tough/enough/laugh set (plus suffixed forms), silent gh
+//   after a vowel, kk at a word start, word-initial kn->nn, wr->RR.
 function tokenizeToVisemes(rawText) {
   const text = expandDigits(String(rawText ?? "").toLowerCase());
+  // "gh" is an f sound only in these -ough/-augh stems; suffixed forms
+  // (coughing, coughed, laughing, roughly, ...) keep it via startsWith.
+  const ghFfStems = ["cough", "rough", "tough", "enough", "laugh"];
+  const wordBounds = (pos) => {
+    let start = pos;
+    while (start > 0 && /[a-z]/.test(text[start - 1])) start--;
+    let end = pos;
+    while (end < text.length && /[a-z]/.test(text[end])) end++;
+    return { start, word: text.slice(start, end) };
+  };
   const codes = [];
   let pendingSil = false;
   const push = (v) => {
@@ -71,6 +84,18 @@ function tokenizeToVisemes(rawText) {
     const c2 = text[i + 1] ?? "";
     const pair = c + c2;
     if (!/[a-z]/.test(c)) {
+      // An apostrophe between two letters (contraction/possessive, e.g.
+      // "don't", "I'm", "it’s") is silent: no viseme, no mouth closure.
+      // Leading/trailing quotes and all other non-letters still act as a
+      // silence beat below.
+      if (
+        (c === "'" || c === "\u2019") &&
+        /[a-z]/.test(text[i - 1] ?? "") &&
+        /[a-z]/.test(text[i + 1] ?? "")
+      ) {
+        i++;
+        continue;
+      }
       // Whitespace / punctuation / symbols act as a silence beat.
       if (!pendingSil) { push("sil"); pendingSil = true; }
       i++;
@@ -84,6 +109,33 @@ function tokenizeToVisemes(rawText) {
     if (pair === "ck") { push("kk"); i += 2; continue; }
     if (pair === "ng") { push("nn"); i += 2; continue; }
     if (pair === "qu") { push("kk"); push("ou"); i += 2; continue; }
+    if (pair === "ph") {
+      const { start, word } = wordBounds(i);
+      // "ph" across an "up-" + h- compound (uphill, upheld, uphold, ...)
+      // is two sounds, not the f digraph: fall through so p -> PP, h -> ih.
+      if (!(word.startsWith("uph") && i - start === 1)) {
+        push("FF"); i += 2; continue;
+      }
+    }
+    if (pair === "gh") {
+      const { start, word } = wordBounds(i);
+      if (i === start) {
+        push("kk"); // ghost, ghoul: word-initial gh stays kk
+      } else if (ghFfStems.some((stem) => word.startsWith(stem))) {
+        push("FF"); // cough, laugh, coughing, laughing, ...
+      } else if (/[aeiouy]/.test(text[i - 1] ?? "")) {
+        // Silent after a vowel: night, right, high, weight, through.
+      } else {
+        push("kk");
+      }
+      i += 2; continue;
+    }
+    if (pair === "kn" || pair === "wr") {
+      if (i === wordBounds(i).start) {
+        push(pair === "kn" ? "nn" : "RR"); // knee, wrist: silent first letter
+        i += 2; continue;
+      }
+    }
     switch (c) {
       case "a": push("aa"); break;
       case "e": push("E"); break;
@@ -169,28 +221,38 @@ export function textToVisemes(text, durationSec, lipAmps = []) {
 
 // Alias mapping for external phoneme/viseme vocabularies (Rhubarb OVR
 // codes, speech.cpp / Piper single-letter or IPA phonemes, ...).
+// New IPA entries follow kokoro_alignment.py where they overlap:
+// "ə"/"ɜ" -> E, "ɡ" -> kk, "ɒ" -> aa, "h" -> ih. Diphthongs map to a
+// single documented onset code (one keyframe per input entry), matching
+// kokoro_alignment.py's onset choices: "eɪ" -> E (A=eI), "aɪ" -> aa
+// (I=aI), "aʊ" -> aa (W=aU), "oʊ" -> oh (O=oU), "ɔɪ" -> oh (Y=OI).
 const VISEME_ALIASES = {
   "": "sil", sil: "sil", silence: "sil", x: "sil", rest: "sil", "_": "sil",
   p: "PP", b: "PP", m: "PP", pp: "PP",
   f: "FF", v: "FF", ff: "FF",
   th: "TH", "θ": "TH", "ð": "TH",
   t: "DD", d: "DD", dd: "DD",
-  k: "kk", g: "kk", c: "kk", q: "kk", kk: "kk",
+  k: "kk", g: "kk", "ɡ": "kk", c: "kk", q: "kk", kk: "kk",
   sh: "CH", ch: "CH", j: "CH", zh: "CH", "ʃ": "CH", "ʒ": "CH", "tʃ": "CH", "dʒ": "CH",
   s: "SS", z: "SS", ss: "SS",
   n: "nn", l: "nn", nn: "nn", ng: "nn", "ŋ": "nn",
   r: "RR", rr: "RR", "ɹ": "RR", "ɾ": "RR",
-  a: "aa", aa: "aa", "ɑ": "aa", "æ": "aa", "ʌ": "aa",
-  e: "E", ee: "E", "ɛ": "E",
-  i: "ih", y: "ih", ih: "ih", "ɪ": "ih",
+  a: "aa", aa: "aa", "ɑ": "aa", "ɒ": "aa", "æ": "aa", "ʌ": "aa",
+  "aɪ": "aa", "aʊ": "aa",
+  e: "E", ee: "E", "ɛ": "E", "ə": "E", "ɜ": "E",
+  "eɪ": "E",
+  i: "ih", y: "ih", ih: "ih", "ɪ": "ih", h: "ih",
   o: "oh", oh: "oh", "ɔ": "oh",
+  "oʊ": "oh", "ɔɪ": "oh",
   u: "ou", w: "ou", ou: "ou", oo: "ou", uw: "ou", "ʊ": "ou",
 };
 
 function canonicalViseme(raw) {
   if (typeof raw !== "string") return null;
   if (OVR_VISEMES.includes(raw)) return raw;
-  const key = raw.trim().toLowerCase();
+  // Strip IPA stress (ˈ U+02C8, ˌ U+02CC) and length (ː U+02D0) marks
+  // before lookup, so e.g. "ˈa" -> aa and "iː" -> ih.
+  const key = raw.trim().toLowerCase().replace(/[\u02C8\u02CC\u02D0]/g, "");
   // 'j' is ambiguous (IPA /j/ = y -> ih, English j -> CH); Rhubarb-style
   // vocabs do not emit bare 'j', so the English reading wins above.
   return VISEME_ALIASES[key] ?? (OVR_VISEMES.includes(raw.trim()) ? raw.trim() : null);

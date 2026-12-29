@@ -37,6 +37,10 @@ type Config struct {
 	BitrateMbpsPerEye int
 	Visible           bool // show host Chrome window instead of --headless=new
 	AutoEnterVR       bool
+	// Relaunch brings the host browser back, with backoff and a retry cap, when
+	// it dies mid-session. Off, the loss is only logged: a benchmark or a
+	// prefetch must not carry on across a restart unnoticed.
+	Relaunch bool
 	// AssetCache, when non-nil, enables IS-82 persistent asset serving:
 	// Fetch-domain interception (Request stage, asset patterns only) is
 	// enabled before navigation and every asset request the page issues is
@@ -73,15 +77,21 @@ type Bridge struct {
 	cfg Config
 	log *slog.Logger
 
-	cmd     *exec.Cmd
-	userDir string
-	cdpWS   *WSConn
-	cdpMu   sync.Mutex
-	cdpSeq  int
+	policy relaunchPolicy
 
-	// loopCtx scopes background work (asset downloads, paused handlers);
-	// cancelled by Close via cancelLoop.
-	loopCtx context.Context
+	// lifeMu guards the Start/Close handshake below.
+	lifeMu     sync.Mutex
+	closed     bool
+	cancelLoop context.CancelFunc
+	done       chan struct{} // closed when Start failed or its supervisor returned
+
+	// relaunching is true while a lost browser will be brought back, so a
+	// Navigate that finds it gone still takes effect.
+	relaunching atomic.Bool
+	// navMu keeps targetURL and the last Page.navigate sent in agreement when
+	// Navigate races a relaunch.
+	navMu sync.Mutex
+
 	// fetchEnabled is set when Fetch.enable was successfully issued.
 	fetchEnabled atomic.Bool
 	// Loopback asset server (asset_server.go), started lazily/eagerly
@@ -96,15 +106,19 @@ type Bridge struct {
 	netTotal     int
 	netLastEvent time.Time
 
+	// ctrlMu orders 0x05 packets with the state replayed to a new page, so a
+	// replay cannot overwrite a newer command.
+	ctrlMu         sync.Mutex
+	lastBitrateBps uint32
+
 	mu         sync.Mutex
+	session    *chromeSession // nil while no browser is running
 	bridgeWS   *WSConn
 	targetURL  string
 	forceIDR   atomic.Bool
 	ctrlSeq    atomic.Uint32
 	renderCtrl renderCtrlState
 	poseBuf    [536]byte // 352B base + 24B Touch v3 stick/buttons + 160B articulated hand tips
-	closed     atomic.Bool
-	cancelLoop context.CancelFunc
 }
 
 // RewriteTargetURL normalizes well-known WebXR share/embed URLs (such as
@@ -226,7 +240,7 @@ func New(cfg Config) (*Bridge, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Bridge{cfg: cfg, log: log, targetURL: cfg.TargetURL}, nil
+	return &Bridge{cfg: cfg, log: log, targetURL: cfg.TargetURL, policy: defaultRelaunchPolicy}, nil
 }
 
 // CurrentURL returns the currently loaded external WebXR URL.
@@ -244,16 +258,32 @@ func (b *Bridge) Navigate(ctx context.Context, rawURL string) (string, error) {
 		return "", err
 	}
 	rewritten := RewriteTargetURL(trimmed)
+	b.navMu.Lock()
+	defer b.navMu.Unlock()
 	b.mu.Lock()
 	b.targetURL = rewritten
+	s := b.session
 	b.mu.Unlock()
 	b.forceIDR.Store(true)
-	if err := b.cdpCall("Page.navigate", map[string]any{"url": rewritten}); err != nil {
+	err := errors.New("urlbridge: cdp closed")
+	if s != nil {
+		err = s.call("Page.navigate", map[string]any{"url": rewritten})
+	}
+	if err != nil {
+		if b.relaunching.Load() {
+			b.log.Info("urlbridge will load the new external WebXR URL when host Chromium is back", "url", rewritten)
+			return rewritten, nil
+		}
 		return "", err
 	}
 	b.log.Info("urlbridge hot-switched external WebXR URL", "url", rewritten)
 	if b.cfg.AutoEnterVR {
-		go b.autoEnterVRLoop(ctx)
+		s.spawn(func() {
+			loopCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			defer context.AfterFunc(s.ctx, cancel)()
+			autoEnterVRLoop(loopCtx, s)
+		})
 	}
 	return rewritten, nil
 }
@@ -274,11 +304,12 @@ func (b *Bridge) RequestEyeIDR(eye int) bool {
 
 // UpdateBitrate pushes a live AIMD per-eye bitrate target over binary control
 // msg 0x05 so host Chromium adapts VideoEncoder bitrate without stuttering.
+// The target is kept even if no page is connected, and replayed to the next one.
 func (b *Bridge) UpdateBitrate(bpsPerEye uint32) bool {
 	if bpsPerEye < 4_000_000 || bpsPerEye > 100_000_000 {
 		return false
 	}
-	return b.sendControl(0, 1, bpsPerEye, 0)
+	return b.sendControl(0, ctrlFlagBitrate, bpsPerEye, 0)
 }
 
 // 0x05 flags (byte 3). Bit 2 gates byte 14 so a legacy packet (byte 14 left 0)
@@ -297,7 +328,6 @@ const (
 // renderCtrlState is the last scale/auto command, replayed when the shim
 // reconnects so a tab reload cannot silently drop a running loop.
 type renderCtrlState struct {
-	valid    bool
 	setScale bool
 	scale    uint16
 	setAuto  bool
@@ -341,6 +371,11 @@ func (b *Bridge) sendControl(eyeMask, flags uint8, bpsPerEye uint32, scalePct ui
 }
 
 func (b *Bridge) sendControlMode(eyeMask, flags uint8, bpsPerEye uint32, scalePct uint16, autoMode uint8) bool {
+	b.ctrlMu.Lock()
+	defer b.ctrlMu.Unlock()
+	if flags&ctrlFlagBitrate != 0 {
+		b.lastBitrateBps = bpsPerEye
+	}
 	b.mu.Lock()
 	ws := b.bridgeWS
 	b.mu.Unlock()
@@ -354,7 +389,6 @@ func (b *Bridge) sendControlMode(eyeMask, flags uint8, bpsPerEye uint32, scalePc
 	if flags&ctrlFlagScale != 0 || flags&ctrlFlagAuto != 0 {
 		b.mu.Lock()
 		rc := b.renderCtrl
-		rc.valid = true
 		if flags&ctrlFlagScale != 0 {
 			rc.setScale = true
 			rc.scale = scalePct
@@ -382,15 +416,23 @@ func encodeControlPacket(seq uint32, eyeMask, flags uint8, bpsPerEye uint32, sca
 	return pkt
 }
 
+// replayRenderControl restores the last scale, Auto-DRS mode and bitrate on a
+// page that just connected.
 func (b *Bridge) replayRenderControl() {
+	b.ctrlMu.Lock()
+	defer b.ctrlMu.Unlock()
+	bps := b.lastBitrateBps
 	b.mu.Lock()
 	rc := b.renderCtrl
 	ws := b.bridgeWS
 	b.mu.Unlock()
-	if ws == nil || !rc.valid {
+	if ws == nil {
 		return
 	}
 	var flags uint8
+	if bps != 0 {
+		flags |= ctrlFlagBitrate
+	}
 	var scale uint16
 	var mode uint8
 	if rc.setScale {
@@ -404,7 +446,7 @@ func (b *Bridge) replayRenderControl() {
 	if flags == 0 {
 		return
 	}
-	pkt := encodeControlPacket(b.ctrlSeq.Add(1), 0, flags, 0, scale, mode)
+	pkt := encodeControlPacket(b.ctrlSeq.Add(1), 0, flags, bps, scale, mode)
 	_ = ws.WriteBinary(pkt[:])
 }
 
@@ -648,51 +690,89 @@ func (b *Bridge) StartWithWSURL(ctx context.Context, wsURL string) error {
 }
 
 // Start launches Chrome/Chromium with GPU Metal/ANGLE + HEVC WebCodecs, injects
-// webxr_shim.js via CDP, navigates to TargetURL, and auto-enters VR.
+// webxr_shim.js via CDP, navigates to TargetURL, and auto-enters VR. A browser
+// lost after Start returns is logged, and relaunched if Config.Relaunch is set,
+// until ctx is done or Close is called.
 func (b *Bridge) Start(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	b.lifeMu.Lock()
+	if b.closed || b.done != nil {
+		b.lifeMu.Unlock()
+		cancel()
+		return errors.New("urlbridge: bridge already started or closed")
+	}
+	b.cancelLoop, b.done = cancel, done
+	b.lifeMu.Unlock()
+
+	s, err := b.launch(runCtx)
+	if err != nil {
+		close(done)
+		_ = b.Close()
+		return err
+	}
+	b.relaunching.Store(b.cfg.Relaunch)
+	go func() {
+		defer close(done)
+		b.supervise(runCtx, s)
+	}()
+	return nil
+}
+
+// launch starts one browser and brings it to the current URL with the shim and
+// asset interception armed. On error nothing is left behind.
+func (b *Bridge) launch(ctx context.Context) (*chromeSession, error) {
 	chromeBin, err := findChromeBin(b.cfg.ChromeBin)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cdpPort, err := pickFreePort()
 	if err != nil {
-		return fmt.Errorf("urlbridge: pick cdp port: %w", err)
+		return nil, fmt.Errorf("urlbridge: pick cdp port: %w", err)
 	}
 	userDir, err := os.MkdirTemp("", "opencloudxr-chrome-*")
 	if err != nil {
-		return fmt.Errorf("urlbridge: mkdtemp: %w", err)
+		return nil, fmt.Errorf("urlbridge: mkdtemp: %w", err)
 	}
-	b.userDir = userDir
-
-	args := chromeLaunchArgs(b.cfg, cdpPort, userDir)
-
-	loopCtx, cancel := context.WithCancel(ctx)
-	b.cancelLoop = cancel
-	b.cmd = exec.CommandContext(loopCtx, chromeBin, args...) //nolint:gosec // user-requested browser launch
-	if startErr := b.cmd.Start(); startErr != nil {
-		_ = os.RemoveAll(userDir)
-		return fmt.Errorf("urlbridge: start chrome (%s): %w", chromeBin, startErr)
-	}
-	b.log.Info("urlbridge launched host Chromium", "bin", chromeBin, "cdpPort", cdpPort, "url", b.cfg.TargetURL)
-
-	// Wait for CDP HTTP endpoint to come up
-	wsURL, err := waitForCDPPage(loopCtx, cdpPort)
+	s, err := startChromeProcess(ctx, chromeBin, userDir, chromeLaunchArgs(b.cfg, cdpPort, userDir))
 	if err != nil {
-		_ = b.Close()
+		b.removeProfile(userDir)
+		return nil, fmt.Errorf("urlbridge: start chrome (%s): %w", chromeBin, err)
+	}
+	b.log.Info("urlbridge launched host Chromium", "bin", chromeBin, "cdpPort", cdpPort, "url", b.CurrentURL())
+
+	timeout := time.AfterFunc(launchTimeout, func() { s.cancel(errors.New("launch timed out")) })
+	defer timeout.Stop()
+	if err := b.preparePage(s, cdpPort); err != nil {
+		if cause := context.Cause(s.ctx); cause != nil {
+			err = fmt.Errorf("urlbridge: launch host Chromium: %w", cause)
+		}
+		b.endSession(s)
+		return nil, err
+	}
+	return s, nil
+}
+
+func (b *Bridge) preparePage(s *chromeSession, cdpPort int) error {
+	// Wait for CDP HTTP endpoint to come up
+	wsURL, err := waitForCDPPage(s.ctx, cdpPort)
+	if err != nil {
 		return err
 	}
-	cdpWS, err := DialWS(loopCtx, wsURL)
-	if err != nil {
-		_ = b.Close()
+	if s.cdp, err = DialWS(s.ctx, wsURL); err != nil {
 		return fmt.Errorf("urlbridge: dial CDP: %w", err)
 	}
-	b.cdpWS = cdpWS
-	b.loopCtx = loopCtx
+	// Request IDs of a previous browser will never finish.
+	b.netMu.Lock()
+	b.netPending = nil
+	b.netMu.Unlock()
 
 	// Start draining CDP events now (before navigation) so Fetch-domain
 	// requestPaused events issued before Page.navigate are dispatched to
 	// handlers immediately instead of sitting paused in the socket buffer.
-	go b.cdpPump(loopCtx)
+	s.spawn(func() {
+		s.pump(b.log, func(msg []byte) { b.dispatchCDPMessage(s, msg) })
+	})
 
 	// Inject Virtual WebXR 1.0 + Dual Hardware HEVC shim before page scripts run
 	cfgJSON, mErr := json.Marshal(map[string]any{
@@ -702,22 +782,18 @@ func (b *Bridge) Start(ctx context.Context) error {
 		"bitrateBps": b.cfg.BitrateMbpsPerEye * 1_000_000,
 	})
 	if mErr != nil {
-		_ = b.Close()
 		return mErr
 	}
 	injectSrc := fmt.Sprintf("window.__OPENCLOUDXR_BRIDGE_CFG = %s;\n%s", string(cfgJSON), webxrShimJS)
 
-	if callErr := b.cdpCall("Page.enable", nil); callErr != nil {
-		_ = b.Close()
+	if callErr := s.call("Page.enable", nil); callErr != nil {
 		return callErr
 	}
-	if callErr := b.cdpCall("Runtime.enable", nil); callErr != nil {
-		_ = b.Close()
+	if callErr := s.call("Runtime.enable", nil); callErr != nil {
 		return callErr
 	}
-	_ = b.cdpCall("Page.setBypassCSP", map[string]any{"enabled": true})
-	if callErr := b.cdpCall("Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": injectSrc}); callErr != nil {
-		_ = b.Close()
+	_ = s.call("Page.setBypassCSP", map[string]any{"enabled": true})
+	if callErr := s.call("Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": injectSrc}); callErr != nil {
 		return callErr
 	}
 	if b.cfg.AssetCache != nil {
@@ -729,68 +805,40 @@ func (b *Bridge) Start(ctx context.Context) error {
 		if srv := b.loopbackAssetServer(); srv != nil {
 			b.log.Info("urlbridge asset cache: loopback asset server listening", "baseURL", srv.BaseURL())
 		}
-		if callErr := b.cdpCall("Network.enable", nil); callErr != nil {
+		if callErr := s.call("Network.enable", nil); callErr != nil {
 			b.log.Warn("urlbridge asset cache: Network.enable failed; idle tracking unavailable", "err", callErr)
 		}
-		if callErr := b.cdpCall("Fetch.enable", fetchEnableParams()); callErr != nil {
+		if callErr := s.call("Fetch.enable", fetchEnableParams()); callErr != nil {
 			b.log.Warn("urlbridge asset cache: Fetch.enable failed; assets load over network as before", "err", callErr)
 		} else {
 			b.fetchEnabled.Store(true)
 		}
 	}
-	if callErr := b.cdpCall("Page.navigate", map[string]any{"url": b.cfg.TargetURL}); callErr != nil {
-		_ = b.Close()
+	// Publish the session only now: a Navigate before this point must not load
+	// a page without the shim, so it waits for this navigation instead.
+	b.navMu.Lock()
+	b.setSession(s)
+	callErr := s.call("Page.navigate", map[string]any{"url": b.CurrentURL()})
+	b.navMu.Unlock()
+	if callErr != nil {
 		return callErr
 	}
 
 	// Optionally auto-click the external site's "Enter VR" button
 	if b.cfg.AutoEnterVR {
-		go b.autoEnterVRLoop(loopCtx)
+		s.spawn(func() { autoEnterVRLoop(s.ctx, s) })
 	}
 	return nil
 }
 
-func (b *Bridge) cdpCall(method string, params map[string]any) error {
-	b.cdpMu.Lock()
-	b.cdpSeq++
-	id := b.cdpSeq
-	ws := b.cdpWS
-	b.cdpMu.Unlock()
-	if ws == nil {
-		return errors.New("urlbridge: cdp closed")
-	}
-	msg := map[string]any{"id": id, "method": method}
-	if params != nil {
-		msg["params"] = params
-	}
-	raw, err := json.Marshal(msg)
-	if err != nil {
-		return err
-	}
-	return ws.WriteText(raw)
-}
-
-func (b *Bridge) cdpPump(ctx context.Context) {
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		_, msg, err := b.cdpWS.ReadMessage()
-		if err != nil {
-			return
-		}
-		b.dispatchCDPMessage(msg)
-	}
-}
-
 // dispatchCDPMessage routes one incoming CDP message. Command responses
-// (no "method") are discarded — cdpCall is fire-and-forget and no caller
+// (no "method") are discarded — chromeSession.call is fire-and-forget and no caller
 // waits on a response. Event handling is deliberately cheap and never
 // blocks the pump: Fetch.requestPaused work is handed to a goroutine.
-func (b *Bridge) dispatchCDPMessage(msg []byte) {
+func (b *Bridge) dispatchCDPMessage(s *chromeSession, msg []byte) {
 	// Log console messages from our shim for live visibility
 	if strings.Contains(string(msg), "[opencloudxr-urlbridge]") {
-		b.log.Info("urlbridge page", "cdp", truncate(string(msg), 240))
+		b.log.Info("urlbridge page", "cdp", truncate(b.redact(string(msg)), 240))
 	}
 	if b.cfg.AssetCache == nil || !b.fetchEnabled.Load() {
 		return
@@ -808,18 +856,14 @@ func (b *Bridge) dispatchCDPMessage(msg []byte) {
 		if !ok {
 			return
 		}
-		ctx := b.loopCtx
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		go func() {
+		s.spawn(func() {
 			defer func() {
 				if r := recover(); r != nil {
 					b.log.Warn("urlbridge asset cache: paused-request handler panic", "panic", r, "url", pr.URL)
 				}
 			}()
-			b.handlePausedRequest(ctx, pr, b.cdpCall)
-		}()
+			b.handlePausedRequest(s.ctx, pr, s.call)
+		})
 	case "Network.requestWillBeSent":
 		b.onNetworkWillBeSent(ev.Params)
 	case "Network.loadingFinished", "Network.loadingFailed":
@@ -860,7 +904,7 @@ func chromeLaunchArgs(cfg Config, cdpPort int, userDir string) []string {
 	return args
 }
 
-func (b *Bridge) autoEnterVRLoop(ctx context.Context) {
+func autoEnterVRLoop(ctx context.Context, s *chromeSession) {
 	const clickJS = `(() => {
 		if (window.__opencloudxrBridgeStats && window.__opencloudxrBridgeStats().sessionActive) return 'ACTIVE';
 		const selectors = [
@@ -890,7 +934,7 @@ func (b *Bridge) autoEnterVRLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_ = b.cdpCall("Runtime.evaluate", map[string]any{
+			_ = s.call("Runtime.evaluate", map[string]any{
 				"expression":  clickJS,
 				"userGesture": true,
 			})
@@ -898,13 +942,19 @@ func (b *Bridge) autoEnterVRLoop(ctx context.Context) {
 	}
 }
 
-// Close terminates the host Chromium instance and cleans up its temporary profile.
+// Close stops the supervisor, terminates the host Chromium instance and cleans
+// up its temporary profile.
 func (b *Bridge) Close() error {
-	if !b.closed.CompareAndSwap(false, true) {
+	b.lifeMu.Lock()
+	if b.closed {
+		b.lifeMu.Unlock()
 		return nil
 	}
-	if b.cancelLoop != nil {
-		b.cancelLoop()
+	b.closed = true
+	cancel, done := b.cancelLoop, b.done
+	b.lifeMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 	b.shutdownAssetServer()
 	b.mu.Lock()
@@ -913,15 +963,8 @@ func (b *Bridge) Close() error {
 		b.bridgeWS = nil
 	}
 	b.mu.Unlock()
-	if b.cdpWS != nil {
-		_ = b.cdpWS.Close()
-	}
-	if b.cmd != nil && b.cmd.Process != nil {
-		_ = b.cmd.Process.Kill()
-		_, _ = b.cmd.Process.Wait()
-	}
-	if b.userDir != "" {
-		_ = os.RemoveAll(b.userDir)
+	if done != nil {
+		<-done
 	}
 	return nil
 }
@@ -977,7 +1020,11 @@ func waitForCDPPage(ctx context.Context, port int) (string, error) {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		resp, err := cli.Get(u)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return "", err
+		}
+		resp, err := cli.Do(req)
 		if err == nil {
 			var targets []struct {
 				Type                 string `json:"type"`
@@ -991,7 +1038,10 @@ func waitForCDPPage(ctx context.Context, port int) (string, error) {
 				}
 			}
 		}
-		time.Sleep(200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 	return "", fmt.Errorf("urlbridge: timed out waiting for Chrome CDP on port %d", port)
 }

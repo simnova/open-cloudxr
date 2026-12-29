@@ -125,14 +125,26 @@ func runReplay(args []string) error {
 	if err := fs.Parse(reorderFlagsFirst(fs, args)); err != nil {
 		return err
 	}
+	if math.IsNaN(*latencyMs) || math.IsInf(*latencyMs, 0) || *latencyMs < 0 {
+		return fmt.Errorf("replay: --latency-ms %v must be finite and >= 0", *latencyMs)
+	}
+	if math.IsNaN(*depthM) || math.IsInf(*depthM, 0) || *depthM <= 0 {
+		return fmt.Errorf("replay: --depth %v must be finite and > 0", *depthM)
+	}
 	if fs.NArg() < 1 {
 		return errors.New("usage: opencloudxr replay [flags] <trace.jsonl[.gz]>")
 	}
 	tracePath := fs.Arg(0)
 
 	meta, samples, err := transport.LoadTrace(tracePath)
+	truncated := false
 	if err != nil {
-		return fmt.Errorf("replay: load trace: %w", err)
+		if errors.Is(err, transport.ErrTraceTruncated) {
+			truncated = true
+			fmt.Fprintf(os.Stderr, "warning: replay: trace %s is truncated; recovered %d samples (continuing with incomplete trace)\n", tracePath, len(samples))
+		} else {
+			return fmt.Errorf("replay: load trace: %w", err)
+		}
 	}
 	if len(samples) < 10 {
 		return fmt.Errorf("replay: trace has only %d poses (need >= 10)", len(samples))
@@ -165,6 +177,9 @@ func runReplay(args []string) error {
 	rep := analyzeTraceOpts(tracePath, meta, replaySamples, *latencyMs, *depthM, *recordedRTT, *diagClips)
 	rep.TargetMode = targetMode
 	rep.Normalized = doNormalize
+	if truncated {
+		rep.Notes = append(rep.Notes, fmt.Sprintf("trace truncated: recovered %d samples before unexpected EOF (incomplete trace)", len(samples)))
+	}
 
 	switch {
 	case *targetURL != "":
@@ -332,6 +347,20 @@ func analyzeTraceOpts(path string, meta transport.TraceMeta, samples []transport
 
 	// 1. Cadence & motion profile.
 	n := len(samples)
+	if n == 0 {
+		rep.OK = false
+		rep.Notes = append(rep.Notes, "no pose pairs could be evaluated: trace shorter than the simulated latency (empty trace)")
+		rep.Comfort = ReplayComfort{
+			SimulatedLatencyMs: latencyMs,
+			ParallaxDepthM:     depthM,
+		}
+		if useRecordedRTT {
+			rep.Comfort.LatencyMode = "recorded-rtt"
+		} else {
+			rep.Comfort.LatencyMode = "fixed"
+		}
+		return rep
+	}
 	durSec := 0.0
 	if samples[n-1].TMs > samples[0].TMs {
 		durSec = (samples[n-1].TMs - samples[0].TMs) / 1000.0
@@ -420,7 +449,7 @@ func analyzeTraceOpts(path string, meta transport.TraceMeta, samples []transport
 	sweepDepths := []float64{0.8, 1.4, depthM, 5.0}
 	sweepBase := make([][]float64, len(sweepDepths))
 	sweepCur := make([][]float64, len(sweepDepths))
-	var baseCovered, curCovered, evalN int
+	var baseCovered, curCovered, evalN, skippedTeleport int
 	tEpoch := time.Unix(0, 0)
 
 	for i := 0; i < n; i++ {
@@ -469,6 +498,7 @@ func analyzeTraceOpts(path string, meta transport.TraceMeta, samples []transport
 		fDisp := norm3f(-float64(dispC2W[8]), -float64(dispC2W[9]), -float64(dispC2W[10]))
 		spanAngDeg := math.Acos(clampf(fCap[0]*fDisp[0]+fCap[1]*fDisp[1]+fCap[2]*fDisp[2], -1, 1)) * (180.0 / math.Pi)
 		if trueDist > 0.25 || spanAngDeg > 25.0 {
+			skippedTeleport++
 			continue
 		}
 
@@ -544,7 +574,7 @@ func analyzeTraceOpts(path string, meta transport.TraceMeta, samples []transport
 		evalN++
 	}
 
-	covBase, covCur := 100.0, 100.0
+	covBase, covCur := 0.0, 0.0
 	if evalN > 0 {
 		covBase = 100.0 * float64(baseCovered) / float64(evalN)
 		covCur = 100.0 * float64(curCovered) / float64(evalN)
@@ -610,11 +640,35 @@ func analyzeTraceOpts(path string, meta transport.TraceMeta, samples []transport
 		DepthSweep:         sweep,
 	}
 
+	if evalN == 0 {
+		rep.OK = false
+		if skippedTeleport > 0 {
+			rep.Notes = append(rep.Notes, fmt.Sprintf("no pose pairs could be evaluated: every span skipped as a teleport (%d spans skipped as teleports/resets)", skippedTeleport))
+		} else {
+			rep.Notes = append(rep.Notes, fmt.Sprintf("no pose pairs could be evaluated: trace shorter than the simulated latency (%.1f ms)", latencyMs))
+		}
+	}
+	if !isFiniteFloat64(baseArm.RetinalErrP95Arcm) || !isFiniteFloat64(curArm.RetinalErrP95Arcm) {
+		rep.OK = false
+		rep.Notes = append(rep.Notes, fmt.Sprintf("non-finite retinal p95 arcmin (baseline %v, current %v)", baseArm.RetinalErrP95Arcm, curArm.RetinalErrP95Arcm))
+	}
+	if !isFiniteFloat64(baseArm.ViewportCoveredPct) || !isFiniteFloat64(curArm.ViewportCoveredPct) {
+		rep.OK = false
+		rep.Notes = append(rep.Notes, fmt.Sprintf("non-finite viewport coverage %% (baseline %v, current %v)", baseArm.ViewportCoveredPct, curArm.ViewportCoveredPct))
+	}
+	if !isFiniteFloat64(latencyMs) || latencyMs < 0 {
+		rep.OK = false
+		rep.Notes = append(rep.Notes, fmt.Sprintf("invalid --latency-ms %v: must be finite and >= 0", latencyMs))
+	}
+	if !isFiniteFloat64(depthM) || depthM <= 0 {
+		rep.OK = false
+		rep.Notes = append(rep.Notes, fmt.Sprintf("invalid --depth %v: must be finite and > 0", depthM))
+	}
 	if curArm.RetinalErrP95Arcm > 5.0 {
 		rep.OK = false
 		rep.Notes = append(rep.Notes, fmt.Sprintf("planar-parallax retinal error p95 %.2f arcmin > 5.0 arcmin", curArm.RetinalErrP95Arcm))
 	}
-	if curArm.ViewportCoveredPct < 98.5 {
+	if evalN > 0 && curArm.ViewportCoveredPct < 98.5 {
 		rep.Notes = append(rep.Notes, fmt.Sprintf("viewport coverage %.2f%% (< 98.5%%) — check rapid combined sway+whip-pan corners", curArm.ViewportCoveredPct))
 	}
 	if rep.Cadence.GapP95Ms > 20.0 {
@@ -1306,6 +1360,10 @@ func mat4Inverse64(m [16]float32) ([16]float64, bool) {
 		}
 	}
 	return inv, true
+}
+
+func isFiniteFloat64(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
 func percentileFloat(xs []float64, p float64) float64 {

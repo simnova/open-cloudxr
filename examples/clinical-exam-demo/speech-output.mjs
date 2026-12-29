@@ -161,11 +161,24 @@ export function computeLipAmps30(buffer, fps = 30) {
   const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
   const w = parseWavInfo(buf);
   if (w.bitsPerSample !== 16) return [];
-  const frameBytes = Math.max(w.channels * 2, Math.round((w.sampleRate / fps) * w.channels * 2));
+  if (!(w.sampleRate > 0) || !(fps > 0)) return [];
+  const frameBytes = Math.max(1, w.channels * 2);
+  const totalFrames = Math.floor(w.dataLength / frameBytes);
   const rmsValues = [];
   let peak = 0;
-  for (let start = w.dataOffset; start < w.dataOffset + w.dataLength; start += frameBytes) {
-    const end = Math.min(start + frameBytes, w.dataOffset + w.dataLength);
+  // Window boundaries in whole sample frames, derived from the window
+  // index so rounding cannot drift from the client's floor(t * fps)
+  // lookup (rounding the window to whole bytes starts every second
+  // window mid-sample at e.g. 16 kHz, where 16000/30 is not integral).
+  for (let i = 0; ; i++) {
+    const startFrame = Math.round((i * w.sampleRate) / fps);
+    if (startFrame >= totalFrames) break;
+    const endFrame = Math.min(
+      Math.round(((i + 1) * w.sampleRate) / fps),
+      totalFrames,
+    );
+    const start = w.dataOffset + startFrame * frameBytes;
+    const end = w.dataOffset + endFrame * frameBytes;
     let sumSq = 0;
     let n = 0;
     for (let p = start; p + 1 < end; p += 2) {
@@ -552,17 +565,9 @@ export async function synthesizeSpeech({ actor, text, seed } = {}) {
   const cacheEnabled = isSpeechCacheEnabled();
   const cacheKey = cacheEnabled ? resolveSpeechCacheKey({ baseUrl, voice, text: line, seed }) : null;
 
-  const fetchAligned = async () => {
-    const speech = await synthesizeViaService(line, voice, { baseUrl, seed });
-    const wav = speech?.wav;
-    if (wav && Array.isArray(speech.visemes) && speech.visemes.some((cue) => cue.v !== "sil")) {
-      return {
-        wav: ensureMonoPcm16Wav(wav),
-        visemes: speech.visemes,
-      };
-    }
-    return null;
-  };
+  const hasUsableVisemes = (visemes) =>
+    Array.isArray(visemes) &&
+    visemes.some((cue) => cue && typeof cue.v === "string" && cue.v !== "sil");
 
   if (cacheEnabled) {
     const hit = readSpeechCache(cacheKey);
@@ -571,10 +576,21 @@ export async function synthesizeSpeech({ actor, text, seed } = {}) {
     if (!inflight) {
       inflight = (async () => {
         try {
-          const aligned = await fetchAligned();
-          if (!aligned) return null;
-          writeSpeechCache(cacheKey, aligned.wav, aligned.visemes);
-          return aligned;
+          const speech = await synthesizeViaService(line, voice, { baseUrl, seed });
+          const rawWav = speech?.wav;
+          if (!rawWav) return null;
+          const wav = ensureMonoPcm16Wav(rawWav);
+          if (hasUsableVisemes(speech.visemes)) {
+            const aligned = { wav, visemes: speech.visemes, engine: "kokoro-aligned" };
+            writeSpeechCache(cacheKey, aligned.wav, aligned.visemes);
+            return aligned;
+          }
+          // Valid Kokoro audio without usable alignment: keep it (never
+          // cache it) and supply Rhubarb/grapheme timing, mirroring the
+          // cache-off path below instead of falling through to say/tone.
+          const timed = await visemesViaRhubarb(wav);
+          if (timed) return { wav, visemes: timed, engine: "kokoro-rhubarb" };
+          return { wav, visemes: graphemeVisemes(line, wav), engine: "kokoro" };
         } catch {
           return null;
         } finally {
@@ -588,14 +604,14 @@ export async function synthesizeSpeech({ actor, text, seed } = {}) {
       return {
         wav: Buffer.from(shared.wav),
         visemes: cloneVisemeTrack(shared.visemes),
-        engine: "kokoro-aligned",
+        engine: shared.engine,
         cached: false,
       };
     }
   } else {
     const speech = await synthesizeViaService(line, voice, { baseUrl, seed });
     let wav = speech?.wav;
-    if (wav && Array.isArray(speech.visemes) && speech.visemes.some((cue) => cue.v !== "sil")) {
+    if (wav && hasUsableVisemes(speech.visemes)) {
       return {
         wav: ensureMonoPcm16Wav(wav),
         visemes: speech.visemes,
@@ -619,9 +635,9 @@ export async function synthesizeSpeech({ actor, text, seed } = {}) {
     return { wav, visemes: graphemeVisemes(line, wav), engine, cached: false };
   }
 
-  // Cache miss with no cacheable service reply: fall back without caching.
-  // (Service was already tried once via the shared inflight above; do not
-  // re-hit it here.) Errors, say, and tone are never written to the cache.
+  // Cache miss and the service returned no valid WAV: fall back without
+  // caching. (Service was already tried once via the shared inflight above;
+  // do not re-hit it here.) Errors, say, and tone are never cached.
   let wav = await synthesizeViaSay(line, who);
   let engine = "say";
   if (!wav) {

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,12 @@ import (
 	"sync"
 	"time"
 )
+
+// ErrTraceTruncated is returned (wrapped) by LoadTrace when a trace stream
+// ends early (io.ErrUnexpectedEOF) after at least one valid sample was read,
+// e.g. a .jsonl.gz recording copied before the recorder was Closed because
+// the server was killed. Callers may recover the returned samples.
+var ErrTraceTruncated = errors.New("trace: truncated (unexpected EOF)")
 
 // DefaultTraceRingCapacity retains 3 minutes of 90 Hz 6-DoF headset telemetry
 // in fixed memory (~16,200 poses) so any live session can be saved on demand.
@@ -99,13 +106,18 @@ func NewTraceRecorder(capacity int, meta TraceMeta, recordPath string) (*TraceRe
 
 func (tr *TraceRecorder) startFileLocked(path string) error {
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("trace: mkdir %s: %w", dir, err)
 		}
 	}
-	f, err := os.Create(path)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return fmt.Errorf("trace: create %s: %w", path, err)
+	}
+	// OpenFile's perm only applies when creating; tighten an existing file.
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("trace: chmod %s: %w", path, err)
 	}
 	var gz *gzip.Writer
 	var w io.Writer = f
@@ -150,6 +162,9 @@ func (tr *TraceRecorder) startFileLocked(path string) error {
 			tr.mu.Unlock()
 			if n%90 == 0 {
 				_ = bw.Flush()
+				if gz != nil {
+					_ = gz.Flush()
+				}
 			}
 		}
 	}()
@@ -168,19 +183,16 @@ func (tr *TraceRecorder) Record(s TraceSample) {
 	if tr.count < len(tr.ring) {
 		tr.count++
 	}
-	ch := tr.ch
-	closed := tr.closed
-	tr.mu.Unlock()
-
-	if ch != nil && !closed {
+	// Send while holding mu: the select is non-blocking so this never waits
+	// on file I/O, and Close cannot close ch concurrently (it takes mu too).
+	if tr.ch != nil && !tr.closed {
 		select {
-		case ch <- s:
+		case tr.ch <- s:
 		default:
-			tr.mu.Lock()
 			tr.dropped++
-			tr.mu.Unlock()
 		}
 	}
+	tr.mu.Unlock()
 }
 
 // Snapshot returns a chronological copy of all samples currently in the rolling ring.
@@ -296,15 +308,22 @@ func (tr *TraceRecorder) Close() {
 	}
 	tr.mu.Lock()
 	if tr.closed {
+		done := tr.done
 		tr.mu.Unlock()
+		if done != nil {
+			<-done
+		}
 		return
 	}
 	tr.closed = true
 	ch := tr.ch
 	done := tr.done
-	tr.mu.Unlock()
 	if ch != nil {
 		close(ch)
+	}
+	tr.mu.Unlock()
+	// Release mu before waiting: the writer goroutine takes mu to bump written.
+	if ch != nil {
 		<-done
 	}
 }
@@ -347,6 +366,9 @@ func LoadTrace(path string) (TraceMeta, []TraceSample, error) {
 		samples = append(samples, s)
 	}
 	if err := sc.Err(); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) && len(samples) > 0 {
+			return meta, samples, fmt.Errorf("%w: %w", ErrTraceTruncated, err)
+		}
 		return meta, samples, err
 	}
 	return meta, samples, nil

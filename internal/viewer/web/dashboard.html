@@ -190,7 +190,7 @@
 
 <script type="module">
 import { renderQRSVG } from './qr-svg.mjs';
-import { authBadgeText, formatHealthTierBadge, formatMicStreamStatus, formatUptime, ltrBadge, streamHealthBadge, wifiBadge } from './dashboard-helpers.mjs';
+import { authBadgeText, buildDiagnosticsExport, formatHealthTierBadge, formatMicStreamStatus, formatUptime, ltrBadge, streamHealthBadge, wifiBadge } from './dashboard-helpers.mjs';
 const $ = (id) => document.getElementById(id);
 const authToken = new URLSearchParams(location.search).get('token') || '';
 const authHeaders = (extra = {}) => (authToken ? { ...extra, 'X-OpenCloudXR-Token': authToken } : extra);
@@ -208,8 +208,21 @@ if (metricsLink && authToken) metricsLink.href = withToken('/api/metrics');
 // browser holds a valid session cookie or token.
 let polling = true;
 let pollTimer = null;
+// Incremented whenever polling stops or (re)starts, so a /api/status
+// response that was already in flight can be recognised as stale and
+// must not repaint the page once polling has been stopped.
+let pollGeneration = 0;
+function stopPolling() {
+  polling = false;
+  // No poll can succeed while stopped, so any export taken now is stale.
+  if (typeof statusLive !== 'undefined') statusLive = false;
+  pollGeneration += 1;
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
 function startPolling() {
   if (pollTimer) return;
+  polling = true;
+  pollGeneration += 1;
   poll();
   pollTimer = setInterval(poll, 1000);
 }
@@ -287,8 +300,7 @@ $('logoutBtn').onclick = async () => {
       body: '{}',
     });
   } catch { /* clear the client side anyway */ }
-  polling = false;
-  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  stopPolling();
   // Drop any ?token= so the reload really shows the unlock shell.
   location.href = '/dashboard.html';
 };
@@ -298,7 +310,16 @@ let prevTime = performance.now();
 let lastQRUrl = '';
 let latestPairingURLs = [];
 let lastStatusSnap = null;
+// Diagnostics-export staleness: when the last successful poll's status
+// was received (ISO string, or null before any success) and whether the
+// latest completed poll succeeded. renderUnavailable() clears the live
+// flag on every failure path; one successful poll sets it again.
+let statusReceivedAt = null;
+let statusLive = false;
 const fpsHist = [];
+// Timestamped twin of fpsHist ({ atMs, fps } per sample, same order), so
+// exported FPS history can be placed in time and an outage shows as a gap.
+const fpsHistSamples = [];
 
 function drawSpark() {
   const c = $('spark');
@@ -319,9 +340,82 @@ function drawSpark() {
 
 async function poll() {
   if (!polling) return;
+  const gen = typeof pollGeneration !== 'undefined' ? pollGeneration : 0;
+  const stopped = () => !polling || gen !== (typeof pollGeneration !== 'undefined' ? pollGeneration : 0);
+  // Replace every live value with a clear non-green state so a lost
+  // server/session can never leave stale "connected / healthy" pills,
+  // FPS or mic level on screen. One successful poll re-renders all of
+  // these fields, restoring normal display.
+  const renderUnavailable = () => {
+    // Every failure path funnels through here (network error, non-2xx,
+    // invalid JSON, 401 via stopForSessionExpiry): the snapshot stays for
+    // diagnosis, but it is no longer live. The typeof guard mirrors the
+    // pollGeneration one above for test harnesses predating this state.
+    if (typeof statusLive !== 'undefined') statusLive = false;
+    const setText = (id, text, cls) => {
+      const el = $(id);
+      if (!el) return;
+      el.textContent = text;
+      if (cls !== undefined) el.className = cls;
+    };
+    setText('connPill', 'Server unreachable', 'pill bad');
+    setText('ctrlPill', 'OFFLINE');
+    setText('uptimePill', 'Offline');
+    setText('authPill', '—');
+    setText('wifiPill', 'Wi-Fi: Unknown', 'pill warn');
+    setText('ltrPill', 'LTR: Unknown', 'pill warn');
+    setText('streamPill', 'Stream: Down', 'pill bad');
+    setText('healthTierPill', 'Health: Unknown', 'pill muted');
+    setText('healthSummaryText', 'Health: Unknown — server unreachable');
+    setText('fpsVal', '— FPS');
+    setText('framesSub', 'L: — · R: —');
+    setText('bpsVal', '—');
+    setText('dropSub', 'Drops L: — · R: —');
+    setText('poseVal', '—');
+    setText('inputSub', 'Inputs: — · FB: — · Haptics: —');
+    setText('audioVal', '—');
+    setText('fovVal', '—');
+    setText('fovSub', 'k = —');
+    const micBar = $('micLevelBar');
+    if (micBar) micBar.style.width = '0%';
+    setText('micRmsLabel', '—');
+    setText('micSub', '— mic packets · — voiced');
+    setText('micStreamStatus', 'Unknown', 'pill muted');
+    try { reconcileKickButton(false); } catch { $('kickBtn').disabled = true; }
+  };
+  // 401 (expired/dead session): stop polling at once so the 1 Hz retries
+  // cannot burn the per-IP failed-auth limiter and lock the clinician
+  // out of unlocking, show the unlock overlay, and clear live values.
+  // Clearing pollTimer lets a later successful unlock's startPolling()
+  // resume (it returns early while a timer is still set).
+  const stopForSessionExpiry = () => {
+    renderUnavailable();
+    polling = false;
+    if (typeof pollGeneration !== 'undefined') pollGeneration += 1;
+    if (typeof pollTimer !== 'undefined' && pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    const overlay = $('unlockOverlay');
+    if (overlay) overlay.hidden = false;
+    const msg = $('unlockMsg');
+    if (msg) msg.textContent = 'Session expired. Enter the session token to unlock again.';
+  };
+  let gotStatus = false;
   try {
-    const s = await (await fetch('/api/status', { headers: authHeaders() })).json();
+    const r = await fetch('/api/status', { headers: authHeaders() });
+    if (stopped()) return;
+    const httpStatus = r && typeof r.status === 'number' ? r.status : null;
+    const responseOk = r && r.ok !== undefined
+      ? !!r.ok
+      : (httpStatus === null || (httpStatus >= 200 && httpStatus < 300));
+    if (httpStatus === 401) { stopForSessionExpiry(); return; }
+    if (!r || !responseOk) { renderUnavailable(); return; }
+    const s = await r.json();
+    if (stopped()) return;
+    if (!s || typeof s !== 'object') { renderUnavailable(); return; }
+    gotStatus = true;
     lastStatusSnap = s;
+    const receivedAtMs = Date.now();
+    if (typeof statusLive !== 'undefined') statusLive = true;
+    if (typeof statusReceivedAt !== 'undefined') statusReceivedAt = new Date(receivedAtMs).toISOString();
     const now = performance.now();
     const dt = Math.max(0.1, (now - prevTime) / 1000);
     const curFrames = s.framesSent?.[0] || 0;
@@ -329,7 +423,19 @@ async function poll() {
     prevFrames = curFrames;
     prevTime = now;
     fpsHist.push(fps);
-    if (fpsHist.length > 120) fpsHist.shift();
+    if (typeof fpsHistSamples !== 'undefined' && Array.isArray(fpsHistSamples)) {
+      fpsHistSamples.push({ atMs: receivedAtMs, fps });
+      // Keep a true trailing 60 s window (at ~1 Hz that is ~60 samples,
+      // not the old 120-sample cap): prune the numeric twin in lockstep
+      // so drawSpark and the export stay aligned.
+      const cutoff = receivedAtMs - 60000;
+      while (fpsHistSamples.length && fpsHistSamples[0].atMs < cutoff) {
+        fpsHistSamples.shift();
+        if (fpsHist.length) fpsHist.shift();
+      }
+    } else if (fpsHist.length > 120) {
+      fpsHist.shift();
+    }
     drawSpark();
 
     const pill = $('connPill');
@@ -401,7 +507,16 @@ async function poll() {
       latestPairingURLs = s.pairingURLs;
       renderPairing();
     }
-  } catch { /* retry next tick */ }
+  } catch {
+    // Network error or invalid JSON: keep retrying next tick, but never
+    // leave the last live values on screen. A response landing after
+    // polling was stopped must not repaint the page at all.
+    if (stopped()) return;
+    // Only a fetch/status/parse failure means "no live status": a valid
+    // payload that throws part-way through rendering has already been
+    // (partially) painted and keeps the legacy swallow behaviour.
+    if (!gotStatus) renderUnavailable();
+  }
 }
 
 function renderPairing() {
@@ -657,11 +772,16 @@ $('saveTraceBtn').onclick = async () => {
 };
 
 $('exportBtn').onclick = () => {
-  const payload = {
-    exportedAt: new Date().toISOString(),
+  // buildDiagnosticsExport stamps staleness (statusReceivedAt/statusLive)
+  // and prunes FPS history to the last 60 s; it never adds the session
+  // token or any pairing code (see dashboard-helpers.mjs).
+  const payload = buildDiagnosticsExport({
+    exportedAt: new Date(),
     status: lastStatusSnap,
-    fpsHistory60s: fpsHist.map((v) => +v.toFixed(2)),
-  };
+    statusReceivedAt,
+    statusLive,
+    fpsSamples: fpsHistSamples,
+  });
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);

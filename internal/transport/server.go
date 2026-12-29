@@ -219,6 +219,8 @@ type Server struct {
 	lastFovK           float64
 	lastFb             controller.Feedback
 	hasLastFb          bool
+	lastFbMs           float64 // arrival of lastFb, ms since start (aimdTick's clock)
+	pendingFbLoss      uint8   // LossFlags ORed since the last aimdTick, which consumes them
 	posesReceived      atomic.Uint64
 	inputsReceived     atomic.Uint64
 	feedbackPackets    atomic.Uint64

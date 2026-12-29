@@ -47,6 +47,7 @@ so the service itself needs no web framework).
 
 import argparse
 import os
+import signal
 import sys
 import threading
 import time
@@ -132,6 +133,13 @@ class Handler(BaseHTTPRequestHandler):
             )
         except SttHttpError as exc:
             self._send_json(exc.code, {"error": exc.message})
+            return
+        # Energy gate: pure digital silence (or mic dead air that slips past
+        # VAD) hallucinates ("You") in whisper-base.en; return empty fast
+        # instead so the bridge logs empty-transcript and stays listening.
+        if stt_service.is_silence(audio):
+            log("silence gate rms=%.4f -> empty" % (stt_service.rms_energy(audio),))
+            self._send_json(200, {"text": ""})
             return
         t0 = time.monotonic()
         try:
@@ -220,6 +228,10 @@ def main(argv=None):
     server.daemon_threads = True
     log("ready on http://%s:%d (model=%s beam=%d temp=%.1f max=%.0fMB/%.0fs)" % (
         args.host, args.port, STATE.model_id, STATE.beam_size, STATE.temperature, args.max_mb, args.max_seconds))
+    # The supervisor sends SIGTERM. Follow the same cleanup path as Ctrl-C
+    # so Python also releases multiprocessing semaphores on interpreter exit.
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

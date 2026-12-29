@@ -756,6 +756,28 @@ async function transcribeViaHttp(samples, opts = {}) {
   return detailed?.text ?? null;
 }
 
+// Pure parser for binary-STT stdout (e.g. whisper-cli). Strips a leading
+// "[HH:MM:SS.mmm --> HH:MM:SS.mmm]" timestamp prefix per line, then applies
+// the stock filters (empty, entirely bracketed, whisper_ log lines) to what
+// remains, and joins segments with single spaces. Returns null when nothing
+// spoken remains. Never logs transcript text.
+export function parseSttBinaryOutput(stdout) {
+  const lines = String(stdout ?? "")
+    .split("\n")
+    .map((l) =>
+      l
+        .trim()
+        .replace(
+          /^\[\d+:\d{2}:\d{2}(?:\.\d+)?\s+-->\s+\d+:\d{2}:\d{2}(?:\.\d+)?\]\s*/,
+          "",
+        )
+        .trim(),
+    )
+    .filter((l) => l.length > 0 && !/^\[.*\]$/.test(l) && !l.startsWith("whisper_"));
+  const text = lines.join(" ").trim();
+  return text.length > 0 ? text : null;
+}
+
 async function transcribeUtterance(samples, opts = {}) {
   if (transcribeOverride) return transcribeOverride(samples);
   if (process.env.STT_BASE_URL) {
@@ -784,12 +806,7 @@ async function transcribeUtterance(samples, opts = {}) {
     const args = fillTemplate(template, { wav: wavPath });
     const r = await run(bin, args, { timeoutMs: 8000 });
     if (r.code !== 0) return null;
-    const lines = r.stdout
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0 && !/^\[.*\]$/.test(l) && !l.startsWith("whisper_"));
-    const text = lines.join(" ").trim();
-    return text.length > 0 ? text : null;
+    return parseSttBinaryOutput(r.stdout);
   });
 }
 

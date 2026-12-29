@@ -340,3 +340,28 @@ test("(D12) question-scoped facts, spoken nurse vitals, speaker-scoped echo", ()
   ];
   assert.equal(respond("and then?", "history", mixed).text, "Pressure, 6 of 10, worse on exertion.");
 });
+
+test("(D14) responder: allergy/BP-pill asks win their topic, radiate matches whole words", () => {
+  const pain = "Pressure, 6 of 10, worse on exertion.";
+  const vitals = "About 138 over 86, pulse around 92.";
+  // Explicit allergy/reaction asks disclose penicillin even though the
+  // wording also contains generic meds words.
+  for (const q of [
+    "Are you allergic to any medications?",
+    "Any drug allergies?",
+    "Have you had a reaction to any medication?",
+  ]) {
+    assert.equal(respond(q, "history").text, "Penicillin gives me a rash.", q);
+  }
+  // Blood-pressure pills are a meds ask; measuring blood pressure is vitals.
+  assert.equal(respond("Do you take blood pressure pills?", "history").text, "I take lisinopril.");
+  assert.equal(respond("what is the blood pressure?", "history").text, vitals);
+  assert.equal(respond("I am taking your blood pressure now", "history").text, vitals);
+  // Whole-word body parts only: "arm" inside pharmacy/alarm is not pain.
+  assert.notEqual(respond("Which pharmacy do you use?", "history").text, pain);
+  assert.notEqual(respond("Did the alarm wake you?", "history").text, pain);
+  assert.equal(respond("does it radiate to your jaw?", "history").text, pain);
+  assert.equal(respond("any pain in your arms?", "history").text, pain);
+  // A plain meds ask still returns only lisinopril (no allergy leak).
+  assert.equal(respond("what medication do you take?", "history").text, "I take lisinopril.");
+});

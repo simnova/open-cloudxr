@@ -99,6 +99,102 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
   });
 }
 
+// stdout (raw PCM for whisper/ffmpeg) can vanish or stall independently of
+// the mic stream: record its errors instead of letting Node crash on an
+// unhandled 'error' event, and abort the fetch so reads stop promptly.
+let stdoutError = null;
+let stdoutEpipe = false;
+let stdoutClosed = false;
+let abandonStdout = false;
+
+function recordStdoutError(err) {
+  if (!err) return;
+  if (err.code === "EPIPE") {
+    stdoutEpipe = true;
+  } else if (!stdoutError) {
+    stdoutError = err;
+  }
+  controller.abort();
+}
+process.stdout.on("error", recordStdoutError);
+process.stdout.on("close", () => {
+  if (!rawOut) return;
+  stdoutClosed = true;
+  controller.abort();
+});
+
+// Resolves on drain, but also on stdout error/close, abort (SIGINT/SIGTERM
+// or any other controller.abort()) and the --duration deadline, so a
+// stalled consumer can never hang the client.
+function waitForStdoutDrain(deadlineAt) {
+  return new Promise((resolve) => {
+    if (
+      stdoutError ||
+      stdoutEpipe ||
+      stdoutClosed ||
+      controller.signal.aborted ||
+      (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt)
+    ) {
+      resolve();
+      return;
+    }
+    let settled = false;
+    let timer = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      process.stdout.off("drain", finish);
+      process.stdout.off("error", finish);
+      process.stdout.off("close", finish);
+      controller.signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    process.stdout.on("drain", finish);
+    process.stdout.on("error", finish);
+    process.stdout.on("close", finish);
+    controller.signal.addEventListener("abort", finish, { once: true });
+    if (Number.isFinite(deadlineAt)) {
+      timer = setTimeout(finish, Math.max(0, deadlineAt - Date.now()));
+    }
+  });
+}
+
+// Returns false when the caller must stop: stdout is gone/errored, the
+// fetch was aborted, or the deadline passed while waiting for drain.
+async function writeRaw(data, deadlineAt) {
+  if (
+    stdoutError ||
+    stdoutEpipe ||
+    stdoutClosed ||
+    controller.signal.aborted
+  ) {
+    return false;
+  }
+  let canContinue;
+  try {
+    canContinue = process.stdout.write(data, (err) => {
+      if (err) recordStdoutError(err);
+    });
+  } catch (err) {
+    recordStdoutError(err);
+    return false;
+  }
+  if (!canContinue) {
+    await waitForStdoutDrain(deadlineAt);
+  }
+  if (
+    stdoutError ||
+    stdoutEpipe ||
+    stdoutClosed ||
+    controller.signal.aborted ||
+    (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 async function main() {
   const parsed = new URL(baseUrl);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
@@ -149,6 +245,7 @@ async function main() {
     if (durationSec > 0) {
       const remainingMs = durationSec * 1000 - (Date.now() - startedAt);
       if (remainingMs <= 0) {
+        abandonStdout = true;
         controller.abort();
         break;
       }
@@ -161,6 +258,7 @@ async function main() {
       ]);
       clearTimeout(timer);
       if (result.timeout) {
+        abandonStdout = true;
         controller.abort();
         break;
       }
@@ -185,7 +283,18 @@ async function main() {
         : Buffer.alloc(0);
 
     if (rawOut) {
-      process.stdout.write(data); // raw s16le for whisper/ffmpeg/Deepgram
+      // raw s16le for whisper/ffmpeg/Deepgram; honour backpressure so a
+      // slow consumer pauses reads instead of buffering without limit.
+      const deadlineAt =
+        durationSec > 0 ? startedAt + durationSec * 1000 : Infinity;
+      const flowing = await writeRaw(data, deadlineAt);
+      if (!flowing) {
+        abandonStdout = true;
+        if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) {
+          controller.abort();
+        }
+        break;
+      }
     } else {
       for (let off = 0; off + 1 < data.byteLength; off += 2) {
         const s = data.readInt16LE(off);
@@ -215,12 +324,48 @@ async function main() {
 try {
   await main();
 } catch (err) {
-  if (!interrupted) {
-    console.error(`mic stream error: ${err?.message ?? err}`);
+  // Aborts caused by Ctrl-C, the --duration deadline, or a stdout failure
+  // are reported (or, for EPIPE, silently accepted) below, not here.
+  if (!interrupted && !stdoutEpipe && !stdoutError && !stdoutClosed) {
+    const msg = String(err?.message ?? err).split(/\r?\n/, 1)[0];
+    console.error(`mic stream error: ${msg}`);
     process.exitCode = 1;
   }
 }
 if (interrupted) {
   console.error("stopped");
   process.exitCode = 130;
+} else if (stdoutError) {
+  const msg = String(stdoutError?.message ?? stdoutError).split(/\r?\n/, 1)[0];
+  console.error(`mic stream error: ${msg}`);
+  process.exitCode = 1;
+} else if (stdoutEpipe || stdoutClosed) {
+  // Consumer (whisper/ffmpeg/head) went away; that is a clean stop.
+  process.exitCode = 0;
+}
+if (
+  rawOut &&
+  process.stdout.writableLength > 0 &&
+  (abandonStdout || interrupted || stdoutError || stdoutEpipe || stdoutClosed)
+) {
+  // Pending writes to a stalled consumer keep the event loop alive even
+  // though main() has finished (and process.stdout.destroy() does not
+  // cancel them), so a forced stop with writes still buffered must exit
+  // explicitly. Flush stderr first (bounded, in case stderr is stalled
+  // too) so diagnostics are not truncated by process.exit(). When stdout
+  // has drained, the process exits naturally and flushes as before.
+  await new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const timer = setTimeout(finish, 500);
+    process.stderr.write("", () => {
+      clearTimeout(timer);
+      finish();
+    });
+  });
+  process.exit(process.exitCode ?? 0);
 }

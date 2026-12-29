@@ -42,6 +42,72 @@ _backend_dir: str | None = None
 
 
 _CLAUSE_BOUNDARY = frozenset(".!?;,")
+_TITLE_WORDS = frozenset({"dr", "mr", "mrs", "ms"})
+
+
+def _is_title_dot(cleaned: str, i: int) -> bool:
+    """True if the ``.`` at *i* follows a whole-word title (Dr/Mr/Mrs/Ms)."""
+    if i + 1 < len(cleaned) and cleaned[i + 1] == ".":
+        return False  # Ellipsis run ("Dr..."), handled by the normal path.
+    start = i
+    while start > 0 and cleaned[start - 1].isalpha():
+        start -= 1
+    if start == i or cleaned[start:i].lower() not in _TITLE_WORDS:
+        return False
+    # Whole word: a letter before the title would have been consumed above
+    # (so "sudr." is not "dr."); a glued digit ("3dr.") is not a whole word.
+    return start == 0 or not cleaned[start - 1].isalnum()
+
+
+def _is_internal_dotted_dot(cleaned: str, i: int) -> bool:
+    """True if the ``.`` at *i* sits between two single-letter segments.
+
+    Covers the inside dots of dotted abbreviations such as ``a.m.``,
+    ``p.m.`` and ``b.i.d.`` (and the same shape without a trailing dot,
+    e.g. ``a.m``): the letter before the dot starts its segment and the
+    letter after it is a one-letter segment.
+    """
+    return (
+        i > 0
+        and cleaned[i - 1].isalpha()
+        and (i - 2 < 0 or not cleaned[i - 2].isalpha())
+        and i + 1 < len(cleaned)
+        and cleaned[i + 1].isalpha()
+        and (i + 2 >= len(cleaned) or not cleaned[i + 2].isalpha())
+    )
+
+
+def _ends_dotted_abbreviation(cleaned: str, i: int) -> bool:
+    """True if the ``.`` at *i* is the final dot of a dotted abbreviation."""
+    return (
+        i >= 3
+        and cleaned[i - 1].isalpha()
+        and cleaned[i - 2] == "."
+        and cleaned[i - 3].isalpha()
+        and (i - 4 < 0 or not cleaned[i - 4].isalpha())
+    )
+
+
+def _dotted_final_dot_ends_sentence(cleaned: str, i: int) -> bool:
+    """Rule for the final dot of a dotted abbreviation (``a.m.`` etc.).
+
+    It ends a clause only at a sentence end: end of text, or (after any
+    closing quotes/brackets) a space followed by an uppercase letter.
+    Followed by a lowercase word (``3 a.m. and ...``) it is not a
+    boundary, so the abbreviation stays whole in the clause it belongs to.
+    """
+    j = i + 1
+    while j < len(cleaned) and cleaned[j] in "\"')]":
+        j += 1
+    if j >= len(cleaned):
+        return True
+    if cleaned[j] != " ":
+        return False
+    while j < len(cleaned) and cleaned[j] == " ":
+        j += 1
+    if j < len(cleaned) and cleaned[j] in "\"'([{":
+        j += 1
+    return j < len(cleaned) and cleaned[j].isupper()
 
 
 def split_clauses(text: str, min_chars: int = 24) -> list[str]:
@@ -51,13 +117,19 @@ def split_clauses(text: str, min_chars: int = 24) -> list[str]:
     path so the first clause can be synthesized and played while the rest
     follow. Boundaries are ``. ! ? ; ,``; a ``.``/``,`` between digits
     (``98.6``, ``1,000``) is not a boundary, and trailing closers
-    (``"`` ``'`` ``)`` ``]``) stay with the clause they close. Fragments
-    are merged forward until the accumulated clause reaches *min_chars*
-    (default 24), so every emitted clause except a possible short final
-    tail is at least *min_chars* long and per-call synthesis overhead is
-    not spent on one-word fragments. Empty/whitespace input returns
-    ``[]``; whitespace (including newlines) is normalized to single
-    spaces. ``min_chars`` below 1 is treated as 1.
+    (``"`` ``'`` ``)`` ``]``) stay with the clause they close. A period
+    after a whole-word title (``Dr``/``Mr``/``Mrs``/``Ms``, any case) is
+    not a boundary, so ``Dr. Patel`` stays together. Dotted abbreviations
+    (``a.m.``, ``p.m.``, ``b.i.d.``) are never split inside; their final
+    dot ends a clause only at a sentence end -- end of text, or a space
+    plus a capitalized word after optional closers -- so ``3 a.m. and``
+    stays together while ``... 3 a.m. The pain ...`` may split there.
+    Fragments are merged forward until the accumulated clause reaches
+    *min_chars* (default 24), so every emitted clause except a possible
+    short final tail is at least *min_chars* long and per-call synthesis
+    overhead is not spent on one-word fragments. Empty/whitespace input
+    returns ``[]``; whitespace (including newlines) is normalized to
+    single spaces. ``min_chars`` below 1 is treated as 1.
     """
     cleaned = " ".join(str(text or "").split())
     if not cleaned:
@@ -85,6 +157,19 @@ def split_clauses(text: str, min_chars: int = 24) -> list[str]:
         ):
             i += 1
             continue
+        if ch == ".":
+            # Titles ("Dr. Patel") and the inside/final dots of dotted
+            # abbreviations ("a.m.", "b.i.d.") are not clause boundaries
+            # (see _dotted_final_dot_ends_sentence for the final-dot rule);
+            # splitting there would also join back with an inserted space.
+            if _is_title_dot(cleaned, i) or _is_internal_dotted_dot(cleaned, i):
+                i += 1
+                continue
+            if _ends_dotted_abbreviation(cleaned, i) and not (
+                _dotted_final_dot_ends_sentence(cleaned, i)
+            ):
+                i += 1
+                continue
         end = i + 1
         # Keep runs of terminal punctuation ("...", "?!") together and
         # let closing quotes/brackets belong to the clause they close.

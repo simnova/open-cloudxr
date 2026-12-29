@@ -362,6 +362,20 @@ export function deriveHevcCodec(hvcc) {
   return `hvc1.${spaceStr}${profile}.${hex}.L${level}.${tier ? "H" : "B"}0`;
 }
 
+// Byte-exact hvcC comparison. The codec string above carries only profile,
+// compatibility, tier and level, so two hvcC blobs with different SPS/PPS
+// (e.g. another raster at the same level from a restarted encoder) derive
+// the same string; the decoder must still be reconfigured with the new
+// description when the bytes differ.
+export function hvccBytesEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 // ---- Buffered chunk handling: retain remainder, never silently discard ----
 function streamToReader(stream) {
   // Browser WebTransportReceiveStream is itself a ReadableStream.
@@ -775,6 +789,7 @@ export class Q72Viewer {
     this._workerRingIdx = new Map(); // "poseSeq:eye" -> ring row index (bounded, see _setWorkerRingIdx)
     this.configured = [false, false];
     this.configCodec = [null, null]; // derived codec string per eye
+    this.configHvcc = [null, null]; // hvcC bytes last configured per eye (copy)
     this.pendingDecode = [new Map(), new Map()]; // ts(us poseSeq) -> header, bounded
     this.inflight = 0;
     this.rtts = [];
@@ -1172,6 +1187,7 @@ export class Q72Viewer {
     this.decoders = [null, null];
     this.configured = [false, false];
     this.configCodec = [null, null];
+    this.configHvcc = [null, null];
     this.pendingDecode[0].clear();
     this.pendingDecode[1].clear();
     this.keyHvcc[0].clear();
@@ -1283,29 +1299,73 @@ export class Q72Viewer {
     const dec = new VideoDecoder({
       // Key output.timestamp (µs integer poseSeq) -> header; bounded map, so
       // concurrent decodes never overwrite each other's identity.
-      output: (frame) => this.onDecoded(eye, frame),
-      error: (e) => this.onDecoderError(eye, e),
+      // Callbacks from a decoder that has since been replaced are inert.
+      output: (frame) => {
+        if (this.decoders[eye] === dec) {
+          this.onDecoded(eye, frame);
+          return;
+        }
+        this.orphanOutputs++;
+        try {
+          frame.close();
+        } catch {
+          /* noop */
+        }
+      },
+      error: (e) => {
+        if (this.decoders[eye] === dec) this.onDecoderError(eye, e);
+      },
     });
     this.decoders[eye] = dec;
     this.configured[eye] = false;
+    this.configCodec[eye] = null;
+    this.configHvcc[eye] = null;
+  }
+
+  _ensureDecoder(eye) {
+    const dec = this.decoders[eye];
+    if (dec && dec.state !== "closed") return;
+    if (this._transportClosed || this._stopping) return; // torn down: a late key must not revive decoding
+    try {
+      this.makeDecoder(eye);
+    } catch {
+      this.decoders[eye] = null; // configure below fails and re-requests a key
+    }
+  }
+
+  // Detach first so any callback fired by close() is already stale.
+  _discardDecoder(eye) {
+    const dec = this.decoders[eye];
+    this.decoders[eye] = null;
+    try {
+      dec?.close();
+    } catch {
+      /* already closed */
+    }
+  }
+
+  _setNeedKeyFrom(nowMs) {
+    try {
+      this.asm._setNeedKey(nowMs);
+    } catch {
+      this.asm.needKey = true;
+    }
   }
 
   onDecoderError(eye, e) {
-    // Reset without orphaned callbacks: drop flight map, mark unconfigured,
-    // demand key. The decoder instance stays valid after error per WebCodecs
-    // (error callback != closed); reset clears queues deterministically.
+    // Drop flight map, mark unconfigured, demand key. Per WebCodecs the decoder
+    // is already closed when its error callback fires and can never be reused:
+    // discard it here; the next paired key creates and configures a new one.
     this.pendingDecode[eye].clear();
     this.configured[eye] = false;
+    this.configCodec[eye] = null;
+    this.configHvcc[eye] = null;
     try {
       this.asm._setNeedKey(performance.now());
     } catch {
       this.asm.needKey = true;
     }
-    try {
-      this.decoders[eye].reset();
-    } catch {
-      /* recreate lazily on next key */
-    }
+    this._discardDecoder(eye);
     this.log(`decoder${eye} error ${e && e.message ? e.message : e}; needKey (flight cleared)`);
   }
 
@@ -1335,6 +1395,16 @@ export class Q72Viewer {
     if (dropped) this.log(`eye${eye} superseded close poseSeq=${h.poseSeq}`);
     this.asm.decoded(h);
     this.decodedCount[eye]++;
+    // LTR ack only after successful decode (post-DPB), mirroring the decode
+    // worker: a frame that fails to decode must never be acked as usable.
+    if (h.hasLtrToken) {
+      try {
+        const w = this.dgWriter;
+        if (w) Promise.resolve(w.write(encodeLtrAck({ eye, token: h.ltrToken }))).catch(() => {});
+      } catch {
+        /* ignore */
+      }
+    }
     // Per-eye stall telemetry: latest decoder OUTPUT per eye (scalar stores only).
     this.eyeDecodedAtMs[eye] = now;
     this.eyeDecodedPoseSeq[eye] = h.poseSeq;
@@ -1752,6 +1822,7 @@ export class Q72Viewer {
     // fresh paired-key configuration on the fallback path.
     this.configured = [false, false];
     this.configCodec = [null, null];
+    this.configHvcc = [null, null];
     for (const d of this.decoders) {
       try {
         d?.reset?.();
@@ -2020,8 +2091,13 @@ export class Q72Viewer {
         this.dropLog(`drop key: bad hvcC (${e.message})`);
         return true;
       }
+      this._ensureDecoder(h.eye);
       try {
-        if (!this.configured[h.eye] || this.configCodec[h.eye] !== codec) {
+        if (
+          !this.configured[h.eye] ||
+          this.configCodec[h.eye] !== codec ||
+          !hvccBytesEqual(this.configHvcc[h.eye], hvcc)
+        ) {
           this.decoders[h.eye].configure({
             codec,
             description: hvcc,
@@ -2031,25 +2107,29 @@ export class Q72Viewer {
           });
           this.configured[h.eye] = true;
           this.configCodec[h.eye] = codec;
+          this.configHvcc[h.eye] = hvcc.slice();
           this.reconfigs++;
         }
-      } catch (_e) {
+      } catch (e) {
+        // The assembler cleared needKey when it paired this key: demand another
+        // one. The replacement decoder is made lazily by that key, so repeated
+        // failures cost at most one decoder per IDR.
         this.pendingDecode[h.eye].clear();
-        try {
-          this.decoders[h.eye].reset();
-        } catch {
-          try {
-            this.makeDecoder(h.eye);
-          } catch {
-            /* noop */
-          }
-        }
+        this._discardDecoder(h.eye);
+        this._setNeedKeyFrom(now);
+        this.dropLog(`drop key eye=${h.eye}: configure failed (${(e && e.message) || e})`);
         this.configured[h.eye] = false;
+        this.configCodec[h.eye] = null;
+        this.configHvcc[h.eye] = null;
         return true;
       }
       this.keyHvcc[h.eye].delete(h.poseSeq);
     }
-    if (!this.configured[h.eye]) return true; // await paired key; counted via needKey
+    if (!this.configured[h.eye]) {
+      // Await a paired key, and make sure one is actually being requested.
+      this._setNeedKeyFrom(now);
+      return true;
+    }
     const dec = this.decoders[h.eye];
     if (dec && typeof dec.decodeQueueSize === "number" && dec.decodeQueueSize >= PENDING_CAP) {
       try {
@@ -2065,18 +2145,14 @@ export class Q72Viewer {
     const map = this.pendingDecode[h.eye];
     if (map.size >= PENDING_CAP) map.delete(map.keys().next().value);
     map.set(ts, h);
-    if (h.hasLtrToken) {
-      try {
-        const w = this.dgWriter;
-        if (w) Promise.resolve(w.write(encodeLtrAck({ eye: h.eye, token: h.ltrToken }))).catch(() => {});
-      } catch {
-        /* ignore */
-      }
-    }
     try {
       dec.decode(new EncodedVideoChunk({ type: chunkType, timestamp: ts, duration: 11111, data: h._au }));
     } catch (e) {
       map.delete(ts);
+      // This eye's reference chain is broken: accept nothing but a paired key,
+      // so an LTR refresh cannot cancel the request.
+      this.configured[h.eye] = false;
+      this._setNeedKeyFrom(now);
       this.dropLog(`decode submit failed eye=${h.eye}: ${e.message}`);
     }
     return true;
