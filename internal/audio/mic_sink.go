@@ -3,6 +3,7 @@ package audio
 import (
 	"encoding/binary"
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -35,6 +36,7 @@ type MicSink struct {
 	f            *os.File
 	path         string
 	wav          bool
+	regular      bool
 	dataBytes    int64
 	patchedBytes int64 // dataBytes reflected (or last attempted) in the WAV header
 	closed       bool
@@ -68,7 +70,7 @@ func OpenMicSink(path string) (*MicSink, error) {
 			return nil, err
 		}
 	}
-	m := &MicSink{f: f, path: path, wav: strings.HasSuffix(strings.ToLower(path), ".wav")}
+	m := &MicSink{f: f, path: path, wav: strings.HasSuffix(strings.ToLower(path), ".wav"), regular: info.Mode().IsRegular()}
 	if m.wav {
 		if _, err := f.Write(m.wavHeader(0)); err != nil {
 			_ = f.Close()
@@ -83,6 +85,11 @@ func (m *MicSink) Path() string { return m.path }
 
 // IsWAV reports whether this sink writes a RIFF/WAVE container.
 func (m *MicSink) IsWAV() bool { return m.wav }
+
+// IsRegularFile reports whether the output opened by OpenMicSink is a
+// regular file, as opposed to a FIFO, pipe or device. It is captured at
+// open time so later path replacement cannot change it.
+func (m *MicSink) IsRegularFile() bool { return m.regular }
 
 // wavHeader builds the canonical 44-byte PCM RIFF/WAVE header for dataLen
 // bytes of 48 kHz mono 16-bit audio.
@@ -160,6 +167,29 @@ func (m *MicSink) WritePCM16(samples []int16) (int, error) {
 		_ = m.patchWAVSizesLocked()
 	}
 	return len(samples), nil
+}
+
+// SkipSilence adds samples of silence by moving ahead in the file. The gap
+// reads back as zeros, and the cost does not depend on its length, so a long
+// mute or a bogus timestamp cannot hold up the caller. The next write makes the
+// gap part of the file. Only regular files support it.
+func (m *MicSink) SkipSilence(samples int64) error {
+	if samples <= 0 {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.f == nil {
+		return os.ErrClosed
+	}
+	if !m.regular {
+		return errors.New("audio: silence can be skipped only in a regular file")
+	}
+	if _, err := m.f.Seek(samples*2, io.SeekCurrent); err != nil {
+		return err
+	}
+	m.dataBytes += samples * 2
+	return nil
 }
 
 // BytesWritten returns the number of PCM data bytes written so far (the WAV
