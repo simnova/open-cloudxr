@@ -81,16 +81,46 @@ export function buildArgs(tool, args, agent) {
 
 export function formatAuditSummary(stdout) {
   const json = JSON.parse(stdout.trim());
-  const vulns = json?.metadata?.vulnerabilities || {};
+  const error = json?.error;
+  if (error && typeof error === "object") {
+    const code = error.code ?? "";
+    const detail = error.summary || error.message || "";
+    return ["audit: FAILED", code, detail].filter(Boolean).join(" ");
+  }
+  if (typeof error === "string" && error) {
+    return `audit: FAILED ${error}`;
+  }
+  const vulns = json?.metadata?.vulnerabilities;
+  if (!vulns || typeof vulns !== "object" || Array.isArray(vulns)) {
+    throw new Error("audit: missing metadata.vulnerabilities");
+  }
   const keys = ["info", "low", "moderate", "high", "critical"];
   const lines = [`audit: ${keys.map((k) => `${k}=${vulns[k] ?? 0}`).join(" ")}`];
-  for (const [key, adv] of Object.entries(json?.advisories || {})) {
-    const sev = adv?.severity;
-    if (sev === "high" || sev === "critical") {
-      const id = adv?.id ?? key;
-      const title = adv?.title || "";
-      const mod = adv?.module_name || adv?.module || "";
-      lines.push(`  ${sev} ${id} ${title} (${mod})`.trimEnd());
+  const advisories = json?.advisories;
+  if (advisories && typeof advisories === "object" && Object.keys(advisories).length > 0) {
+    for (const [key, adv] of Object.entries(advisories)) {
+      const sev = adv?.severity;
+      if (sev === "high" || sev === "critical") {
+        const id = adv?.id ?? key;
+        const title = adv?.title || "";
+        const mod = adv?.module_name || adv?.module || "";
+        lines.push(`  ${sev} ${id} ${title} (${mod})`.trimEnd());
+      }
+    }
+  } else if (
+    json?.vulnerabilities &&
+    typeof json.vulnerabilities === "object" &&
+    !Array.isArray(json.vulnerabilities)
+  ) {
+    for (const [key, vuln] of Object.entries(json.vulnerabilities)) {
+      if (!vuln || typeof vuln !== "object") continue;
+      const viaEntries = Array.isArray(vuln.via) ? vuln.via : [];
+      const objectVia = viaEntries.find((entry) => entry && typeof entry === "object");
+      const sev = vuln.severity || objectVia?.severity;
+      if (sev !== "high" && sev !== "critical") continue;
+      const name = vuln.name || key;
+      const title = objectVia?.title || "";
+      lines.push(`  ${sev} ${name} ${title}`.trimEnd());
     }
   }
   return lines.join("\n");
