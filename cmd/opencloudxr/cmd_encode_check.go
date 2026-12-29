@@ -93,6 +93,99 @@ func encodeCheckAccounted(admitted uint64, completed, errorFrames [2]uint64) boo
 	return true
 }
 
+// encodeCheckSession is the subset of encoder.Session that encode-check
+// drains: a Stats snapshot and an idempotent Close.
+type encodeCheckSession interface {
+	Stats() encoder.Stats
+	Close() error
+}
+
+// encodeCheckCounters holds the frame handler's atomic counters.
+type encodeCheckCounters struct {
+	completed [2]atomic.Uint64
+	bytes     [2]atomic.Uint64
+	keys      [2]atomic.Uint64
+	errFrames [2]atomic.Uint64
+	invalid   atomic.Uint64
+}
+
+func (c *encodeCheckCounters) onFrame(f encoder.EncodedFrame) {
+	if f.Eye < 0 || f.Eye > 1 {
+		c.invalid.Add(1)
+		return
+	}
+	if f.Status != 0 {
+		c.errFrames[f.Eye].Add(1)
+		return
+	}
+	c.completed[f.Eye].Add(1)
+	c.bytes[f.Eye].Add(uint64(len(f.AU)))
+	if f.IsKey {
+		c.keys[f.Eye].Add(1)
+	}
+}
+
+func (c *encodeCheckCounters) accounted(admitted uint64) bool {
+	var doneC, doneE [2]uint64
+	for eye := 0; eye < 2; eye++ {
+		doneC[eye] = c.completed[eye].Load()
+		doneE[eye] = c.errFrames[eye].Load()
+	}
+	return encodeCheckAccounted(admitted, doneC, doneE)
+}
+
+// mergeEncodeCheckStats folds a post-Close Stats into the pre-Close one:
+// Bad/Error that only surfaced while flushing are kept, without losing the
+// pre-Close snapshot on backends that return a zero Stats after Close.
+func mergeEncodeCheckStats(before, after encoder.Stats) encoder.Stats {
+	st := before
+	if after.Bad {
+		st.Bad = true
+	}
+	if after.Error != "" {
+		st.Error = after.Error
+	}
+	return st
+}
+
+// drainEncodeCheck closes sess to flush frames the backend holds until
+// stdin closes (ffmpeg/x265 pipelining), then collects the counters.
+//
+// Stats is captured before Close because the Darwin backend returns a
+// zero Stats after Close; the post-Close read only merges in Bad/Error
+// that surfaced during the flush on backends that preserve counters
+// after Close (!darwin). The handler counters are read after Close so
+// flushed frames count. The Close error is returned, not swallowed.
+func drainEncodeCheck(sess encodeCheckSession, counters *encodeCheckCounters, submitted, admitted, busy uint64) (encodeCheckResult, encoder.Stats, error) {
+	stBefore := sess.Stats()
+	closeErr := sess.Close()
+	st := mergeEncodeCheckStats(stBefore, sess.Stats())
+
+	result := encodeCheckResult{
+		Submitted:     submitted,
+		Admitted:      admitted,
+		Busy:          busy,
+		InvalidFrames: counters.invalid.Load(),
+		Bad:           st.Bad,
+		Error:         st.Error,
+	}
+	for eye := 0; eye < 2; eye++ {
+		result.Completed[eye] = counters.completed[eye].Load()
+		result.Keys[eye] = counters.keys[eye].Load()
+		result.ErrorFrames[eye] = counters.errFrames[eye].Load()
+	}
+	return result, st, closeErr
+}
+
+// encodeCheckVerdict judges r and also fails the check on a Close error.
+func encodeCheckVerdict(r encodeCheckResult, closeErr error) error {
+	verdict := evaluateEncodeCheck(r)
+	if closeErr != nil {
+		verdict = errors.Join(verdict, fmt.Errorf("close encode session: %w", closeErr))
+	}
+	return verdict
+}
+
 func runEncodeCheck(args []string) error {
 	fs := flag.NewFlagSet("encode-check", flag.ContinueOnError)
 	pairs := fs.Int("pairs", 45, "Number of stereo pairs to encode at 90 Hz")
@@ -104,30 +197,12 @@ func runEncodeCheck(args []string) error {
 		return err
 	}
 
-	var completed [2]atomic.Uint64
-	var bytes [2]atomic.Uint64
-	var keys [2]atomic.Uint64
-	var errFrames [2]atomic.Uint64
-	var invalidFrames atomic.Uint64
+	var counters encodeCheckCounters
 
 	cfg := encoder.DefaultConfig()
 	cfg.BitrateMbpsPerEye = *bitrate
 
-	sess, err := encoder.Open(cfg, func(f encoder.EncodedFrame) {
-		if f.Eye < 0 || f.Eye > 1 {
-			invalidFrames.Add(1)
-			return
-		}
-		if f.Status != 0 {
-			errFrames[f.Eye].Add(1)
-			return
-		}
-		completed[f.Eye].Add(1)
-		bytes[f.Eye].Add(uint64(len(f.AU)))
-		if f.IsKey {
-			keys[f.Eye].Add(1)
-		}
-	})
+	sess, err := encoder.Open(cfg, counters.onFrame)
 	if err != nil {
 		return err
 	}
@@ -153,33 +228,17 @@ func runEncodeCheck(args []string) error {
 	// sleep that fails slow machines falsely.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		var doneC, doneE [2]uint64
-		for eye := 0; eye < 2; eye++ {
-			doneC[eye] = completed[eye].Load()
-			doneE[eye] = errFrames[eye].Load()
-		}
-		if encodeCheckAccounted(admitted, doneC, doneE) {
+		if counters.accounted(admitted) {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	// Close explicitly to flush frames the ffmpeg backend holds until
+	// stdin closes, and only then read the counters and judge. The
+	// deferred Close above stays for the error paths; it is idempotent.
+	result, st, closeErr := drainEncodeCheck(sess, &counters, uint64(*pairs), admitted, busy)
 	elapsed := time.Since(start)
-	st := sess.Stats()
-
-	result := encodeCheckResult{
-		Submitted:     uint64(*pairs),
-		Admitted:      admitted,
-		Busy:          busy,
-		InvalidFrames: invalidFrames.Load(),
-		Bad:           st.Bad,
-		Error:         st.Error,
-	}
-	for eye := 0; eye < 2; eye++ {
-		result.Completed[eye] = completed[eye].Load()
-		result.Keys[eye] = keys[eye].Load()
-		result.ErrorFrames[eye] = errFrames[eye].Load()
-	}
-	verdict := evaluateEncodeCheck(result)
+	verdict := encodeCheckVerdict(result, closeErr)
 
 	verdictWord := "PASS"
 	if verdict != nil {
@@ -188,11 +247,14 @@ func runEncodeCheck(args []string) error {
 	fmt.Printf("opencloudxr encode-check %s (1792x1792 dual-eye hevc.rtvc, %d Mbps/eye)\n", verdictWord, *bitrate)
 	fmt.Printf("  Submitted:  %d pairs (admitted=%d, busy=%d) in %s\n", *pairs, admitted, busy, elapsed.Round(time.Millisecond))
 	fmt.Printf("  Completed:  L=%d (keys=%d, errors=%d, %.1f KB)  R=%d (keys=%d, errors=%d, %.1f KB)\n",
-		result.Completed[0], result.Keys[0], result.ErrorFrames[0], float64(bytes[0].Load())/1024.0,
-		result.Completed[1], result.Keys[1], result.ErrorFrames[1], float64(bytes[1].Load())/1024.0)
+		result.Completed[0], result.Keys[0], result.ErrorFrames[0], float64(counters.bytes[0].Load())/1024.0,
+		result.Completed[1], result.Keys[1], result.ErrorFrames[1], float64(counters.bytes[1].Load())/1024.0)
 	fmt.Printf("  Bad/Fault:  %v\n", st.Bad)
 	if st.Error != "" {
 		fmt.Printf("  Error:      %s\n", st.Error)
+	}
+	if closeErr != nil {
+		fmt.Printf("  Close error: %v\n", closeErr)
 	}
 	if verdict != nil {
 		return errors.Join(verdict, fmt.Errorf("completed=(%d,%d) admitted=%d bad=%v err=%q",

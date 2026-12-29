@@ -273,6 +273,108 @@ export function streamHealthBadge(status) {
   return { text: 'Stream: Unknown', level: 'warn' };
 }
 
+// --- Diagnostics export ---------------------------------------------------
+// buildDiagnosticsExport assembles the clinician dashboard's Export JSON
+// payload. The staleness fields are the point of the export: a file taken
+// after the server/session died must not look like a live reading, so
+// statusLive is true only when the caller says the latest completed poll
+// succeeded AND a snapshot was actually received (status + receipt time),
+// and statusReceivedAt records when that snapshot arrived. The last
+// snapshot is still exported when stale -- it is the diagnostic evidence.
+// fpsHistory60s keeps the legacy array-of-numbers shape, limited to
+// samples from the last 60 s before exportedAt; the same window is also
+// emitted as fpsHistory60sTimestamped ({ at, fps } per sample) so an
+// outage gap is visible in time, not just missing samples. Secret-looking
+// status keys and ?token= values in pairing URLs are stripped/redacted:
+// neither a session token nor a pairing code belongs in a diagnostics
+// file (the server already omits the raw token from /api/status, this is
+// belt-and-braces for any snapshot shape).
+export const FPS_HISTORY_WINDOW_MS = 60000;
+
+const EXPORT_SECRET_KEYS = new Set([
+  'token', 'accesstoken', 'authtoken', 'sessiontoken',
+  'paircode', 'pairingcode', 'pairingtoken',
+]);
+
+function exportTimeMs(value) {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value) {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+function sanitizeStatusForExport(status) {
+  if (!status || typeof status !== 'object') return null;
+  const clean = Array.isArray(status) ? [...status] : { ...status };
+  if (!Array.isArray(clean)) {
+    for (const key of Object.keys(clean)) {
+      if (EXPORT_SECRET_KEYS.has(key.toLowerCase())) delete clean[key];
+    }
+    if (Array.isArray(clean.pairingURLs)) {
+      clean.pairingURLs = clean.pairingURLs.map((u) =>
+        typeof u === 'string' ? u.replace(/([?&]token=)[^&#]*/gi, '$1REDACTED') : u);
+    }
+  }
+  return clean;
+}
+
+function fpsSampleTimeMs(sample) {
+  if (!sample || typeof sample !== 'object') return null;
+  for (const key of ['atMs', 'timestampMs']) {
+    if (typeof sample[key] === 'number' && Number.isFinite(sample[key])) return sample[key];
+  }
+  for (const key of ['at', 'timestamp']) {
+    const ms = exportTimeMs(sample[key]);
+    if (ms !== null) return ms;
+  }
+  return null;
+}
+
+function fpsSampleValue(sample) {
+  if (!sample || typeof sample !== 'object') return null;
+  const value = typeof sample.fps === 'number' ? sample.fps : sample.value;
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+export function buildDiagnosticsExport(input = {}) {
+  const opts = input && typeof input === 'object' ? input : {};
+  const exportedAtMs = exportTimeMs(opts.exportedAt) ?? Date.now();
+  const receivedMs = exportTimeMs(opts.statusReceivedAt);
+  const status = sanitizeStatusForExport(opts.status);
+  const statusReceivedAt = receivedMs !== null ? new Date(receivedMs).toISOString() : null;
+  // Live requires a received snapshot: a stale-but-present snapshot keeps
+  // its receipt time with statusLive false, and no snapshot at all can
+  // never claim to be live.
+  const statusLive = opts.statusLive === true && status !== null && statusReceivedAt !== null;
+  const cutoff = exportedAtMs - FPS_HISTORY_WINDOW_MS;
+  const rawSamples = Array.isArray(opts.fpsSamples) ? opts.fpsSamples : [];
+  const samples = rawSamples
+    .map((sample) => {
+      const atMs = fpsSampleTimeMs(sample);
+      const fps = fpsSampleValue(sample);
+      return atMs !== null && fps !== null ? { atMs, fps } : null;
+    })
+    .filter((sample) => sample !== null && sample.atMs >= cutoff)
+    .sort((a, b) => a.atMs - b.atMs);
+  return {
+    exportedAt: new Date(exportedAtMs).toISOString(),
+    statusReceivedAt,
+    statusLive,
+    status,
+    fpsHistory60s: samples.map((sample) => +sample.fps.toFixed(2)),
+    fpsHistory60sTimestamped: samples.map((sample) => ({
+      at: new Date(sample.atMs).toISOString(),
+      fps: +sample.fps.toFixed(2),
+    })),
+  };
+}
+
 // formatMicStreamStatus maps the mic-stream fan-out counters
 // (micStreamSubscribers / micStreamDroppedChunks from /api/status) to a
 // compact pill: { text, level } with level 'muted' | 'ok' | 'warn'.
