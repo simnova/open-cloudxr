@@ -52,8 +52,21 @@ function expandDigits(text) {
 // for whitespace/punctuation runs). English rules:
 //   th->TH, sh/ch/j->CH, f/v->FF, p/b/m->PP, s/z->SS, t/d->DD,
 //   k/g->kk, n/l->nn, r->RR, oo/u/w->ou, o->oh, ee/e->E, i/y->ih, a->aa
+//   ph->FF (except across an "up-" + h- compound), gh->FF in the small
+//   cough/rough/tough/enough/laugh set (plus suffixed forms), silent gh
+//   after a vowel, kk at a word start, word-initial kn->nn, wr->RR.
 function tokenizeToVisemes(rawText) {
   const text = expandDigits(String(rawText ?? "").toLowerCase());
+  // "gh" is an f sound only in these -ough/-augh stems; suffixed forms
+  // (coughing, coughed, laughing, roughly, ...) keep it via startsWith.
+  const ghFfStems = ["cough", "rough", "tough", "enough", "laugh"];
+  const wordBounds = (pos) => {
+    let start = pos;
+    while (start > 0 && /[a-z]/.test(text[start - 1])) start--;
+    let end = pos;
+    while (end < text.length && /[a-z]/.test(text[end])) end++;
+    return { start, word: text.slice(start, end) };
+  };
   const codes = [];
   let pendingSil = false;
   const push = (v) => {
@@ -96,6 +109,33 @@ function tokenizeToVisemes(rawText) {
     if (pair === "ck") { push("kk"); i += 2; continue; }
     if (pair === "ng") { push("nn"); i += 2; continue; }
     if (pair === "qu") { push("kk"); push("ou"); i += 2; continue; }
+    if (pair === "ph") {
+      const { start, word } = wordBounds(i);
+      // "ph" across an "up-" + h- compound (uphill, upheld, uphold, ...)
+      // is two sounds, not the f digraph: fall through so p -> PP, h -> ih.
+      if (!(word.startsWith("uph") && i - start === 1)) {
+        push("FF"); i += 2; continue;
+      }
+    }
+    if (pair === "gh") {
+      const { start, word } = wordBounds(i);
+      if (i === start) {
+        push("kk"); // ghost, ghoul: word-initial gh stays kk
+      } else if (ghFfStems.some((stem) => word.startsWith(stem))) {
+        push("FF"); // cough, laugh, coughing, laughing, ...
+      } else if (/[aeiouy]/.test(text[i - 1] ?? "")) {
+        // Silent after a vowel: night, right, high, weight, through.
+      } else {
+        push("kk");
+      }
+      i += 2; continue;
+    }
+    if (pair === "kn" || pair === "wr") {
+      if (i === wordBounds(i).start) {
+        push(pair === "kn" ? "nn" : "RR"); // knee, wrist: silent first letter
+        i += 2; continue;
+      }
+    }
     switch (c) {
       case "a": push("aa"); break;
       case "e": push("E"); break;

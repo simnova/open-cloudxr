@@ -237,12 +237,28 @@ test("adb forward list parsing + decision (reuse exact, refuse collisions)", () 
     () => forwardDecision([{ serial: "S1", local: FORWARD_LOCAL, remote: "tcp:9999" }], "S1", FORWARD_LOCAL, FORWARD_REMOTE),
     /refusing to steal/,
   );
-  // same local spec on a *different* serial is independent
-  assert.equal(
-    forwardDecision([{ serial: "S2", local: FORWARD_LOCAL, remote: "tcp:9999" }], "S1", FORWARD_LOCAL, FORWARD_REMOTE),
-    "create",
+  // Same local spec on a *different* serial is NOT independent (this
+  // assertion previously encoded the bug and expected "create"): the local
+  // side is a host port shared by all devices, so another serial holding it
+  // refuses — same or different remote — naming the owning serial.
+  assert.throws(
+    () => forwardDecision([{ serial: "S2", local: FORWARD_LOCAL, remote: "tcp:9999" }], "S1", FORWARD_LOCAL, FORWARD_REMOTE),
+    /on S2; refusing to steal it/,
   );
-  assert.deepEqual(buildForwardArgs("S1"), ["-s", "S1", "forward", FORWARD_LOCAL, FORWARD_REMOTE]);
+  assert.throws(
+    () => forwardDecision([{ serial: "S2", local: FORWARD_LOCAL, remote: FORWARD_REMOTE }], "S1", FORWARD_LOCAL, FORWARD_REMOTE),
+    /on S2; refusing to steal it/,
+  );
+  // Serial-less entries keep the previous attribution handling.
+  assert.equal(
+    forwardDecision([{ serial: null, local: FORWARD_LOCAL, remote: FORWARD_REMOTE }], "S1", FORWARD_LOCAL, FORWARD_REMOTE),
+    "skip",
+  );
+  assert.throws(
+    () => forwardDecision([{ serial: null, local: FORWARD_LOCAL, remote: "tcp:9999" }], "S1", FORWARD_LOCAL, FORWARD_REMOTE),
+    /refusing to steal/,
+  );
+  assert.deepEqual(buildForwardArgs("S1"), ["-s", "S1", "forward", "--no-rebind", FORWARD_LOCAL, FORWARD_REMOTE]);
   assert.deepEqual(buildForwardRemoveArgs("S1"), ["-s", "S1", "forward", "--remove", FORWARD_LOCAL]);
   assert.deepEqual(buildReverseRemoveArgs("S1"), ["-s", "S1", "reverse", "--remove", REVERSE_SPEC]);
 });
@@ -399,7 +415,7 @@ test("record: viewer -> unique idle -> runner (base+extras), exit 0, own mapping
   const runner = h.calls.spawn.find((c) => c.args[0] === "test/quest-voice-e2e.mjs");
   assert.deepEqual(runner.args.slice(1), [...RUNNER_BASE_ARGS, "--out", "ev1"]);
   const ex = h.execArgs();
-  assert.ok(ex.some((a) => a === `-s SERIAL1 forward ${FORWARD_LOCAL} ${FORWARD_REMOTE}`), ex.join(";"));
+  assert.ok(ex.some((a) => a === `-s SERIAL1 forward --no-rebind ${FORWARD_LOCAL} ${FORWARD_REMOTE}`), ex.join(";"));
   assert.ok(ex.some((a) => a === `-s SERIAL1 forward --remove ${FORWARD_LOCAL}`));
   assert.ok(ex.some((a) => a === "-s SERIAL1 reverse --remove tcp:8080"));
   assert.ok(h.clinic.kills.includes("SIGTERM"), "clinic stopped after runner");
@@ -419,7 +435,7 @@ test("record: exact pre-existing forward+reverse are reused and NOT removed", as
   });
   assert.equal(await main(["--record"], h.deps), 0);
   const ex = h.execArgs();
-  assert.ok(!ex.some((a) => a.includes("forward tcp:19222 localabstract")), "no forward create");
+  assert.ok(!ex.some((a) => a.includes("forward --no-rebind")), "no forward create");
   assert.ok(!ex.some((a) => a.includes("reverse tcp:8080 tcp:8080")), "no reverse create");
   assert.ok(!ex.some((a) => a.includes("--remove")), "pre-existing mappings preserved");
 });
@@ -434,6 +450,23 @@ test("record: forward collision fails closed before viewer/runner, nothing remov
   assert.match(h.err(), /refusing to steal/);
   assert.ok(!h.execArgs().some((a) => a.includes("forward --remove")));
   assert.ok(h.clinic.kills.includes("SIGTERM"));
+});
+
+test("record: forward held by another serial (same or different remote) fails closed, never creates/removes it", async () => {
+  for (const remote of [FORWARD_REMOTE, "tcp:9999"]) {
+    const h = makeHarness({
+      tabs: () => [VIEWER_TAB],
+      forwardList: `OTHER1 ${FORWARD_LOCAL} ${remote}\n`,
+    });
+    assert.equal(await main(["--record"], h.deps), 1, remote);
+    assert.deepEqual(h.spawnedScripts(), ["start-clinic.mjs"]);
+    assert.match(h.err(), /refusing to steal/, remote);
+    assert.match(h.err(), /on OTHER1; refusing to steal it/, remote);
+    const ex = h.execArgs();
+    assert.ok(!ex.some((a) => a.includes("forward --no-rebind")), `no forward create: ${ex.join(";")}`);
+    assert.ok(!ex.some((a) => a.includes("forward --remove")), `no forward remove: ${ex.join(";")}`);
+    assert.ok(h.clinic.kills.includes("SIGTERM"));
+  }
 });
 
 test("record: reverse collision fails closed (viewer check preserved)", async () => {
@@ -504,4 +537,18 @@ test("record: adb mappings changed after creation are NOT removed", async () => 
   assert.equal(await main(["--record"], h.deps), 0);
   const ex = h.execArgs();
   assert.ok(!ex.some((a) => a.includes("--remove")), `changed mappings preserved: ${ex.join(";")}`);
+});
+
+test("record: forward that changed owner (different serial, same remote) at cleanup is left in place", async () => {
+  let fwdLists = 0;
+  const h = makeHarness({
+    tabs: () => [VIEWER_TAB],
+    // first --list (creation decision): free -> created by us;
+    // later --list (cleanup): same remote, but now owned by another serial
+    forwardList: () => (++fwdLists === 1 ? "" : `OTHER1 ${FORWARD_LOCAL} ${FORWARD_REMOTE}\n`),
+  });
+  assert.equal(await main(["--record"], h.deps), 0);
+  const ex = h.execArgs();
+  assert.ok(ex.some((a) => a === `-s SERIAL1 forward --no-rebind ${FORWARD_LOCAL} ${FORWARD_REMOTE}`), ex.join(";"));
+  assert.ok(!ex.some((a) => a.includes("forward --remove")), `changed-owner forward preserved: ${ex.join(";")}`);
 });

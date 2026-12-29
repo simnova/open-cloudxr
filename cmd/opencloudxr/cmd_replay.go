@@ -137,8 +137,14 @@ func runReplay(args []string) error {
 	tracePath := fs.Arg(0)
 
 	meta, samples, err := transport.LoadTrace(tracePath)
+	truncated := false
 	if err != nil {
-		return fmt.Errorf("replay: load trace: %w", err)
+		if errors.Is(err, transport.ErrTraceTruncated) {
+			truncated = true
+			fmt.Fprintf(os.Stderr, "warning: replay: trace %s is truncated; recovered %d samples (continuing with incomplete trace)\n", tracePath, len(samples))
+		} else {
+			return fmt.Errorf("replay: load trace: %w", err)
+		}
 	}
 	if len(samples) < 10 {
 		return fmt.Errorf("replay: trace has only %d poses (need >= 10)", len(samples))
@@ -171,6 +177,9 @@ func runReplay(args []string) error {
 	rep := analyzeTraceOpts(tracePath, meta, replaySamples, *latencyMs, *depthM, *recordedRTT, *diagClips)
 	rep.TargetMode = targetMode
 	rep.Normalized = doNormalize
+	if truncated {
+		rep.Notes = append(rep.Notes, fmt.Sprintf("trace truncated: recovered %d samples before unexpected EOF (incomplete trace)", len(samples)))
+	}
 
 	switch {
 	case *targetURL != "":
