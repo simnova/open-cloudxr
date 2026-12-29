@@ -1586,3 +1586,29 @@ func TestFinalEmitResult(t *testing.T) {
 	}
 	t.Logf("wrote %s (%d bytes)", path, len(out))
 }
+
+// A new session starts at BInit and can back off at once, even if the previous
+// link had left an oscillation lock behind.
+func TestStartSessionClearsPreviousLink(t *testing.T) {
+	c := NewController(probeCap(), CtrlConfig{BInit: 24e6, BCeilMax: 24e6})
+	c.ProbeComplete(0)
+	now := 0.0
+	tick := func(loss bool) {
+		now += 100
+		c.Tick10Hz(now, 200e6, 0, 0, loss)
+	}
+	for i := 0; i < 400 && c.oscLockUntil < now; i++ {
+		tick(i%22 == 0) // one loss, then just past the 2 s hold
+	}
+	if c.oscLockUntil < now {
+		t.Fatal("setup never reached OSCILLATION_LOCK")
+	}
+	c.StartSession()
+	if got := c.BEye(); got != 24e6 {
+		t.Fatalf("B = %g, want BInit", got)
+	}
+	tick(true)
+	if got, want := c.BEye(), 24e6*(1-MaxDecreasePerSec*0.1); math.Abs(got-want) > 1 {
+		t.Fatalf("first loss tick B = %g, want %g", got, want)
+	}
+}

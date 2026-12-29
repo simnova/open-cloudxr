@@ -102,10 +102,21 @@ func inspectSessionToken(cliToken, tokenFile string) (token string, origin token
 
 // resolveMetricsToken applies --metrics-token > OPENCLOUDXR_METRICS_TOKEN.
 func resolveMetricsToken(cliToken string) string {
+	tok, _ := inspectMetricsToken(cliToken)
+	return tok
+}
+
+// inspectMetricsToken applies the same precedence as resolveMetricsToken
+// (--metrics-token > OPENCLOUDXR_METRICS_TOKEN) and reports the origin so
+// doctor can warn on flag-supplied secrets without printing them.
+func inspectMetricsToken(cliToken string) (string, tokenOrigin) {
 	if tok := strings.TrimSpace(cliToken); tok != "" {
-		return tok
+		return tok, tokenOriginFlag
 	}
-	return strings.TrimSpace(os.Getenv(envMetricsToken))
+	if tok := strings.TrimSpace(os.Getenv(envMetricsToken)); tok != "" {
+		return tok, tokenOriginEnv
+	}
+	return "", tokenOriginNone
 }
 
 // authSourceLabel renders a tokenOrigin as the stable, human-readable source

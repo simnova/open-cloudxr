@@ -87,7 +87,9 @@ type doctorOptions struct {
 	TokenOrigin        tokenOrigin // where Token came from (flag/file/env)
 	TokenFileMode      os.FileMode
 	TokenFileModeKnown bool
-	AssetCacheDir      string // resolved --asset-cache-dir flag value; "" = env/default (see resolveAssetCacheRoot)
+	MetricsToken       string
+	MetricsTokenOrigin tokenOrigin // flag/env only (metrics token has no --token-file)
+	AssetCacheDir      string      // resolved --asset-cache-dir flag value; "" = env/default (see resolveAssetCacheRoot)
 	ProbeTimeout       time.Duration
 	ADBTimeout         time.Duration
 }
@@ -103,6 +105,7 @@ func runDoctor(args []string) error {
 	keyFile := fs.String("key", "", "CA-signed TLS private key PEM to validate (requires --cert)")
 	token := fs.String("token", "", "Shared-secret auth token (prefer --token-file or OPENCLOUDXR_TOKEN)")
 	tokenFile := fs.String("token-file", "", "Read the shared-secret auth token from <path> (should be chmod 600)")
+	metricsToken := fs.String("metrics-token", "", "Optional read-only token for /api/metrics (prefer OPENCLOUDXR_METRICS_TOKEN over flag)")
 	assetCacheDir := fs.String("asset-cache-dir", "", "Persistent asset cache root to inspect (default: "+assetcache.EnvCacheDir+" env or user cache dir, as in prefetch)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -114,6 +117,7 @@ func runDoctor(args []string) error {
 	if tokenErr != nil {
 		return tokenErr
 	}
+	metricsTok, metricsOrigin := inspectMetricsToken(*metricsToken)
 
 	rep := collectDoctorReport(doctorOptions{
 		HTTPAddr:           *httpAddr,
@@ -126,6 +130,8 @@ func runDoctor(args []string) error {
 		TokenOrigin:        tokOrigin,
 		TokenFileMode:      tokenMode,
 		TokenFileModeKnown: tokenModeKnown,
+		MetricsToken:       metricsTok,
+		MetricsTokenOrigin: metricsOrigin,
 		AssetCacheDir:      *assetCacheDir,
 		ProbeTimeout:       6000 * time.Millisecond,
 		ADBTimeout:         800 * time.Millisecond,
@@ -160,9 +166,9 @@ func collectDoctorReport(opts doctorOptions) doctorReport {
 		opts.ADBTimeout = 800 * time.Millisecond
 	}
 
-	checks := make([]doctorCheck, 10)
+	checks := make([]doctorCheck, 11)
 	var wg sync.WaitGroup
-	wg.Add(10)
+	wg.Add(11)
 	go func() { defer wg.Done(); checks[0] = checkHardware(opts.ProbeTimeout) }()
 	go func() {
 		defer wg.Done()
@@ -181,7 +187,8 @@ func collectDoctorReport(opts doctorOptions) doctorReport {
 	go func() { defer wg.Done(); checks[6] = checkADB(opts.ADBTimeout) }()
 	go func() { defer wg.Done(); checks[7] = checkTLS(opts) }()
 	go func() { defer wg.Done(); checks[8] = checkAuth(opts) }()
-	go func() { defer wg.Done(); checks[9] = checkAssetCache(opts.AssetCacheDir) }()
+	go func() { defer wg.Done(); checks[9] = checkMetricsAuth(opts) }()
+	go func() { defer wg.Done(); checks[10] = checkAssetCache(opts.AssetCacheDir) }()
 	wg.Wait()
 
 	return doctorReport{
@@ -191,7 +198,7 @@ func collectDoctorReport(opts doctorOptions) doctorReport {
 		Overall:    doctorOverall(checks),
 		ElapsedMs:  float64(time.Since(start).Microseconds()) / 1000.0,
 		Checks:     checks,
-		AssetCache: checks[9].AssetCache,
+		AssetCache: checks[10].AssetCache,
 	}
 }
 
@@ -435,6 +442,38 @@ func checkAuth(opts doctorOptions) doctorCheck {
 	}
 	return doctorCheck{ID: id, Name: name, Status: doctorPass,
 		Detail: "constant-time shared-secret auth enabled (X-OpenCloudXR-Token / Bearer / ?token=)"}
+}
+
+// checkMetricsAuth reports read-only /api/metrics token configuration.
+// A metrics token is optional; when unset, /api/metrics falls back to the
+// session-token policy. When set, it must be strong, not passed via the
+// CLI flag (visible in process listings), and distinct from the session
+// token so the read-only/session boundary is preserved. Token values are
+// never included in details.
+func checkMetricsAuth(opts doctorOptions) doctorCheck {
+	const id, name = "metrics-auth", "Metrics token"
+	tok := strings.TrimSpace(opts.MetricsToken)
+	if tok == "" {
+		return doctorCheck{ID: id, Name: name, Status: doctorPass,
+			Detail: "no metrics token configured (/api/metrics falls back to session-token policy; set OPENCLOUDXR_METRICS_TOKEN or --metrics-token for a read-only token)"}
+	}
+
+	var warnings []string
+	if len(tok) < minSessionTokenBytes {
+		warnings = append(warnings, fmt.Sprintf("metrics token is only %d bytes; use at least %d random bytes", len(tok), minSessionTokenBytes))
+	}
+	if opts.MetricsTokenOrigin == tokenOriginFlag {
+		warnings = append(warnings, "--metrics-token is visible in `ps` and shell history; prefer OPENCLOUDXR_METRICS_TOKEN")
+	}
+	if sessionTok := strings.TrimSpace(opts.Token); sessionTok != "" && tok == sessionTok {
+		warnings = append(warnings, "metrics token matches session token (collapses read-only/session boundary); use a distinct read-only token")
+	}
+	if len(warnings) > 0 {
+		return doctorCheck{ID: id, Name: name, Status: doctorWarn,
+			Detail: strings.Join(warnings, "; ")}
+	}
+	return doctorCheck{ID: id, Name: name, Status: doctorPass,
+		Detail: "read-only /api/metrics token configured via " + authSourceLabel(opts.MetricsTokenOrigin) + " (constant-time auth)"}
 }
 
 // formatCertSANs renders DNS and IP SANs for the doctor detail line.

@@ -3,7 +3,8 @@ package encoder
 // FFmpeg subprocess encoder for the cross-platform (!darwin) backend.
 //
 // One ffmpeg process per eye: raw synthetic NV12 is fed on stdin, Annex-B
-// HEVC is read from stdout and split into access units. Admission is
+// HEVC is read from stdout, split into access units and delivered with 4-byte
+// length prefixes instead of start codes. Admission is
 // latest-frame-wins with a depth-1 queue per eye (ErrBusy when full), the
 // same contract as the Darwin VideoToolbox backend. If a detected encoder
 // (e.g. hevc_nvenc listed by ffmpeg but no NVIDIA GPU present) fails to
@@ -12,6 +13,7 @@ package encoder
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -337,19 +339,21 @@ func (e *ffmpegEncoder) submitPair(pairID uint64, ptsMicros int64) error {
 	return nil
 }
 
+// onAccessUnit delivers one Annex-B access unit from the scanner.
 func (e *ffmpegEncoder) onAccessUnit(eye int, au []byte) {
 	job, _ := e.eyes[eye].popMeta() // zero job if the queue desynced on a drop
 	isKey := annexBAUIsKey(au)
 	f := EncodedFrame{
 		Eye: eye, PairID: job.pairID, PTSMicros: job.ptsMicros,
-		IsKey: isKey, CodecEpoch: e.epoch.Load(), AU: append([]byte(nil), au...),
+		IsKey: isKey, CodecEpoch: e.epoch.Load(),
 	}
 	if isKey {
 		f.HVCC = hvccFromAnnexBAU(au)
 	}
+	f.AU = lengthPrefixedAU(au, f.HVCC)
 	e.mu.Lock()
 	e.counters.CompletedEye[eye]++
-	e.counters.BytesEye[eye] += uint64(len(au))
+	e.counters.BytesEye[eye] += uint64(len(f.AU))
 	if isKey {
 		e.counters.KeyEye[eye]++
 	}
@@ -441,7 +445,8 @@ func annexBAUIsKey(au []byte) bool {
 }
 
 // hvccFromAnnexBAU extracts VPS/SPS/PPS from a key access unit and builds the
-// decoder configuration record. Returns nil when any parameter set is missing.
+// decoder configuration record. Returns nil when any parameter set is missing or
+// the SPS cannot be parsed.
 func hvccFromAnnexBAU(au []byte) []byte {
 	var vps, sps, pps []byte
 	for _, nal := range parseAnnexBNALs(au) {
@@ -450,11 +455,11 @@ func hvccFromAnnexBAU(au []byte) []byte {
 		}
 		switch nalTypeOf(nal) {
 		case 32:
-			vps = nal[2:]
+			vps = nal
 		case 33:
-			sps = nal[2:]
+			sps = nal
 		case 34:
-			pps = nal[2:]
+			pps = nal
 		}
 	}
 	if vps == nil || sps == nil || pps == nil {
@@ -463,8 +468,31 @@ func hvccFromAnnexBAU(au []byte) []byte {
 	return buildHVCC(vps, sps, pps)
 }
 
+// lengthPrefixedAU converts an Annex-B access unit to the EncodedFrame.AU form:
+// each NAL unit behind its 4-byte big-endian length (hvcC lengthSizeMinusOne=3).
+//
+// Parameter sets that hvcc carries are left out, because its arrays are marked
+// complete (array_completeness=1) and the viewer decodes the stream as hvc1. A
+// parameter set that hvcc lacks stays in the AU, so none is ever lost.
+func lengthPrefixedAU(annexB, hvcc []byte) []byte {
+	out := make([]byte, 0, len(annexB)+16) // 3-byte start codes grow by one
+	for _, nal := range parseAnnexBNALs(annexB) {
+		if t := nalTypeOf(nal); t >= 32 && t <= 34 {
+			// Match the whole hvcC array entry: 16-bit length, then the NAL.
+			entry := binary.BigEndian.AppendUint16(nil, uint16(len(nal)))
+			if bytes.Contains(hvcc, append(entry, nal...)) {
+				continue
+			}
+		}
+		out = binary.BigEndian.AppendUint32(out, uint32(len(nal)))
+		out = append(out, nal...)
+	}
+	return out
+}
+
 // parseAnnexBNALs splits a complete Annex-B buffer into full NAL units
-// (2-byte header + payload), accepting both 3- and 4-byte start codes.
+// (2-byte header + payload), accepting both 3- and 4-byte start codes. Zero
+// bytes after a NAL unit are Annex-B padding (trailing_zero_8bits), not NAL data.
 func parseAnnexBNALs(data []byte) [][]byte {
 	scs := findStartCodes(data)
 	var nals [][]byte
@@ -473,8 +501,8 @@ func parseAnnexBNALs(data []byte) [][]byte {
 		if i+1 < len(scs) {
 			end = scs[i+1].start
 		}
-		if end > sc.end && end-sc.end >= 2 {
-			nals = append(nals, data[sc.end:end])
+		if nal := bytes.TrimRight(data[sc.end:end], "\x00"); len(nal) >= 2 {
+			nals = append(nals, nal)
 		}
 	}
 	return nals
@@ -504,11 +532,11 @@ func findStartCodes(b []byte) []startCode {
 	return out
 }
 
-// annexBScanner incrementally groups NALs into access units. A new AU starts
-// at a slice segment whose first_slice_segment_in_pic_flag is set, once the
-// current AU already contains a slice (parameter sets belong to the key AU
-// that follows them). Completed AUs are emitted with normalised 4-byte
-// start codes.
+// annexBScanner incrementally groups NALs into access units. Once the current
+// AU contains a slice, the next AU starts at either a slice segment with
+// first_slice_segment_in_pic_flag set or a NAL that can only lead an AU (see
+// startsNextAU), so parameter sets stay with the key AU that follows them.
+// Completed AUs are emitted with normalised 4-byte start codes.
 type annexBScanner struct {
 	pending    []byte // unconsumed stream tail (last, incomplete NAL)
 	au         []byte
@@ -522,13 +550,12 @@ func (s *annexBScanner) addNAL(nal []byte) (completed []byte) {
 	t := nalTypeOf(nal)
 	isSlice := isSliceNALType(t)
 	firstSlice := isSlice && len(nal) > 2 && nal[2]&0x80 != 0
-	if firstSlice && s.auHasSlice {
+	if s.auHasSlice && (firstSlice || startsNextAU(t)) {
 		completed = s.au
 		s.au = nil
 		s.auHasSlice = false
 	}
-	s.au = append(s.au, 0, 0, 0, 1)
-	s.au = append(s.au, nal...)
+	s.au = appendNAL(s.au, nal)
 	if isSlice {
 		s.auHasSlice = true
 	}
