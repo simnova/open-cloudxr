@@ -2,20 +2,24 @@
 // No services, no network, no adb/headset, no port binds.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  DEFAULT_PARAKEET_MODEL,
   DEMO_PROFILES,
   REQUIRED_PORTS,
   STAGED_BUNDLED_FILES,
   chooseProfile,
   demoEnv,
+  findParakeetModel,
   findWhisperModel,
   formatReport,
   parseArgs,
+  resolveParakeetModelId,
   runDoctor,
 } from "../demo-doctor.mjs";
+import { selectSttService } from "../start-clinic.mjs";
 
 const touch = (p, exec = false) => {
   mkdirSync(join(p, ".."), { recursive: true });
@@ -90,6 +94,18 @@ function hfCacheWith(snapshots) {
 }
 const HF_SNAPSHOT = (hfCache, id) =>
   join(hfCache, "models--mlx-community--whisper-base.en-mlx", "snapshots", id);
+
+function parakeetHfCache(snapshots = { snap1: ["config.json"] }) {
+  const hfCache = mkdtempSync(join(tmpdir(), "demo-hf-parakeet-"));
+  for (const [id, files] of Object.entries(snapshots)) {
+    const dir = join(hfCache, "models--mlx-community--parakeet-tdt-0.6b-v3", "snapshots", id);
+    mkdirSync(dir, { recursive: true });
+    for (const f of files) touch(join(dir, f));
+  }
+  return hfCache;
+}
+const PARAKEET_SNAPSHOT = (hfCache, id) =>
+  join(hfCache, "models--mlx-community--parakeet-tdt-0.6b-v3", "snapshots", id);
 
 test("chooseProfile auto: M1 Max 64GB is exactly 2176/15/72, base M chips go lower", () => {
   assert.deepEqual(
@@ -497,4 +513,252 @@ test("parseArgs handles --offline/--json/--profile/--demo-dir and rejects unknow
   assert.equal(parseArgs(["--help"]).help, true);
   assert.throws(() => parseArgs(["--bogus"]), /Unknown argument/);
   assert.throws(() => parseArgs(["--profile"]), /needs a value/);
+});
+
+const WHISPER_OFFLINE_CHECK_IDS = [
+  "platform", "arch", "node", "chip-ram", "profile-env", "supervisor-files",
+  "host-binary", "stt-python", "tts-selection", "llama-server", "llm-model",
+  "kokoro-model", "whisper-model", "actor-assets", "ffmpeg", "ffprobe",
+  "ports-free", "lan-address", "udp-4433", "adb-quest",
+];
+
+test("STT backend unset or whisper: check IDs, statuses and texts are unchanged", async () => {
+  for (const backend of [undefined, "whisper", " WHISPER "]) {
+    const opts = doctorOpts();
+    if (backend !== undefined) opts.env = { ...opts.env, CLINIC_STT_BACKEND: backend };
+    const result = await runDoctor(opts);
+    const checks = byId(result);
+    assert.equal(result.ok, true, `${String(backend)}: ${formatReport(result)}`);
+    assert.deepEqual(result.checks.map((c) => c.id), WHISPER_OFFLINE_CHECK_IDS, String(backend));
+    assert.equal("parakeet-model" in checks, false, String(backend));
+    assert.equal("stt-selection" in checks, false, String(backend));
+    assert.equal(checks["supervisor-files"].status, "pass");
+    assert.match(checks["supervisor-files"].detail, /stt-mlx\.py/);
+    assert.doesNotMatch(checks["supervisor-files"].detail, /stt-parakeet\.py/);
+    assert.equal(checks["whisper-model"].status, "pass");
+    assert.match(checks["whisper-model"].label, /Whisper/);
+    assert.match(checks["whisper-model"].detail, /whisper-base\.en-mlx/);
+    assert.match(checks["stt-python"].remediation, /mlx-whisper/);
+    assert.doesNotMatch(checks["stt-python"].remediation, /parakeet-mlx/);
+  }
+});
+
+test("parakeet (any case, with spaces): requires stt-parakeet.py not stt-mlx.py, missing Whisper model is not a failure", async () => {
+  for (const backend of ["parakeet", " PARAKEET ", "Parakeet"]) {
+    const opts = doctorOpts();
+    const { demoDir } = opts.__base;
+    // Whisper service + model gone, Parakeet service + model present.
+    rmSync(join(demoDir, "stt-mlx.py"));
+    touch(join(demoDir, "stt-parakeet.py"));
+    opts.env = {
+      ...opts.env,
+      CLINIC_STT_BACKEND: backend,
+      HF_HUB_CACHE: parakeetHfCache(),
+    };
+    const result = await runDoctor(opts);
+    const checks = byId(result);
+    assert.equal(result.ok, true, `${backend}: ${formatReport(result)}`);
+    assert.equal(checks["supervisor-files"].status, "pass", backend);
+    assert.match(checks["supervisor-files"].detail, /stt-parakeet\.py/, backend);
+    assert.doesNotMatch(checks["supervisor-files"].detail, /stt-mlx\.py/, backend);
+    assert.equal("whisper-model" in checks, false, backend);
+    assert.equal(checks["parakeet-model"].status, "pass", backend);
+    assert.match(checks["parakeet-model"].detail, /parakeet-tdt-0\.6b-v3/);
+    assert.equal(checks["stt-python"].status, "pass", backend);
+    assert.match(checks["stt-python"].remediation, /parakeet-mlx/, backend);
+    assert.doesNotMatch(checks["stt-python"].remediation, /mlx-whisper/, backend);
+  }
+});
+
+test("parakeet with stt-parakeet.py missing: doctor fails supervisor-files (clinic would refuse to start)", async () => {
+  const opts = doctorOpts();
+  // provisionedDemo ships stt-mlx.py but no stt-parakeet.py.
+  opts.env = { ...opts.env, CLINIC_STT_BACKEND: "parakeet", HF_HUB_CACHE: parakeetHfCache() };
+  const result = await runDoctor(opts);
+  const checks = byId(result);
+  assert.equal(result.ok, false);
+  assert.equal(checks["supervisor-files"].status, "fail");
+  assert.match(checks["supervisor-files"].detail, /stt-parakeet\.py/);
+  assert.doesNotMatch(checks["supervisor-files"].detail, /stt-mlx\.py/);
+});
+
+test("findParakeetModel: PARAKEET_MODEL > STT_MODEL_PATH > STT_MODEL > default, local dir or HF snapshot (injected exists/readdir)", () => {
+  const demoDir = "/fake/demo";
+  const hf = "/fake/hf";
+  const noReaddir = () => { throw Error("readdir must not be called for a local hit"); };
+
+  // PARAKEET_MODEL (local dir) wins over STT_MODEL_PATH, STT_MODEL and HF.
+  const localWins = new Set([
+    join(demoDir, ".models", "parakeet-custom"),
+    join(demoDir, ".models", "other"),
+    join(hf, "models--mlx-community--parakeet-tdt-0.6b-v3", "snapshots", "snap1"),
+  ]);
+  assert.deepEqual(
+    findParakeetModel({
+      demoDir,
+      env: {
+        HF_HUB_CACHE: hf,
+        PARAKEET_MODEL: ".models/parakeet-custom",
+        STT_MODEL_PATH: ".models/other",
+        STT_MODEL: "mlx-community/parakeet-tdt-0.6b-v3",
+      },
+      exists: (p) => localWins.has(p),
+      readdir: noReaddir,
+    }),
+    { path: join(demoDir, ".models", "parakeet-custom"), source: "PARAKEET_MODEL=.models/parakeet-custom" },
+  );
+
+  // STT_MODEL_PATH wins when PARAKEET_MODEL is unset/blank.
+  assert.deepEqual(
+    findParakeetModel({
+      demoDir,
+      env: { HF_HUB_CACHE: hf, PARAKEET_MODEL: "  ", STT_MODEL_PATH: "/abs/parakeet-model", STT_MODEL: "org/other" },
+      exists: (p) => p === "/abs/parakeet-model",
+      readdir: noReaddir,
+    }),
+    { path: "/abs/parakeet-model", source: "STT_MODEL_PATH=/abs/parakeet-model" },
+  );
+
+  // STT_MODEL as a repo id resolves through the HF cache snapshot.
+  const sttModelSnap = join(hf, "models--custom-org--parakeet-custom", "snapshots", "snap9");
+  const seenCacheDirs = [];
+  assert.deepEqual(
+    findParakeetModel({
+      demoDir,
+      env: { HF_HUB_CACHE: hf, STT_MODEL: "custom-org/parakeet-custom" },
+      exists: (p) => p === sttModelSnap,
+      readdir: (dir) => { seenCacheDirs.push(dir); return ["snap9"]; },
+    }),
+    { path: sttModelSnap, source: "HF cache custom-org/parakeet-custom" },
+  );
+  assert.deepEqual(seenCacheDirs, [join(hf, "models--custom-org--parakeet-custom", "snapshots")]);
+
+  // Default repo when no env var names a model.
+  const defaultSnap = join(hf, "models--mlx-community--parakeet-tdt-0.6b-v3", "snapshots", "snap1");
+  assert.deepEqual(
+    findParakeetModel({
+      demoDir,
+      env: { HF_HUB_CACHE: hf },
+      exists: (p) => p === defaultSnap,
+      readdir: () => ["snap1"],
+    }),
+    { path: defaultSnap, source: `HF cache ${DEFAULT_PARAKEET_MODEL}` },
+  );
+  assert.equal(resolveParakeetModelId({}).value, DEFAULT_PARAKEET_MODEL);
+  assert.equal(resolveParakeetModelId({ STT_MODEL: "org/x" }).value, "org/x");
+
+  // First named model wins even when missing: no fallback to STT_MODEL's snapshot.
+  assert.equal(
+    findParakeetModel({
+      demoDir,
+      env: { HF_HUB_CACHE: hf, PARAKEET_MODEL: "org/missing", STT_MODEL: "custom-org/parakeet-custom" },
+      exists: (p) => p === sttModelSnap,
+      readdir: () => ["snap9"],
+    }),
+    null,
+  );
+
+  // Not found: snapshot dir absent, and readdir throwing, both read-only null.
+  assert.equal(
+    findParakeetModel({ demoDir, env: { HF_HUB_CACHE: hf }, exists: () => false, readdir: () => ["snap1"] }),
+    null,
+  );
+  assert.equal(
+    findParakeetModel({ demoDir, env: { HF_HUB_CACHE: hf }, exists: () => false, readdir: () => { throw Error("no cache"); } }),
+    null,
+  );
+});
+
+test("parakeet with no Parakeet model: parakeet-model fails naming HF_HUB_OFFLINE=1 fix, Whisper absence is not the failure", async () => {
+  const opts = doctorOpts();
+  const { demoDir } = opts.__base;
+  touch(join(demoDir, "stt-parakeet.py"));
+  const emptyHf = mkdtempSync(join(tmpdir(), "demo-hf-empty-"));
+  opts.env = { ...opts.env, CLINIC_STT_BACKEND: "parakeet", HF_HUB_CACHE: emptyHf };
+  const result = await runDoctor(opts);
+  const checks = byId(result);
+  assert.equal(result.ok, false);
+  assert.equal(checks["parakeet-model"].status, "fail");
+  assert.match(checks["parakeet-model"].detail, /mlx-community\/parakeet-tdt-0\.6b-v3/);
+  assert.match(checks["parakeet-model"].remediation, /HF_HUB_OFFLINE=1/);
+  assert.match(checks["parakeet-model"].remediation, /PARAKEET_MODEL/);
+  assert.match(checks["parakeet-model"].remediation, /downloads nothing/);
+  assert.equal("whisper-model" in checks, false);
+});
+
+test("parakeet model env precedence at doctor level: PARAKEET_MODEL local dir passes, missing named model fails", async () => {
+  // Local dir via PARAKEET_MODEL (real temp dir through injected-by-default fs).
+  const opts = doctorOpts();
+  const { demoDir } = opts.__base;
+  touch(join(demoDir, "stt-parakeet.py"));
+  mkdirSync(join(demoDir, ".models", "parakeet-local"), { recursive: true });
+  opts.env = {
+    ...opts.env,
+    CLINIC_STT_BACKEND: "parakeet",
+    HF_HUB_CACHE: mkdtempSync(join(tmpdir(), "demo-hf-empty-")),
+    PARAKEET_MODEL: ".models/parakeet-local",
+    STT_MODEL: "mlx-community/whisper-base.en-mlx",
+  };
+  const okResult = await runDoctor(opts);
+  const okChecks = byId(okResult);
+  assert.equal(okChecks["parakeet-model"].status, "pass", formatReport(okResult));
+  assert.match(okChecks["parakeet-model"].detail, /parakeet-local/);
+  assert.match(okChecks["parakeet-model"].detail, /PARAKEET_MODEL/);
+
+  // A named-but-missing PARAKEET_MODEL fails even though the default
+  // Parakeet snapshot exists in the HF cache (first value wins).
+  const opts2 = doctorOpts();
+  touch(join(opts2.__base.demoDir, "stt-parakeet.py"));
+  opts2.env = {
+    ...opts2.env,
+    CLINIC_STT_BACKEND: "parakeet",
+    HF_HUB_CACHE: parakeetHfCache(),
+    PARAKEET_MODEL: "org/no-such-parakeet",
+  };
+  const badResult = await runDoctor(opts2);
+  const badChecks = byId(badResult);
+  assert.equal(badResult.ok, false);
+  assert.equal(badChecks["parakeet-model"].status, "fail");
+  assert.match(badChecks["parakeet-model"].detail, /org\/no-such-parakeet/);
+  assert.match(badChecks["parakeet-model"].remediation, /HF_HUB_OFFLINE=1/);
+});
+
+test("unknown STT backend: failed check shows the selectSttService message and the doctor does not throw", async () => {
+  const opts = doctorOpts();
+  opts.env = { ...opts.env, CLINIC_STT_BACKEND: "nope" };
+  const result = await runDoctor(opts); // must not throw
+  const checks = byId(result);
+  assert.equal(result.ok, false);
+  let expectedMessage = "";
+  try {
+    selectSttService({ CLINIC_STT_BACKEND: "nope" });
+  } catch (err) {
+    expectedMessage = err.message;
+  }
+  assert.ok(expectedMessage);
+  const failed = result.checks.filter((c) => c.status === "fail");
+  assert.ok(
+    failed.some((c) => c.detail === expectedMessage),
+    `expected a failed check with detail ${JSON.stringify(expectedMessage)}, got ${JSON.stringify(failed)}`,
+  );
+  assert.equal(checks["stt-selection"].status, "fail");
+  assert.equal(checks["stt-selection"].detail, expectedMessage);
+  assert.match(checks["stt-selection"].detail, /CLINIC_STT_BACKEND must be "whisper" or "parakeet"/);
+});
+
+test("parakeet HF snapshot found via injected readdir at doctor level", async () => {
+  const hfCache = parakeetHfCache({ "snap-b": ["config.json"], "snap-a": ["config.json"] });
+  const opts = doctorOpts();
+  touch(join(opts.__base.demoDir, "stt-parakeet.py"));
+  opts.env = { ...opts.env, CLINIC_STT_BACKEND: "parakeet", HF_HUB_CACHE: hfCache };
+  // Pin snapshot order through injected readdir; the first listed existing
+  // snapshot wins. selectLlm also receives readdir, so delegate by path.
+  opts.readdir = (dir) => {
+    if (String(dir).includes("parakeet-tdt")) return ["snap-b", "snap-a"];
+    return readdirSync(dir);
+  };
+  const result = await runDoctor(opts);
+  const checks = byId(result);
+  assert.equal(checks["parakeet-model"].status, "pass", formatReport(result));
+  assert.equal(checks["parakeet-model"].detail, `${PARAKEET_SNAPSHOT(hfCache, "snap-b")} [HF cache ${DEFAULT_PARAKEET_MODEL}]`);
 });
