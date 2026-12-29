@@ -8,7 +8,7 @@ import (
 )
 
 // holdPartLockForTest locks path the way a live download locks its .part
-// file (exclusive, via tryLockPartFileNB) and returns the release func.
+// file (exclusive, via tryLockFile) and returns the release func.
 // It skips the test on platforms without advisory file locks.
 func holdPartLockForTest(t *testing.T, path string) func() {
 	t.Helper()
@@ -16,7 +16,7 @@ func holdPartLockForTest(t *testing.T, path string) func() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	locked, err := tryLockPartFileNB(f)
+	locked, err := tryLockFile(f)
 	if errors.Is(err, errors.ErrUnsupported) {
 		_ = f.Close()
 		t.Skip("advisory file locks unsupported on this platform")
@@ -92,5 +92,20 @@ func TestPartInUseMissingFileErrors(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(t.TempDir(), "dl-gone.part")); !os.IsNotExist(statErr) {
 		t.Fatalf("PartInUse created the missing file (stat err=%v)", statErr)
+	}
+}
+
+func TestPartInUseSeesARealDownload(t *testing.T) {
+	c := &Cache{dir: t.TempDir()}
+	f, err := c.createPart()
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skip("advisory file locks unsupported on this platform")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer discardPart(f)
+	if inUse, err := PartInUse(f.Name()); err != nil || !inUse {
+		t.Fatalf("PartInUse(live download) = %v, %v; want true", inUse, err)
 	}
 }

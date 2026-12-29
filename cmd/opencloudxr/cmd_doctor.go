@@ -724,6 +724,18 @@ func checkAssetCache(dirFlag string) doctorCheck {
 		Detail: fmt.Sprintf("%s; indexed entries verified present with matching sizes%s", summary, activeNote)}
 }
 
+// countTempFile counts one *.tmp/*.part file. A live download holds a lock on
+// its .part file while it streams. Never call such a file a leftover that is
+// safe to remove, and never wait for its lock: only a provably unlocked
+// temporary file counts as orphaned.
+func countTempFile(path string, st *assetCacheStatus) {
+	if inUse, err := assetcache.PartInUse(path); err != nil || inUse {
+		st.ActiveTempFiles++
+	} else {
+		st.OrphanedTempFiles++
+	}
+}
+
 // scanAssetCacheRoot fills the counters of st by walking the cache root:
 // every index.json found (one per origin subdir, or the root itself when
 // pointed straight at an origin dir) contributes its entries, each of
@@ -754,15 +766,7 @@ func scanAssetCacheRoot(root string, st *assetCacheStatus) {
 		}
 		lower := strings.ToLower(d.Name())
 		if strings.HasSuffix(lower, ".tmp") || strings.HasSuffix(lower, ".part") {
-			// A live download holds a lock on its .part file while it
-			// streams. Never call such a file a leftover that is safe
-			// to remove, and never wait for its lock: only a provably
-			// unlocked temporary file counts as orphaned.
-			if inUse, err := assetcache.PartInUse(path); err != nil || inUse {
-				st.ActiveTempFiles++
-			} else {
-				st.OrphanedTempFiles++
-			}
+			countTempFile(path, st)
 			return nil
 		}
 		if d.Name() != "index.json" {

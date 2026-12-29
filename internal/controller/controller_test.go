@@ -843,6 +843,139 @@ func TestLinkDownHoldAndRewarm(t *testing.T) {
 	}
 }
 
+// A short Wi-Fi stall inside one session must not undo AIMD backoff: with
+// BInit and the ceiling both at 24 Mbps, a congested link backed off to
+// 4 Mbps/eye resumes at 4 Mbps (overscan still re-warms) and only climbs
+// back at the normal 5%/s slope after the decrease hold.
+func TestLinkDownResumePreservesBackedOffRate(t *testing.T) {
+	c := NewController(probeCap(), CtrlConfig{BInit: 24e6, BCeilMax: 24e6})
+	c.ProbeComplete(0)
+	if got := c.BEye(); got != 24e6 {
+		t.Fatalf("after ProbeComplete BEye = %g, want BInit 24e6", got)
+	}
+	now := 3000.0
+	for i := 0; i < 10; i++ {
+		c.OnFeedback(Feedback{Seq: uint32(i), Version: 1, PoseToSubmitMsX10: 590}, now)
+		now += 1000.0 / 90
+	}
+	// Congested link (poses still flowing, so no LINK_DOWN): back off
+	// to the 4 Mbps/eye congested floor.
+	for i := 0; i < 600 && c.BEye() > BFloorCongested; i++ {
+		now += 100
+		c.NoteAlive(now)
+		c.Tick10Hz(now, 200e6, 18, 0, true)
+		if got := c.BEye(); got < BFloorCongested-1e-9 {
+			t.Fatalf("backoff tick %d: B = %g below congested floor", i, got)
+		}
+	}
+	if got := c.BEye(); got != BFloorCongested {
+		t.Fatalf("setup: backed-off B = %g, want %g", got, BFloorCongested)
+	}
+	// Stall: poses and feedback both stop for > 200 ms, then stay down
+	// long enough that the pre-stall decrease hold has expired. B is
+	// frozen while LINK_DOWN.
+	c.Tick10Hz(now+250, 200e6, 7, 0, false)
+	if c.State() != StateLinkDown {
+		t.Fatalf("state = %s, want LINK_DOWN", c.State())
+	}
+	cur := now + 250
+	for i := 0; i < 30; i++ {
+		cur += 100
+		c.Tick10Hz(cur, 200e6, 7, 0, false)
+		if got := c.BEye(); got != BFloorCongested {
+			t.Fatalf("down tick %d: B = %g, want frozen %g", i, got, BFloorCongested)
+		}
+	}
+	// Resume in the same session: B stays at the backed-off rate, not
+	// BInit, while the overscan re-warm still applies.
+	resumeMs := cur + 100
+	c.OnFeedback(Feedback{Seq: 99, Version: 1, PoseToSubmitMsX10: 590}, resumeMs)
+	if c.State() != StateWarmup {
+		t.Fatalf("state = %s, want WARMUP after resume", c.State())
+	}
+	if got := c.BEye(); got != BFloorCongested {
+		t.Fatalf("resume BEye = %g, want backed-off %g, not BInit", got, BFloorCongested)
+	}
+	if c.Overscan() != OFixed {
+		t.Errorf("resume overscan = %g, want re-warm %g", c.Overscan(), OFixed)
+	}
+	if c.lastDecreaseMs != resumeMs {
+		t.Errorf("lastDecreaseMs = %g, want fresh decrease hold at resume %g", c.lastDecreaseMs, resumeMs)
+	}
+	// Clean ticks (poses flowing again): no upward probing during the
+	// hold, then rises no faster than the 5%/s AIMD slope, never above
+	// the ceiling.
+	prev := c.BEye()
+	for i := 1; i <= 200; i++ {
+		tickAt := resumeMs + float64(i)*100
+		c.NoteAlive(tickAt)
+		c.Tick10Hz(tickAt, 200e6, 7, 0, false)
+		got := c.BEye()
+		if i < 20 && got != BFloorCongested {
+			t.Fatalf("hold tick %d: B = %g, want %g during decrease hold", i, got, BFloorCongested)
+		}
+		if got < prev-1e-9 {
+			t.Fatalf("clean tick %d: B fell %g -> %g", i, prev, got)
+		}
+		if limit := prev*(1+MaxIncreasePerSec*0.1) + 1; got > limit {
+			t.Fatalf("tick %d jumped %g -> %g, want at most %g (5%%/s)", i, prev, got, limit)
+		}
+		if got > c.BCeil()+1e-9 {
+			t.Fatalf("tick %d: B = %g exceeds ceiling %g", i, got, c.BCeil())
+		}
+		prev = got
+	}
+	if prev <= BFloorCongested {
+		t.Error("B never rose after the decrease hold")
+	}
+	up, _, _ := c.SlopeAudit()
+	if up > MaxIncreasePerSec+1e-9 {
+		t.Errorf("increase slope %g/s exceeds 5%%/s", up)
+	}
+}
+
+// A session that was at BInit before the stall resumes at BInit.
+func TestLinkDownResumeAtBInitKeepsBInit(t *testing.T) {
+	c := NewController(probeCap(), CtrlConfig{BInit: 24e6, BCeilMax: 24e6})
+	c.ProbeComplete(0)
+	now := 3000.0
+	for i := 0; i < 10; i++ {
+		c.OnFeedback(Feedback{Seq: uint32(i), Version: 1, PoseToSubmitMsX10: 590}, now)
+		now += 1000.0 / 90
+	}
+	if got := c.BEye(); got != 24e6 {
+		t.Fatalf("before stall BEye = %g, want BInit 24e6", got)
+	}
+	c.Tick10Hz(now+250, 200e6, 7, 0, false)
+	if c.State() != StateLinkDown {
+		t.Fatalf("state = %s, want LINK_DOWN", c.State())
+	}
+	cur := now + 250
+	for i := 0; i < 10; i++ {
+		cur += 100
+		c.Tick10Hz(cur, 200e6, 7, 0, false)
+	}
+	resumeMs := cur + 100
+	c.OnFeedback(Feedback{Seq: 99, Version: 1, PoseToSubmitMsX10: 590}, resumeMs)
+	if c.State() != StateWarmup {
+		t.Fatalf("state = %s, want WARMUP after resume", c.State())
+	}
+	if got := c.BEye(); got != 24e6 {
+		t.Errorf("resume BEye = %g, want BInit 24e6", got)
+	}
+	if c.Overscan() != OFixed {
+		t.Errorf("resume overscan = %g, want re-warm %g", c.Overscan(), OFixed)
+	}
+	for i := 1; i <= 50; i++ {
+		tickAt := resumeMs + float64(i)*100
+		c.NoteAlive(tickAt)
+		c.Tick10Hz(tickAt, 200e6, 7, 0, false)
+		if got := c.BEye(); got != 24e6 {
+			t.Fatalf("post-resume tick %d: B = %g, want 24e6", i, got)
+		}
+	}
+}
+
 // ------------------------------------------------- 5. congestion 65 Mbps ---
 
 func TestCongestionBackoffAndRecovery(t *testing.T) {

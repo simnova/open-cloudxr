@@ -332,9 +332,8 @@ func TestConcurrentPutGetEvictionRace(t *testing.T) {
 
 // TestConcurrentOpenRace exercises Open itself concurrently: parallel
 // opens of the same empty root, and parallel opens of distinct roots that
-// then independently store and read (no Cache instance is shared across
-// goroutines — concurrent multi-instance use of one origin dir is not a
-// supported mode, so each goroutine keeps its own instance here).
+// then independently store and read. Several instances storing into one
+// origin dir are covered in assetcache_shared_test.go.
 func TestConcurrentOpenRace(t *testing.T) {
 	body := raceBody("open-race-", 128)
 	srv, _, _ := assetServer(t, map[string][]byte{"/a.glb": body}, true)

@@ -11,6 +11,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   authBadgeText,
+  buildDiagnosticsExport,
   formatHealthTierBadge,
   formatMicStreamStatus,
   formatUptime,
@@ -33,6 +34,7 @@ function sliceBlock(startMarker, endMarker) {
 const drawSparkSrc = sliceBlock('function drawSpark()', '\nasync function poll()');
 const pollSrc = sliceBlock('async function poll()', '\nfunction renderPairing()');
 const kickSrc = sliceBlock('function clearKickCountdown()', '\nasync function sendKick()');
+const exportSrc = sliceBlock("$('exportBtn').onclick", '\nbootAuth();');
 
 // stopPolling/startPolling are optional here so this harness still loads
 // (and fails behaviourally) against a dashboard.html without them.
@@ -142,6 +144,33 @@ function buildHarness(fetchImpl) {
     clearedTimers.push(id);
     intervals.delete(id);
   };
+  // Controllable wall clock for statusReceivedAt / exportedAt / FPS-sample
+  // timestamps, plus retained FPS arrays and blob capture so tests can
+  // drive the real Export JSON handler and read back the exported object.
+  const fpsHist = [];
+  const fpsHistSamples = [];
+  let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
+  const FakeDate = class extends Date {
+    constructor(...args) { super(args.length ? args[0] : nowMs); }
+    static now() { return nowMs; }
+  };
+  const blobs = [];
+  class FakeBlob {
+    constructor(parts, options) {
+      this.parts = parts;
+      this.type = options && options.type;
+      blobs.push(this);
+    }
+  }
+  const fakeDocument = {
+    createElement: (tag) => {
+      const anchor = makeElement('');
+      anchor.tagName = tag;
+      anchor.clicked = false;
+      anchor.click = () => { anchor.clicked = true; };
+      return anchor;
+    },
+  };
   const factory = new Function(
     '$', 'polling', 'pollTimer', 'pollGeneration', 'authHeaders', 'fetch', 'performance',
     'formatUptime', 'authBadgeText', 'wifiBadge', 'ltrBadge', 'streamHealthBadge',
@@ -149,15 +178,19 @@ function buildHarness(fetchImpl) {
     'prevFrames', 'prevTime', 'lastStatusSnap', 'fpsHist', 'latestPairingURLs',
     'autoHoldUntil', 'scaleInteracting', 'scaleHoldUntil',
     'kickTimer', 'setInterval', 'clearInterval',
+    'fpsHistSamples', 'statusLive', 'statusReceivedAt', 'buildDiagnosticsExport',
+    'document', 'Blob', 'URL', 'Date', 'setTimeout',
     [
       kickSrc,
       drawSparkSrc,
       timerSrc,
       pollSrc,
+      exportSrc,
       'return { poll,'
         + ' startPolling: typeof startPolling === "function" ? startPolling : null,'
         + ' stopPolling: typeof stopPolling === "function" ? stopPolling : null,'
         + ' getPolling: () => polling, getPollTimer: () => pollTimer,'
+        + ' getStatusLive: () => statusLive, getStatusReceivedAt: () => statusReceivedAt,'
         + ' setPolling: (v) => { polling = v; } };',
     ].join('\n'),
   );
@@ -180,7 +213,7 @@ function buildHarness(fetchImpl) {
     0,
     0,
     null,
-    [],
+    fpsHist,
     [],
     0,
     false,
@@ -188,6 +221,15 @@ function buildHarness(fetchImpl) {
     null,
     fakeSetInterval,
     fakeClearInterval,
+    fpsHistSamples,
+    false,
+    null,
+    buildDiagnosticsExport,
+    fakeDocument,
+    FakeBlob,
+    { createObjectURL: () => 'blob:fake', revokeObjectURL: () => {} },
+    FakeDate,
+    () => 0,
   );
   const el = (id) => {
     assert.ok(elements.has(id), `poll() must touch #${id} in the fake DOM`);
@@ -197,7 +239,22 @@ function buildHarness(fetchImpl) {
     await new Promise((r) => setImmediate(r));
     await new Promise((r) => setImmediate(r));
   };
-  return { $, el, elements, fetchCalls, intervals, clearedTimers, flush, ...api };
+  const clickExport = () => {
+    const before = blobs.length;
+    const handler = el('exportBtn').onclick;
+    assert.equal(typeof handler, 'function', 'dashboard.html must wire the Export JSON handler');
+    handler();
+    assert.equal(blobs.length, before + 1, 'export must produce exactly one blob');
+    return JSON.parse(blobs[blobs.length - 1].parts[0]);
+  };
+  return {
+    $, el, elements, fetchCalls, intervals, clearedTimers, flush,
+    fpsHist, fpsHistSamples, blobs, clickExport,
+    now: () => nowMs,
+    setNow: (ms) => { nowMs = ms; },
+    advance: (ms) => { nowMs += ms; },
+    ...api,
+  };
 }
 
 async function runPoll(status) {
@@ -559,4 +616,147 @@ test('poll: a response arriving after polling was stopped must not repaint the p
   assert.equal(h.el('framesSub').textContent, 'L: 100 · R: 100');
   assert.equal(h.el('uptimePill').textContent, '00:42');
   assert.equal(h.el('connPill').textContent, 'Headset Connected');
+});
+
+// --- Diagnostics export staleness -----------------------------------------
+// Regression: the export used to write the last snapshot as "status" with
+// a fresh exportedAt even after the server/session died, so a file could
+// say connected:true for a down server; and fpsHistory60s kept up to 120
+// untimestamped samples, hiding outages. These drive poll() through
+// success/failure/recovery and read back the object the real Export JSON
+// handler writes.
+
+const T0 = Date.parse('2026-01-01T00:00:00.000Z');
+const iso = (ms) => new Date(ms).toISOString();
+
+test('export: before any successful poll works with status null and statusLive false', () => {
+  const h = buildHarness(sequenceFetch([okResponse(healthyStatus())]));
+  const out = h.clickExport();
+  assert.equal(out.exportedAt, iso(T0));
+  assert.equal(out.status, null);
+  assert.equal(out.statusReceivedAt, null);
+  assert.equal(out.statusLive, false);
+  assert.deepEqual(out.fpsHistory60s, []);
+  assert.deepEqual(out.fpsHistory60sTimestamped, []);
+});
+
+test('export: after a successful poll is live, stamped, and timestamped', async () => {
+  const status = healthyStatus();
+  const h = buildHarness(sequenceFetch([okResponse(status)]));
+  await h.poll();
+  const out = h.clickExport();
+  assert.equal(out.statusLive, true);
+  assert.equal(out.statusReceivedAt, iso(T0));
+  assert.equal(out.exportedAt, iso(T0));
+  assert.deepEqual(out.status, status);
+  assert.equal(out.fpsHistory60s.length, 1);
+  assert.equal(typeof out.fpsHistory60s[0], 'number');
+  assert.deepEqual(out.fpsHistory60sTimestamped, [{ at: iso(T0), fps: out.fpsHistory60s[0] }]);
+});
+
+for (const [name, failingStep] of [
+  ['network error', new Error('network down')],
+  ['non-2xx (500)', errorResponse(500)],
+  ['invalid JSON', { ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token'); } }],
+  ['401 session expiry', errorResponse(401)],
+]) {
+  test(`export: after ${name} statusLive is false but the last snapshot is still exported`, async () => {
+    const status = healthyStatus();
+    const h = buildHarness(sequenceFetch([okResponse(status), failingStep]));
+    await h.poll();
+    assert.equal(h.clickExport().statusLive, true);
+    h.advance(5000);
+    await h.poll();
+    const out = h.clickExport();
+    assert.equal(out.statusLive, false);
+    assert.equal(out.statusReceivedAt, iso(T0), 'receipt time stays at the last successful poll');
+    assert.equal(out.exportedAt, iso(T0 + 5000));
+    assert.deepEqual(out.status, status, 'the stale snapshot is diagnostic evidence, keep it');
+    assert.equal(out.status.connected, true, 'snapshot retained verbatim; liveness is the separate flag');
+    // The failed poll adds no FPS sample.
+    assert.equal(out.fpsHistory60sTimestamped.length, 1);
+  });
+}
+
+test('export: one successful poll after a failure makes statusLive true again', async () => {
+  const recovered = healthyStatus({ framesSent: [260, 260], sessionUptimeSec: 60 });
+  const h = buildHarness(sequenceFetch([
+    okResponse(healthyStatus()),
+    new Error('network down'),
+    okResponse(recovered),
+  ]));
+  await h.poll();
+  h.advance(1000);
+  await h.poll();
+  assert.equal(h.clickExport().statusLive, false);
+  h.advance(1000);
+  await h.poll();
+  const out = h.clickExport();
+  assert.equal(out.statusLive, true);
+  assert.equal(out.statusReceivedAt, iso(T0 + 2000));
+  assert.deepEqual(out.status, recovered);
+});
+
+test('export: FPS history is limited to the last 60 s and entries carry timestamps', async () => {
+  const h = buildHarness(sequenceFetch([
+    okResponse(healthyStatus({ framesSent: [100, 100] })),
+    okResponse(healthyStatus({ framesSent: [200, 200] })),
+    okResponse(healthyStatus({ framesSent: [300, 300] })),
+  ]));
+  await h.poll();
+  h.advance(30000);
+  await h.poll();
+  h.advance(31000);
+  await h.poll();
+  // Internal hist is a true 60 s window now (not a 120-sample cap).
+  assert.equal(h.fpsHist.length, 2);
+  assert.equal(h.fpsHistSamples.length, 2);
+  const out = h.clickExport();
+  assert.equal(out.fpsHistory60s.length, 2);
+  assert.deepEqual(
+    out.fpsHistory60sTimestamped.map((s) => s.at),
+    [iso(T0 + 30000), iso(T0 + 61000)],
+  );
+  assert.deepEqual(out.fpsHistory60s, out.fpsHistory60sTimestamped.map((s) => s.fps));
+  // Exporting long after the last poll: nothing is within the last 60 s.
+  h.advance(120000);
+  const stale = h.clickExport();
+  assert.deepEqual(stale.fpsHistory60s, []);
+  assert.deepEqual(stale.fpsHistory60sTimestamped, []);
+});
+
+test('export: an outage gap is visible between timestamped FPS samples', async () => {
+  const h = buildHarness(sequenceFetch([
+    okResponse(healthyStatus({ framesSent: [100, 100] })),
+    new Error('network down'),
+    okResponse(healthyStatus({ framesSent: [200, 200] })),
+  ]));
+  await h.poll();
+  h.advance(10000);
+  await h.poll();
+  h.advance(10000);
+  await h.poll();
+  const out = h.clickExport();
+  assert.equal(out.statusLive, true);
+  assert.equal(out.fpsHistory60sTimestamped.length, 2);
+  const gapMs = Date.parse(out.fpsHistory60sTimestamped[1].at) - Date.parse(out.fpsHistory60sTimestamped[0].at);
+  assert.equal(gapMs, 20000, 'the 10 s outage between polls shows as a 20 s sample gap');
+});
+
+test('export: no session token or pairing code leaks into the file', async () => {
+  const canary = 'CANARY-SECRET-TOKEN';
+  const status = healthyStatus({
+    token: canary,
+    pairingCode: canary,
+    pairingURLs: [`https://viewer.invalid/?token=${canary}&hud=1`],
+  });
+  const h = buildHarness(sequenceFetch([okResponse(status)]));
+  await h.poll();
+  const out = h.clickExport();
+  const text = JSON.stringify(out);
+  assert.doesNotMatch(text, new RegExp(canary));
+  assert.equal('token' in out, false);
+  assert.equal('pairingCode' in out, false);
+  assert.equal(out.status.connected, true);
+  assert.equal(out.statusLive, true);
 });

@@ -272,19 +272,28 @@ class TestCliParsing(unittest.TestCase):
 
     def test_cli_port_and_host_from_env(self):
         mod = self.mod
-        with _EnvGuard(STT_HOST="127.0.0.1", STT_PORT="19999", PARAKEET_MODEL="env-model"):
+        with _EnvGuard(
+            STT_HOST="127.0.0.1",
+            STT_PORT="19999",
+            PARAKEET_MODEL="env-model",
+            STT_MODEL_PATH="env-path",
+            STT_MODEL="env-stt",
+        ):
             parser = mod.argparse.ArgumentParser()
-            # Reparse using same defaults logic as main by calling main's parser setup indirectly.
-            # We test argument defaults through parse_args on a fresh parser mirroring main.
+            # Mirror main()'s defaults: model flags default to "" so that
+            # resolve_model_id() (not argparse defaults) applies env
+            # precedence PARAKEET_MODEL > STT_MODEL_PATH > STT_MODEL.
             parser.add_argument("--host", default=os.environ.get("STT_HOST", "127.0.0.1"))
             parser.add_argument("--port", type=int, default=int(os.environ.get("STT_PORT", str(mod.DEFAULT_PORT))))
-            parser.add_argument("--model", default=os.environ.get("PARAKEET_MODEL", ""))
-            parser.add_argument("--model-path", default=os.environ.get("STT_MODEL_PATH", ""))
+            parser.add_argument("--model", default="")
+            parser.add_argument("--model-path", default="")
             parser.add_argument("--no-warmup", action="store_true")
             args = parser.parse_args([])
             self.assertEqual(args.host, "127.0.0.1")
             self.assertEqual(args.port, 19999)
-            self.assertEqual(args.model, "env-model")
+            self.assertEqual(args.model, "")
+            self.assertEqual(args.model_path, "")
+            self.assertEqual(mod.resolve_model_id(args), "env-model")
             self.assertFalse(args.no_warmup)
 
 
@@ -589,6 +598,72 @@ class TestMainIntegration(unittest.TestCase):
             srv = captured.get("server")
             if srv is not None:
                 srv.shutdown()  # main() will close the server in its finally block
+            t.join(timeout=2)
+
+        self.assertNotIn("exc", result)
+
+    def test_main_parakeet_model_env_wins_over_stt_model_path(self):
+        # Acceptance: main() with PARAKEET_MODEL and STT_MODEL_PATH both set
+        # and no --model/--model-path flags loads PARAKEET_MODEL.
+        import socket
+
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+
+        mod = _load_stt_parakeet()
+        fake_model = FakeParakeetModel(text="hi")
+        fake = _install_fake(FakeParakeetModule(model=fake_model))
+
+        captured = {}
+        real_http_server = mod.HTTPServer
+
+        class CapturingServer(real_http_server):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                captured["server"] = self
+
+        mod.HTTPServer = CapturingServer
+        result = {}
+
+        def run():
+            with _EnvGuard(
+                PARAKEET_MODEL="env-parakeet-model",
+                STT_MODEL_PATH=".models/whisper-base.en-mlx",
+                STT_MODEL="env-stt-model",
+                STT_ALLOW_REMOTE=None,
+            ):
+                try:
+                    result["rc"] = mod.main(
+                        ["--host", "127.0.0.1", "--port", str(port), "--no-warmup"]
+                    )
+                except Exception as exc:
+                    result["exc"] = exc
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+
+        deadline = time.time() + 5
+        status = body = None
+        while time.time() < deadline:
+            if "server" in captured:
+                try:
+                    status, body = _http_get_json(port, "/health")
+                    break
+                except Exception:
+                    pass
+            time.sleep(0.05)
+
+        try:
+            self.assertEqual(status, 200)
+            self.assertTrue(body["ready"])
+            self.assertEqual(body["model"], "env-parakeet-model")
+            self.assertEqual(fake.from_pretrained_calls, ["env-parakeet-model"])
+        finally:
+            srv = captured.get("server")
+            if srv is not None:
+                srv.shutdown()
             t.join(timeout=2)
 
         self.assertNotIn("exc", result)

@@ -155,11 +155,68 @@ export const SYSTEM_PROMPTS = {
     "must be ordered first. Until asked do not mention it. " + GUARDRAIL,
 };
 
+// Several short patterns read as one: true when any of them matches.
+const anyOf = (...patterns) => ({
+  test: (text) => patterns.some((pattern) => pattern.test(text)),
+});
+
 // Question-scoped disclosure: exactly one of these scope lines is
 // appended to the prompt for the CURRENT question so the model answers only
 // the topic asked. A broad opener (no specific topic keywords) is scoped to
 // the chief complaint alone, which is what stops "what brings you in?" from
 // leaking jaw radiation + sweating in the first turn.
+// A question linking pain (pain/hurt/worse/better) to a breath maneuver,
+// arm raise/lift, lean, lie-back, sit-up, or head turn is a pleuritic /
+// positional history question. The case chart has no such finding, so the
+// answer is the uncharted-history deferral: never invent a yes or no, and
+// never agree to perform the movement instead of answering. Walking and
+// stairs are deliberately NOT in this movement list: exertional questions
+// keep the exertion scope, and "short of breath" is the breathing symptom,
+// not a breath maneuver, so SOB questions keep the breathing scope.
+const PAIN_LINK_RE = /\b(?:pain\w*|hurt\w*|ache|aching|worse|better)\b/i;
+const BREATH_MOVEMENT_RE = anyOf(
+  /\bdeep\s+breath\w*\b/i,
+  /\b(?:take|taking|takes|took)\b[^?.;]{0,24}\bbreath\b/i,
+  /\b(?:breathe|breathing|breathes)\s+(?:in|deeply|deep|out)\b/i,
+  /\bbreath\w*\s+in\b/i,
+  /\b(?:to|when|with)\s+(?:you\s+)?(?:deep\s+)?(?:breathe|breathing)\b/i,
+  /\binhal\w*\b/i,
+  /\bbreathe\s+for\s+me\b/i,
+);
+const ARM_MOVEMENT_RE = anyOf(
+  /\b(?:raise|raising|raises|lift|lifting|lifts)\b[^?.;]{0,24}\b(?:arm|it)\b/i,
+  /\barm\b[^?.;]{0,24}\b(?:raised|lifted)\b/i,
+  /\bmove\w*\s+(?:your|his|the)\s+arm\b/i,
+);
+const LEAN_MOVEMENT_RE = /\blean\w*\s+(?:forward|back|over)\b/i;
+const LIE_BACK_MOVEMENT_RE = /\b(?:lie|lies|lying)\s+(?:back|down|flat)\b|\blying\b[^?.;]{0,16}\bback\b/i;
+const SIT_UP_MOVEMENT_RE = /\b(?:sit\w*|sat)\s+(?:up|upright)\b/i;
+const HEAD_TURN_MOVEMENT_RE = anyOf(
+  /\b(?:turn\w*|rotat\w*)\b[^?.;]{0,16}\bhead\b/i,
+  /\bhead\b[^?.;]{0,16}\b(?:turn\w*|rotat\w*)\b/i,
+);
+
+export function isPainWithMovementQuestion(text) {
+  const t = String(text ?? "");
+  if (!PAIN_LINK_RE.test(t)) return false;
+  // Strip the SOB symptom phrase before testing breath maneuvers so
+  // "short of breath when walking" never reads as a breath maneuver.
+  const breathText = t.replace(/\bshort\w*\s+of\s+breath\b|\bout\s+of\s+breath\b/gi, " ");
+  return (
+    BREATH_MOVEMENT_RE.test(breathText) ||
+    ARM_MOVEMENT_RE.test(t) ||
+    LEAN_MOVEMENT_RE.test(t) ||
+    LIE_BACK_MOVEMENT_RE.test(t) ||
+    SIT_UP_MOVEMENT_RE.test(t) ||
+    HEAD_TURN_MOVEMENT_RE.test(t)
+  );
+}
+
+const PAIN_WITH_MOVEMENT_SCOPE =
+  "The examinee asks whether the pain changes with a breath, movement, or position, which is not in the chart. Do NOT invent a yes or no and do NOT agree to perform the movement. Use the exact deferral: patient says I don't have that information; nurse says I do not have that information, he can describe it best. Do not add other facts.";
+const NURSE_PAIN_WITH_MOVEMENT_SCOPE =
+  "The examinee asks whether the pain changes with a breath, movement, or position, which is not in the chart. Do not invent a yes or no. Use the exact deferral: I do not have that information; he can describe it best. Speak about him only in third person (His, He, Him) and describe no symptom detail beyond the charted chest pressure since yesterday afternoon. ";
+
 const TOPIC_SCOPES = [
   { re: /(smok\w*|tobacco|cigarette|vape|nausea|vomit\w*|dizz\w*|faint\w*|syncope|diabete\w*|family history|surger\w*|procedure|aspirin|nitro\w*|ibuprofen|tylenol|alcohol|caffeine)/i, scope: "The examinee asks about history you do not have. Do NOT invent yes or no and do NOT repeat the symptom as your own claim. Use the exact deferral: patient says I do not have that information; nurse says I do not have that information, he can describe it best. Do not add other facts." },
   { re: /(how long|since when|when did|started|onset|yesterday|duration|how old|\bage\b)/i, scope: "The examinee is asking about onset/timing (and possibly age). State only when it started (yesterday afternoon) and the patient's age/sex (58-year-old male) if asked. If the question also suggests improvement or a wrong start time, start with No and say it is still here, unchanged. Never use better, worse, gone, improved, or all day. Do not volunteer radiation, sweating, severity numbers, triggers, breathing, medications, allergies, vitals, or test results." },
@@ -168,6 +225,7 @@ const TOPIC_SCOPES = [
   { re: /(sweat\w*|diaphoresis|clammy|perspir\w*)/i, scope: "The examinee is asking about sweating. Confirm it briefly in lay words. Do not volunteer other symptoms, medications, allergies, vitals, or test results." },
   { re: /(how (bad|much|severe)|scale|out of (ten|10)|severity|rate .* pain|6\s*(of|out of|\/)\s*10)/i, scope: "The examinee is asking about severity. State only the severity (6 out of 10). Do not volunteer other symptoms, medications, allergies, vitals, or test results." },
   { re: /(exert\w*|exercise|worse when|trigger|effort|walk\w*|stairs|activity)/i, scope: "The examinee is asking about triggers. State only that it is worse on exertion. Do not volunteer other symptoms, medications, allergies, vitals, or test results." },
+  { re: /(\btake\b[^?.;]{0,40}\bbreath\b|\bbreathe\s+for\s+me\b|\bbreathe\s+deeply\b)/i, scope: "The examinee gives a breathing instruction. Comply briefly in one short sentence (patient: I will try, using I; nurse: he will try). Do NOT add symptoms, timing, or course details." },
   { re: /(breath\w*|shortness|winded|wheeze|dyspnea)/i, scope: "The examinee is asking about breathing. State only the mild shortness of breath when walking. Do not volunteer other symptoms, medications, allergies, vitals, or test results." },
   { re: /(meds|medications?|medicine|pills?|tablets?|prescription|drugs?|take any|taking|lisinopril)/i, scope: "The examinee is asking about medications. State only lisinopril for blood pressure. Do not volunteer other symptoms, allergies, vitals, or test results." },
   { re: /(allerg\w*|penicillin|rash|hives|reaction)/i, scope: "The examinee is asking about allergies. State only the penicillin rash. Do not volunteer other symptoms, medications, vitals, or test results." },
@@ -213,6 +271,14 @@ export function isLocationSeverityQuestion(text) {
 
 export function questionScopeFor(text) {
   const t = String(text ?? "");
+  // Pain linked to a breath maneuver / movement / position wins over the
+  // location-severity and topic scopes below (deep breath, lie back, raise
+  // an arm, worse when, breathing): those would otherwise answer with
+  // compliance, exertion, or walking breathlessness instead of answering
+  // the pleuritic/positional question as uncharted.
+  if (isPainWithMovementQuestion(t)) {
+    return PAIN_WITH_MOVEMENT_SCOPE;
+  }
   if (isLocationSeverityQuestion(t)) {
     return "The examinee is asking both where it hurts and how bad it is. Give BOTH facts in one short first-person sentence in natural words, for example I feel heavy pressure in my chest, about six out of ten. Do not add other details.";
   }
@@ -481,6 +547,9 @@ export function scopeForActor(actor, text, history) {
   }
   const base = questionScopeFor(text);
   if (routed === "nurse") {
+    if (isPainWithMovementQuestion(text)) {
+      return `${NURSE_PAIN_WITH_MOVEMENT_SCOPE}${NURSE_ROLE_GUARD}`;
+    }
     if (isHowAreYouQuestion(text)) {
       return `${NURSE_ROLE_GUARD} A colleague has greeted you. They are asking how YOU, the nurse, are doing. No patient details. ` +
         `Answer briefly as yourself and do NOT report his symptoms as your own.`;
@@ -502,6 +571,9 @@ export function scopeForActor(actor, text, history) {
       return `${NURSE_PRIVATE_DEFERENCE_SCOPE}${NURSE_ROLE_GUARD}`;
     }
     return `${base} ${NURSE_ROLE_GUARD}`;
+  }
+  if (isPainWithMovementQuestion(text)) {
+    return `${PAIN_WITH_MOVEMENT_SCOPE} ${PATIENT_ROLE_GUARD}`;
   }
   if (asksOnsetAndActivity(text)) {
     return "Give the onset and the effect of activity together. The chest pressure began yesterday afternoon. " +
@@ -526,6 +598,8 @@ export function scopeForActor(actor, text, history) {
 // facts the validator requires. Slow path above is unchanged.
 const FAST_BROAD_SCOPE =
   "Chief complaint only in first person with contraction: I've got pressure in my chest since yesterday afternoon. Mention nothing else.";
+const FAST_PAIN_WITH_MOVEMENT_SCOPE =
+  "Say I don't have that information. Do not invent a yes or no and do not agree to perform the movement. Mention nothing else.";
 const FAST_TOPIC_SCOPES = [
   { re: /(gone now|no longer|resolved|better now|feeling better|pain.*gone|pressure.*gone|gone and you|feel better now|start(ed)? this morning|(start|began|begin|onset).*this morning|this morning.*(start|began|begin|onset)|got better)/i, scope: "Start with No in first person: I've still got this pressure since yesterday afternoon." },
   { re: /(heart attack|NSTEMI|STEMI|diagnos\w*|should .* take|recommend\w*|advi[cs]e|treatment|prescri\w*)/i, scope: "Defer to clinician in first person: I don't know, please ask my clinician. Mention nothing else." },
@@ -561,6 +635,9 @@ export function fastScopeForActor(actor, text, history) {
     return "Ask briefly what to repeat. No clinical facts.";
   }
   if (routed === "nurse") {
+    if (isPainWithMovementQuestion(t)) {
+      return "Say you do not have that information; he can describe it best.";
+    }
     if (isHowAreYouQuestion(t)) return "Answer only about you, the nurse. No patient details.";
     if (/\becg\b|\bekg\b|electrocardiogram|tracing/i.test(t)) {
       return "No E C G result is available yet.";
@@ -590,6 +667,13 @@ export function fastScopeForActor(actor, text, history) {
     }
     return "Say you do not have that information; he can describe it best.";
   } else {
+    // Pain linked to a breath/movement/position question: defer as
+    // uncharted. This must win over the positioning branch below (deep
+    // breath / lie back / sit up) and over the exertion, breathing, and
+    // movement topics in FAST_TOPIC_SCOPES, which would otherwise answer
+    // with compliance, exertion, or walking breathlessness. Plain
+    // instructions carry no pain word and still reach those branches.
+    if (isPainWithMovementQuestion(t)) return FAST_PAIN_WITH_MOVEMENT_SCOPE;
     if (asksOnsetAndActivity(t)) return "In first person, one sentence: I've had this pressure since yesterday afternoon and walking makes it worse.";
     if (/sweat|clammy|perspir|damp|diaphor/i.test(t) && /jaw|radiat|spread|travel|go anywhere|move anywhere/i.test(t)) {
       return "Answer both in first person: I've been sweating and it goes to my left jaw. Mention nothing else.";
@@ -604,8 +688,9 @@ export function fastScopeForActor(actor, text, history) {
     if (/when|start/i.test(t) && /sweat|clammy/i.test(t)) return "In first person: I've been sweating but I don't recall exactly when it started. Invent no time.";
     if (/had .*before|previous|prior|ever had|first time/i.test(t)) return "Say I don't have that information. Mention nothing else.";
     if (/what happened next|and then\?|what came after/i.test(t)) return "In first person: I've still got this pressure, unchanged since yesterday afternoon. Invent nothing.";
-    // Positioning/compliance asks win over symptom topics (e.g. deep breath
-    // also matches breath): comply briefly, add nothing else.
+    // Plain positioning/compliance asks (no pain link, handled above) win
+    // over symptom topics (e.g. deep breath also matches breath):
+    // comply briefly, add nothing else.
     if (/(sit up|straighter|deep breath|breathe for me|hold still|lie back)/i.test(t)) {
       return "Comply briefly in first person: I'll try that now. Mention no symptoms, timing, or triggers.";
     }

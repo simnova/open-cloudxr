@@ -26,7 +26,7 @@ func PartInUse(path string) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		locked, err := tryLockPartFileNB(f)
+		locked, err := tryLockFile(f)
 		if err != nil {
 			_ = f.Close()
 			return false, err
@@ -39,21 +39,11 @@ func PartInUse(path string) (bool, error) {
 		// was replaced while we worked and now names a different file
 		// than the one we locked. Only trust the answer when the locked
 		// file is still the file at path; otherwise look again.
-		same := partFileIsAt(f, path)
+		same := isFileAt(f, path)
 		_ = f.Close()
 		if same {
 			return false, nil
 		}
 	}
 	return false, errors.New("assetcache: partial file kept being replaced while checking its lock")
-}
-
-// partFileIsAt reports whether path still names the open file f.
-func partFileIsAt(f *os.File, path string) bool {
-	opened, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	current, err := os.Lstat(path)
-	return err == nil && os.SameFile(opened, current)
 }

@@ -337,3 +337,125 @@ func TestCaptureLawTurnaroundAndSameSignDecel(t *testing.T) {
 		t.Fatalf("expected 0.85*newRate yaw reversal near +153 dps, got %.2f", law.smoothedYawDps)
 	}
 }
+
+// TestCaptureLawSnapTurnAndTeleportDoNotInflateRate covers OUT-STREAM-06: a
+// discontinuous pose (snap turn, teleport, or long gap) must not leave a
+// stale smoothedRateDps behind, because Apply() feeds max(|yaw|, rate) into
+// overscan and one snap would otherwise soften the picture for ~2 s.
+func TestCaptureLawSnapTurnAndTeleportDoNotInflateRate(t *testing.T) {
+	proj := questAsymProj()
+	t0 := time.Unix(1000, 0)
+	const dtMs = 1000.0 / 90.0
+	const snapYawRad = 30.0 * math.Pi / 180.0
+
+	assertStillFloor := func(t *testing.T, law *CaptureLaw, pose [16]float32, phase string) {
+		t.Helper()
+		dec := law.Apply(pose, proj, pose, proj, 0)
+		if math.Abs(float64(dec.Overscan[0])-1.12) > 1e-4 || math.Abs(float64(dec.Overscan[1])-1.12) > 1e-4 {
+			t.Fatalf("%s: expected still-head overscan 1.12/1.12, got %.3f/%.3f (rate %.1f dps)",
+				phase, dec.Overscan[0], dec.Overscan[1], law.SmoothedRateDps())
+		}
+	}
+	seedStill := func(t *testing.T) CaptureLaw {
+		t.Helper()
+		var law CaptureLaw
+		for i := 0; i < 10; i++ {
+			ts := float64(i) * dtMs
+			p := makePoseMatrix(0, 1.6, 0, 0, 0, 0)
+			law.ObservePose(p, ts, t0.Add(time.Duration(ts*float64(time.Millisecond))))
+		}
+		if law.SmoothedRateDps() != 0 {
+			t.Fatalf("still head: expected rate 0, got %.1f dps", law.SmoothedRateDps())
+		}
+		assertStillFloor(t, &law, makePoseMatrix(0, 1.6, 0, 0, 0, 0), "still head")
+		return law
+	}
+
+	t.Run("snap turn", func(t *testing.T) {
+		law := seedStill(t)
+		// One-frame 30 deg yaw step (viewer snap-turn default) at 90 Hz,
+		// then still at the new orientation for ~1 s.
+		ts := 10 * dtMs
+		pSnap := makePoseMatrix(0, 1.6, 0, snapYawRad, 0, 0)
+		law.ObservePose(pSnap, ts, t0.Add(time.Duration(ts*float64(time.Millisecond))))
+		if law.SmoothedRateDps() != 0 {
+			t.Fatalf("snap turn: expected rate 0 right after the step, got %.1f dps", law.SmoothedRateDps())
+		}
+		assertStillFloor(t, &law, pSnap, "snap frame")
+		for i := 11; i < 101; i++ {
+			ts := float64(i) * dtMs
+			p := makePoseMatrix(0, 1.6, 0, snapYawRad, 0, 0)
+			law.ObservePose(p, ts, t0.Add(time.Duration(ts*float64(time.Millisecond))))
+			if law.SmoothedRateDps() != 0 {
+				t.Fatalf("frame %d after snap: expected rate 0, got %.1f dps", i, law.SmoothedRateDps())
+			}
+			dec := law.Apply(p, proj, p, proj, 0)
+			if math.Abs(float64(dec.Overscan[0])-1.12) > 1e-4 || math.Abs(float64(dec.Overscan[1])-1.12) > 1e-4 {
+				t.Fatalf("frame %d after snap: expected still-head overscan 1.12/1.12, got %.3f/%.3f", i, dec.Overscan[0], dec.Overscan[1])
+			}
+		}
+	})
+
+	t.Run("teleport jump with yaw step", func(t *testing.T) {
+		law := seedStill(t)
+		// One-frame 0.55 m jump (over the 0.50 m guard) combined with a yaw step.
+		ts := 10 * dtMs
+		pJump := makePoseMatrix(0.55, 1.6, 0, snapYawRad, 0, 0)
+		law.ObservePose(pJump, ts, t0.Add(time.Duration(ts*float64(time.Millisecond))))
+		if law.SmoothedRateDps() != 0 {
+			t.Fatalf("teleport jump: expected rate 0 right after the jump, got %.1f dps", law.SmoothedRateDps())
+		}
+		assertStillFloor(t, &law, pJump, "jump frame")
+		for i := 11; i < 101; i++ {
+			ts := float64(i) * dtMs
+			p := makePoseMatrix(0.55, 1.6, 0, snapYawRad, 0, 0)
+			law.ObservePose(p, ts, t0.Add(time.Duration(ts*float64(time.Millisecond))))
+			if law.SmoothedRateDps() != 0 {
+				t.Fatalf("frame %d after jump: expected rate 0, got %.1f dps", i, law.SmoothedRateDps())
+			}
+			dec := law.Apply(p, proj, p, proj, 0)
+			if math.Abs(float64(dec.Overscan[0])-1.12) > 1e-4 || math.Abs(float64(dec.Overscan[1])-1.12) > 1e-4 {
+				t.Fatalf("frame %d after jump: expected still-head overscan 1.12/1.12, got %.3f/%.3f", i, dec.Overscan[0], dec.Overscan[1])
+			}
+		}
+	})
+
+	t.Run("pose gap after fast turn", func(t *testing.T) {
+		var law CaptureLaw
+		// Steady fast yaw so smoothedRateDps is well above zero before the gap.
+		const yawRateDps = 300.0
+		for i := 0; i < 10; i++ {
+			ts := float64(i) * dtMs
+			yawRad := yawRateDps * (ts / 1000.0) * (math.Pi / 180.0)
+			p := makePoseMatrix(0, 1.6, 0, yawRad, 0, 0)
+			law.ObservePose(p, ts, t0.Add(time.Duration(ts*float64(time.Millisecond))))
+		}
+		if law.SmoothedRateDps() <= 0 {
+			t.Fatalf("setup: expected positive rate after fast turn, got %.1f dps", law.SmoothedRateDps())
+		}
+		// 300 ms pose gap (>= 0.25 s branch): rate must be cleared. Any
+		// already-held overscan is allowed to decay normally, so only the
+		// rate is asserted here.
+		tsAfter := 9*dtMs + 300.0
+		yawAfter := yawRateDps * (tsAfter / 1000.0) * (math.Pi / 180.0)
+		pAfter := makePoseMatrix(0, 1.6, 0, yawAfter, 0, 0)
+		law.ObservePose(pAfter, tsAfter, t0.Add(time.Duration(tsAfter*float64(time.Millisecond))))
+		if law.SmoothedRateDps() != 0 {
+			t.Fatalf("pose gap: expected rate 0 after >=0.25s gap, got %.1f dps", law.SmoothedRateDps())
+		}
+	})
+
+	t.Run("no allocation in ObservePose or Apply", func(t *testing.T) {
+		law := seedStill(t)
+		pose := makePoseMatrix(0, 1.6, 0, 0, 0, 0)
+		tsAlloc := 10 * dtMs
+		allocs := testing.AllocsPerRun(100, func() {
+			tsAlloc += dtMs
+			law.ObservePose(pose, tsAlloc, t0.Add(time.Duration(tsAlloc*float64(time.Millisecond))))
+			_ = law.Apply(pose, proj, pose, proj, 0)
+		})
+		if allocs != 0 {
+			t.Fatalf("expected 0 allocs in ObservePose+Apply, got %.0f allocs/run", allocs)
+		}
+	})
+}

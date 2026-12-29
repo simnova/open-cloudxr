@@ -1194,10 +1194,41 @@ export class Q72Viewer {
     this.keyHvcc[1].clear();
     this.pingAt.clear();
     this._resetMicInflight(); // stale mic write settles must not touch the rebound transport
+    // Server restart: the new server renumbers audio seqs, haptic seqs and
+    // video epochs from low values, so stale downlink counters would drop
+    // its first packets/pulses/keys. Reset only that sequence state here
+    // (rebind only): the AudioContext, worklet, mic and XR session stay
+    // live, and the within-connection reorder guards are untouched.
     try {
-      this.asm._setNeedKey(performance.now());
+      this.audio?.resetDownlinkSequenceState?.();
     } catch {
-      this.asm.needKey = true;
+      /* noop */
+    }
+    this.lastHapticSeq = [0, 0];
+    // Replace the main-thread assembler (the worker path already gets a
+    // fresh one): its old epoch would refuse the restarted server's keys
+    // as stale-epoch, and _setNeedKey does not clear the epoch. Close any
+    // VideoFrames it still holds exactly once, keep the same options, and
+    // leave the fresh assembler demanding a key.
+    try {
+      const oldAsm = this.asm;
+      for (const slot of oldAsm?.slots ?? []) {
+        try {
+          slot?.closeAll?.();
+        } catch {
+          /* noop */
+        }
+      }
+      this.asm = new StereoAssembler({
+        holdMs: Number.isFinite(oldAsm?.holdMs) ? oldAsm.holdMs : 140,
+        encodeHoldMs: Number.isFinite(oldAsm?.encodeHoldMs) ? oldAsm.encodeHoldMs : 300,
+      });
+    } catch {
+      try {
+        this.asm.needKey = true;
+      } catch {
+        /* noop */
+      }
     }
   }
 

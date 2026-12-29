@@ -6,6 +6,8 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- `prefetch` and `serve --url` can use the same asset cache at the same time. Changes to the cache now happen under a cross-process file lock and re-read `index.json` first. Before, opening the cache deleted the other process's running downloads, and one cache hit could drop every asset the other process had stored. If the lock is unavailable, assets load from the network.
+- The Linux/Windows ffmpeg encoder no longer loses its last frames when a session closes. Output still in the pipe when ffmpeg exited could be dropped or cut short.
 - `serve --ltr-recovery` no longer repairs a loss from a frame that a later key frame made unusable. Viewer acknowledgements from before a key frame are now dropped; until a new one arrives, a loss requests a key frame.
 - `POST /api/trace/save` accepts only a plain `.jsonl`/`.jsonl.gz` file name inside the snapshot directory (400 otherwise, 409 if it exists) and enforces the viewer Origin check (403), so API callers can no longer choose an arbitrary host path to overwrite; malformed JSON is 400.
 - The Linux/Windows encoder (ffmpeg and synthetic) now delivers access units with 4-byte length prefixes, as `EncodedFrame.AU` documents and the viewer's hvcC-configured decoder expects. It used to send Annex-B start codes. VPS/SPS/PPS are now only in the hvcC, not repeated in key access units.
@@ -14,6 +16,7 @@ All notable changes to `opencloudxr` are documented here. The format follows
 - The bridge token no longer appears in the log when the host page prints its WebSocket URL to the console.
 - A new headset session starts at the operator bitrate ceiling and stays there when its first feedback arrives. After a congested session, a takeover or quick reconnect used to jump to the ceiling and then fall back to the old session's rate.
 - `serve --system-audio` no longer keeps up to 341 ms of extra delay after startup or a host stall. The reader skips to recent audio, with a 2 ms fade, when more than 40 ms is queued (59.7 ms for 1024-frame device buffers, more for larger ones), and a full capture ring now drops the oldest audio instead of the newest.
+- `serve` renews its certificate without a restart. The 7-day pinned certificate is replaced 24 hours before expiry, and a changed `--cert`/`--key` pair is loaded within a minute. A missing, mismatched, or expired replacement logs a warning and the current certificate stays in use.
 - The Metal scene loader rejects `.cxrscene` files whose header counts need more bytes than the file has, with `rc=-21` and both sizes in the log. A corrupt texture count (2^29 or more) used to kill the process with SIGTRAP.
 - The Metal scene loader rejects `.cxrscene` files with no vertices or no indices, and draws with `indexCount` 0, with `rc=-21` instead of aborting in zero-length buffer creation or in `drawIndexedPrimitives`.
 - The Metal scene loader rejects `.cxrscene` textures wider or taller than Metal's 16384 limit with `rc=-21` instead of aborting the process in texture creation.

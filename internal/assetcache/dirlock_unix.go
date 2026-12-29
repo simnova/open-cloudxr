@@ -8,11 +8,9 @@ import (
 	"syscall"
 )
 
-// tryLockPartFileNB takes an exclusive flock on f without waiting and
-// reports whether it got it. Closing f releases the lock. This mirrors the
-// lock a live download holds on its .part file, so a would-block answer
-// means a download is streaming into f right now.
-func tryLockPartFileNB(f *os.File) (bool, error) {
+// tryLockFile takes an exclusive lock on f without waiting and reports
+// whether it got it. Closing f releases the lock.
+func tryLockFile(f *os.File) (bool, error) {
 	for {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		switch {
