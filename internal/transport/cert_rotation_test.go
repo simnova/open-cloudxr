@@ -301,6 +301,81 @@ func TestCertRotation_CAReloadsFromDisk(t *testing.T) {
 	}
 }
 
+func TestCertRotation_CAWarnsOnceNearExpiryAndOnExpiry(t *testing.T) {
+	base := time.Now()
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	firstNotAfter := base.Add(30 * 24 * time.Hour)
+	rotationWritePair(t, certPath, keyPath, base.Add(-time.Hour), firstNotAfter)
+
+	clock := &rotationClock{}
+	clock.Set(base) // 30 days remain: no warning yet.
+	log := &rotationLog{}
+	_ = startPhase9Server(t, ServerConfig{
+		CertFile: certPath, KeyFile: keyPath, certCheckInterval: 2 * time.Millisecond,
+		certClock: clock.Now,
+		Logger:    slog.New(slog.NewTextHandler(log, nil)),
+	})
+
+	const nearWarning = "expires within 7 days"
+	const expiredWarning = "server certificate expired"
+	time.Sleep(30 * time.Millisecond)
+	if strings.Contains(log.String(), nearWarning) || strings.Contains(log.String(), expiredWarning) {
+		t.Fatalf("warned with 30 days remaining:\n%s", log.String())
+	}
+
+	// Entering the last 7 days warns once, not on every check.
+	clock.Set(firstNotAfter.Add(-3 * 24 * time.Hour))
+	rotationWait(t, "the near-expiry warning", func() bool { return strings.Contains(log.String(), nearWarning) })
+	time.Sleep(30 * time.Millisecond)
+	if n := strings.Count(log.String(), nearWarning); n != 1 {
+		t.Fatalf("logged %d near-expiry warnings, want 1:\n%s", n, log.String())
+	}
+	if n := strings.Count(log.String(), expiredWarning); n != 0 {
+		t.Fatalf("logged %d expired warnings before expiry, want 0", n)
+	}
+
+	// Expiring warns once more.
+	clock.Set(firstNotAfter.Add(time.Hour))
+	rotationWait(t, "the expired warning", func() bool { return strings.Contains(log.String(), expiredWarning) })
+	time.Sleep(30 * time.Millisecond)
+	if n := strings.Count(log.String(), expiredWarning); n != 1 {
+		t.Fatalf("logged %d expired warnings, want 1:\n%s", n, log.String())
+	}
+	if n := strings.Count(log.String(), nearWarning); n != 1 {
+		t.Fatalf("logged %d near-expiry warnings after expiry, want 1", n)
+	}
+
+	// A replacement pair re-arms the warnings for the new certificate.
+	replacementNow := firstNotAfter.Add(time.Hour)
+	secondNotAfter := replacementNow.Add(90 * 24 * time.Hour)
+	rotationWritePair(t, certPath, keyPath, replacementNow.Add(-time.Hour), secondNotAfter)
+	rotationWait(t, "the reload", func() bool { return strings.Contains(log.String(), "reloaded from disk") })
+	time.Sleep(30 * time.Millisecond)
+	if n := strings.Count(log.String(), nearWarning); n != 1 {
+		t.Fatalf("replacement with 90 days remaining warned early, near count = %d", n)
+	}
+	clock.Set(secondNotAfter.Add(-3 * 24 * time.Hour))
+	rotationWait(t, "the second near-expiry warning", func() bool {
+		return strings.Count(log.String(), nearWarning) == 2
+	})
+	time.Sleep(30 * time.Millisecond)
+	if n := strings.Count(log.String(), expiredWarning); n != 1 {
+		t.Fatalf("logged %d expired warnings for the replacement, want 1", n)
+	}
+
+	keyPEM, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(keyPEM)), "\n") {
+		if strings.Contains(log.String(), line) {
+			t.Fatal("log contains key material")
+		}
+	}
+}
+
 func TestCertRotation_LoopStopsOnShutdown(t *testing.T) {
 	srv, err := NewServer(ServerConfig{HTTPAddr: "127.0.0.1:0", WTAddr: "127.0.0.1:0", certCheckInterval: time.Millisecond})
 	if err != nil {

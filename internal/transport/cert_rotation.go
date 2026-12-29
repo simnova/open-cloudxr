@@ -2,7 +2,9 @@ package transport
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -18,6 +20,10 @@ const (
 	// defaultCertCheckInterval is short so that a host waking from sleep, and a
 	// replaced --cert/--key pair, are both handled promptly.
 	defaultCertCheckInterval = time.Minute
+	// certExpiryWarnWithin matches the expiry window 'opencloudxr doctor'
+	// warns about: a CA certificate with less than this remaining gets one
+	// warning while serving, and one more once it has expired.
+	certExpiryWarnWithin = 7 * 24 * time.Hour
 )
 
 // mintLANCert mints a pinned certificate covering the current LAN addresses.
@@ -70,7 +76,11 @@ func (s *Server) certRenewalLoop() {
 func (s *Server) refreshCert(now time.Time) error {
 	cur := s.cert.Load()
 	if cur.CATrusted {
-		return s.reloadCACert(cur, now)
+		err := s.reloadCACert(cur, now)
+		// Warn about the certificate still being served (the replacement on
+		// success, the previous one otherwise), even when reloading failed.
+		s.warnActiveCAExpiry(now)
+		return err
 	}
 	if now.Before(cur.NotAfter.Add(-certRenewBefore)) {
 		return nil
@@ -103,4 +113,51 @@ func (s *Server) reloadCACert(cur *EphemeralCert, now time.Time) error {
 	s.cert.Store(next)
 	s.log.Info("server certificate reloaded from disk", "notAfter", next.NotAfter)
 	return nil
+}
+
+// warnActiveCAExpiry logs one warning when the active CA certificate enters
+// its last certExpiryWarnWithin and one when it has expired, not on every
+// check. The warnings re-arm when a different certificate becomes active, so
+// a replacement pair that is itself expiring soon warns again. Only the
+// public certificate expiry is logged; no key material.
+func (s *Server) warnActiveCAExpiry(now time.Time) {
+	cur := s.cert.Load()
+	if cur == nil || !cur.CATrusted || cur.NotAfter.IsZero() || s.log == nil {
+		return
+	}
+	expired := now.After(cur.NotAfter)
+	remaining := cur.NotAfter.Sub(now)
+	id := activeCAIdentity(cur)
+
+	s.certExpiryMu.Lock()
+	if id != s.certExpiryID {
+		s.certExpiryID = id
+		s.certExpiryNearWarned = false
+		s.certExpiryExpiredWarned = false
+	}
+	var msg string
+	switch {
+	case expired && !s.certExpiryExpiredWarned:
+		s.certExpiryExpiredWarned = true
+		msg = "server certificate expired; renew the --cert/--key pair"
+	case !expired && remaining < certExpiryWarnWithin && !s.certExpiryNearWarned:
+		s.certExpiryNearWarned = true
+		msg = "server certificate expires within 7 days; renew the --cert/--key pair"
+	}
+	s.certExpiryMu.Unlock()
+
+	if msg != "" {
+		s.log.Warn(msg, "notAfter", cur.NotAfter)
+	}
+}
+
+// activeCAIdentity identifies a certificate for expiry-warning dedupe by the
+// SHA-256 of its public leaf DER (never logged), falling back to NotAfter for
+// certificates built without a DER chain.
+func activeCAIdentity(cert *EphemeralCert) string {
+	if len(cert.TLSCert.Certificate) > 0 && len(cert.TLSCert.Certificate[0]) > 0 {
+		sum := sha256.Sum256(cert.TLSCert.Certificate[0])
+		return hex.EncodeToString(sum[:])
+	}
+	return cert.NotAfter.Format(time.RFC3339Nano)
 }
