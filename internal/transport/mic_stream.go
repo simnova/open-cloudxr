@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Mic-stream subscriber limits and rates. The registry is bounded so a
@@ -36,7 +37,27 @@ const (
 
 	micStreamRate48k = 48000
 	micStreamRate16k = 16000
+
+	// defaultMicStreamAuthRecheckInterval bounds how long a stream opened
+	// with a browser session may keep flowing after that session is logged
+	// out or expires (acceptance: ends within 2s).
+	defaultMicStreamAuthRecheckInterval = time.Second
 )
+
+// micStreamAuthRecheckIntervalNanos overrides the credential recheck
+// interval (in nanoseconds) for tests: zero means
+// defaultMicStreamAuthRecheckInterval. It is atomic so a test storing a
+// shorter interval never races with streaming handlers loading it.
+// Handlers read it once when the stream opens, so tests should store the
+// value before opening a stream.
+var micStreamAuthRecheckIntervalNanos atomic.Int64
+
+func micStreamAuthRecheckDuration() time.Duration {
+	if ns := micStreamAuthRecheckIntervalNanos.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return defaultMicStreamAuthRecheckInterval
+}
 
 var (
 	errMicStreamFull    = errors.New("transport: mic stream subscriber limit reached")
@@ -365,6 +386,9 @@ func (s *Server) publishQ72MToMicStream(hdr AudioHeader, payload []byte, muted b
 // The viewer Origin allowlist is enforced whenever an Origin
 // header is present (403, also empty). Rates other than 16000/48000 are
 // 400; methods other than GET are 405; a full subscriber registry is 503.
+// While streaming, checkToken(r) is re-run about every second (ticker when
+// idle, deadline check on each chunk when busy): a cookie session that is
+// logged out or expires ends the stream instead of flowing on.
 func (s *Server) handleMicStream(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
 	if s.tokenSet && s.authLimiter != nil && s.authLimiter.blocked(ip) {
@@ -428,6 +452,28 @@ func (s *Server) handleMicStream(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush() // headers reach the STT client immediately
 	}
 
+	// Periodic credential recheck: the gate at handler entry is not
+	// enough for a never-ending stream -- a browser session can be logged
+	// out (POST /api/auth/logout) or expire while audio keeps flowing, and
+	// logout must stop the audio, not just block new requests. Re-running
+	// checkToken(r) covers every carrier uniformly: a logged-out/expired
+	// ocx_session cookie now fails, while Bearer / X-OpenCloudXR-Token /
+	// ?token= credentials (and no-token servers, where checkToken is
+	// always true) keep passing. Skipped entirely when no token is
+	// configured. The ticker covers the idle case; the per-chunk deadline
+	// check below covers the busy case, where Go's random select could
+	// otherwise repeatedly pick the ever-ready audio channel over the
+	// ticker and delay the recheck indefinitely.
+	var authTick <-chan time.Time
+	var recheckInterval time.Duration
+	lastAuthCheck := time.Now() // the entry gate just checked
+	if s.tokenSet {
+		recheckInterval = micStreamAuthRecheckDuration()
+		ticker := time.NewTicker(recheckInterval)
+		defer ticker.Stop()
+		authTick = ticker.C
+	}
+
 	var serverDone <-chan struct{}
 	if s.ctx != nil {
 		serverDone = s.ctx.Done()
@@ -439,12 +485,23 @@ func (s *Server) handleMicStream(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-serverDone:
 			return
+		case <-authTick:
+			if !s.checkToken(r) {
+				return // session logged out/expired; deferred Unsubscribe frees the slot
+			}
+			lastAuthCheck = time.Now()
 		case chunk, ok := <-sub.ch:
 			if !ok { // hub closed (server shutdown)
 				return
 			}
 			if len(chunk) == 0 {
 				continue
+			}
+			if authTick != nil && time.Since(lastAuthCheck) >= recheckInterval {
+				if !s.checkToken(r) {
+					return // logged out/expired: end before writing this chunk
+				}
+				lastAuthCheck = time.Now()
 			}
 			// The hub lock is NOT held here: Publish only ever touches the
 			// channel under the lock, and this Write/Flush runs lock-free.
