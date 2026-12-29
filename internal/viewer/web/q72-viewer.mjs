@@ -2119,7 +2119,10 @@ export class Q72Viewer {
       dec.decode(new EncodedVideoChunk({ type: chunkType, timestamp: ts, duration: 11111, data: h._au }));
     } catch (e) {
       map.delete(ts);
-      this._setNeedKeyFrom(now); // this eye's reference chain is broken
+      // This eye's reference chain is broken: accept nothing but a paired key,
+      // so an LTR refresh cannot cancel the request.
+      this.configured[h.eye] = false;
+      this._setNeedKeyFrom(now);
       this.dropLog(`decode submit failed eye=${h.eye}: ${e.message}`);
     }
     return true;

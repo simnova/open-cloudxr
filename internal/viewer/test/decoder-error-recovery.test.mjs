@@ -227,6 +227,28 @@ for (const [name, make] of Object.entries(PATHS)) {
       assert.equal(pairs(), 7);
     });
 
+    for (const ltrEye of [0, 1]) {
+      test(`${label}: LTR refresh on eye ${ltrEye} cannot hide a decode() throw`, () => {
+        const { target, stream, pairs, reportedNeedKey, first } = healthy();
+        const { seq } = stream;
+        FakeVideoDecoder.failDecode = 1;
+        stream.send(eye, seq + 1, seq, 1, false);
+        assert.equal(target.asm.needKey, true);
+        const decoded = first.decoded.length;
+        const prev = ltrEye === eye ? seq + 1 : seq;
+        stream.send(ltrEye, prev + 1, prev, 1, false, { isLtrRefresh: true });
+        stream.send(eye, seq + 2, seq + 1, 1, false);
+        assert.equal(first.decoded.length, decoded, "nothing decodes on the broken chain");
+        assert.equal(target.asm.needKey, true);
+        assert.equal(reportedNeedKey(), true);
+        const before = pairs();
+        stream.idr(2);
+        stream.deltas(2, 2);
+        assert.equal(pairs(), before + 3);
+        assert.equal(FakeVideoDecoder.all.length, 2, "an open decoder is reconfigured, not replaced");
+      });
+    }
+
     test(`${label}: late callbacks from the replaced decoder are inert`, () => {
       const { target, stream, pairs, first } = healthy();
       first.fail();
