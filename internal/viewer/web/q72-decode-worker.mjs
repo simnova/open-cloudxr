@@ -490,16 +490,12 @@ export class DecodeWorkerEngine {
           didReconfigure = true;
         }
       } catch (e) {
+        // The assembler cleared needKey when it paired this key: demand another
+        // one. The replacement decoder is made lazily by that key, so repeated
+        // failures cost at most one decoder per IDR.
         this.pendingDecode[h.eye].clear();
-        try {
-          this.decoders[h.eye]?.reset();
-        } catch {
-          try {
-            this.makeDecoder(h.eye);
-          } catch {
-            /* noop */
-          }
-        }
+        this._discardDecoder(h.eye);
+        this._setNeedKeyFrom(now);
         this.configured[h.eye] = false;
         this.configCodec[h.eye] = null;
         this.configHvcc[h.eye] = null;
@@ -514,7 +510,14 @@ export class DecodeWorkerEngine {
       this.keyHvcc[h.eye].delete(h.poseSeq);
       if (didReconfigure) this._postEvent("reconfigured", { eye: h.eye, codec });
     }
-    if (!this.configured[h.eye]) return true; // await paired key; counted via needKey
+    if (!this.configured[h.eye]) {
+      // Await a paired key, and make sure one is actually being requested.
+      if (!this.asm.needKey) {
+        this._setNeedKeyFrom(now);
+        this._postEvent("needkey");
+      }
+      return true;
+    }
     const dec = this._ensureDecoder(h.eye);
     if (!dec) {
       this._postEvent("drop", {
@@ -544,6 +547,10 @@ export class DecodeWorkerEngine {
       dec.decode(new EncodedVideoChunk({ type: chunkType, timestamp: ts, duration: 11111, data: h._au }));
     } catch (e) {
       map.delete(ts);
+      // This eye's reference chain is broken: accept nothing but a paired key,
+      // so an LTR refresh cannot cancel the request.
+      this.configured[h.eye] = false;
+      this._setNeedKeyFrom(now);
       this._postEvent("drop", {
         eye: h.eye,
         poseSeq: h.poseSeq,
@@ -569,8 +576,22 @@ export class DecodeWorkerEngine {
         dec = new VideoDecoder({
           // Key output.timestamp (µs integer poseSeq) -> header; bounded map, so
           // concurrent decodes never overwrite each other's identity.
-          output: (frame) => this._onDecoded(eye, frame),
-          error: (e) => this._onDecoderError(eye, e),
+          // Callbacks from a decoder that has since been replaced are inert.
+          output: (frame) => {
+            if (this.decoders[eye] === dec) {
+              this._onDecoded(eye, frame);
+              return;
+            }
+            this.orphanOutputs++;
+            try {
+              frame.close();
+            } catch {
+              /* noop */
+            }
+          },
+          error: (e) => {
+            if (this.decoders[eye] === dec) this._onDecoderError(eye, e);
+          },
         });
       }
     } catch {
@@ -584,23 +605,31 @@ export class DecodeWorkerEngine {
   }
 
   _ensureDecoder(eye) {
-    return this.decoders[eye] || this.makeDecoder(eye);
+    const dec = this.decoders[eye];
+    return dec && dec.state !== "closed" ? dec : this.makeDecoder(eye);
+  }
+
+  // Detach first so any callback fired by close() is already stale.
+  _discardDecoder(eye) {
+    const dec = this.decoders[eye];
+    this.decoders[eye] = null;
+    try {
+      dec?.close();
+    } catch {
+      /* already closed */
+    }
   }
 
   _onDecoderError(eye, e) {
-    // Reset without orphaned callbacks: drop flight map, mark unconfigured,
-    // demand key. The decoder instance stays valid after error per WebCodecs
-    // (error callback != closed); reset clears queues deterministically.
+    // Drop flight map, mark unconfigured, demand key. Per WebCodecs the decoder
+    // is already closed when its error callback fires and can never be reused:
+    // discard it here; the next paired key creates and configures a new one.
     this.pendingDecode[eye].clear();
     this.configured[eye] = false;
     this.configCodec[eye] = null;
     this.configHvcc[eye] = null;
     this._setNeedKey();
-    try {
-      this.decoders[eye]?.reset();
-    } catch {
-      /* recreate lazily on next key */
-    }
+    this._discardDecoder(eye);
     this._postEvent("decoder-error", {
       eye,
       message: `decoder${eye} error ${e && e.message ? e.message : e}; needKey (flight cleared)`,

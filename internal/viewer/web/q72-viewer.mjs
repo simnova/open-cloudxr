@@ -1299,8 +1299,22 @@ export class Q72Viewer {
     const dec = new VideoDecoder({
       // Key output.timestamp (µs integer poseSeq) -> header; bounded map, so
       // concurrent decodes never overwrite each other's identity.
-      output: (frame) => this.onDecoded(eye, frame),
-      error: (e) => this.onDecoderError(eye, e),
+      // Callbacks from a decoder that has since been replaced are inert.
+      output: (frame) => {
+        if (this.decoders[eye] === dec) {
+          this.onDecoded(eye, frame);
+          return;
+        }
+        this.orphanOutputs++;
+        try {
+          frame.close();
+        } catch {
+          /* noop */
+        }
+      },
+      error: (e) => {
+        if (this.decoders[eye] === dec) this.onDecoderError(eye, e);
+      },
     });
     this.decoders[eye] = dec;
     this.configured[eye] = false;
@@ -1308,10 +1322,40 @@ export class Q72Viewer {
     this.configHvcc[eye] = null;
   }
 
+  _ensureDecoder(eye) {
+    const dec = this.decoders[eye];
+    if (dec && dec.state !== "closed") return;
+    if (this._transportClosed || this._stopping) return; // torn down: a late key must not revive decoding
+    try {
+      this.makeDecoder(eye);
+    } catch {
+      this.decoders[eye] = null; // configure below fails and re-requests a key
+    }
+  }
+
+  // Detach first so any callback fired by close() is already stale.
+  _discardDecoder(eye) {
+    const dec = this.decoders[eye];
+    this.decoders[eye] = null;
+    try {
+      dec?.close();
+    } catch {
+      /* already closed */
+    }
+  }
+
+  _setNeedKeyFrom(nowMs) {
+    try {
+      this.asm._setNeedKey(nowMs);
+    } catch {
+      this.asm.needKey = true;
+    }
+  }
+
   onDecoderError(eye, e) {
-    // Reset without orphaned callbacks: drop flight map, mark unconfigured,
-    // demand key. The decoder instance stays valid after error per WebCodecs
-    // (error callback != closed); reset clears queues deterministically.
+    // Drop flight map, mark unconfigured, demand key. Per WebCodecs the decoder
+    // is already closed when its error callback fires and can never be reused:
+    // discard it here; the next paired key creates and configures a new one.
     this.pendingDecode[eye].clear();
     this.configured[eye] = false;
     this.configCodec[eye] = null;
@@ -1321,11 +1365,7 @@ export class Q72Viewer {
     } catch {
       this.asm.needKey = true;
     }
-    try {
-      this.decoders[eye].reset();
-    } catch {
-      /* recreate lazily on next key */
-    }
+    this._discardDecoder(eye);
     this.log(`decoder${eye} error ${e && e.message ? e.message : e}; needKey (flight cleared)`);
   }
 
@@ -2041,6 +2081,7 @@ export class Q72Viewer {
         this.dropLog(`drop key: bad hvcC (${e.message})`);
         return true;
       }
+      this._ensureDecoder(h.eye);
       try {
         if (
           !this.configured[h.eye] ||
@@ -2059,17 +2100,14 @@ export class Q72Viewer {
           this.configHvcc[h.eye] = hvcc.slice();
           this.reconfigs++;
         }
-      } catch (_e) {
+      } catch (e) {
+        // The assembler cleared needKey when it paired this key: demand another
+        // one. The replacement decoder is made lazily by that key, so repeated
+        // failures cost at most one decoder per IDR.
         this.pendingDecode[h.eye].clear();
-        try {
-          this.decoders[h.eye].reset();
-        } catch {
-          try {
-            this.makeDecoder(h.eye);
-          } catch {
-            /* noop */
-          }
-        }
+        this._discardDecoder(h.eye);
+        this._setNeedKeyFrom(now);
+        this.dropLog(`drop key eye=${h.eye}: configure failed (${(e && e.message) || e})`);
         this.configured[h.eye] = false;
         this.configCodec[h.eye] = null;
         this.configHvcc[h.eye] = null;
@@ -2077,7 +2115,11 @@ export class Q72Viewer {
       }
       this.keyHvcc[h.eye].delete(h.poseSeq);
     }
-    if (!this.configured[h.eye]) return true; // await paired key; counted via needKey
+    if (!this.configured[h.eye]) {
+      // Await a paired key, and make sure one is actually being requested.
+      this._setNeedKeyFrom(now);
+      return true;
+    }
     const dec = this.decoders[h.eye];
     if (dec && typeof dec.decodeQueueSize === "number" && dec.decodeQueueSize >= PENDING_CAP) {
       try {
@@ -2105,6 +2147,10 @@ export class Q72Viewer {
       dec.decode(new EncodedVideoChunk({ type: chunkType, timestamp: ts, duration: 11111, data: h._au }));
     } catch (e) {
       map.delete(ts);
+      // This eye's reference chain is broken: accept nothing but a paired key,
+      // so an LTR refresh cannot cancel the request.
+      this.configured[h.eye] = false;
+      this._setNeedKeyFrom(now);
       this.dropLog(`decode submit failed eye=${h.eye}: ${e.message}`);
     }
     return true;
