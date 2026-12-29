@@ -28,6 +28,11 @@
 //     origin status falls back to normal (non-cache) loading by the caller.
 //   - Total stored bytes per origin are capped; least-recently-used entries
 //     are evicted to respect the cap.
+//   - Several processes may share one directory (serve and prefetch do by
+//     default). index.json is the truth: every change re-reads it, applies
+//     and writes back under a cross-process lock (see dirlock.go), so no
+//     process overwrites or brings back what another one changed. If the
+//     lock cannot be taken, callers fall back to the network.
 package assetcache
 
 import (
@@ -147,7 +152,16 @@ type Cache struct {
 	maxBytes int64
 	client   *http.Client
 
-	mu    sync.Mutex
+	// lockSem admits one goroutine at a time to the directory lock and
+	// guards lastUnlock. See dirlock.go for the lock order.
+	lockSem    chan struct{}
+	lastUnlock time.Time
+
+	mu sync.Mutex
+	// index is this process's copy of index.json as of its last locked
+	// access. Its LastUsed times may be newer than those on disk. The map
+	// is replaced by update; it is edited in place only when the directory
+	// lock is unavailable.
 	index map[string]Entry
 
 	// validated holds per-URL verified/revalidated stamps (guarded by
@@ -221,9 +235,10 @@ func canonicalOrigin(rawURL string) (string, error) {
 
 // Open opens (creating if needed) the persistent cache for originURL under
 // root. Leftover partial downloads (*.part) from an interrupted run are
-// removed, a corrupt index is set aside and rebuilt empty, entries whose
-// files vanished are dropped, orphaned blob files are swept, and the size
-// cap is enforced.
+// removed (but not those another process is still writing), a corrupt index is
+// set aside and rebuilt empty, entries whose files vanished are dropped,
+// orphaned blob files are swept, and the size cap is enforced. Open fails if
+// the directory cannot be locked or its index cannot be read.
 func Open(root, originURL string, opts Options) (*Cache, error) {
 	if strings.TrimSpace(root) == "" {
 		return nil, errors.New("assetcache: cache root is empty")
@@ -257,7 +272,7 @@ func Open(root, originURL string, opts Options) (*Cache, error) {
 		}
 	}
 	dir := filepath.Join(root, name)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err = os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("assetcache: create cache dir: %w", err)
 	}
 	c := &Cache{
@@ -266,21 +281,26 @@ func Open(root, originURL string, opts Options) (*Cache, error) {
 		origin:    origin,
 		maxBytes:  maxBytes,
 		client:    client,
+		lockSem:   make(chan struct{}, 1),
 		index:     map[string]Entry{},
 		validated: map[string]validityStamp{},
 	}
-	c.cleanupLeftovers()
-	c.loadIndex()
-	c.sweepOrphans()
-	changed := c.pruneMissingFiles()
-	c.mu.Lock()
-	if c.evictLocked() {
-		changed = true
+	var loaded map[string]Entry
+	err = c.update(lockWait, func(tx *indexTx) error {
+		c.cleanupLeftovers()
+		pruned := c.pruneMissingFiles(tx.index)
+		evicted := c.evict(tx.index)
+		tx.changed = pruned || evicted
+		tx.sweep = true
+		loaded = tx.index
+		return nil
+	})
+	if errors.Is(err, errWriteIndex) {
+		// For example a full disk: the entries can still be served.
+		c.index = loaded
+	} else if err != nil {
+		return nil, err
 	}
-	if changed {
-		_ = c.persistLocked()
-	}
-	c.mu.Unlock()
 	return c, nil
 }
 
@@ -329,7 +349,8 @@ func (c *Cache) Snapshot() Stats {
 }
 
 // cleanupLeftovers removes partial-download and index temp files left by an
-// interrupted previous run.
+// interrupted run. The caller must hold the directory lock: index temp files
+// exist only under it, so any found here are abandoned.
 func (c *Cache) cleanupLeftovers() {
 	entries, err := os.ReadDir(c.dir)
 	if err != nil {
@@ -337,36 +358,143 @@ func (c *Cache) cleanupLeftovers() {
 	}
 	for _, en := range entries {
 		name := en.Name()
-		if strings.HasSuffix(name, ".part") || strings.HasPrefix(name, "index-") && strings.HasSuffix(name, ".tmp") {
-			_ = os.Remove(filepath.Join(c.dir, name))
+		p := filepath.Join(c.dir, name)
+		switch {
+		case !en.Type().IsRegular():
+		case strings.HasSuffix(name, ".part"):
+			removeAbandonedPart(p)
+		case strings.HasPrefix(name, "index-") && strings.HasSuffix(name, ".tmp"):
+			_ = os.Remove(p)
 		}
 	}
 }
 
-// loadIndex reads index.json into memory. A missing index means an empty
-// cache; a corrupt index is renamed aside and the cache starts empty.
-func (c *Cache) loadIndex() {
+// indexTx is one locked change to the index. The function passed to update
+// edits index and sets changed.
+type indexTx struct {
+	index   map[string]Entry
+	changed bool
+	added   string // blob file this change put in the directory, if any
+	sweep   bool   // also delete blobs left unreferenced by earlier runs
+}
+
+// errWriteIndex marks an update that failed only in writing index.json.
+var errWriteIndex = errors.New("assetcache: write index")
+
+// update runs fn on the current on-disk index under the directory lock,
+// writes the result back if fn changed it, makes it this process's index and
+// deletes the blobs it no longer references. fn must be quick (no network, no
+// blob hashing) and must not take the directory lock. If update returns an
+// error, neither index.json nor the in-memory index has changed. The caller
+// must not hold c.mu.
+func (c *Cache) update(wait time.Duration, fn func(*indexTx) error) error {
+	unlock, err := c.lockDir(wait)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	idx, err := c.readIndex()
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.mergeLastUsedLocked(idx)
+	c.mu.Unlock()
+
+	before := referencedFiles(idx)
+	tx := &indexTx{index: idx}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if tx.changed {
+		if err := c.writeIndex(tx.index); err != nil {
+			if tx.added != "" && !before[tx.added] {
+				c.removeBlob(tx.added)
+			}
+			return fmt.Errorf("%w: %w", errWriteIndex, err)
+		}
+	}
+
+	c.mu.Lock()
+	c.mergeLastUsedLocked(tx.index)
+	c.index = tx.index
+	for u := range c.validated {
+		if _, ok := c.index[u]; !ok {
+			delete(c.validated, u)
+		}
+	}
+	after := referencedFiles(tx.index)
+	c.mu.Unlock()
+
+	// Delete blobs last, so index.json never names a deleted one.
+	if tx.added != "" {
+		before[tx.added] = true
+	}
+	for file := range before {
+		if !after[file] {
+			c.removeBlob(file)
+		}
+	}
+	if tx.sweep {
+		c.sweepOrphans(after)
+	}
+	return nil
+}
+
+// mergeLastUsedLocked copies LastUsed times that are newer in memory than in
+// idx. Nothing else is merged: an entry missing from idx was deleted. The
+// caller must hold c.mu.
+func (c *Cache) mergeLastUsedLocked(idx map[string]Entry) {
+	for u, e := range idx {
+		if m, ok := c.index[u]; ok && m.SHA256 == e.SHA256 && m.LastUsed.After(e.LastUsed) {
+			e.LastUsed = m.LastUsed
+			idx[u] = e
+		}
+	}
+}
+
+func referencedFiles(idx map[string]Entry) map[string]bool {
+	files := make(map[string]bool, len(idx))
+	for _, e := range idx {
+		files[e.File] = true
+	}
+	return files
+}
+
+// removeBlob deletes a blob file. An index entry with any other file name is
+// malformed and must not make us delete that file.
+func (c *Cache) removeBlob(file string) {
+	if isBlobFileName(file) {
+		_ = os.Remove(filepath.Join(c.dir, file))
+	}
+}
+
+// readIndex reads index.json. A missing index means an empty cache; a corrupt
+// one is renamed aside and the cache starts empty. Any other failure is an
+// error: treating it as empty would discard every entry. The caller must hold
+// the directory lock.
+func (c *Cache) readIndex() (map[string]Entry, error) {
 	p := filepath.Join(c.dir, indexFileName)
 	raw, err := os.ReadFile(p) //nolint:gosec // own cache dir, index file we wrote
+	if errors.Is(err, fs.ErrNotExist) {
+		return map[string]Entry{}, nil
+	}
 	if err != nil {
-		return
+		return nil, fmt.Errorf("assetcache: read index: %w", err)
 	}
 	var idx map[string]Entry
 	if err := json.Unmarshal(raw, &idx); err != nil || idx == nil {
 		bad := p + fmt.Sprintf(".corrupt-%d", time.Now().Unix())
 		_ = os.Rename(p, bad)
-		return
+		return map[string]Entry{}, nil
 	}
-	c.index = idx
+	return idx, nil
 }
 
 // sweepOrphans deletes blob files (64-hex content-addressed names) that are
-// not referenced by the index. Unknown files are left alone.
-func (c *Cache) sweepOrphans() {
-	referenced := make(map[string]bool, len(c.index))
-	for _, e := range c.index {
-		referenced[e.File] = true
-	}
+// not in referenced. Unknown files are left alone. The caller must hold the
+// directory lock.
+func (c *Cache) sweepOrphans(referenced map[string]bool) {
 	entries, err := os.ReadDir(c.dir)
 	if err != nil {
 		return
@@ -394,24 +522,24 @@ func isBlobFileName(name string) bool {
 	return true
 }
 
-// pruneMissingFiles drops index entries whose blob is missing or has the
+// pruneMissingFiles drops idx entries whose blob is missing or has the
 // wrong size, and reports whether anything changed.
-func (c *Cache) pruneMissingFiles() bool {
+func (c *Cache) pruneMissingFiles(idx map[string]Entry) bool {
 	changed := false
-	for url, e := range c.index {
+	for url, e := range idx {
 		fi, err := os.Stat(filepath.Join(c.dir, e.File))
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() != e.Bytes {
-			delete(c.index, url)
+			delete(idx, url)
 			changed = true
 		}
 	}
 	return changed
 }
 
-// persistLocked writes the index atomically (temp file + fsync + rename).
-// The caller must hold c.mu.
-func (c *Cache) persistLocked() error {
-	raw, err := json.Marshal(c.index)
+// writeIndex writes index.json atomically (temp file + fsync + rename).
+// The caller must hold the directory lock.
+func (c *Cache) writeIndex(idx map[string]Entry) error {
+	raw, err := json.Marshal(idx)
 	if err != nil {
 		return err
 	}
@@ -442,46 +570,36 @@ func (c *Cache) persistLocked() error {
 	return nil
 }
 
-// evictLocked removes least-recently-used entries until the total indexed
-// bytes are within the cap. Returns true if anything was evicted.
-// The caller must hold c.mu.
-func (c *Cache) evictLocked() bool {
+// evict removes least-recently-used entries from idx until its total bytes are
+// within the cap. Returns true if anything was evicted. update deletes the
+// blobs no remaining entry references.
+func (c *Cache) evict(idx map[string]Entry) bool {
 	maxBytes := c.effectiveMaxBytes()
 	evicted := false
 	// An entry larger than the cap can never fit, however referenced: drop
 	// those first so one over-cap asset evicts no entry that does fit.
-	for url, e := range c.index {
+	for url, e := range idx {
 		if e.Bytes > maxBytes {
-			delete(c.index, url)
-			delete(c.validated, url)
-			if !c.fileReferencedLocked(e.File) {
-				_ = os.Remove(filepath.Join(c.dir, e.File))
-			}
+			delete(idx, url)
 			evicted = true
 		}
 	}
 	var total int64
-	for _, e := range c.index {
+	for _, e := range idx {
 		total += e.Bytes
 	}
-	for total > maxBytes && len(c.index) > 0 {
+	for total > maxBytes && len(idx) > 0 {
 		var victimURL string
 		var victim Entry
 		first := true
-		for u, e := range c.index {
+		for u, e := range idx {
 			if first || e.LastUsed.Before(victim.LastUsed) ||
 				(e.LastUsed.Equal(victim.LastUsed) && (e.StoredAt.Before(victim.StoredAt) ||
 					(e.StoredAt.Equal(victim.StoredAt) && u < victimURL))) {
 				victimURL, victim, first = u, e, false
 			}
 		}
-		delete(c.index, victimURL)
-		delete(c.validated, victimURL)
-		// The blob is content-addressed: another entry may reference
-		// the same file, in which case it must survive this eviction.
-		if !c.fileReferencedLocked(victim.File) {
-			_ = os.Remove(filepath.Join(c.dir, victim.File))
-		}
+		delete(idx, victimURL)
 		total -= victim.Bytes
 		evicted = true
 	}
@@ -655,17 +773,46 @@ func (c *Cache) Get(rawURL string) (Entry, []byte, bool) {
 		atomic.AddInt64(&c.stats.misses, 1)
 		return Entry{}, nil, false
 	}
-	c.mu.Lock()
-	if cur, present := c.index[rawURL]; present && cur.SHA256 == entry.SHA256 {
-		cur.LastUsed = time.Now()
-		c.index[rawURL] = cur
+	if cur, ok := c.editEntry(touchLockWait, rawURL, entry.SHA256, nil); ok {
 		entry = cur
-		c.markVerifiedLocked(rawURL, entry.SHA256)
-		_ = c.persistLocked()
+		c.markVerified(rawURL, entry.SHA256)
 	}
-	c.mu.Unlock()
 	atomic.AddInt64(&c.stats.hits, 1)
 	return entry, body, true
+}
+
+// editEntry sets LastUsed on the entry for rawURL if it still has wantSHA,
+// applies edit (may be nil) and persists it. It returns false if the entry
+// changed or vanished. If the index cannot be updated within wait, only the
+// in-memory entry is edited: a hit must not fail because another process holds
+// the lock, and LastUsed reaches the disk with the next change.
+func (c *Cache) editEntry(wait time.Duration, rawURL, wantSHA string, edit func(*Entry)) (Entry, bool) {
+	now := time.Now()
+	apply := func(idx map[string]Entry) (Entry, bool) {
+		cur, ok := idx[rawURL]
+		if !ok || cur.SHA256 != wantSHA {
+			return Entry{}, false
+		}
+		cur.LastUsed = now
+		if edit != nil {
+			edit(&cur)
+		}
+		idx[rawURL] = cur
+		return cur, true
+	}
+	var entry Entry
+	var ok bool
+	err := c.update(wait, func(tx *indexTx) error {
+		entry, ok = apply(tx.index)
+		tx.changed = ok
+		return nil
+	})
+	if err != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return apply(c.index)
+	}
+	return entry, ok
 }
 
 // VerifyEntry streams a blob file and verifies its size and sha256 without
@@ -676,6 +823,11 @@ func (c *Cache) VerifyEntry(entry Entry) error {
 	if !ok {
 		return fmt.Errorf("assetcache: cannot open blob %q for %q", entry.File, entry.URL)
 	}
+	return verifyBlob(entry, f)
+}
+
+// verifyBlob checks the content of entry's open blob file and closes it.
+func verifyBlob(entry Entry, f *os.File) error {
 	h := sha256.New()
 	n, copyErr := io.Copy(h, f)
 	closeErr := f.Close()
@@ -725,15 +877,10 @@ func (c *Cache) GetEntry(rawURL string) (Entry, bool) {
 			return Entry{}, false
 		}
 	}
-	c.mu.Lock()
-	if cur, present := c.index[rawURL]; present && cur.SHA256 == entry.SHA256 {
-		cur.LastUsed = time.Now()
-		c.index[rawURL] = cur
+	if cur, ok := c.editEntry(touchLockWait, rawURL, entry.SHA256, nil); ok {
 		entry = cur
-		c.markVerifiedLocked(rawURL, entry.SHA256)
-		_ = c.persistLocked()
+		c.markVerified(rawURL, entry.SHA256)
 	}
-	c.mu.Unlock()
 	atomic.AddInt64(&c.stats.hits, 1)
 	return entry, true
 }
@@ -920,114 +1067,123 @@ func (c *Cache) readVerified(entry Entry) ([]byte, error) {
 	return body, nil
 }
 
-// fileReferencedLocked reports whether any indexed entry still
-// references blob file. The caller must hold c.mu.
-func (c *Cache) fileReferencedLocked(file string) bool {
-	for _, e := range c.index {
-		if e.File == file {
-			return true
-		}
-	}
-	return false
-}
-
 // deleteEntry removes an entry (only if it still has the expected content
 // hash) together with its blob file when no remaining entry references
 // that blob, and persists the index. It reports whether the entry was
 // actually deleted.
 func (c *Cache) deleteEntry(rawURL, wantSHA string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.deleteEntryLocked(rawURL, wantSHA)
+	return c.deleteEntryIf(rawURL, wantSHA, func(Entry) bool { return true })
+}
+
+// deleteEntryIf is deleteEntry for an entry that also satisfies cond, which
+// is called under the directory lock. If the index cannot be updated, the
+// entry is dropped from memory only, so this process stops serving it.
+func (c *Cache) deleteEntryIf(rawURL, wantSHA string, cond func(Entry) bool) bool {
+	drop := func(idx map[string]Entry) bool {
+		e, ok := idx[rawURL]
+		if !ok || (wantSHA != "" && e.SHA256 != wantSHA) || !cond(e) {
+			return false
+		}
+		delete(idx, rawURL)
+		return true
+	}
+	deleted := false
+	err := c.update(lockWait, func(tx *indexTx) error {
+		deleted = drop(tx.index)
+		tx.changed = deleted
+		return nil
+	})
+	if err != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		deleted = drop(c.index)
+		if deleted {
+			delete(c.validated, rawURL)
+		}
+	}
+	return deleted
 }
 
 // deleteCorruptEntry is deleteEntry for a reader that failed to verify the
-// blob; true means a genuine integrity failure. The reader checked without
-// holding c.mu, so the blob may have been evicted and stored again since:
-// check it once more under the lock, where neither can happen, and keep a
-// healthy entry.
+// blob; true means a genuine integrity failure. The reader checked without a
+// lock, so the blob may have been evicted and stored again since: check it
+// once more and keep a healthy entry. Hashing happens before taking the
+// directory lock; under it, the entry is deleted only if the blob is missing,
+// has the wrong size, or is still the very file whose content was wrong.
 func (c *Cache) deleteCorruptEntry(rawURL, wantSHA string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if e, ok := c.index[rawURL]; ok && c.VerifyEntry(e) == nil {
+	entry, ok := c.EntryByURL(rawURL)
+	if !ok || entry.SHA256 != wantSHA {
 		return false
 	}
-	return c.deleteEntryLocked(rawURL, wantSHA)
-}
-
-// deleteEntryLocked is deleteEntry for a caller that holds c.mu.
-func (c *Cache) deleteEntryLocked(rawURL, wantSHA string) bool {
-	e, ok := c.index[rawURL]
-	if !ok || (wantSHA != "" && e.SHA256 != wantSHA) {
-		return false
+	var corrupt os.FileInfo
+	if f, opened := c.OpenBlob(entry); opened {
+		fi, err := f.Stat()
+		if verifyBlob(entry, f) == nil {
+			return false
+		}
+		if err == nil {
+			corrupt = fi
+		}
 	}
-	delete(c.index, rawURL)
-	delete(c.validated, rawURL)
-	if !c.fileReferencedLocked(e.File) {
-		_ = os.Remove(filepath.Join(c.dir, e.File))
-	}
-	_ = c.persistLocked()
-	return true
+	return c.deleteEntryIf(rawURL, wantSHA, func(e Entry) bool {
+		if !isBlobFileName(e.File) {
+			return true
+		}
+		fi, err := os.Stat(filepath.Join(c.dir, e.File))
+		if err != nil {
+			return errors.Is(err, fs.ErrNotExist)
+		}
+		if !fi.Mode().IsRegular() || fi.Size() != e.Bytes {
+			return true
+		}
+		return corrupt != nil && os.SameFile(corrupt, fi) && corrupt.ModTime().Equal(fi.ModTime())
+	})
 }
 
 // streamToPart streams body to a .part file while hashing and fsyncing it.
 // Nothing is committed: the caller either commits the part (commitPart) or
-// discards it (remove). An interrupted stream leaves no committed entry.
+// discards it (discardPart). The returned file is still open because it holds
+// the lock that marks the download as live. An interrupted stream leaves no committed entry.
 // Reading stops one byte past the cap: a body larger than MaxBytes fails
 // with errBodyTooLarge and its .part file is removed, so an over-cap asset
 // is never transferred in full or committed.
-func (c *Cache) streamToPart(body io.Reader) (partPath, sumHex string, n int64, err error) {
+func (c *Cache) streamToPart(body io.Reader) (part *os.File, sumHex string, n int64, err error) {
 	atomic.AddInt64(&c.stats.inFlight, 1)
 	defer atomic.AddInt64(&c.stats.inFlight, -1)
 
-	tmp, err := os.CreateTemp(c.dir, "dl-*.part")
+	part, err = c.createPart()
 	if err != nil {
-		return "", "", 0, err
+		return nil, "", 0, err
 	}
-	partPath = tmp.Name()
 	h := sha256.New()
 	limit := c.effectiveMaxBytes()
 	readLimit := limit + 1
 	if readLimit < 0 { // limit == MaxInt64: cannot read one past it
 		readLimit = limit
 	}
-	n, err = io.Copy(io.MultiWriter(tmp, h), io.LimitReader(body, readLimit))
+	n, err = io.Copy(io.MultiWriter(part, h), io.LimitReader(body, readLimit))
 	if err == nil && n > limit {
 		err = errBodyTooLarge
 	}
 	if err == nil {
-		err = tmp.Sync()
-	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
+		err = part.Sync()
 	}
 	if err != nil {
-		_ = os.Remove(partPath)
-		return "", "", 0, err
+		discardPart(part)
+		return nil, "", 0, err
 	}
-	return partPath, hex.EncodeToString(h.Sum(nil)), n, nil
+	return part, hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
 // commitPart renames a streamed .part file to its content-addressed blob
 // name and commits the index entry atomically (evicting LRU entries past
 // the cap). It reports whether the URL was previously present. A body
 // larger than the cap is refused with errBodyTooLarge before anything is
-// indexed or evicted, and its .part file is removed.
-func (c *Cache) commitPart(rawURL, partPath, sumHex string, n int64, meta responseMeta) (Entry, bool, error) {
+// indexed or evicted. On any error the .part file is removed.
+func (c *Cache) commitPart(rawURL string, part *os.File, sumHex string, n int64, meta responseMeta) (Entry, bool, error) {
 	if n > c.effectiveMaxBytes() {
-		_ = os.Remove(partPath)
+		discardPart(part)
 		return Entry{}, false, errBodyTooLarge
-	}
-	// Rename under c.mu, atomically with the index insert and eviction
-	// below: renaming before locking would let a concurrent commit's
-	// eviction remove this blob (referenced only by the not-yet-inserted
-	// entry) between the rename and the insert, leaving an indexed
-	// entry whose file is gone.
-	c.mu.Lock()
-	if err := os.Rename(partPath, filepath.Join(c.dir, sumHex)); err != nil {
-		_ = os.Remove(partPath)
-		c.mu.Unlock()
-		return Entry{}, false, err
 	}
 	now := time.Now()
 	entry := Entry{
@@ -1043,22 +1199,33 @@ func (c *Cache) commitPart(rawURL, partPath, sumHex string, n int64, meta respon
 		StoredAt:        now,
 		LastUsed:        now,
 	}
-	old, existed := c.index[rawURL]
-	c.index[rawURL] = entry
+	existed := false
+	// Rename under the directory lock, together with the index insert:
+	// otherwise another commit's eviction, or an Open in another process,
+	// could remove the blob before any entry references it.
+	err := c.update(lockWait, func(tx *indexTx) error {
+		// Closing gives up the .part lock (Windows cannot rename an open
+		// file), but Open removes .part files only under the directory lock.
+		if err := part.Close(); err != nil {
+			return err
+		}
+		if err := os.Rename(part.Name(), filepath.Join(c.dir, sumHex)); err != nil {
+			return err
+		}
+		tx.added = sumHex
+		_, existed = tx.index[rawURL]
+		tx.index[rawURL] = entry
+		c.evict(tx.index)
+		tx.changed = true
+		return nil
+	})
+	if err != nil {
+		discardPart(part)
+		return Entry{}, false, err
+	}
 	// The streamed body was hashed as it transferred (verified) and the
 	// origin was just contacted (revalidated): both stamps are fresh.
-	c.markStoredLocked(rawURL, sumHex, now)
-	if existed && old.File != sumHex && !c.fileReferencedLocked(old.File) {
-		// No remaining entry (the new one names a different blob)
-		// references the superseded file.
-		_ = os.Remove(filepath.Join(c.dir, old.File))
-	}
-	_ = c.evictLocked()
-	persistErr := c.persistLocked()
-	c.mu.Unlock()
-	if persistErr != nil {
-		return Entry{}, false, persistErr
-	}
+	c.markStored(rawURL, sumHex, now)
 	atomic.AddInt64(&c.stats.bytesDownloaded, n)
 	return entry, existed, nil
 }
@@ -1068,25 +1235,20 @@ func (c *Cache) commitPart(rawURL, partPath, sumHex string, n int64, meta respon
 // so the blob file is not rewritten). Returns false if the entry changed
 // or vanished meanwhile.
 func (c *Cache) refreshMeta(rawURL, wantSHA string, meta responseMeta) (Entry, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	cur, ok := c.index[rawURL]
-	if !ok || cur.SHA256 != wantSHA {
-		return Entry{}, false
+	cur, ok := c.editEntry(lockWait, rawURL, wantSHA, func(e *Entry) {
+		e.ETag = meta.etag
+		e.LastModified = meta.lastModified
+		e.ContentType = meta.contentType
+		e.ContentEncoding = meta.contentEncoding
+		e.Headers = meta.headers
+	})
+	if ok {
+		// Identical bytes at the origin: revalidated now. The verified
+		// stamp is left to the caller's own blob verification (GetEntry /
+		// VerifiedEntry), which preceded the revalidation.
+		c.markRevalidated(rawURL, wantSHA)
 	}
-	cur.ETag = meta.etag
-	cur.LastModified = meta.lastModified
-	cur.ContentType = meta.contentType
-	cur.ContentEncoding = meta.contentEncoding
-	cur.Headers = meta.headers
-	cur.LastUsed = time.Now()
-	c.index[rawURL] = cur
-	// Identical bytes at the origin: revalidated now. The verified
-	// stamp is left to the caller's own blob verification (GetEntry /
-	// VerifiedEntry), which preceded the revalidation.
-	c.markRevalidatedLocked(rawURL, wantSHA)
-	_ = c.persistLocked()
-	return cur, true
+	return cur, ok
 }
 
 // DownloadResult is the outcome of DownloadOnce.
@@ -1224,14 +1386,14 @@ func (c *Cache) Download(ctx context.Context, rawURL string) (bool, error) {
 	if resp.ContentLength > c.effectiveMaxBytes() {
 		return false, nil
 	}
-	partPath, sumHex, n, err := c.streamToPart(resp.Body)
+	part, sumHex, n, err := c.streamToPart(resp.Body)
 	if errors.Is(err, errBodyTooLarge) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	_, existed, err := c.commitPart(rawURL, partPath, sumHex, n, metaFromResponse(resp))
+	_, existed, err := c.commitPart(rawURL, part, sumHex, n, metaFromResponse(resp))
 	if errors.Is(err, errBodyTooLarge) {
 		return false, nil
 	}
@@ -1386,7 +1548,7 @@ func (c *Cache) revalidate(ctx context.Context, rawURL string, entry Entry, cach
 		// (blob not rewritten; only validators refresh); changed bytes
 		// commit atomically. An interrupted transfer leaves the old
 		// entry untouched, so the cached copy can be served.
-		partPath, sumHex, n, serr := c.streamToPart(resp.Body)
+		part, sumHex, n, serr := c.streamToPart(resp.Body)
 		if errors.Is(serr, errBodyTooLarge) {
 			// Grown past the cap mid-stream: same handling as the
 			// Content-Length case above; count nothing as downloaded.
@@ -1398,7 +1560,7 @@ func (c *Cache) revalidate(ctx context.Context, rawURL string, entry Entry, cach
 			return RevalidateResult{Outcome: ServedCachedOriginUnreachable, Entry: entry, Body: cachedBody}, nil
 		}
 		if sumHex == entry.SHA256 {
-			_ = os.Remove(partPath)
+			discardPart(part)
 			atomic.AddInt64(&c.stats.bytesDownloaded, n)
 			atomic.AddInt64(&c.stats.revalidated, 1)
 			if refreshed, ok := c.refreshMeta(rawURL, entry.SHA256, meta); ok {
@@ -1406,7 +1568,7 @@ func (c *Cache) revalidate(ctx context.Context, rawURL string, entry Entry, cach
 			}
 			return RevalidateResult{Outcome: ServedUnchanged, Entry: entry, Body: cachedBody}, nil
 		}
-		newEntry, _, cerr := c.commitPart(rawURL, partPath, sumHex, n, meta)
+		newEntry, _, cerr := c.commitPart(rawURL, part, sumHex, n, meta)
 		if errors.Is(cerr, errBodyTooLarge) {
 			_ = c.deleteEntry(rawURL, entry.SHA256)
 			return RevalidateResult{Outcome: FallbackToNetwork, Entry: entry}, nil
@@ -1441,15 +1603,10 @@ func (c *Cache) revalidate(ctx context.Context, rawURL string, entry Entry, cach
 }
 
 // touchEntry refreshes LastUsed for an entry that still has wantSHA and
-// records the 304 revalidation (see markRevalidatedLocked).
+// records the 304 revalidation (see markRevalidated).
 func (c *Cache) touchEntry(rawURL, wantSHA string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if cur, ok := c.index[rawURL]; ok && cur.SHA256 == wantSHA {
-		cur.LastUsed = time.Now()
-		c.index[rawURL] = cur
-		c.markRevalidatedLocked(rawURL, wantSHA)
-		_ = c.persistLocked()
+	if _, ok := c.editEntry(touchLockWait, rawURL, wantSHA, nil); ok {
+		c.markRevalidated(rawURL, wantSHA)
 	}
 }
 
@@ -1481,6 +1638,13 @@ func (c *Cache) markVerifiedLocked(rawURL, sha256Hex string) {
 	c.validated[rawURL] = stamp
 }
 
+// markVerified is markVerifiedLocked for a caller that does not hold c.mu.
+func (c *Cache) markVerified(rawURL, sha256Hex string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.markVerifiedLocked(rawURL, sha256Hex)
+}
+
 // markRevalidatedLocked records a successful (or unreachable-origin)
 // revalidation of rawURL at now, preserving any verified stamp for the
 // same blob.
@@ -1493,9 +1657,11 @@ func (c *Cache) markRevalidatedLocked(rawURL, sha256Hex string) {
 	c.validated[rawURL] = stamp
 }
 
-// markStoredLocked records a just-stored blob: hashed while streaming
+// markStored records a just-stored blob: hashed while streaming
 // (verified) from an origin contacted moments ago (revalidated).
-func (c *Cache) markStoredLocked(rawURL, sha256Hex string, at time.Time) {
+func (c *Cache) markStored(rawURL, sha256Hex string, at time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.validated == nil {
 		c.validated = map[string]validityStamp{}
 	}
