@@ -228,14 +228,58 @@ func (b *Bridge) removeProfile(dir string) {
 	}
 }
 
+// BrowserLost returns a channel that is closed when the supervisor has ended
+// because the host browser was lost and will not be relaunched (process exit,
+// CDP connection loss, or a renderer crash, in no-relaunch mode or after the
+// relaunch cap ran out). It is not closed by a normal Close or context
+// cancellation. Safe to call before or after Start.
+func (b *Bridge) BrowserLost() <-chan struct{} {
+	b.lostMu.Lock()
+	defer b.lostMu.Unlock()
+	if b.lostCh == nil {
+		b.lostCh = make(chan struct{})
+	}
+	return b.lostCh
+}
+
+// LostError returns why the browser was lost, once BrowserLost fires, and nil
+// otherwise. The cause text is passed through redact, so it carries no bridge
+// token.
+func (b *Bridge) LostError() error {
+	b.lostMu.Lock()
+	defer b.lostMu.Unlock()
+	return b.lostErr
+}
+
+// setBrowserLost records the final browser loss and wakes BrowserLost waiters.
+// Only the first loss counts; later calls are no-ops.
+func (b *Bridge) setBrowserLost(cause error) {
+	b.lostMu.Lock()
+	defer b.lostMu.Unlock()
+	if b.lostCh == nil {
+		b.lostCh = make(chan struct{})
+	}
+	if b.lostErr != nil {
+		return
+	}
+	msg := "host Chromium stopped"
+	if cause != nil {
+		msg += ": " + b.redact(cause.Error())
+	}
+	b.lostErr = errors.New(msg)
+	close(b.lostCh)
+}
+
 // supervise owns the session until ctx is done, or until the browser is lost
 // and may not (or can no longer) be relaunched.
 func (b *Bridge) supervise(ctx context.Context, s *chromeSession) {
 	defer b.relaunching.Store(false)
 	attempts := 0
+	var lastCause error
 	for s != nil {
 		<-s.ctx.Done()
 		cause := context.Cause(s.ctx)
+		lastCause = cause
 		lived := time.Since(s.started)
 		b.endSession(s)
 		if ctx.Err() != nil {
@@ -243,12 +287,18 @@ func (b *Bridge) supervise(ctx context.Context, s *chromeSession) {
 		}
 		b.log.Warn("urlbridge lost host Chromium", "cause", b.redact(cause.Error()), "uptime", lived.Round(time.Millisecond))
 		if !b.cfg.Relaunch {
+			b.setBrowserLost(cause)
 			return
 		}
 		if lived >= b.policy.stableAfter {
 			attempts = 0
 		}
 		s = b.relaunch(ctx, &attempts)
+	}
+	// The loop only exits here when relaunch gave up (or ctx ended during
+	// backoff). A deliberate shutdown is not a lost browser.
+	if ctx.Err() == nil {
+		b.setBrowserLost(lastCause)
 	}
 }
 

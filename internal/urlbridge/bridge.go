@@ -88,6 +88,14 @@ type Bridge struct {
 	// relaunching is true while a lost browser will be brought back, so a
 	// Navigate that finds it gone still takes effect.
 	relaunching atomic.Bool
+	// lostMu guards lostErr/lostCh. lostCh is closed and lostErr set when the
+	// supervisor ends because the browser was lost and will not be relaunched
+	// (no-relaunch mode, or the retry cap ran out). A normal Close or context
+	// cancellation leaves both unset, so callers such as prefetch can tell a
+	// dead browser from a deliberate shutdown.
+	lostMu  sync.Mutex
+	lostErr error
+	lostCh  chan struct{}
 	// navMu keeps targetURL and the last Page.navigate sent in agreement when
 	// Navigate races a relaunch.
 	navMu sync.Mutex
@@ -240,7 +248,7 @@ func New(cfg Config) (*Bridge, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Bridge{cfg: cfg, log: log, targetURL: cfg.TargetURL, policy: defaultRelaunchPolicy}, nil
+	return &Bridge{cfg: cfg, log: log, targetURL: cfg.TargetURL, policy: defaultRelaunchPolicy, lostCh: make(chan struct{})}, nil
 }
 
 // CurrentURL returns the currently loaded external WebXR URL.
