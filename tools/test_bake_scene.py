@@ -363,5 +363,176 @@ class BakeGltfTest(unittest.TestCase):
         np.testing.assert_array_equal(baker.indices[0], np.array([0, 1, 2], dtype=np.uint32))
 
 
+@skip_unless_deps
+class TangentHandednessTest(unittest.TestCase):
+    def _quad_tangents(self, uvs, normals=None):
+        pos = np.array(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+            dtype=np.float32,
+        )
+        if normals is None:
+            normals = np.array([[0.0, 0.0, 1.0]] * 4, dtype=np.float32)
+        uv = np.array(uvs, dtype=np.float32)
+        indices = np.array([0, 1, 2, 0, 2, 3], dtype=np.uint32)
+        return bake_scene.compute_tangents(pos, normals, uv, indices)
+
+    def test_unmirrored_quad_tangent_plus_x_w_plus_one(self):
+        tan = self._quad_tangents([(0, 1), (1, 1), (1, 0), (0, 0)])
+        np.testing.assert_allclose(tan[:, :3], [[1.0, 0.0, 0.0]] * 4, atol=1e-6)
+        np.testing.assert_array_equal(tan[:, 3], np.ones(4, dtype=np.float32))
+
+    def test_mirrored_u_quad_tangent_minus_x_w_minus_one(self):
+        tan = self._quad_tangents([(1, 1), (0, 1), (0, 0), (1, 0)])
+        np.testing.assert_allclose(tan[:, :3], [[-1.0, 0.0, 0.0]] * 4, atol=1e-6)
+        np.testing.assert_array_equal(tan[:, 3], -np.ones(4, dtype=np.float32))
+
+    def test_zero_area_uvs_finite_unit_tangents_w_plus_one(self):
+        for normal in ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]):
+            with self.subTest(normal=normal):
+                normals = np.array([normal] * 4, dtype=np.float32)
+                tan = self._quad_tangents([(0.5, 0.5)] * 4, normals=normals)
+                self.assertTrue(np.all(np.isfinite(tan)))
+                np.testing.assert_allclose(
+                    np.linalg.norm(tan[:, :3], axis=1), np.ones(4), atol=1e-6
+                )
+                np.testing.assert_array_equal(
+                    tan[:, 3], np.ones(4, dtype=np.float32)
+                )
+
+    def _write_quad_gltf(self, directory, node):
+        positions = np.array(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+            dtype=np.float32,
+        )
+        normals = np.array([[0.0, 0.0, 1.0]] * 4, dtype=np.float32)
+        uvs = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]], dtype=np.float32)
+        indices = np.array([0, 1, 2, 0, 2, 3], dtype=np.uint16)
+        chunks = [positions.tobytes(), normals.tobytes(), uvs.tobytes(), indices.tobytes()]
+        offsets = []
+        offset = 0
+        for chunk in chunks:
+            offsets.append(offset)
+            offset += len(chunk)
+        buffer = b"".join(chunks)
+        gltf = {
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [node],
+            "meshes": [
+                {
+                    "primitives": [
+                        {
+                            "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+                            "indices": 3,
+                        }
+                    ]
+                }
+            ],
+            "buffers": [{"uri": "buffer.bin", "byteLength": len(buffer)}],
+            "bufferViews": [{"buffer": 0, "byteLength": len(buffer)}],
+            "accessors": [
+                {
+                    "bufferView": 0,
+                    "byteOffset": offsets[0],
+                    "componentType": 5126,
+                    "count": 4,
+                    "type": "VEC3",
+                },
+                {
+                    "bufferView": 0,
+                    "byteOffset": offsets[1],
+                    "componentType": 5126,
+                    "count": 4,
+                    "type": "VEC3",
+                },
+                {
+                    "bufferView": 0,
+                    "byteOffset": offsets[2],
+                    "componentType": 5126,
+                    "count": 4,
+                    "type": "VEC2",
+                },
+                {
+                    "bufferView": 0,
+                    "byteOffset": offsets[3],
+                    "componentType": 5123,
+                    "count": 6,
+                    "type": "SCALAR",
+                },
+            ],
+        }
+        root = Path(directory)
+        (root / "buffer.bin").write_bytes(buffer)
+        path = root / "model.gltf"
+        path.write_text(json.dumps(gltf), encoding="utf-8")
+        return str(path)
+
+    def test_node_scale_sign_gives_correct_world_handedness(self):
+        cases = [
+            ([1.0, 1.0, 1.0], [1.0, 0.0, 0.0], 1.0),
+            ([-1.0, 1.0, 1.0], [-1.0, 0.0, 0.0], -1.0),
+        ]
+        for scale, expected_tangent, expected_w in cases:
+            with self.subTest(scale=scale):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = self._write_quad_gltf(tmp, {"mesh": 0, "scale": scale})
+                    baker = bake_scene.SceneBaker()
+                    baker.add_gltf(path, np.eye(4, dtype=np.float64))
+                verts = baker.verts[0]
+                np.testing.assert_allclose(
+                    verts[:, 8:11], [expected_tangent] * 4, atol=1e-6
+                )
+                np.testing.assert_array_equal(
+                    verts[:, 11], np.full(4, expected_w, dtype=np.float32)
+                )
+                # Renderer-reconstructed bitangent cross(N, T) * w is +Y in
+                # both cases (image-up for this conventionally mapped quad).
+                bitangent = np.cross(verts[:, 3:6], verts[:, 8:11]) * verts[:, 11:12]
+                np.testing.assert_allclose(
+                    bitangent, [[0.0, 1.0, 0.0]] * 4, atol=1e-6
+                )
+
+    def test_box_face_marble_bump_direction_unchanged(self):
+        baker = bake_scene.SceneBaker()
+        baker.add_box(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0)
+        verts = baker.verts[0]
+        # First face is +Z; add_box UVs run V upward so it now carries w = -1.
+        normal = verts[0, 3:6].astype(np.float64)
+        tangent = verts[0, 8:11].astype(np.float64)
+        w = float(verts[0, 11])
+        np.testing.assert_allclose(normal, [0.0, 0.0, 1.0], atol=1e-6)
+        np.testing.assert_allclose(tangent, [1.0, 0.0, 0.0], atol=1e-6)
+        self.assertEqual(w, -1.0)
+
+        # Height map with nonzero dx and dy at the sampled texel.
+        yy, xx = np.mgrid[0:16, 0:16].astype(np.float32)
+        hmap = 0.11 * xx + 0.07 * yy + 0.03 * xx * yy
+        nrgba = bake_scene.marble_normal_map(hmap)
+        new_map_n = nrgba[5, 7, :3].astype(np.float64) / 255.0 * 2.0 - 1.0
+
+        # Pre-fix encoding, reproduced inline: green channel was -dy.
+        dx = (np.roll(hmap, -1, axis=1) - np.roll(hmap, 1, axis=1)) * 3.0
+        dy = (np.roll(hmap, -1, axis=0) - np.roll(hmap, 1, axis=0)) * 3.0
+        nl = np.sqrt(dx * dx + dy * dy + 1.0)
+        old_map_n = np.array(
+            [-dx[5, 7] / nl[5, 7], -dy[5, 7] / nl[5, 7], 1.0 / nl[5, 7]]
+        )
+        self.assertGreater(abs(old_map_n[1]), 0.05)
+        self.assertLess(new_map_n[1] * old_map_n[1], 0.0)
+
+        # Old: w = +1. New: baked w above. World-space bump must match
+        # (up to uint8 quantization of the new normal map).
+        bitangent_old = np.cross(normal, tangent)
+        world_old = (
+            tangent * old_map_n[0] + bitangent_old * old_map_n[1] + normal * old_map_n[2]
+        )
+        bitangent_new = bitangent_old * w
+        world_new = (
+            tangent * new_map_n[0] + bitangent_new * new_map_n[1] + normal * new_map_n[2]
+        )
+        np.testing.assert_allclose(world_new, world_old, atol=0.02)
+
+
 if __name__ == "__main__":
     unittest.main()
