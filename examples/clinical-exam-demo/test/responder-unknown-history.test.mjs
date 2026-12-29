@@ -108,3 +108,20 @@ test("summary-phase and vitals answers are unchanged", () => {
     "I take lisinopril.",
   );
 });
+
+test("everyday wording still reaches the charted lines", () => {
+  for (const q of [
+    "Is it painful?",
+    "Is it hurting now?",
+    "Any soreness?",
+    "How painful is it?",
+    "Did the pain come back?",
+    "When you lie back does it hurt?",
+  ]) {
+    assert.equal(respond(q, "history").text, PAIN_LINE, q);
+  }
+  assert.equal(respond("Let's go back to when it started", "history").text, "It started yesterday afternoon.");
+  for (const q of ["Any back pain?", "Is your lower back sore?", "Does the pain go through to your back?"]) {
+    assert.deepEqual(respond(q, "history"), DEFERRAL, q);
+  }
+});
