@@ -85,6 +85,10 @@ func aimdLossFloorBps(ceilBps uint32) uint32 {
 // own timer, so this rides out clock drift and two lost datagrams.
 const feedbackStaleMs = 300.0
 
+// delayGlideDropTicks is how many 10 Hz ticks (3 s) after a QUIC drop
+// aimdTick keeps using the more sensitive RTT backoff threshold.
+const delayGlideDropTicks = 30
+
 // noteFeedbackLocked records one viewer feedback report. Loss flags
 // accumulate until the next aimdTick consumes them, so a clean report cannot
 // hide an earlier lossy one. Callers must hold s.mu.
@@ -198,6 +202,11 @@ func (s *Server) aimdTick(st *aimdState, nowMs float64) (uint32, bool, bool) {
 		// must not pin this session's congestion baseline.
 		st.minRttMs = 0
 		st.lastSessGen = s.sessGen
+		// Drops counted since the last tick, and the recent-drop window,
+		// belong to the previous link. (A drop on the new link before this
+		// first tick is ignored too; later ones count.)
+		netDrop = false
+		st.cleanTicks = delayGlideDropTicks
 		// Nor may its congested bitrate. The no-feedback rate and the
 		// controller both start at the operator ceiling (the controller's
 		// BInit), so the first feedback does not change the rate.
@@ -252,7 +261,7 @@ func (s *Server) aimdTick(st *aimdState, nowMs float64) (uint32, bool, bool) {
 			} else {
 				st.minRttMs += 0.005 // gentle 0.05 ms/s upward relaxation
 			}
-			if st.cleanTicks < 30 {
+			if st.cleanTicks < delayGlideDropTicks {
 				// Only apply delay-based glide when drops also occurred recently (<3 s).
 				congestionAgeMs = math.Max(0, (rttMs-st.minRttMs)-55.0)
 			} else if rttMs-st.minRttMs > 95.0 {

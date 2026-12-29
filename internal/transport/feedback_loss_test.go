@@ -336,3 +336,41 @@ func TestNewSessionBacksOffOnItsOwnLoss(t *testing.T) {
 		prev = bps
 	}
 }
+
+// QUIC drops on the previous link, whether or not a tick has seen them yet,
+// must not back off the new session or make it more sensitive to RTT.
+func TestNewSessionInheritsNoNetDrops(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		sample bool // a tick sees the drop before the takeover
+		noFb   int  // ticks before the first feedback
+	}{
+		{"unseen drop, no feedback yet", false, 5},
+		{"unseen drop, feedback first", false, 0},
+		{"recent drop", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFLSim(t)
+			f.warm()
+			f.srv.netDrops[0].Add(1)
+			if tc.sample {
+				f.tick()
+			}
+			f.reconnect()
+			for i := 0; i < 20; i++ {
+				if i >= tc.noFb {
+					// 80 ms above the session minimum backs off only
+					// within 3 s of a drop.
+					rtt := 10.0
+					if i > tc.noFb {
+						rtt = 90
+					}
+					f.feedback(rtt, 0)
+				}
+				if bps, backoff := f.tick(); bps != flMbps*1_000_000 || backoff {
+					t.Fatalf("new session tick %d = (%d, %v), want full rate", i, bps, backoff)
+				}
+			}
+		})
+	}
+}
