@@ -12,6 +12,7 @@ import test from 'node:test';
 import {
   authBadgeText,
   formatHealthTierBadge,
+  formatMicStreamStatus,
   formatUptime,
   ltrBadge,
   streamHealthBadge,
@@ -32,6 +33,16 @@ function sliceBlock(startMarker, endMarker) {
 const drawSparkSrc = sliceBlock('function drawSpark()', '\nasync function poll()');
 const pollSrc = sliceBlock('async function poll()', '\nfunction renderPairing()');
 const kickSrc = sliceBlock('function clearKickCountdown()', '\nasync function sendKick()');
+
+// stopPolling/startPolling are optional here so this harness still loads
+// (and fails behaviourally) against a dashboard.html without them.
+function trySliceBlock(startMarker, endMarker) {
+  const start = html.indexOf(startMarker);
+  if (start < 0) return '';
+  const end = html.indexOf(endMarker, start);
+  return end > start ? html.slice(start, end) : '';
+}
+const timerSrc = trySliceBlock('function stopPolling()', '\nasync function bootAuth()');
 
 function fakeClassList() {
   const classes = new Set();
@@ -74,29 +85,89 @@ function makeElement(id) {
   };
 }
 
-// Build the real poll() from dashboard.html with fake DOM/fetch/timers and
-// the real helpers. Outer-scope page state that poll() reads/writes is
-// injected as named parameters (same names), mirroring metrics-start.test.mjs.
-function buildPoll($, status) {
+function okResponse(body, status = 200) {
+  return { ok: status >= 200 && status < 300, status, json: async () => body };
+}
+
+// Error responses carry a plain-text body, so .json() rejects -- exactly
+// like the real 401 "unauthorized" / 500 responses poll() must survive.
+function errorResponse(status) {
+  return {
+    ok: false,
+    status,
+    json: async () => { throw new SyntaxError('Unexpected token'); },
+  };
+}
+
+// Each step is a response object, an Error (fetch rejects), or a
+// function returning either. The last step repeats when exhausted.
+function sequenceFetch(steps) {
+  let i = 0;
+  return async () => {
+    const step = steps[Math.min(i, steps.length - 1)];
+    i += 1;
+    if (step instanceof Error) throw step;
+    return typeof step === 'function' ? step() : step;
+  };
+}
+
+// Build the real poll() (plus drawSpark, the kick-button helpers and, when
+// present, stopPolling/startPolling) from dashboard.html with fake
+// DOM/fetch/timers and the real helpers. Outer-scope page state that
+// poll() reads/writes is injected as named parameters (same names),
+// mirroring metrics-start.test.mjs. Fake timers are recorded so tests can
+// assert polling really stops (no interval left) and resumes with
+// exactly one interval after a successful unlock.
+function buildHarness(fetchImpl) {
+  const elements = new Map();
+  const $ = (id) => {
+    if (!elements.has(id)) elements.set(id, makeElement(id));
+    return elements.get(id);
+  };
+  $('unlockOverlay').hidden = true;
+  const fetchCalls = [];
+  const recordingFetch = async (...args) => {
+    fetchCalls.push(args);
+    return fetchImpl(...args);
+  };
+  const intervals = new Map();
+  const clearedTimers = [];
+  let nextTimerId = 1;
+  const fakeSetInterval = (cb, ms) => {
+    const id = nextTimerId++;
+    intervals.set(id, { cb, ms });
+    return id;
+  };
+  const fakeClearInterval = (id) => {
+    clearedTimers.push(id);
+    intervals.delete(id);
+  };
   const factory = new Function(
-    '$', 'polling', 'authHeaders', 'fetch', 'performance',
+    '$', 'polling', 'pollTimer', 'pollGeneration', 'authHeaders', 'fetch', 'performance',
     'formatUptime', 'authBadgeText', 'wifiBadge', 'ltrBadge', 'streamHealthBadge',
-    'formatHealthTierBadge', 'renderPairing',
+    'formatHealthTierBadge', 'formatMicStreamStatus', 'renderPairing',
     'prevFrames', 'prevTime', 'lastStatusSnap', 'fpsHist', 'latestPairingURLs',
     'autoHoldUntil', 'scaleInteracting', 'scaleHoldUntil',
-    'kickTimer', 'clearInterval',
+    'kickTimer', 'setInterval', 'clearInterval',
     [
       kickSrc,
       drawSparkSrc,
+      timerSrc,
       pollSrc,
-      'return poll;',
+      'return { poll,'
+        + ' startPolling: typeof startPolling === "function" ? startPolling : null,'
+        + ' stopPolling: typeof stopPolling === "function" ? stopPolling : null,'
+        + ' getPolling: () => polling, getPollTimer: () => pollTimer,'
+        + ' setPolling: (v) => { polling = v; } };',
     ].join('\n'),
   );
-  return factory(
+  const api = factory(
     $,
     true,
+    null,
+    0,
     () => ({}),
-    async () => ({ json: async () => status }),
+    recordingFetch,
     { now: () => 1000 },
     formatUptime,
     authBadgeText,
@@ -104,6 +175,7 @@ function buildPoll($, status) {
     ltrBadge,
     streamHealthBadge,
     formatHealthTierBadge,
+    formatMicStreamStatus,
     () => {},
     0,
     0,
@@ -114,23 +186,24 @@ function buildPoll($, status) {
     false,
     0,
     null,
-    () => {},
+    fakeSetInterval,
+    fakeClearInterval,
   );
-}
-
-async function runPoll(status) {
-  const elements = new Map();
-  const $ = (id) => {
-    if (!elements.has(id)) elements.set(id, makeElement(id));
-    return elements.get(id);
-  };
-  const poll = buildPoll($, status);
-  await poll();
   const el = (id) => {
     assert.ok(elements.has(id), `poll() must touch #${id} in the fake DOM`);
     return elements.get(id);
   };
-  return { el, elements };
+  const flush = async () => {
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+  };
+  return { $, el, elements, fetchCalls, intervals, clearedTimers, flush, ...api };
+}
+
+async function runPoll(status) {
+  const harness = buildHarness(async () => okResponse(status));
+  await harness.poll();
+  return { el: harness.el, elements: harness.elements };
 }
 
 function baseStatus(overrides = {}) {
@@ -183,6 +256,15 @@ test('dashboard.html poll block is the real render loop (extraction sanity)', ()
   assert.match(pollSrc, /\$\('ltrPill'\)\.textContent = ltr\.text/);
   assert.match(pollSrc, /\$\('streamPill'\)\.textContent = transport\.text/);
   assert.match(html, /import\s*\{[^}]*\bformatHealthTierBadge\b[^}]*\} from '\.\/dashboard-helpers\.mjs'/);
+  // Session-loss handling: synced HTTP status checks (401 / non-OK)
+  // before .json(), a stale-state renderer, the unlock overlay, and a
+  // stop/start timer pair that lets a later unlock resume polling.
+  assert.match(pollSrc, /httpStatus === 401/);
+  assert.match(pollSrc, /Session expired/);
+  assert.match(pollSrc, /\$\('unlockOverlay'\)/);
+  assert.match(pollSrc, /renderUnavailable/);
+  assert.match(html, /function stopPolling\(\)/);
+  assert.match(html, /function startPolling\(\)/);
 });
 
 test('poll: disconnected status renders muted Health: Offline (never green Healthy) next to Stream: Down', async () => {
@@ -253,4 +335,228 @@ test('poll: ack-only LTR counters (recovery 0) do not render a green LTR pill', 
   assert.equal(el('ltrPill').textContent, 'LTR: Unknown');
   assert.equal(el('ltrPill').className, 'pill warn');
   assert.doesNotMatch(el('ltrPill').textContent, /Healthy/);
+});
+
+// --- Session loss / server loss -------------------------------------------
+// Regression: poll() used to call .json() without checking r.ok and
+// swallow every error, so after a 401 (session expired / server restart)
+// or a dead server each pill kept its last live value at 1 Hz -- and the
+// doomed 401 retries burned the per-IP failed-auth limiter, locking the
+// clinician out of unlocking. These run the real poll() block against a
+// healthy payload followed by the failure, and fail on the old code.
+
+function healthyStatus(overrides = {}) {
+  return baseStatus({
+    ltrEnabled: true,
+    ltrUsable: true,
+    wifiHealth: 'healthy',
+    audioMicRms: 0.42,
+    audioMicPackets: 10,
+    audioMicVoicedPackets: 4,
+    framesSent: [100, 100],
+    healthSummary: zeroHealthSummary({ framesSent: 1000, ltrRecovery: 2, ltrAck: 2 }),
+    ...overrides,
+  });
+}
+
+function assertHealthyState(h, micWidth = '42.0%') {
+  const { el } = h;
+  assert.equal(el('connPill').textContent, 'Headset Connected');
+  assert.equal(el('connPill').className, 'pill live');
+  assert.equal(el('wifiPill').textContent, 'Wi-Fi: Healthy');
+  assert.equal(el('wifiPill').className, 'pill good');
+  assert.equal(el('ltrPill').textContent, 'LTR: Healthy');
+  assert.equal(el('streamPill').textContent, 'Stream: Healthy');
+  assert.equal(el('streamPill').className, 'pill good');
+  assert.equal(el('healthTierPill').textContent, 'Health: Healthy');
+  assert.equal(el('healthTierPill').className, 'pill ok');
+  assert.match(el('fpsVal').textContent, /FPS$/);
+  assert.doesNotMatch(el('fpsVal').textContent, /^—/);
+  assert.equal(el('micLevelBar').style.width, micWidth);
+  assert.equal(el('kickBtn').disabled, false);
+}
+
+function assertStaleState(h) {
+  const { el } = h;
+  assert.equal(el('connPill').textContent, 'Server unreachable');
+  assert.equal(el('connPill').className, 'pill bad');
+  assert.equal(el('uptimePill').textContent, 'Offline');
+  assert.doesNotMatch(el('uptimePill').className, /\b(live|good|ok)\b/);
+  assert.equal(el('streamPill').textContent, 'Stream: Down');
+  assert.equal(el('streamPill').className, 'pill bad');
+  assert.equal(el('healthTierPill').textContent, 'Health: Unknown');
+  assert.equal(el('healthTierPill').className, 'pill muted');
+  assert.doesNotMatch(el('healthTierPill').textContent, /Healthy/);
+  assert.match(el('healthSummaryText').textContent, /Health: Unknown — server unreachable/);
+  assert.doesNotMatch(el('healthSummaryText').textContent, /Healthy/);
+  assert.equal(el('wifiPill').textContent, 'Wi-Fi: Unknown');
+  assert.equal(el('wifiPill').className, 'pill warn');
+  assert.equal(el('ltrPill').textContent, 'LTR: Unknown');
+  assert.equal(el('ltrPill').className, 'pill warn');
+  assert.equal(el('fpsVal').textContent, '— FPS');
+  assert.equal(el('micLevelBar').style.width, '0%');
+  assert.notEqual(el('micRmsLabel').textContent, '42%');
+  assert.equal(el('kickBtn').disabled, true);
+}
+
+test('poll: healthy then 401 stops polling, shows session-expired overlay, and unlock resumes with one timer', async () => {
+  const h = buildHarness(sequenceFetch([
+    okResponse(healthyStatus()),
+    errorResponse(401),
+    okResponse(healthyStatus({ framesSent: [200, 200], sessionUptimeSec: 50 })),
+    okResponse(healthyStatus({ framesSent: [300, 300], sessionUptimeSec: 51 })),
+  ]));
+  assert.ok(h.startPolling, 'dashboard.html must define startPolling()');
+  assert.ok(h.stopPolling, 'dashboard.html must define stopPolling()');
+
+  h.startPolling();
+  await h.flush();
+  assert.equal(h.fetchCalls.length, 1);
+  assert.equal(h.fetchCalls[0][0], '/api/status');
+  assertHealthyState(h);
+  assert.equal(h.intervals.size, 1);
+  const firstTimerId = [...h.intervals.keys()][0];
+
+  // The 1 Hz tick now gets a 401 (dead session): polling must stop at
+  // once -- interval cleared, no further /api/status requests -- and
+  // the unlock overlay must appear with a session-expired message.
+  const tick = [...h.intervals.values()][0].cb;
+  await tick();
+  assert.equal(h.fetchCalls.length, 2);
+  assert.equal(h.getPolling(), false);
+  assert.equal(h.getPollTimer(), null);
+  assert.equal(h.intervals.size, 0);
+  assert.ok(h.clearedTimers.includes(firstTimerId), '401 must clear the poll interval');
+  assert.equal(h.el('unlockOverlay').hidden, false);
+  assert.match(h.el('unlockMsg').textContent, /session expired/i);
+  assertStaleState(h);
+
+  // Even if something ticks poll() again, no request may be sent (each
+  // 401 would count against the per-IP failed-auth limiter).
+  await h.poll();
+  assert.equal(h.fetchCalls.length, 2, 'no /api/status requests after a 401');
+
+  // A successful unlock resumes polling: exactly one timer, an immediate
+  // healthy poll, and normal rendering restored.
+  h.el('unlockOverlay').hidden = true;
+  h.startPolling();
+  await h.flush();
+  assert.equal(h.fetchCalls.length, 3);
+  assert.equal(h.getPolling(), true);
+  assert.equal(h.intervals.size, 1, 'resume must leave exactly one poll timer');
+  assertHealthyState(h);
+
+  // startPolling() again must not stack a second timer or poll.
+  h.startPolling();
+  await h.flush();
+  assert.equal(h.fetchCalls.length, 3);
+  assert.equal(h.intervals.size, 1);
+
+  // And the resumed interval keeps polling.
+  const resumedTick = [...h.intervals.values()][0].cb;
+  await resumedTick();
+  assert.equal(h.fetchCalls.length, 4);
+  assertHealthyState(h);
+});
+
+test('poll: healthy then rejected fetch clears live values to a non-green state and keeps retrying', async () => {
+  const h = buildHarness(sequenceFetch([
+    okResponse(healthyStatus()),
+    new Error('network down'),
+  ]));
+  await h.poll();
+  assertHealthyState(h);
+
+  await h.poll();
+  assertStaleState(h);
+  assert.equal(h.getPolling(), true, 'network errors keep retrying');
+  assert.equal(h.el('unlockOverlay').hidden, true, 'network errors do not show the unlock overlay');
+});
+
+test('poll: healthy then 500 clears live values to a non-green state and keeps retrying', async () => {
+  const h = buildHarness(sequenceFetch([
+    okResponse(healthyStatus()),
+    errorResponse(500),
+  ]));
+  await h.poll();
+  assertHealthyState(h);
+
+  await h.poll();
+  assertStaleState(h);
+  assert.equal(h.getPolling(), true, 'non-401 errors keep retrying');
+  assert.equal(h.el('unlockOverlay').hidden, true, 'a 500 is not a session expiry');
+});
+
+test('poll: healthy then invalid JSON clears live values and keeps retrying', async () => {
+  const h = buildHarness(sequenceFetch([
+    okResponse(healthyStatus()),
+    { ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token'); } },
+  ]));
+  await h.poll();
+  assertHealthyState(h);
+
+  await h.poll();
+  assertStaleState(h);
+  assert.equal(h.getPolling(), true);
+});
+
+test('poll: one successful poll after a failure restores normal rendering', async () => {
+  const h = buildHarness(sequenceFetch([
+    okResponse(healthyStatus()),
+    new Error('network down'),
+    okResponse(healthyStatus({
+      framesSent: [260, 260],
+      sessionUptimeSec: 60,
+      audioMicRms: 0.5,
+      audioMicPackets: 20,
+    })),
+  ]));
+  await h.poll();
+  assertHealthyState(h, '42.0%');
+
+  await h.poll();
+  assertStaleState(h);
+
+  await h.poll();
+  assertHealthyState(h, '50.0%');
+  assert.equal(h.el('micRmsLabel').textContent, '50%');
+  assert.equal(h.el('framesSub').textContent, 'L: 260 · R: 260');
+  assert.equal(h.el('uptimePill').textContent, '01:00');
+});
+
+test('poll: a response arriving after polling was stopped must not repaint the page', async () => {
+  let resolveLate = null;
+  let calls = 0;
+  const lateStatus = healthyStatus({
+    framesSent: [999, 999],
+    sessionUptimeSec: 999,
+    audioMicRms: 0.99,
+    audioMicPackets: 999,
+  });
+  const h = buildHarness(async () => {
+    calls += 1;
+    if (calls === 1) return okResponse(healthyStatus());
+    return new Promise((resolve) => { resolveLate = () => resolve(okResponse(lateStatus)); });
+  });
+
+  await h.poll();
+  assertHealthyState(h, '42.0%');
+  assert.equal(h.el('uptimePill').textContent, '00:42');
+
+  // Second poll is in flight when polling stops (e.g. logout / a 401
+  // from a concurrent tick). Its late healthy payload must be ignored.
+  const latePoll = h.poll();
+  await h.flush();
+  assert.equal(h.fetchCalls.length, 2);
+  if (h.stopPolling) h.stopPolling();
+  else h.setPolling(false);
+  resolveLate();
+  await latePoll;
+  await h.flush();
+
+  assert.equal(h.el('micLevelBar').style.width, '42.0%', 'late response must not repaint the mic level');
+  assert.equal(h.el('micRmsLabel').textContent, '42%');
+  assert.equal(h.el('framesSub').textContent, 'L: 100 · R: 100');
+  assert.equal(h.el('uptimePill').textContent, '00:42');
+  assert.equal(h.el('connPill').textContent, 'Headset Connected');
 });

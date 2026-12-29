@@ -200,6 +200,61 @@ class TestSyntheticResults(unittest.TestCase):
         _check_track(self, track, len(audio) / SAMPLE_RATE)
         self.assertIn("aa", [f["v"] for f in track])
 
+    def test_trailing_silence_closes_mouth_without_final_punctuation(self):
+        # "ma" has no final punctuation; pred_dur[-1] (eos, 28 units) is
+        # trailing silence after the voiced part ends at 0.3 s. The mouth
+        # must close there instead of holding "aa" through to 1.0 s.
+        track = ka.aligned_visemes(
+            [_fake_result("ma", [4, 4, 4, 28], SAMPLE_RATE)]
+        )
+        _check_track(self, track, 1.0)
+        self.assertEqual(
+            [(f["t"], f["v"]) for f in track],
+            [(0.0, "sil"), (0.1, "PP"), (0.2, "aa"), (0.3, "sil")],
+        )
+        # No non-sil frame at or after the closing silence.
+        self.assertTrue(all(f["v"] == "sil" for f in track[3:]))
+
+    def test_trailing_silence_closes_at_each_chunk_boundary(self):
+        chunks = [
+            _fake_result("ma", [4, 4, 4, 28], SAMPLE_RATE),
+            _fake_result("ma", [4, 4, 4, 28], SAMPLE_RATE),
+        ]
+        track = ka.aligned_visemes(chunks)
+        _check_track(self, track, 2.0)
+        by_time = {f["t"]: f["v"] for f in track}
+        self.assertEqual(by_time[0.3], "sil")
+        self.assertEqual(by_time[1.1], "PP")
+        self.assertEqual(by_time[1.3], "sil")
+        # The first chunk's mouth closes at 0.3 s, not held to the
+        # second chunk (no "aa" spanning the boundary).
+        self.assertEqual(by_time[0.2], "aa")
+
+    def test_final_punctuation_track_unchanged_by_eos_sil(self):
+        # "ma." already ends in a sil event for ".", so the eos sil
+        # coalesces with it in the merge pass: track is unchanged.
+        track = ka.aligned_visemes(
+            [_fake_result("ma.", [4, 4, 4, 4, 24], SAMPLE_RATE)]
+        )
+        _check_track(self, track, 1.0)
+        self.assertEqual(
+            [(f["t"], f["v"]) for f in track],
+            [(0.0, "sil"), (0.1, "PP"), (0.2, "aa"), (0.3, "sil")],
+        )
+
+    def test_trailing_silence_rescales_with_audio_length(self):
+        # Audio (0.5 s) is half sum(pred_dur)*600 samples (1.0 s), so
+        # every event -- including the closing sil at 12 units -- is
+        # rescaled by the same unit (0.5 / 40 = 0.0125 s).
+        track = ka.aligned_visemes(
+            [_fake_result("ma", [4, 4, 4, 28], SAMPLE_RATE // 2)]
+        )
+        _check_track(self, track, 0.5)
+        self.assertEqual(
+            [(f["t"], f["v"]) for f in track],
+            [(0.0, "sil"), (0.05, "PP"), (0.1, "aa"), (0.15, "sil")],
+        )
+
     def test_token_fallback_without_pred_dur(self):
         tokens = [
             SimpleNamespace(text="hi", whitespace=" ", phonemes="hI",

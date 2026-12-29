@@ -26,11 +26,16 @@ type LANEndpoint struct {
 
 // virtualInterfacePrefixes are interface-name prefixes that almost never
 // route to a Quest on the clinic LAN: VPN tunnels (utun/wg/tun/tap/
-// tailscale), hypervisor bridges (bridge/vmnet/vboxnet/docker/veth),
-// Apple link-local radios (awdl/llw/anpi/ap), and loopback (lo).
+// tailscale), hypervisor bridges (bridge/vmnet/vboxnet/docker/veth/virbr),
+// and Apple link-local radios (awdl/llw/anpi/ap). Loopback ("lo") is matched
+// separately by isLoopbackInterfaceName so that names such as Windows'
+// "Local Area Connection" are not misclassified by the "lo" prefix. Docker
+// user-defined bridges ("br-<12 hex>") are matched separately by
+// isDockerUserDefinedBridge so that a host LAN bridge such as "br0" or
+// "br-lan" is not misclassified.
 var virtualInterfacePrefixes = []string{
 	"utun", "bridge", "vmnet", "awdl", "llw", "docker", "veth",
-	"tailscale", "wg", "tun", "tap", "anpi", "ap", "vboxnet", "lo",
+	"tailscale", "wg", "tun", "tap", "anpi", "ap", "vboxnet", "virbr",
 }
 
 // preferredInterfaceRank orders the usual physical LAN interfaces ahead of
@@ -42,14 +47,60 @@ var preferredInterfaceRank = map[string]int{
 	"eth0":  2,
 }
 
+// isDockerUserDefinedBridge reports whether the lowercased name is a Docker
+// user-defined network bridge: "br-" followed by exactly 12 hex characters
+// (the truncated network ID Docker uses, e.g. "br-1a2b3c4d5e6f"). Shorter or
+// longer "br-..." names, and "br0"/"br-lan", do not match: those can be the
+// host's real LAN bridge.
+func isDockerUserDefinedBridge(n string) bool {
+	const prefix = "br-"
+	if len(n) != len(prefix)+12 || !strings.HasPrefix(n, prefix) {
+		return false
+	}
+	for _, c := range n[len(prefix):] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// isLoopbackInterfaceName reports whether the lowercased name is a loopback
+// interface: "lo" optionally followed by digits ("lo", "lo0", "LO0" before
+// lowercasing), or a "loopback ..." name (e.g. Windows' "Loopback
+// Pseudo-Interface 1"). A bare "lo" prefix check would also misclassify
+// Windows' physical "Local Area Connection" adapters.
+func isLoopbackInterfaceName(n string) bool {
+	if strings.HasPrefix(n, "loopback") {
+		return true
+	}
+	if n == "lo" {
+		return true
+	}
+	if !strings.HasPrefix(n, "lo") || len(n) == len("lo") {
+		return false
+	}
+	for _, c := range n[len("lo"):] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // IsLikelyVirtualInterface reports whether name looks like a virtual,
 // tunnel, hypervisor-bridge, or loopback interface rather than a physical
 // LAN NIC. Matching is a case-insensitive prefix check against
-// virtualInterfacePrefixes (e.g. "utun0", "vmnet8", "docker0", "lo0").
+// virtualInterfacePrefixes (e.g. "utun0", "vmnet8", "docker0", "virbr0"),
+// plus Docker user-defined bridges ("br-<12 hex>") and loopback names
+// ("lo0"), which are matched exactly rather than by prefix.
 func IsLikelyVirtualInterface(name string) bool {
 	n := strings.ToLower(strings.TrimSpace(name))
 	if n == "" {
 		return false
+	}
+	if isDockerUserDefinedBridge(n) || isLoopbackInterfaceName(n) {
+		return true
 	}
 	for _, prefix := range virtualInterfacePrefixes {
 		if strings.HasPrefix(n, prefix) {

@@ -234,23 +234,31 @@ export class IWSDKInputLocomotor {
 
     // 3. Floor Teleport (push right stick forward to aim landing ring, release to teleport)
     const pushingTele = rightStickY < -0.65;
-    if (pushingTele && aimOrigin && aimDir && aimDir[1] < -0.05) {
-      const tFloor = -aimOrigin[1] / aimDir[1];
-      if (tFloor > 0.2 && tFloor < 16.0) {
-        this.teleX = Math.max(-18, Math.min(18, aimOrigin[0] + aimDir[0] * tFloor));
-        this.teleZ = Math.max(-18, Math.min(18, aimOrigin[2] + aimDir[2] * tFloor));
-        this.teleAiming = true;
+    if (pushingTele) {
+      if (aimOrigin && aimDir && aimDir[1] < -0.05) {
+        const tFloor = -aimOrigin[1] / aimDir[1];
+        if (tFloor > 0.2 && tFloor < 16.0) {
+          this.teleX = Math.max(-18, Math.min(18, aimOrigin[0] + aimDir[0] * tFloor));
+          this.teleZ = Math.max(-18, Math.min(18, aimOrigin[2] + aimDir[2] * tFloor));
+          this.teleAiming = true;
+        } else {
+          this.teleAiming = false;
+        }
       } else {
+        // No valid floor hit (ray at/above horizon or missing aim): clear any
+        // stale ring so release does not jump to the previous target.
         this.teleAiming = false;
       }
-    } else if (!pushingTele && this.teleAiming) {
-      // Commit teleport on release
-      this.rigX = this.teleX;
-      this.rigZ = this.teleZ;
+    } else if (this.teleAiming) {
+      // Commit teleport on release: land the head (rig + R(rigYaw) * headLocalXZ,
+      // same convention as the snap-turn block above) on the aimed ring.
+      const hx = headLocalXZ ? (headLocalXZ[0] || 0) : 0;
+      const hz = headLocalXZ ? (headLocalXZ[1] || 0) : 0;
+      const c = Math.cos(this.rigYaw), s = Math.sin(this.rigYaw);
+      this.rigX = Math.max(-18, Math.min(18, this.teleX - (c * hx + s * hz)));
+      this.rigZ = Math.max(-18, Math.min(18, this.teleZ - (-s * hx + c * hz)));
       this.teleAiming = false;
       this.lastLocomotionMs = this.lastTimeMs;
-    } else if (!pushingTele) {
-      this.teleAiming = false;
     }
   }
 

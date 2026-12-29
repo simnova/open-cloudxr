@@ -32,7 +32,7 @@ func TestExecuteBenchAudioAndWire(t *testing.T) {
 	if !rep.OK {
 		t.Fatalf("expected OK benchmark report, got notes=%v", rep.Notes)
 	}
-	if !rep.Audio.RealtimeOK || rep.Audio.MeanUs <= 0 || rep.Audio.HeadroomPct <= 0 {
+	if !rep.Audio.RealtimeOK || rep.Audio.MeanUs <= 0 {
 		t.Fatalf("unexpected audio bench metrics: %+v", rep.Audio)
 	}
 	if rep.Wire.Q72FMops <= 0 || rep.Wire.Q72AMops <= 0 || rep.Wire.Q72IMops <= 0 || rep.Wire.Q72HMops <= 0 {

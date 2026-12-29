@@ -165,6 +165,18 @@ func prefetchIdle(pending, total int, lastEvent time.Time, now time.Time, idle t
 	return now.Sub(lastEvent) >= idle && quietFor >= idle
 }
 
+// prefetchResultError reports whether a completed (not interrupted or
+// timed-out) prefetch actually made progress. A page that never loaded —
+// e.g. the origin is unreachable — can still look idle, so a run that
+// downloaded and confirmed nothing must fail rather than report success.
+// The error deliberately carries no URL (no query string or credentials).
+func prefetchResultError(stats assetcache.Stats, cachedEntries int) error {
+	if stats.DownloadedNew+stats.Updated+stats.Revalidated > 0 {
+		return nil
+	}
+	return fmt.Errorf("prefetch: no asset was downloaded or confirmed; check that the URL is reachable and serves assets; %d older assets remain cached", cachedEntries)
+}
+
 func runPrefetch(args []string) error {
 	opts, err := parsePrefetchFlags(args)
 	if err != nil {
@@ -272,6 +284,9 @@ loop:
 			return fmt.Errorf("prefetch interrupted (%w); %d assets cached so far", ctx.Err(), cache.Len())
 		}
 		return fmt.Errorf("prefetch timed out after %s; %d assets cached so far (rerun prefetch or serve --url to continue)", opts.timeout, cache.Len())
+	}
+	if err := prefetchResultError(stats, cache.Len()); err != nil {
+		return err
 	}
 	fmt.Println("prefetch complete")
 	return nil

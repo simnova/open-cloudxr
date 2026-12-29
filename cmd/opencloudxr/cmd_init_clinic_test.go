@@ -960,3 +960,128 @@ func TestInitClinicPublicIPRejectionAdvisesCASignedLeaf(t *testing.T) {
 		}
 	}
 }
+
+func TestInitClinicDNSNamesAcceptedAndRejected(t *testing.T) {
+	label63 := strings.Repeat("a", 63) + ".local"
+	name253 := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." +
+		strings.Repeat("c", 63) + "." + strings.Repeat("d", 61)
+	if len(name253) != 253 {
+		t.Fatalf("test fixture name253 is %d chars, want 253", len(name253))
+	}
+	accepted := []string{
+		"localhost",
+		"clinic.local",
+		"clinic-vr.local",
+		"mac-clinic.lan",
+		"myhost",
+		"*.clinic.local",
+		label63,
+		name253,
+	}
+	for _, dns := range accepted {
+		t.Run("accept "+dns, func(t *testing.T) {
+			t.Setenv(transport.AdvertiseIPEnv, "")
+			dir := clinicDir(t)
+			_, stderr, err := runInitClinicCapture("--dir", dir, "--dns", dns)
+			if err != nil {
+				t.Fatalf("--dns %q must be accepted: %v (stderr: %s)", dns, err, stderr)
+			}
+			leaf := parseClinicCert(t, filepath.Join(dir, "server.crt"))
+			if !clinicCertHasDNS(leaf, dns) {
+				t.Fatalf("leaf DNS SANs %v missing accepted --dns %q", leaf.DNSNames, dns)
+			}
+		})
+	}
+
+	longLabel := strings.Repeat("a", 64) + ".local"
+	longName := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." +
+		strings.Repeat("c", 63) + "." + strings.Repeat("d", 63)
+	rejected := []struct {
+		name    string
+		dns     string
+		wantErr string
+	}{
+		{"url scheme with port", "https://clinic.local:8443", "scheme"},
+		{"reproduced mixed list", "https://clinic.local:8443,192.168.1.5,bad name", "scheme"},
+		{"port", "clinic.local:8443", "port"},
+		{"path", "clinic.local/admin", "path"},
+		{"whitespace", "bad name", "whitespace"},
+		{"ipv4 literal", "192.168.1.5", "--ip"},
+		{"ipv6 literal", "::1", "--ip"},
+		{"empty label middle", "clinic..local", "empty label"},
+		{"empty label leading", ".clinic.local", "empty label"},
+		{"empty label trailing", "clinic.local.", "empty label"},
+		{"label too long", longLabel, "63"},
+		{"name too long", longName, "253"},
+		{"label starts with hyphen", "-clinic.local", "hyphen"},
+		{"label ends with hyphen", "clinic-.local", "hyphen"},
+		{"underscore", "bad_name.local", "invalid character"},
+		{"misplaced wildcard", "clinic.*.local", "invalid character"},
+		{"partial wildcard", "*clinic.local", "invalid character"},
+	}
+	for _, tc := range rejected {
+		t.Run("reject "+tc.name, func(t *testing.T) {
+			t.Setenv(transport.AdvertiseIPEnv, "")
+			dir := clinicDir(t)
+			stdout, _, err := runInitClinicCapture("--dir", dir, "--dns", tc.dns)
+			if err == nil {
+				t.Fatalf("--dns %q must be rejected", tc.dns)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("--dns %q error = %v, want substring %q", tc.dns, err, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), "--dns") {
+				t.Fatalf("--dns %q error = %v, want it to name --dns", tc.dns, err)
+			}
+			if stdout != "" {
+				t.Fatalf("rejected --dns %q run printed summary to stdout: %q", tc.dns, stdout)
+			}
+			if _, serr := os.Stat(dir); !os.IsNotExist(serr) {
+				t.Fatalf("rejected --dns %q created %s (stat err=%v); no files may be written", tc.dns, dir, serr)
+			}
+		})
+	}
+}
+
+func TestInitClinicCADaysLimit(t *testing.T) {
+	if initClinicMaxCADays != 36500 {
+		t.Fatalf("initClinicMaxCADays = %d, want 36500", initClinicMaxCADays)
+	}
+	for _, days := range []string{"36501", "200000"} {
+		t.Run("reject "+days, func(t *testing.T) {
+			t.Setenv(transport.AdvertiseIPEnv, "")
+			dir := clinicDir(t)
+			stdout, _, err := runInitClinicCapture("--dir", dir, "--ca-days", days, "--leaf-days", "1")
+			if err == nil {
+				t.Fatalf("--ca-days %s must be rejected", days)
+			}
+			for _, want := range []string{"--ca-days", "36500"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("--ca-days %s error = %v, want substring %q", days, err, want)
+				}
+			}
+			if stdout != "" {
+				t.Fatalf("rejected --ca-days %s run printed summary to stdout: %q", days, stdout)
+			}
+			if _, serr := os.Stat(dir); !os.IsNotExist(serr) {
+				t.Fatalf("rejected --ca-days %s created %s (stat err=%v); no files may be written", days, dir, serr)
+			}
+		})
+	}
+
+	t.Run("accept boundary 36500", func(t *testing.T) {
+		t.Setenv(transport.AdvertiseIPEnv, "")
+		dir := clinicDir(t)
+		_, stderr, err := runInitClinicCapture("--dir", dir, "--ca-days", "36500", "--leaf-days", "1")
+		if err != nil {
+			t.Fatalf("--ca-days 36500 must be accepted: %v (stderr: %s)", err, stderr)
+		}
+		ca := parseClinicCert(t, filepath.Join(dir, "ca.crt"))
+		if d := ca.NotAfter.Sub(ca.NotBefore); d < 36500*24*time.Hour || d >= 36501*24*time.Hour {
+			t.Fatalf("CA lifetime = %s, want ~36500 days", d)
+		}
+		if ca.NotAfter.Before(time.Now().Add(36499 * 24 * time.Hour)) {
+			t.Fatalf("CA NotAfter %s overflowed into the past", ca.NotAfter)
+		}
+	})
+}

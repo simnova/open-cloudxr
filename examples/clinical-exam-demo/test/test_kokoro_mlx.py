@@ -400,6 +400,73 @@ class SplitClausesCase(unittest.TestCase):
         self.assertIn("1,000", joined)
         self.assertFalse(any(c.endswith("98.") or c.endswith("1,") for c in clauses))
 
+    def test_titles_are_not_clause_boundaries(self) -> None:
+        split = load_kokoro_mlx().split_clauses
+        for text in (
+            "I already told all of this to Dr. Patel yesterday morning.",
+            "We saw Mr. Smith and Mrs. Jones today.",
+            "Ms. Lee waved at DR. Patel yesterday.",
+            "Dr. Patel checked it today.",
+        ):
+            for min_chars in (24, 1):
+                with self.subTest(text=text, min_chars=min_chars):
+                    self.assertEqual(split(text, min_chars=min_chars), [text])
+        # Whole word only: "sudr." ends in a title but is not the title "Dr.".
+        self.assertEqual(
+            split("The code sudr. Patel checked it today.", min_chars=1),
+            ["The code sudr.", "Patel checked it today."],
+        )
+
+    def test_dotted_abbreviations_stay_whole(self) -> None:
+        split = load_kokoro_mlx().split_clauses
+        cases = (
+            ("The pain started at about 3 a.m. and it woke me up.", "a.m."),
+            ("I take it at 8 a.m. every day with breakfast.", "a.m."),
+            ("Take one tablet at 9 p.m. every night with food.", "p.m."),
+            ("Take one tablet b.i.d. with food and water please.", "b.i.d."),
+        )
+        for text, abbrev in cases:
+            for min_chars in (24, 1):
+                with self.subTest(text=text, min_chars=min_chars):
+                    clauses = split(text, min_chars=min_chars)
+                    # Followed by a lowercase word, the final dot of the
+                    # abbreviation is not a boundary either.
+                    self.assertEqual(clauses, [text])
+                    self.assertIn(abbrev, " ".join(clauses).split())
+                    self.assertEqual(" ".join(clauses), " ".join(text.split()))
+
+    def test_dotted_abbreviation_ends_clause_at_sentence_end(self) -> None:
+        # Documented rule: the final dot of a dotted abbreviation ends a
+        # clause only at a sentence end (end of text, or a space plus a
+        # capitalized word after optional closing quotes/brackets).
+        split = load_kokoro_mlx().split_clauses
+        self.assertEqual(
+            split("It was 3 a.m. The pain woke me up.", min_chars=1),
+            ["It was 3 a.m.", "The pain woke me up."],
+        )
+        self.assertEqual(split("It ended at 3 a.m.", min_chars=1), ["It ended at 3 a.m."])
+        self.assertEqual(
+            split('He said "it ended at 3 a.m." Then he left.', min_chars=1),
+            ['He said "it ended at 3 a.m."', "Then he left."],
+        )
+
+    def test_rejoining_clauses_preserves_text(self) -> None:
+        split = load_kokoro_mlx().split_clauses
+        for text in (
+            "I already told all of this to Dr. Patel yesterday morning.",
+            "The pain started at about 3 a.m. and it woke me up.",
+            "Your temperature is 98.6 degrees today.",
+            "Take 1,000 milligrams; rest well now please.",
+            'She said "the pain is gone." Then she smiled.',
+            "Wait... the pain is really bad?! Yes, it is.",
+        ):
+            for min_chars in (24, 1):
+                with self.subTest(text=text, min_chars=min_chars):
+                    self.assertEqual(
+                        " ".join(split(text, min_chars=min_chars)),
+                        " ".join(text.split()),
+                    )
+
     def test_tts_local_reexports_same_helper(self) -> None:
         self.assertIs(load_tts_local().split_clauses, load_kokoro_mlx().split_clauses)
 
