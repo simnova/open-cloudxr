@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build !windows
 
 package main
 
@@ -21,7 +21,7 @@ import (
 func TestServeStopsFrameLoopBeforeClosingEncoder(t *testing.T) {
 	probe, err := encoder.Open(encoder.DefaultConfig(), func(encoder.EncodedFrame) {})
 	if err != nil {
-		t.Skipf("no hardware encoder: %v", err)
+		t.Skipf("no encoder: %v", err)
 	}
 	_ = probe.Close()
 
@@ -54,30 +54,9 @@ func TestServeStopsFrameLoopBeforeClosingEncoder(t *testing.T) {
 				}, tc.args...))
 			}()
 			if tc.signal {
-				select {
-				case <-started:
-				case err := <-served:
-					t.Fatalf("serve returned before the frame loop started: %v", err)
-				case <-time.After(20 * time.Second):
-					t.Fatal("frame loop did not start")
-				}
-				// serve owns SIGINT from before the loop starts until it returns.
-				if err := syscall.Kill(syscall.Getpid(), syscall.SIGINT); err != nil {
-					t.Fatal(err)
-				}
+				interruptServe(t, started, served)
 			}
-
-			select {
-			case err := <-served:
-				if tc.wantErr == "" && err != nil {
-					t.Fatalf("serve: %v", err)
-				}
-				if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
-					t.Fatalf("serve error = %v, want %q", err, tc.wantErr)
-				}
-			case <-time.After(20 * time.Second):
-				t.Fatal("serve did not shut down")
-			}
+			assertServeResult(t, served, tc.wantErr)
 			select {
 			case err := <-submitted:
 				if err != nil {
@@ -87,5 +66,36 @@ func TestServeStopsFrameLoopBeforeClosingEncoder(t *testing.T) {
 				t.Fatal("serve returned while the frame loop was still running")
 			}
 		})
+	}
+}
+
+// interruptServe sends SIGINT once the frame loop runs. serve owns the signal
+// from before the loop starts until it returns.
+func interruptServe(t *testing.T, started <-chan struct{}, served <-chan error) {
+	t.Helper()
+	select {
+	case <-started:
+	case err := <-served:
+		t.Fatalf("serve returned before the frame loop started: %v", err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("frame loop did not start")
+	}
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertServeResult(t *testing.T, served <-chan error, wantErr string) {
+	t.Helper()
+	select {
+	case err := <-served:
+		if wantErr == "" && err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+		if wantErr != "" && (err == nil || !strings.Contains(err.Error(), wantErr)) {
+			t.Fatalf("serve error = %v, want %q", err, wantErr)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("serve did not shut down")
 	}
 }
