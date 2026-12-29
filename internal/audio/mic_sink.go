@@ -28,6 +28,7 @@ type MicSink struct {
 	f         *os.File
 	path      string
 	wav       bool
+	regular   bool
 	dataBytes int64
 	closed    bool
 	scratch   []byte
@@ -60,7 +61,7 @@ func OpenMicSink(path string) (*MicSink, error) {
 			return nil, err
 		}
 	}
-	m := &MicSink{f: f, path: path, wav: strings.HasSuffix(strings.ToLower(path), ".wav")}
+	m := &MicSink{f: f, path: path, wav: strings.HasSuffix(strings.ToLower(path), ".wav"), regular: info.Mode().IsRegular()}
 	if m.wav {
 		if _, err := f.Write(m.wavHeader(0)); err != nil {
 			_ = f.Close()
@@ -75,6 +76,11 @@ func (m *MicSink) Path() string { return m.path }
 
 // IsWAV reports whether this sink writes a RIFF/WAVE container.
 func (m *MicSink) IsWAV() bool { return m.wav }
+
+// IsRegularFile reports whether the output opened by OpenMicSink is a
+// regular file, as opposed to a FIFO, pipe or device. It is captured at
+// open time so later path replacement cannot change it.
+func (m *MicSink) IsRegularFile() bool { return m.regular }
 
 // wavHeader builds the canonical 44-byte PCM RIFF/WAVE header for dataLen
 // bytes of 48 kHz mono 16-bit audio.

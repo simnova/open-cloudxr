@@ -231,12 +231,14 @@ func runServe(args []string) error {
 	// --mic-out: 48 kHz mono PCM16LE sink. Independent of speaker/spatial/URL
 	// routing, so the microphone can be captured even with --audio=false.
 	var micSink *audio.MicSink
+	var micTimeline *audio.MicTimeline
 	if *micOut != "" {
 		sink, sinkErr := audio.OpenMicSink(*micOut)
 		if sinkErr != nil {
 			return fmt.Errorf("open --mic-out: %w", sinkErr)
 		}
 		micSink = sink
+		micTimeline = audio.NewMicTimeline(sink)
 		defer func() { _ = micSink.Close() }()
 	}
 
@@ -494,8 +496,12 @@ func runServe(args []string) error {
 			}
 			// --mic-out sink is written BEFORE any --url/spatial/audio early
 			// return so host-side capture never depends on speaker routing.
-			if micSink != nil && n > 0 {
-				if _, werr := micSink.WritePCM16(mono[:n]); werr != nil {
+			// The timeline fills RTP gaps (lost packets and the muted
+			// periods dropped above) with silence in regular files, so
+			// the recording stays in real time; muted samples never
+			// reach it because the mute gate returns first.
+			if micTimeline != nil && n > 0 {
+				if _, werr := micTimeline.Write(hdr.Seq, hdr.RTPTs, mono[:n]); werr != nil {
 					logger.Warn("mic-out write failed", "err", werr)
 				}
 			}
