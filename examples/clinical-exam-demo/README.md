@@ -112,6 +112,24 @@ how bad is it?”, then turn to Maria for “What are his latest vital signs?”
 If it stays silent, check the marker, the microphone, and Wi-Fi. After
 restarting the host, reopen the viewer to refresh its connection details.
 
+### Between learners
+
+The clinic keeps one encounter until you reset it. Before the next learner
+starts, run this on the Mac:
+
+```sh
+curl -fsS -X POST http://127.0.0.1:2567/hook/reset
+```
+
+It clears the chart, ECG request, transcript, dialogue history, stored speech
+and motion, and stops a reply that is still playing. Replies still being
+generated for the previous learner are discarded. Open pages stay connected.
+The reset itself logs and saves nothing. It does not delete recordings or
+evidence files made with `make demo-record`.
+
+Joining, leaving or losing the network never resets the encounter, so a
+headset that reconnects continues where it was.
+
 ## How the demo is used
 
 - **Desktop:** drag to orbit, type in the Ask box, optionally pin **Speak
@@ -205,6 +223,7 @@ dialogue (thinking strictly off, hidden-truth guardrail, scripted fallback)
 `visemes.mjs` · `voice-bridge.mjs` · `start-clinic.mjs` supervisor ·
 `clinic-profile.mjs` · `demo-doctor.mjs` · `demo-launch.mjs` foreground
 launcher · `quest-viewer.mjs` · `public/bedside.mjs` default scene ·
+`public/room-sync.mjs` room state to playback ·
 `public/basic.html` original procedural scene · `public/clinical-cast.mjs` +
 `clinical-room.mjs` · `public/bedside-audio.mjs` · `test/` offline + harness
 tests · `assets/` pinned runtime assets (see `assets/NOTICE.md`).
