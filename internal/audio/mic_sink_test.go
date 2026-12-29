@@ -273,3 +273,119 @@ func TestMicSinkEmptyWAVHasValidHeader(t *testing.T) {
 		t.Fatalf("sample rate = %d, want %d", got, MicSinkSampleRate)
 	}
 }
+
+func TestMicSinkWAVHeaderPatchedBeforeClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mic.wav")
+	sink, err := OpenMicSink(path)
+	if err != nil {
+		t.Fatalf("OpenMicSink: %v", err)
+	}
+
+	// Stream 2.5 s as 10 ms packets, as the live uplink does.
+	const packetSamples = MicSinkSampleRate / 100 // 10 ms
+	const packets = 250                           // 2.5 s
+	chunk := make([]int16, packetSamples)
+	for i := range chunk {
+		chunk[i] = int16(i)
+	}
+	for p := 0; p < packets; p++ {
+		if n, werr := sink.WritePCM16(chunk); werr != nil || n != packetSamples {
+			t.Fatalf("WritePCM16 packet %d = (%d, %v), want (%d, nil)", p, n, werr, packetSamples)
+		}
+	}
+	wantData := int64(packets * packetSamples * 2)
+	if got := sink.BytesWritten(); got != wantData {
+		t.Fatalf("BytesWritten = %d, want %d", got, wantData)
+	}
+
+	// Read the file before Close(), as a player would after a SIGKILL:
+	// both sizes must already describe all but at most the last ~1 s of
+	// audio, and never more bytes than the file holds.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile before Close: %v", err)
+	}
+	if int64(len(raw)) != micSinkWAVHeaderSize+wantData {
+		t.Fatalf("file len before Close = %d, want %d", len(raw), micSinkWAVHeaderSize+wantData)
+	}
+	riffSize := int64(binary.LittleEndian.Uint32(raw[4:8]))
+	dataSize := int64(binary.LittleEndian.Uint32(raw[40:44]))
+	if riffSize != 36+dataSize {
+		t.Fatalf("RIFF size before Close = %d, want 36+dataSize (%d)", riffSize, 36+dataSize)
+	}
+	if dataSize > wantData {
+		t.Fatalf("data size before Close = %d, exceeds audio bytes in file %d", dataSize, wantData)
+	}
+	if lag := wantData - dataSize; lag > micSinkPatchIntervalBytes {
+		t.Fatalf("data size before Close lags audio by %d bytes, want at most %d (dataSize=%d, audio=%d)",
+			lag, micSinkPatchIntervalBytes, dataSize, wantData)
+	}
+	if dataSize == 0 {
+		t.Fatal("data size before Close = 0, periodic patch never happened")
+	}
+
+	// Close() still writes exact final sizes.
+	if err = sink.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile after Close: %v", err)
+	}
+	if got := int64(binary.LittleEndian.Uint32(raw[40:44])); got != wantData {
+		t.Fatalf("data size after Close = %d, want %d", got, wantData)
+	}
+	if got := int64(binary.LittleEndian.Uint32(raw[4:8])); got != 36+wantData {
+		t.Fatalf("RIFF size after Close = %d, want %d", got, 36+wantData)
+	}
+}
+
+func TestMicSinkRawNoPatchBeforeClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mic.pcm")
+	sink, err := OpenMicSink(path)
+	if err != nil {
+		t.Fatalf("OpenMicSink: %v", err)
+	}
+	if sink.IsWAV() {
+		t.Fatal("expected non-.wav path to stream raw PCM16LE")
+	}
+
+	// Write more than the WAV patch interval (2 s): a raw sink must get no
+	// header and no WriteAt patches at offsets 4/40.
+	const totalSamples = 2 * MicSinkSampleRate
+	samples := make([]int16, totalSamples)
+	for i := range samples {
+		samples[i] = int16(i%30000 - 15000)
+	}
+	for written := 0; written < totalSamples; written += 480 {
+		if _, werr := sink.WritePCM16(samples[written : written+480]); werr != nil {
+			t.Fatalf("WritePCM16 at %d: %v", written, werr)
+		}
+	}
+	wantData := int64(totalSamples * 2)
+
+	want := make([]byte, wantData)
+	for i, s := range samples {
+		binary.LittleEndian.PutUint16(want[i*2:i*2+2], uint16(s))
+	}
+
+	// Before Close() the file must be exactly the raw samples.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile before Close: %v", err)
+	}
+	if !bytes.Equal(raw, want) {
+		t.Fatalf("raw payload before Close mismatch: len = %d, want %d (no WAV header, no patches)", len(raw), len(want))
+	}
+
+	if err = sink.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile after Close: %v", err)
+	}
+	if !bytes.Equal(raw, want) {
+		t.Fatalf("raw payload after Close mismatch: len = %d, want %d", len(raw), len(want))
+	}
+}

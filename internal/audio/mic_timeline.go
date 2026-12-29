@@ -7,8 +7,8 @@ import (
 
 const (
 	// micTimelineMaxFillSamples caps a single silence fill at one hour of
-	// 48 kHz audio. Larger forward jumps re-anchor instead of writing an
-	// unbounded burst of zeros into the recording.
+	// 48 kHz audio. Larger forward jumps re-anchor instead of adding hours of
+	// silence to the recording.
 	micTimelineMaxFillSamples = 48_000 * 3600
 	// micTimelineBackwardSamples is the backward jump (one second of
 	// 48 kHz audio) that is treated as a new timeline rather than a late
@@ -19,13 +19,12 @@ const (
 	// packet that reaches the limit is written, so at most four late
 	// packets are dropped while distinguishing reordering from a restart.
 	micTimelineLateStreakLimit = 5
-	// micTimelineFillBlockSamples bounds each silence-fill write.
-	micTimelineFillBlockSamples = 4_800
 )
 
 // micTimelineWriter is the subset of MicSink the timeline needs.
 type micTimelineWriter interface {
 	WritePCM16(samples []int16) (int, error)
+	SkipSilence(samples int64) error
 }
 
 // MicTimeline sits in front of a MicSink and keeps a --mic-out recording in
@@ -33,8 +32,8 @@ type micTimelineWriter interface {
 // counts 48 kHz samples and wraps as uint32) alongside each packet:
 //
 //   - a forward gap (lost packets, or a clinician-muted period whose packets
-//     the caller dropped before the sink) is filled with that many zero
-//     samples, in bounded blocks, before the packet is written;
+//     the caller dropped before the sink) becomes that many samples of
+//     silence, at a cost that does not depend on the gap's length;
 //   - a duplicate or slightly late/reordered packet is dropped;
 //   - a new headset page re-anchors without filling: on seq 1 (the viewer
 //     restarts at seq 1, rtpTs 0), on a backward jump over 1 s, or on the
@@ -54,24 +53,19 @@ type MicTimeline struct {
 	lastSeq    uint32
 	lastRTP    uint32
 	lateStreak int
-	zeroBlock  []int16
 }
 
 // NewMicTimeline wraps sink. Silence filling is enabled only when sink's
 // output is a regular file (see MicSink.IsRegularFile).
 func NewMicTimeline(sink *MicSink) *MicTimeline {
 	if sink == nil {
-		return &MicTimeline{zeroBlock: make([]int16, micTimelineFillBlockSamples)}
+		return &MicTimeline{}
 	}
 	return newMicTimeline(sink, sink.IsRegularFile())
 }
 
 func newMicTimeline(sink micTimelineWriter, fill bool) *MicTimeline {
-	return &MicTimeline{
-		sink:      sink,
-		fill:      fill,
-		zeroBlock: make([]int16, micTimelineFillBlockSamples),
-	}
+	return &MicTimeline{sink: sink, fill: fill}
 }
 
 // Write records one decoded mono packet at its RTP timestamp. It returns
@@ -116,7 +110,7 @@ func (t *MicTimeline) Write(seq, rtpTs uint32, samples []int16) (int, error) {
 			return t.reanchorLocked(seq, rtpTs, samples)
 		}
 		if t.fill {
-			if err := t.writeZerosLocked(uint32(delta)); err != nil {
+			if err := t.sink.SkipSilence(int64(delta)); err != nil {
 				return 0, err
 			}
 		}
@@ -159,18 +153,4 @@ func (t *MicTimeline) writeLocked(seq, rtpTs uint32, samples []int16) (int, erro
 	t.lastRTP = rtpTs
 	t.lateStreak = 0
 	return n, nil
-}
-
-func (t *MicTimeline) writeZerosLocked(count uint32) error {
-	for count > 0 {
-		block := count
-		if block > uint32(len(t.zeroBlock)) {
-			block = uint32(len(t.zeroBlock))
-		}
-		if _, err := t.sink.WritePCM16(t.zeroBlock[:block]); err != nil {
-			return err
-		}
-		count -= block
-	}
-	return nil
 }

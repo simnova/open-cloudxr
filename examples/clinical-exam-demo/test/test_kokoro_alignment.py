@@ -200,6 +200,50 @@ class TestSyntheticResults(unittest.TestCase):
         _check_track(self, track, len(audio) / SAMPLE_RATE)
         self.assertIn("aa", [f["v"] for f in track])
 
+    def test_uniform_fallback_starts_with_sound(self):
+        # No pred_dur/tokens: 3 chars over 1.0 s split into thirds, and
+        # viseme i starts at i * step. The stress mark inherits the vowel,
+        # so the two aa steps merge; sil closes at the chunk end.
+        track = ka.aligned_visemes(
+            [_fake_result("h\u02c8\u0251", None, SAMPLE_RATE)]
+        )
+        _check_track(self, track, 1.0)
+        self.assertEqual(
+            [(f["t"], f["v"]) for f in track],
+            [(0.0, "ih"), (0.3333, "aa"), (1.0, "sil")],
+        )
+
+    def test_uniform_fallback_offset_and_close_between_chunks(self):
+        # Each 1.0 s chunk splits in halves starting at its own start;
+        # sil closes chunk 1 at t=1.0 before chunk 2 opens at t=1.0.
+        track = ka.aligned_visemes(
+            [
+                _fake_result("ma", None, SAMPLE_RATE),
+                _fake_result("hu", None, SAMPLE_RATE),
+            ]
+        )
+        _check_track(self, track, 2.0)
+        self.assertEqual(
+            [(f["t"], f["v"]) for f in track],
+            [
+                (0.0, "PP"),
+                (0.5, "aa"),
+                (1.0, "sil"),
+                (1.0, "ih"),
+                (1.5, "ou"),
+                (2.0, "sil"),
+            ],
+        )
+
+    def test_uniform_fallback_single_phoneme_chunk(self):
+        # One phoneme covers the whole chunk from t=0, then sil closes.
+        track = ka.aligned_visemes([_fake_result("a", None, SAMPLE_RATE)])
+        _check_track(self, track, 1.0)
+        self.assertEqual(
+            [(f["t"], f["v"]) for f in track],
+            [(0.0, "aa"), (1.0, "sil")],
+        )
+
     def test_trailing_silence_closes_mouth_without_final_punctuation(self):
         # "ma" has no final punctuation; pred_dur[-1] (eos, 28 units) is
         # trailing silence after the voiced part ends at 0.3 s. The mouth

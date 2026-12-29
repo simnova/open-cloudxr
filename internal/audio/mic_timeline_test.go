@@ -309,6 +309,58 @@ func (w *countingWriter) WritePCM16(samples []int16) (int, error) {
 	return len(samples), nil
 }
 
+func (w *countingWriter) SkipSilence(samples int64) error {
+	w.total += samples
+	return w.err
+}
+
+// An hour of silence must cost no more than a short gap: it is skipped in the
+// file, not written, and the WAV sizes still cover it.
+func TestMicTimelineHourLongGapInWAV(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mic.wav")
+	sink, err := OpenMicSink(path)
+	if err != nil {
+		t.Fatalf("OpenMicSink: %v", err)
+	}
+	tl := NewMicTimeline(sink)
+	writePacket(t, tl, 1, 0, 10, 480)
+	writePacket(t, tl, 2, 480+micTimelineMaxFillSamples, 20, 480)
+	if got := cap(sink.scratch); got > 960 {
+		t.Fatalf("sink encoded %d bytes at once: the gap was written, not skipped", got)
+	}
+	if err = sink.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	wantData := int64(480+micTimelineMaxFillSamples+480) * 2
+	if info, err := f.Stat(); err != nil || info.Size() != 44+wantData {
+		t.Fatalf("file size = %v (%v), want %d", info.Size(), err, 44+wantData)
+	}
+	at := func(offset int64) int16 {
+		var b [2]byte
+		if _, err := f.ReadAt(b[:], 44+offset*2); err != nil {
+			t.Fatalf("ReadAt sample %d: %v", offset, err)
+		}
+		return int16(binary.LittleEndian.Uint16(b[:]))
+	}
+	for offset, want := range map[int64]int16{
+		479: 10, 480: 0, 480 + micTimelineMaxFillSamples/2: 0, 479 + micTimelineMaxFillSamples: 0, 480 + micTimelineMaxFillSamples: 20,
+	} {
+		if got := at(offset); got != want {
+			t.Fatalf("sample %d = %d, want %d", offset, got, want)
+		}
+	}
+	var size [4]byte
+	if _, err := f.ReadAt(size[:], 40); err != nil || int64(binary.LittleEndian.Uint32(size[:])) != wantData {
+		t.Fatalf("WAV data size = %d (%v), want %d", binary.LittleEndian.Uint32(size[:]), err, wantData)
+	}
+}
+
 // Acceptance: a forward jump over the one-hour cap re-anchors without
 // filling; a jump of exactly the cap still fills.
 func TestMicTimelineOverCapJumpReanchors(t *testing.T) {

@@ -256,8 +256,11 @@ def main(argv=None):
     parser.add_argument(
         "--port", type=int, default=int(os.environ.get("STT_PORT", str(DEFAULT_PORT)))
     )
-    parser.add_argument("--model", default=os.environ.get("PARAKEET_MODEL", ""))
-    parser.add_argument("--model-path", default=os.environ.get("STT_MODEL_PATH", ""))
+    # No env defaults for these flags: resolve_model_id() reads the env with
+    # PARAKEET_MODEL > STT_MODEL_PATH > STT_MODEL precedence, while explicit
+    # flags still win over all env values.
+    parser.add_argument("--model", default="")
+    parser.add_argument("--model-path", default="")
     parser.add_argument(
         "--max-mb", type=float, default=float(os.environ.get("STT_MAX_MB", "8"))
     )

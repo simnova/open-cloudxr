@@ -3,6 +3,7 @@ package audio
 import (
 	"encoding/binary"
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -15,23 +16,31 @@ const (
 	micSinkChannels      = 1
 	micSinkBitsPerSample = 16
 	micSinkWAVHeaderSize = 44
+	// micSinkPatchIntervalBytes is about 1 s of PCM16 audio (48000 samples).
+	// WAV sinks refresh their on-disk sizes after this much new audio so a
+	// killed server still leaves a playable recording, without patching on
+	// every 10 ms packet.
+	micSinkPatchIntervalBytes = MicSinkSampleRate * 2
 )
 
 // MicSink writes the 48 kHz mono microphone uplink as PCM16LE samples.
 //
 // When the path ends in ".wav" (case-insensitive) it emits a valid 44-byte
 // RIFF/WAVE header on open and patches both the RIFF chunk size and the data
-// chunk size on Close. Any other path (regular file, FIFO, pipe) receives raw
-// little-endian PCM16 with no header. Every method is safe for concurrent use.
+// chunk size on Close and periodically (about each 1 s of audio) during
+// WritePCM16, so a recording stays playable if the process is killed. Any
+// other path (regular file, FIFO, pipe) receives raw little-endian PCM16 with
+// no header. Every method is safe for concurrent use.
 type MicSink struct {
-	mu        sync.Mutex
-	f         *os.File
-	path      string
-	wav       bool
-	regular   bool
-	dataBytes int64
-	closed    bool
-	scratch   []byte
+	mu           sync.Mutex
+	f            *os.File
+	path         string
+	wav          bool
+	regular      bool
+	dataBytes    int64
+	patchedBytes int64 // dataBytes reflected (or last attempted) in the WAV header
+	closed       bool
+	scratch      []byte
 }
 
 // OpenMicSink creates (or truncates) path and prepares it for 48 kHz mono
@@ -103,6 +112,27 @@ func (m *MicSink) wavHeader(dataLen uint32) []byte {
 	return h
 }
 
+// patchWAVSizesLocked refreshes the RIFF size (offset 4) and data size
+// (offset 40) to describe m.dataBytes. The caller must hold m.mu. It returns
+// the first patch error encountered, if any.
+func (m *MicSink) patchWAVSizesLocked() error {
+	if !m.wav || m.f == nil {
+		return nil
+	}
+	m.patchedBytes = m.dataBytes
+	var firstErr error
+	var size [4]byte
+	binary.LittleEndian.PutUint32(size[:], uint32(36+m.dataBytes))
+	if _, err := m.f.WriteAt(size[:], 4); err != nil {
+		firstErr = err
+	}
+	binary.LittleEndian.PutUint32(size[:], uint32(m.dataBytes))
+	if _, err := m.f.WriteAt(size[:], 40); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
 // WritePCM16 appends mono int16 samples as little-endian PCM16. It returns the
 // number of samples written. A closed sink returns os.ErrClosed.
 func (m *MicSink) WritePCM16(samples []int16) (int, error) {
@@ -129,7 +159,37 @@ func (m *MicSink) WritePCM16(samples []int16) (int, error) {
 	if err != nil {
 		return n / 2, err
 	}
+	if m.wav && m.dataBytes-m.patchedBytes >= micSinkPatchIntervalBytes {
+		// Best-effort periodic patch: a failure here must not drop the
+		// audio just written or fail this sample write. The attempt
+		// still advances patchedBytes, so a persistently failing sink
+		// is retried on the next ~1 s boundary, not every packet.
+		_ = m.patchWAVSizesLocked()
+	}
 	return len(samples), nil
+}
+
+// SkipSilence adds samples of silence by moving ahead in the file. The gap
+// reads back as zeros, and the cost does not depend on its length, so a long
+// mute or a bogus timestamp cannot hold up the caller. The next write makes the
+// gap part of the file. Only regular files support it.
+func (m *MicSink) SkipSilence(samples int64) error {
+	if samples <= 0 {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.f == nil {
+		return os.ErrClosed
+	}
+	if !m.regular {
+		return errors.New("audio: silence can be skipped only in a regular file")
+	}
+	if _, err := m.f.Seek(samples*2, io.SeekCurrent); err != nil {
+		return err
+	}
+	m.dataBytes += samples * 2
+	return nil
 }
 
 // BytesWritten returns the number of PCM data bytes written so far (the WAV
@@ -170,15 +230,7 @@ func (m *MicSink) Close() error {
 	}
 	var firstErr error
 	if m.wav {
-		var size [4]byte
-		binary.LittleEndian.PutUint32(size[:], uint32(36+m.dataBytes))
-		if _, err := m.f.WriteAt(size[:], 4); err != nil {
-			firstErr = err
-		}
-		binary.LittleEndian.PutUint32(size[:], uint32(m.dataBytes))
-		if _, err := m.f.WriteAt(size[:], 40); err != nil && firstErr == nil {
-			firstErr = err
-		}
+		firstErr = m.patchWAVSizesLocked()
 	}
 	if err := m.f.Close(); err != nil && firstErr == nil {
 		firstErr = err
