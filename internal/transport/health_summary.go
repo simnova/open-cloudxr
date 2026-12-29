@@ -287,6 +287,12 @@ type StreamHealthReportInput struct {
 	// NaN/Inf/negative input, sanitized to 0) means unknown: with an
 	// active session it caps the grade at GOOD.
 	RttMs float64
+	// MicStreamSubscribers is the current number of live GET
+	// /api/mic/stream subscribers. Negative values are treated as 0.
+	MicStreamSubscribers int
+	// MicStreamDroppedChunks is the cumulative number of mic stream
+	// chunks dropped because a subscriber channel was full.
+	MicStreamDroppedChunks uint64
 	// GeneratedAt stamps the report. The zero value is replaced with
 	// the current UTC time; a supplied value is preserved verbatim.
 	GeneratedAt time.Time
@@ -306,8 +312,10 @@ type StreamHealthReport struct {
 	RttMs          float64            `json:"rttMs"`
 	// DropRatePct is the summary frame drop rate as a percentage in
 	// [0,100]; 0 when no frames have been observed.
-	DropRatePct float64   `json:"dropRatePct"`
-	GeneratedAt time.Time `json:"generatedAt"`
+	DropRatePct            float64   `json:"dropRatePct"`
+	MicStreamSubscribers   int       `json:"micStreamSubscribers"`
+	MicStreamDroppedChunks uint64    `json:"micStreamDroppedChunks"`
+	GeneratedAt            time.Time `json:"generatedAt"`
 }
 
 // Internal severity ranks so the grade is the maximum signal severity:
@@ -399,6 +407,11 @@ func ComputeStreamHealthReport(in StreamHealthReportInput) StreamHealthReport {
 	}
 	rttMs := sanitizeStreamMetric(in.RttMs)
 	bitrateMbps := sanitizeStreamMetric(in.BitrateMbps)
+	micSubscribers := in.MicStreamSubscribers
+	if micSubscribers < 0 {
+		micSubscribers = 0
+	}
+	micDropped := in.MicStreamDroppedChunks
 
 	switch {
 	case rttMs == 0:
@@ -442,13 +455,15 @@ func ComputeStreamHealthReport(in StreamHealthReportInput) StreamHealthReport {
 	}
 
 	return StreamHealthReport{
-		Grade:          streamGradeForSeverity(severity),
-		Reasons:        reasons,
-		ActiveSessions: sessions,
-		BitrateMbps:    bitrateMbps,
-		RttMs:          rttMs,
-		DropRatePct:    dropRatePct,
-		GeneratedAt:    generatedAt,
+		Grade:                  streamGradeForSeverity(severity),
+		Reasons:                reasons,
+		ActiveSessions:         sessions,
+		BitrateMbps:            bitrateMbps,
+		RttMs:                  rttMs,
+		DropRatePct:            dropRatePct,
+		MicStreamSubscribers:   micSubscribers,
+		MicStreamDroppedChunks: micDropped,
+		GeneratedAt:            generatedAt,
 	}
 }
 
@@ -462,6 +477,7 @@ func ComputeStreamHealthReport(in StreamHealthReportInput) StreamHealthReport {
 // HealthSummary directly, while a hand-built snapshot carrying only the
 // top-level fields still grades from them. Only those numeric/badge
 // fields are read; URLs and other snapshot data never reach the report.
+// Mic stream subscriber/drop counters are copied from the snapshot.
 func ComputeStreamHealthReportFromStatus(st StatusSnapshot, rttMs float64, generatedAt time.Time) StreamHealthReport {
 	sessions := 0
 	if st.Connected {
@@ -486,11 +502,13 @@ func ComputeStreamHealthReportFromStatus(st StatusSnapshot, rttMs float64, gener
 		LTRFallback:   st.HealthSummary.LTRFallback,
 	})
 	return ComputeStreamHealthReport(StreamHealthReportInput{
-		Summary:        summary,
-		ActiveSessions: sessions,
-		BitrateMbps:    float64(st.TargetBitrateBps) / 1e6,
-		RttMs:          rttMs,
-		GeneratedAt:    generatedAt,
+		Summary:                summary,
+		ActiveSessions:         sessions,
+		BitrateMbps:            float64(st.TargetBitrateBps) / 1e6,
+		RttMs:                  rttMs,
+		MicStreamSubscribers:   st.MicStreamSubscribers,
+		MicStreamDroppedChunks: st.MicStreamDroppedChunks,
+		GeneratedAt:            generatedAt,
 	})
 }
 
