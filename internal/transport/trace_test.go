@@ -6,7 +6,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -313,6 +315,94 @@ func TestSaveSnapshotAndHandleTraceSaveErrors(t *testing.T) {
 	srv2.handleTraceSave(rr3, httptest.NewRequest(http.MethodPost, "/api/trace/save", strings.NewReader("{}")))
 	if rr3.Code != http.StatusInternalServerError {
 		t.Fatalf("default temp dir failure status = %d, want 500", rr3.Code)
+	}
+}
+
+func TestTraceRecorderConcurrentRecordAndClose(t *testing.T) {
+	for iter := 0; iter < 30; iter++ {
+		path := filepath.Join(t.TempDir(), "live.jsonl.gz")
+		tr, err := NewTraceRecorder(1024, TraceMeta{Version: "test", Width: 1792, Height: 1792, Bitrate: 18}, path)
+		if err != nil {
+			t.Fatalf("iter %d: NewTraceRecorder: %v", iter, err)
+		}
+		start := make(chan struct{})
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				id := IdentityMat4()
+				for seq := uint32(1); ; seq++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					tr.Record(TraceSample{
+						TMs: float64(seq), Seq: seq, SampleMs: float64(seq),
+						C2WL: id, ProjL: id, C2WR: id, ProjR: id,
+					})
+				}
+			}()
+		}
+		close(start)
+		// Let recorders get in flight, then close while they are still
+		// recording: this is the window where the old code raced/panicked.
+		for i := 0; i < 200; i++ {
+			runtime.Gosched()
+		}
+		tr.Close()
+		close(stop)
+		wg.Wait()
+
+		// Recording after Close must not panic, and Close is idempotent.
+		tr.Record(TraceSample{Seq: 9999, C2WL: IdentityMat4(), ProjL: IdentityMat4(), C2WR: IdentityMat4(), ProjR: IdentityMat4()})
+		tr.Close()
+	}
+}
+
+func TestTraceRecorderCloseDrainsQueuedSamples(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "drained.jsonl.gz")
+	tr, err := NewTraceRecorder(1024, TraceMeta{Version: "test", Width: 1792, Height: 1792, Bitrate: 18}, path)
+	if err != nil {
+		t.Fatalf("NewTraceRecorder: %v", err)
+	}
+	const n = 100
+	for i := uint32(1); i <= n; i++ {
+		tr.Record(TraceSample{
+			TMs: float64(i) * 11.1, Seq: i, SampleMs: float64(i) * 11.1,
+			C2WL: IdentityMat4(), ProjL: IdentityMat4(), C2WR: IdentityMat4(), ProjR: IdentityMat4(),
+		})
+	}
+	tr.Close()
+	tr.Close() // idempotent
+
+	if st := tr.Status(); st.Written != n {
+		t.Fatalf("written = %d, want %d (dropped=%d)", st.Written, n, st.Dropped)
+	}
+	_, samples, err := LoadTrace(path)
+	if err != nil {
+		t.Fatalf("LoadTrace after Close: %v", err)
+	}
+	if len(samples) != n {
+		t.Fatalf("LoadTrace samples = %d, want %d", len(samples), n)
+	}
+	for i, s := range samples {
+		if s.Seq != uint32(i+1) {
+			t.Fatalf("samples[%d].Seq = %d, want %d", i, s.Seq, i+1)
+		}
+	}
+
+	// A sample recorded after Close must not panic nor appear in the file.
+	tr.Record(TraceSample{Seq: 9999, C2WL: IdentityMat4(), ProjL: IdentityMat4(), C2WR: IdentityMat4(), ProjR: IdentityMat4()})
+	_, samples, err = LoadTrace(path)
+	if err != nil {
+		t.Fatalf("LoadTrace after post-Close Record: %v", err)
+	}
+	if len(samples) != n {
+		t.Fatalf("LoadTrace samples after post-Close Record = %d, want %d", len(samples), n)
 	}
 }
 

@@ -168,19 +168,16 @@ func (tr *TraceRecorder) Record(s TraceSample) {
 	if tr.count < len(tr.ring) {
 		tr.count++
 	}
-	ch := tr.ch
-	closed := tr.closed
-	tr.mu.Unlock()
-
-	if ch != nil && !closed {
+	// Send while holding mu: the select is non-blocking so this never waits
+	// on file I/O, and Close cannot close ch concurrently (it takes mu too).
+	if tr.ch != nil && !tr.closed {
 		select {
-		case ch <- s:
+		case tr.ch <- s:
 		default:
-			tr.mu.Lock()
 			tr.dropped++
-			tr.mu.Unlock()
 		}
 	}
+	tr.mu.Unlock()
 }
 
 // Snapshot returns a chronological copy of all samples currently in the rolling ring.
@@ -296,15 +293,22 @@ func (tr *TraceRecorder) Close() {
 	}
 	tr.mu.Lock()
 	if tr.closed {
+		done := tr.done
 		tr.mu.Unlock()
+		if done != nil {
+			<-done
+		}
 		return
 	}
 	tr.closed = true
 	ch := tr.ch
 	done := tr.done
-	tr.mu.Unlock()
 	if ch != nil {
 		close(ch)
+	}
+	tr.mu.Unlock()
+	// Release mu before waiting: the writer goroutine takes mu to bump written.
+	if ch != nil {
 		<-done
 	}
 }
