@@ -101,20 +101,39 @@ func (e *ffmpegEye) dead() bool {
 	}
 }
 
-func (e *ffmpegEye) shutdown() {
-	e.closeOnce.Do(func() { close(e.jobs) })
+// closeJobs closes the jobs channel exactly once. Callers that must
+// exclude concurrent senders (ffmpegEncoder.close) hold submitMu while
+// calling it; see there.
+func (e *ffmpegEye) closeJobs() {
+	e.closeOnce.Do(func() {
+		if e.jobs != nil {
+			close(e.jobs)
+		}
+	})
+}
+
+// waitShutdown waits for the writer/reader goroutines and the process to
+// finish, killing the process after a grace period. It must not be called
+// while holding submitMu or the encoder mutex: the wait can take seconds
+// and onFrame callbacks during the drain may call Stats.
+func (e *ffmpegEye) waitShutdown() {
 	select {
 	case <-e.finished:
 		return
 	case <-time.After(3 * time.Second):
 	}
-	if e.cmd.Process != nil {
+	if e.cmd != nil && e.cmd.Process != nil {
 		_ = e.cmd.Process.Kill()
 	}
 	select {
 	case <-e.finished:
 	case <-time.After(2 * time.Second):
 	}
+}
+
+func (e *ffmpegEye) shutdown() {
+	e.closeJobs()
+	e.waitShutdown()
 }
 
 type ffmpegEncoder struct {
@@ -414,15 +433,36 @@ func (e *ffmpegEncoder) isBusy() bool {
 }
 
 func (e *ffmpegEncoder) close() error {
+	// submitPair holds submitMu from its closed check through its sends
+	// on the eyes' jobs channels. Taking submitMu here (before e.mu, the
+	// same order submitPair uses) therefore excludes any in-progress
+	// submit: once we hold it, no goroutine can send on a jobs channel
+	// after we close it, and any job already admitted is buffered before
+	// the close below so the writers still drain it. Submits that start
+	// after we release submitMu see closed and return errSessionClosed
+	// without touching the channels.
+	e.submitMu.Lock()
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
+		e.submitMu.Unlock()
 		return nil
 	}
 	e.closed = true
-	e.mu.Unlock()
 	for _, eye := range e.eyes {
-		eye.shutdown()
+		if eye != nil {
+			eye.closeJobs()
+		}
+	}
+	e.mu.Unlock()
+	e.submitMu.Unlock()
+	// Wait without holding submitMu or e.mu: the per-eye wait can take
+	// seconds, and onFrame callbacks during the drain may call Stats()
+	// (which takes e.mu).
+	for _, eye := range e.eyes {
+		if eye != nil {
+			eye.waitShutdown()
+		}
 	}
 	return nil
 }
