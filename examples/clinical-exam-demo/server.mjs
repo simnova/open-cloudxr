@@ -617,7 +617,7 @@ const MOTION_PATTERNS = [
 // instructions ("Do not raise...") leave the motion verb away from the
 // clause head, so they never match.
 const MOTION_VERB_RE = /^(?:raise|lift|shrug|lean|sit|bend|take|breathe|inhale|turn|look|wave|say|point|show)\b/i;
-const MOTION_FILLER_RE = /^(?:let's|let\s+us|go\s+ahead(?:\s+and)?|please|kindly|now|right\s+now|okay|ok|alright|all\s+right|well|then|next|first|finally|just|slowly|gently|carefully)\b[\s,.:;-]*/i;
+const MOTION_FILLER_RE = /^(?:let's|let\s+us|go\s+ahead(?:\s+and)?|please|kindly|now|right\s+now|okay|ok|alright|all\s+right|well|then|next|first|finally|just|slowly|gently|carefully|and|so|also|again|try\s+(?:to|and))\b[\s,.:;-]*/i;
 
 function stripMotionFillers(text) {
   let out = String(text ?? "").trim();
@@ -635,8 +635,14 @@ function motionDirectiveMainClause(clause) {
   const text = stripMotionFillers(clause);
   if (!text) return "";
   let rest = null;
-  const polite = text.match(/^(?:can|could|will|would)\s+you\s+/i);
-  const declarative = text.match(/^i(?:\s+need|\s+want|\s+like|\s+would\s+like|'d\s+like)\s+you\s+to\s+/i);
+  // Speech-to-text often drops the comma after a greeting or name ("Okay Mr
+  // Jones can you raise your right arm"), so a few words may come first, but
+  // not question or subordinating words ("How long can you raise...").
+  const lead = String.raw`^(?:(?!(?:how|when|whenever|if|what|why|where|which|who|that|before|after|while|does|did|do|not|never)\b)[\w'.-]+\s+){0,4}?`;
+  const polite = text.match(new RegExp(String.raw`${lead}(?:can|could|will|would)\s+you\s+`, "i"));
+  const declarative = text.match(
+    /^i(?:\s+need|\s+want|\s+like|\s+would\s+like|'d\s+like|(?:'m|\s+am)\s+going\s+to\s+(?:ask|have|get)|'ll\s+(?:ask|have|get))\s+you(?:\s+to)?\s+/i,
+  );
   if (polite) {
     // Motion verb must directly follow "you" (modulo fillers), so
     // "Can you tell me when you take a deep breath?" is not a request

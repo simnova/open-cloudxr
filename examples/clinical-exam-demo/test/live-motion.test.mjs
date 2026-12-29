@@ -37,6 +37,23 @@ test("(live-motion1c) extractMotionPrompt still triggers on real exam requests",
   assert.match(extractMotionPrompt("patient", "Could you please take a deep breath?"), /deep breath/i);
 });
 
+test("(live-motion1d) extractMotionPrompt accepts spoken requests without punctuation", () => {
+  for (const said of [
+    "Try to lift your left arm for me",
+    "Can you try to lift your left arm",
+    "And lift your left arm",
+    "Okay Mr Jones can you lift your left arm",
+    "I'm going to ask you to lift your left arm",
+  ]) assert.match(extractMotionPrompt("patient", said), /raises their left arm/i, said);
+  for (const said of [
+    "How high can you lift your left arm without pain",
+    "When can you lift your left arm",
+    "My doctor said you can lift your left arm",
+    "Can you not lift your left arm",
+    "Never lift your left arm",
+  ]) assert.equal(extractMotionPrompt("patient", said), "", said);
+});
+
 test("(live-motion2) liveMotionEnvelope has smooth fade-in, hold, fade-out, and NaN safety", () => {
   assert.equal(liveMotionEnvelope(-0.5, 3.0), 0);
   assert.equal(liveMotionEnvelope(0, 3.0), 0);
