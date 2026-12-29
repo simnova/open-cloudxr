@@ -13,13 +13,6 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
-# A new commit on a pull request cancels that pull request's older run, so
-# outdated commits do not hold scarce macOS runners. Every push to main gets its
-# own group and always runs to the end.
-concurrency:
-  group: ci-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
-
 jobs:
   # macOS runners are scarce, so a change uses one only when the Linux jobs cannot
   # check it. Once main has a merge queue, that happens in the queue, on the code
