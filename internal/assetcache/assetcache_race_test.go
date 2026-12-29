@@ -405,3 +405,38 @@ func TestConcurrentOpenRace(t *testing.T) {
 		t.Fatalf("shared-root cache after concurrent opens: hit=%v body=%q", hit, got)
 	}
 }
+
+// A reader that failed to verify a blob must not delete the entry when the
+// blob was evicted and stored again before the delete.
+func TestDeleteEntryKeepsBlobStoredAgain(t *testing.T) {
+	body := raceBody("again-", 100)
+	srv, _, _ := assetServer(t, map[string][]byte{"/a.glb": body}, true)
+	c, err := Open(t.TempDir(), srv.URL, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := srv.URL + "/a.glb"
+	if stored, err := c.Download(context.Background(), url); err != nil || !stored {
+		t.Fatalf("Download = %v, %v", stored, err)
+	}
+	entry, ok := c.EntryByURL(url)
+	if !ok {
+		t.Fatal("entry not indexed")
+	}
+	if c.deleteEntry(url, entry.SHA256) {
+		t.Fatal("deleted an entry whose blob is healthy")
+	}
+	if _, got, hit := c.Get(url); !hit || string(got) != string(body) {
+		t.Fatalf("Get after the stale delete: hit=%v", hit)
+	}
+
+	if err := os.WriteFile(filepath.Join(c.dir, entry.File), raceBody("bad-", 100), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, hit := c.Get(url); hit {
+		t.Fatal("served a corrupt blob")
+	}
+	if _, ok := c.EntryByURL(url); ok || c.Snapshot().IntegrityFailures != 1 {
+		t.Fatalf("corrupt entry kept=%v, IntegrityFailures=%d, want deleted and 1", ok, c.Snapshot().IntegrityFailures)
+	}
+}

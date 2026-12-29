@@ -931,17 +931,18 @@ func (c *Cache) fileReferencedLocked(file string) bool {
 	return false
 }
 
-// deleteEntry removes an entry (only if it still has the expected content
-// hash) together with its blob file when no remaining entry references
-// that blob, and persists the index. It reports whether the entry was
-// actually deleted, so callers can distinguish a genuine integrity
-// failure (the entry they failed to read is still indexed) from a
-// concurrent eviction or replacement that already removed/superseded it.
+// deleteEntry removes rawURL's entry after a reader failed to verify it, and
+// reports whether it did. The reader checked without holding c.mu, so the blob
+// may have been evicted and stored again since: check it once more under the
+// lock, where neither can happen, and keep a healthy entry.
 func (c *Cache) deleteEntry(rawURL, wantSHA string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.index[rawURL]
 	if !ok || (wantSHA != "" && e.SHA256 != wantSHA) {
+		return false
+	}
+	if c.VerifyEntry(e) == nil {
 		return false
 	}
 	delete(c.index, rawURL)
