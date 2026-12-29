@@ -16,6 +16,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -198,13 +200,21 @@ func (e *ffmpegEncoder) startEye(eye int) (*ffmpegEye, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encoder: ffmpeg eye %d stdin pipe: %w", eye, err)
 	}
-	stdout, err := cmd.StdoutPipe()
+	// Not cmd.StdoutPipe: cmd.Wait closes that pipe when the process exits, losing
+	// output the reader has not read yet. runReader owns this pipe instead, so
+	// Wait can run at once (dead() sees an exit promptly) without losing any.
+	stdout, stdoutW, err := os.Pipe()
 	if err != nil {
+		_ = stdin.Close()
 		return nil, fmt.Errorf("encoder: ffmpeg eye %d stdout pipe: %w", eye, err)
 	}
+	cmd.Stdout = stdoutW
 	stderr := &lockedBuffer{}
 	cmd.Stderr = stderr
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	_ = stdoutW.Close() // only the child may hold it, or the reader never sees EOF
+	if err != nil {
+		_ = stdout.Close()
 		return nil, fmt.Errorf("encoder: start ffmpeg eye %d (%s %s): %w", eye, e.info.FFmpegPath, e.info.Backend.ffmpegEncoderName(), err)
 	}
 
@@ -264,8 +274,10 @@ func (fe *ffmpegEye) runWriter(width, height int) {
 	}
 }
 
-func (fe *ffmpegEye) runReader(stdout interface{ Read([]byte) (int, error) }, onAU func([]byte)) {
+// runReader delivers access units until EOF, then closes stdout.
+func (fe *ffmpegEye) runReader(stdout io.ReadCloser, onAU func([]byte)) {
 	defer fe.wg.Done()
+	defer func() { _ = stdout.Close() }()
 	scanner := &annexBScanner{}
 	buf := make([]byte, 32*1024)
 	for {
