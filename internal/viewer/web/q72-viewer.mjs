@@ -691,6 +691,29 @@ export function resolveSharpen(opts = {}, search = globalThis.location?.search) 
   return n > 0 ? Math.min(n, SHARPEN_MAX) : 0;
 }
 
+export function linkProgram(gl, vs, fs, name) {
+  const program = gl.createProgram();
+  for (const [type, source] of [
+    [gl.VERTEX_SHADER, vs],
+    [gl.FRAGMENT_SHADER, fs],
+  ]) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      const info = gl.getShaderInfoLog(shader);
+      gl.deleteShader(shader);
+      throw new Error(`${name} shader compile: ${info}`);
+    }
+    gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    throw new Error(`${name} program link: ${gl.getProgramInfoLog(program)}`);
+  }
+  return program;
+}
+
 // Ordered projection-layer scaleFactor attempts: the validated request
 // first, then the existing 1.10 default, then native, then 1.0. De-duplicated
 // (epsilon 1e-9) with non-finite/non-positive entries dropped. For the
@@ -2871,24 +2894,7 @@ export class Q72Viewer {
         vec3 k=-uSharpen*sqrt(clamp(min(lo,1.-hi)/max(hi,vec3(1e-4)),0.,1.));
         e.rgb=clamp((e.rgb+(n+s+w+r)*k)/(1.+4.*k),0.,1.);}
       gl_FragColor=e;}`;
-    const comp = (t, s) => {
-      const o = gl.createShader(t);
-      gl.shaderSource(o, s);
-      gl.compileShader(o);
-      if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) {
-        const info = gl.getShaderInfoLog(o);
-        gl.deleteShader(o);
-        throw new Error(`shader compile: ${info}`);
-      }
-      return o;
-    };
-    const pr = gl.createProgram();
-    gl.attachShader(pr, comp(gl.VERTEX_SHADER, vs));
-    gl.attachShader(pr, comp(gl.FRAGMENT_SHADER, fs));
-    gl.linkProgram(pr);
-    if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) {
-      throw new Error(`program link: ${gl.getProgramInfoLog(pr)}`);
-    }
+    const pr = linkProgram(gl, vs, fs, "reproject");
     this.rprog = pr;
     this.rloc = {
       t: gl.getUniformLocation(pr, "t"),
@@ -2976,24 +2982,7 @@ export class Q72Viewer {
       void main(){vUV=vec2(p.x,1.-p.y);gl_Position=vec4(uRect.x+p.x*uRect.z+uShiftX,uRect.y+p.y*uRect.w,0.,1.);}`;
     const fs = `precision highp float;varying vec2 vUV;uniform sampler2D uHud;
       void main(){gl_FragColor=texture2D(uHud,vUV);}`;
-    const comp = (t, s) => {
-      const o = gl.createShader(t);
-      gl.shaderSource(o, s);
-      gl.compileShader(o);
-      if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) {
-        const info = gl.getShaderInfoLog(o);
-        gl.deleteShader(o);
-        throw new Error(`hud shader: ${info}`);
-      }
-      return o;
-    };
-    const pr = gl.createProgram();
-    gl.attachShader(pr, comp(gl.VERTEX_SHADER, vs));
-    gl.attachShader(pr, comp(gl.FRAGMENT_SHADER, fs));
-    gl.linkProgram(pr);
-    if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) {
-      throw new Error(`hud link: ${gl.getProgramInfoLog(pr)}`);
-    }
+    const pr = linkProgram(gl, vs, fs, "hud");
     this.hudProg = pr;
     this.hudLoc = {
       p: gl.getAttribLocation(pr, "p"),
