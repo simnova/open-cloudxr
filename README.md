@@ -272,6 +272,13 @@ still, 30 December 2026, same build:
 | Wi-Fi with 5 Mbps of real throughput | 6 to 8 | 188 to 252 ms | 49 to 57 in 26 to 30 s |
 | USB cable | 72 | 64 ms | 0 in 21 s |
 
+#### Scenes made at 72 Hz
+
+Add `displayHz=72` to the viewer link when the scene runs at 72 Hz, and leave
+`ocxrHostHz` out of the scene URL. The headset then shows each picture exactly once.
+Over USB the clinical scene had 12 gaps over 25 ms in 16 s, against 65 to 72 at 90 Hz,
+and took 70 ms from pose to draw, against 60 to 63 ms.
+
 ### 3. Endurance & WebXR Stereo Cadence (`1792×1792/eye`, `15 Mbps/eye`, Shared 5 GHz Wi-Fi)
 
 *Unattended physical Quest 3 runs on shared 5 GHz Wi-Fi (`proofKind: headset_unworn`, `transportQualification: PENDING_DEDICATED_LINK` — dedicated 6 GHz / wired AP recommended for zero-stall production links).*

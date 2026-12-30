@@ -4,6 +4,7 @@
 // Browser-only (WebTransport / WebCodecs / WebXR / WebGL). Pure logic in
 // q72-wire.mjs + q72-reproject.mjs (unit-tested under node).
 import { DeliveryPhase } from "./delivery-phase.mjs";
+import { StandingQueue } from "./standing-queue.mjs";
 import {
   encodeFeedback,
   FEEDBACK_VERSION,
@@ -340,6 +341,13 @@ export function shouldKeepQueuedPair(front, next, now, slotCount = 3) {
     withinQueuedAge &&
     frontPoseAgeMs <= 250
   );
+}
+
+// Display rate for the VR session: 90 Hz, or ?displayHz=72 for a scene made at
+// 72 Hz. Then every picture is shown exactly once and none waits for a refresh.
+export function displayHz(search, supported) {
+  const hz = Number(new URLSearchParams(search || "").get("displayHz"));
+  return hz > 0 && Array.from(supported ?? []).includes(hz) ? hz : 90;
 }
 
 // ---- HEVC codec derivation from wire hvcC (ISO 14496-15) ----
@@ -853,6 +861,8 @@ export class Q72Viewer {
     this.freshUploads = 0; // fresh GPU uploads (once per new pair identity)
     this.preservedQueuedPairs = 0; // fronts kept by shouldKeepQueuedPair/Triple over the >60ms drain
     this.deliveryPhase = new DeliveryPhase();
+    this.standingQueue = new StandingQueue();
+    this.standingQueueDrops = 0; // drawTrackedPair: pairs skipped because the queue never drained
     this.lastFreshAt = 0;
     this.pacedRepeats = 0;
     this.stillBurstDraws = 0;
@@ -1453,6 +1463,7 @@ export class Q72Viewer {
 
   closePairQueue() {
     this.deliveryPhase.reset();
+    this.standingQueue.reset();
     this.lastFreshAt = 0;
     while (this.pairQueue.length > 0) {
       const p = this.pairQueue.shift();
@@ -2811,9 +2822,9 @@ export class Q72Viewer {
       if (first) {
         first = false;
         try {
-          session.updateTargetFrameRate?.(90);
+          session.updateTargetFrameRate?.(displayHz(globalThis.location?.search, session.supportedFrameRates));
         } catch {
-          /* native 90 best-effort */
+          /* best effort: the display keeps its own rate */
         }
       }
       session.requestAnimationFrame(tick);
@@ -3162,6 +3173,10 @@ export class Q72Viewer {
       // Only pace known periodic outages. Use the existing cached stereo
       // reprojection for a repeat, never mark it as a fresh submission.
       const until = this.deliveryPhase.until(now);
+      for (let extra = this.standingQueue.excess(this.pairQueue.length, now); extra > 0; extra--) {
+        this.pairQueue.shift(); // textures are uploaded already, so there is no frame to close
+        this.standingQueueDrops++;
+      }
       const left = worldMats?.[0] ?? views[0]?.transform?.matrix;
       const right = worldMats?.[1] ?? views[1]?.transform?.matrix;
       const cached = this.cachedPair;
@@ -3873,6 +3888,7 @@ export class Q72Viewer {
       pacedRepeats: this.pacedRepeats,
       stillBurstDraws: this.stillBurstDraws,
       queueAgeShedDrops: this.queueAgeShedDrops | 0, // stale or motion-incompatible draw fronts
+      standingQueueDrops: this.standingQueueDrops | 0, // pairs skipped because the queue never drained
       reprojectDraws: this.reprojectDraws,
       appDrawHz: drawHz, // actual app draw cadence, distinct from RAF
       decodedL: this.decodedCount[0],

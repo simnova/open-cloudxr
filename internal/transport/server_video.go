@@ -143,6 +143,9 @@ func newAimdState(s *Server) *aimdState {
 	return st
 }
 
+// backlogBackoffMs is how long the bitrate keeps falling after a dropped backlog.
+const backlogBackoffMs = 1000
+
 func (s *Server) aimdLoop() {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -188,6 +191,11 @@ func (s *Server) aimdTick(st *aimdState, nowMs float64) (uint32, bool, bool) {
 	curDrops := s.netDrops[0].Load() + s.netDrops[1].Load()
 	netDrop := curDrops > st.prevDrops
 	st.prevDrops = curDrops
+	// A dropped backlog means the link carries less than the encoder makes. One
+	// 10 Hz step lowers the rate by only 1.5%, so keep lowering it for a while.
+	if at := s.backlogMs.Load(); at > 0 && nowMs-float64(at) < backlogBackoffMs {
+		netDrop = true
+	}
 	if netDrop {
 		st.cleanTicks = 0
 	} else {
@@ -211,6 +219,7 @@ func (s *Server) aimdTick(st *aimdState, nowMs float64) (uint32, bool, bool) {
 		// belong to the previous link. (A drop on the new link before this
 		// first tick is ignored too; later ones count.)
 		netDrop = false
+		s.backlogMs.Store(0)
 		st.cleanTicks = delayGlideDropTicks
 		// Nor may its congested bitrate. The no-feedback rate and the
 		// controller both start at the operator ceiling (the controller's
@@ -597,6 +606,8 @@ func (s *Server) pairSendLoop() {
 	drained:
 		if skipped > 0 && !f.IsKey {
 			s.countDrop(eye, dropCauseQueue, uint64(skipped+1))
+			s.netDrops[eye].Add(uint64(skipped + 1))
+			s.backlogMs.Store(time.Since(s.start).Milliseconds())
 			s.markEyeNeedsIDR(eye)
 			return f, true
 		}
