@@ -752,7 +752,7 @@ func (l *rendererLink) note(delivered bool) {
 func runURLBridgeLoop(ctx context.Context, srv *transport.Server, bridge *urlbridge.Bridge, logger *slog.Logger) {
 	const (
 		targetPeriod    = time.Second / 90
-		minPoseInterval = 8500 * time.Microsecond
+		minPoseInterval = 4 * time.Millisecond // merges bursts; a 120 Hz headset sends one every 8.3 ms
 		// Without a new pose, the last one is drawn again. A late pose still gets
 		// its own picture, so an early repeat is one picture more than the headset
 		// shows, and it waits in the headset's queue. Wait well past normal jitter

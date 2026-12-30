@@ -1310,7 +1310,7 @@
       schedulePumpImmediate();
       return;
     }
-    armHostTimer(hostNextAt + slack);
+    armHostTimer(hostNextAt + 2 * slack); // later than a late replacement
   }
   function clearHostTimer() {
     if (hostTimer !== null) clearTimeout(hostTimer);
@@ -1354,6 +1354,15 @@
       deferredBitrateBps = 0;
       schedulePump();
     }, delay);
+  }
+
+  // A pose the encoder holds up for a moment still makes its picture. Only a hold of
+  // about a whole period costs one, so only that counts as a skip.
+  function noteEncoderHold(now, period) {
+    if (!HOST_HZ || encoderBlockedAt === null || now - encoderBlockedAt < 0.9 * period) return;
+    encoderBlockedAt = now;
+    skippedQueue++;
+    notePressureOpportunity(activeSession, true, now);
   }
 
   function pumpNextFrame() {
@@ -1431,13 +1440,10 @@
     // so Auto-DRS does not downscale a VideoToolbox stall.
     if ((encoders[0] && encoders[1] && (encoders[0].encodeQueueSize >= 2 || encoders[1].encodeQueueSize >= 2)) ||
         (ws && ws.bufferedAmount > 4 * 1024 * 1024)) {
-      // Each new pose tries again, so count at most one skip per period.
       const now = performance.now();
-      if (!HOST_HZ || encoderBlockedAt === null || now - encoderBlockedAt >= period) {
-        encoderBlockedAt = now;
-        skippedQueue++;
-        notePressureOpportunity(activeSession, true, now);
-      }
+      if (HOST_HZ > 0) noteEncoderHold(now, period);
+      else skippedQueue++;
+      encoderBlockedAt ??= now;
       clearDRSWindow();
       // Paced mode: the next pose or finished picture tries again; the timer is for
       // when neither comes. Never an immediate pump, which would spin.
@@ -1446,8 +1452,9 @@
     }
     const pid = pendingPairID;
     pendingPairID = 0n;
-    encoderBlockedAt = null;
     const t0 = performance.now();
+    noteEncoderHold(t0, period);
+    encoderBlockedAt = null;
     stepStartedAt = t0;
     stepWaitMs = Math.max(0, t0 - poseRxAt);
     notePressureOpportunity(activeSession, false, t0);

@@ -286,16 +286,26 @@ off. Scenes drawn by the Mac's own renderer are sharpened there and are unchange
 The Mac warps a browser scene before encoding it, as it does for its own renderer's
 scenes: the centre keeps its detail and the edges give some up, so `--raster 2176`
 is encoded at 1792. The viewer undoes the warp. On Quest 3 over USB the clinical
-scene's median delay went from 59 ms to 55 ms. The very edge gets about 40% fewer
+scene's median delay fell by 3 to 4 ms. The very edge gets about 40% fewer
 pixels each way; detail measured in the headset's outer sevenths fell by 6% to 15%.
 `--foveation off` encodes every pixel.
 
-#### Scenes made at 72 Hz
+#### Display rate and delay in browser scenes
 
-Add `displayHz=72` to the viewer link when the scene runs at 72 Hz, and leave
-`ocxrHostHz` out of the scene URL. The headset then shows each picture exactly once.
-Over USB the clinical scene had 12 gaps over 25 ms in 16 s, against 65 to 72 at 90 Hz,
-and took 70 ms from pose to draw, against 60 to 63 ms.
+`ocxrHostHz=72` in the scene URL makes the page draw 72 pictures a second. It draws as
+a head pose arrives, on the pose nearest each deadline, and skips the poses between.
+The headset can show a picture only when its display refreshes, so a faster display
+shows it sooner: add `displayHz=120` to the viewer link. The clinical scene over USB,
+pose to draw, in 15-second runs with the headset lying still:
+
+| Display | Median | 95th percentile | Headset GPU |
+|---|---|---|---|
+| 90 Hz (default) | 46 ms | 58 ms | 64% |
+| 120 Hz | 43 ms | 52 to 55 ms | 61 to 64% |
+
+At 120 Hz pictures are spaced less evenly: about 4 gaps over 25 ms a second, against 2.
+`displayHz=72` without `ocxrHostHz` shows each picture exactly once, for the evenest
+motion, and takes about 56 ms.
 
 ### 3. Endurance & WebXR Stereo Cadence (`1792×1792/eye`, `15 Mbps/eye`, Shared 5 GHz Wi-Fi)
 

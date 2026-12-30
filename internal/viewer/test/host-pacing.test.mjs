@@ -65,11 +65,15 @@ class FakeVideoEncoder {
     FakeVideoEncoder.instances.push(this);
   }
   configure() { this.state = 'configured'; }
-  encode() { FakeVideoEncoder.calls.push(this.eye); }
+  encode(frame) { FakeVideoEncoder.calls.push(this.eye); this.timestamp = frame.timestamp; }
+  // Delivers a finished picture, stamped as the last one encoded.
+  finish() {
+    this._output({ type: 'delta', timestamp: this.timestamp, byteLength: 8, copyTo() {} }, {});
+  }
   close() { this.state = 'closed'; }
 }
 class FakeVideoFrame {
-  constructor() {}
+  constructor(_source, options) { this.timestamp = options.timestamp; }
   close() {}
 }
 
@@ -245,8 +249,8 @@ test('ocxrHostHz=60 paces steady 90 Hz input near target', async () => {
     for (let i = 1; i < times.length; i++) {
       const gap = times[i] - times[i - 1];
       assert.ok(gap >= 11, `burst at frame ${i}: gap ${gap.toFixed(2)} ms`);
-      // Nothing replaces the last pose, so the timer renders it half a period later.
-      assert.ok(gap <= (i === times.length - 1 ? 31 : 26), `stall at frame ${i}: gap ${gap.toFixed(2)} ms`);
+      // Nothing replaces the last pose, so the timer renders it a period later.
+      assert.ok(gap <= (i === times.length - 1 ? 40 : 26), `stall at frame ${i}: gap ${gap.toFixed(2)} ms`);
     }
     assert.equal(String(pids[pids.length - 1]), String(last));
   } finally {
@@ -266,12 +270,57 @@ test('at 90 poses a second no rendered pose has waited', async () => {
       sock.deliver(poseMsg(i));
       arrivals.push(now);
       advance(5); // the encoder finishes a picture between two poses
-      FakeVideoEncoder.instances[0]?._output({ type: 'delta', timestamp: 0, byteLength: 8, copyTo() {} }, {});
+      FakeVideoEncoder.instances[0]?.finish();
       advance(100 / 9 - 5);
     }
     const late = times.filter((t) => !arrivals.some((a) => Math.abs(a - t) < 1e-6));
     assert.deepEqual(late, []);
     assert.ok(times.length >= 140 && times.length <= 148, `about four poses in five, got ${times.length}`);
+  } finally {
+    restoreRealClock();
+  }
+});
+
+test('late poses do not let an old one render first', async () => {
+  for (const poseHz of [80, 90]) {
+    loadShim('?ocxrHostHz=72');
+    try {
+      const session = await navigator.xr.requestSession('immersive-vr');
+      const { times } = attachLoop(session);
+      const sock = FakeWebSocket.latest();
+      for (let i = 1; i <= 400; i++) {
+        const late = [0, 3, 1, 0, 2, 4, 1][i % 7];
+        advance((i * 1000) / poseHz + late - now);
+        sock.deliver(poseMsg(i));
+        advance(0);
+      }
+      assertGapsInRange(times, 7, 31);
+    } finally {
+      restoreRealClock();
+    }
+  }
+});
+
+test('short encoder holds do not count as pressure', async () => {
+  loadShim('?ocxrHostHz=72');
+  try {
+    const session = await navigator.xr.requestSession('immersive-vr');
+    new window.XRWebGLLayer(session, { canvas: { width: 1792 * 2, height: 1792 } });
+    const { times } = attachLoop(session);
+    drivePoses(0, 5, 100 / 9, 1);
+    const sock = FakeWebSocket.latest();
+    const [left, right] = FakeVideoEncoder.instances;
+    const before = times.length;
+    for (let i = 6; i <= 185; i++) {
+      left.encodeQueueSize = right.encodeQueueSize = i % 3 ? 0 : 2;
+      sock.deliver(poseMsg(i));
+      advance(3);
+      left.encodeQueueSize = right.encodeQueueSize = 0;
+      left.finish();
+      advance(100 / 9 - 3);
+    }
+    assert.ok(times.length - before >= 136, `held poses still render, got ${times.length - before}`);
+    assert.equal(stats().skippedQueue, 0);
   } finally {
     restoreRealClock();
   }
