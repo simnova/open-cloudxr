@@ -1,6 +1,6 @@
-# OpenCloudXR Patches to quic-go v0.66.0
+# OpenCloudXR Patches to quic-go v0.67.0
 
-Upstream: `github.com/quic-go/quic-go@v0.66.0` (MIT License, see `LICENSE`).
+Upstream: `github.com/quic-go/quic-go@v0.67.0` (MIT License, see `LICENSE`).
 
 ## Ratchet #77 — One-Frame Stereo Pacer Burst
 A single 90 Hz stereo HEVC pair at 18 Mbps/eye is ~50 KB (~42 QUIC packets).

@@ -27,10 +27,10 @@
     "quest": "node quest-viewer.mjs --url http://127.0.0.1:2567/"
   },
   "dependencies": {
-    "@colyseus/core": "^0.18.0",
-    "@colyseus/schema": "^5.0.0",
-    "@colyseus/sdk": "^0.18.0",
-    "@colyseus/ws-transport": "^0.18.0",
+    "@colyseus/core": "^0.18.31",
+    "@colyseus/schema": "^5.0.53",
+    "@colyseus/sdk": "^0.18.11",
+    "@colyseus/ws-transport": "^0.18.6",
     "three": "0.188.0",
     "ws": "^8.23.4"
   },
