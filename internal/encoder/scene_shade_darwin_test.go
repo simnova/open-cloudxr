@@ -2,12 +2,7 @@
 
 package encoder
 
-import (
-	"encoding/binary"
-	"os"
-	"path/filepath"
-	"testing"
-)
+import "testing"
 
 // writeClosedRoomScene bakes a plain room with a roof, so every wall is in
 // shadow. The walls run from the floor to 6 m.
@@ -28,26 +23,7 @@ func writeClosedRoomScene(t *testing.T) string {
 	quad([3]float32{1, 0, 0}, [3]float32{-s, 0, s}, [3]float32{-s, 0, -s}, [3]float32{-s, top, -s}, [3]float32{-s, top, s})
 	quad([3]float32{-1, 0, 0}, [3]float32{s, 0, -s}, [3]float32{s, 0, s}, [3]float32{s, top, s}, [3]float32{s, top, -s})
 	quad([3]float32{0, -1, 0}, [3]float32{-s, top, -s}, [3]float32{s, top, -s}, [3]float32{s, top, s}, [3]float32{-s, top, s})
-	path := filepath.Join(t.TempDir(), "room.cxrscene")
-	f, err := os.Create(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, v := range []any{
-		[4]byte{'C', 'X', 'R', 'S'},
-		[7]uint32{1, uint32(len(verts)), uint32(len(idx)), 1, 1, 0, 0},
-		verts, idx,
-		[4]uint32{0, uint32(len(idx)), 0, 0}, [6]float32{-s, 0, -s, s, top, s},
-		[8]float32{0.8, 0.8, 0.8, 1, 0, 0.9, 0, 0}, [4]int32{-1, -1, -1, 0},
-	} {
-		if err := binary.Write(f, binary.LittleEndian, v); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return path
+	return writePlainScene(t, 0.9, [6]float32{-s, 0, -s, s, top, s}, verts, idx)
 }
 
 // A plain wall in shadow must not change brightness abruptly at any height.
