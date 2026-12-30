@@ -59,7 +59,7 @@ Modifying capture projection `proj[0] /= oX` scales half-FOV tangent as $\tan(\a
 Separable per-axis rational bijection around gaze center $c \in [0.15, 0.85]$ with strength $k \ge 0$:
 - **Forward (Quest WebGL2 unwarp, linear $u \mapsto$ encoded $e$):** $g(s) = \frac{(1+k)s}{1 + ks}$
 - **Exact inverse (Mac Metal encode, encoded $e \mapsto$ linear $u$):** $g^{-1}(y) = \frac{y}{1 + k - ky}$
-- **Key silicon finding:** Foveated encoding requires a **supersampled Mac source** (e.g., `2304×2304 → 1792×1792`) to gain optical sharpness (`+1.43 dB` / `+0.093` SSIM / `+15.6%` edge retention at `k = 0.35`); warping `1792 → 1792` without supersampling causes double-bilinear blur.
+- **Key silicon finding:** Foveated encoding requires a **supersampled Mac source** (e.g., `2304×2304 → 1792×1792`) to gain optical sharpness (`+1.43 dB` / `+0.093` SSIM / `+15.6%` edge retention at `k = 0.35`); warping `1792 → 1792` without supersampling causes double-bilinear blur. Browser scenes are drawn at `2176×2176` and encoded at `1792×1792`, and their warp sharpens the centre, where the two sizes match.
 
 ---
 

@@ -281,6 +281,15 @@ up from 27%. On Quest 3 the clinical scene kept its 72 pictures a second and its
 GPU load rose from 49% to 64%. `?sharpen=0&layerScale=1.1` in the viewer link turns both
 off. Scenes drawn by the Mac's own renderer are sharpened there and are unchanged.
 
+#### Fewer pixels to encode in browser scenes
+
+The Mac warps a browser scene before encoding it, as it does for its own renderer's
+scenes: the centre keeps its detail and the edges give some up, so `--raster 2176`
+is encoded at 1792. The viewer undoes the warp. On Quest 3 over USB the clinical
+scene's median delay went from 59 ms to 55 ms. The very edge gets about 40% fewer
+pixels each way; detail measured in the headset's outer sevenths fell by 6% to 15%.
+`--foveation off` encodes every pixel.
+
 #### Scenes made at 72 Hz
 
 Add `displayHz=72` to the viewer link when the scene runs at 72 Hz, and leave

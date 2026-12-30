@@ -276,6 +276,9 @@ test("clinic profile carries validated stream and describes it", () => {
   const p = selectClinicProfile({ env: base, demoDir: d, totalMemBytes: 64 * GB });
   assert.equal(p.stream.raster, 1792);
   assert.equal(p.stream.bitrate, 18);
+  assert.equal(p.stream.foveation, "auto");
+  assert.equal(selectStream({ env: { CLINIC_FOVEATION: "off" } }).foveation, "off");
+  assert.throws(() => selectStream({ env: { CLINIC_FOVEATION: "eye" } }), /CLINIC_FOVEATION/);
   const explicit = selectClinicProfile({
     env: { ...base, CLINIC_RASTER: "2048", CLINIC_BITRATE: "32" },
     demoDir: d,

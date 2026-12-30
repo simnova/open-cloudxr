@@ -349,7 +349,7 @@ if (isEntrypoint) {
         String(profile.stream.bitrate),
         "--audio",
         "--foveation",
-        "auto",
+        profile.stream.foveation,
         "--no-trace",
       ],
       false,

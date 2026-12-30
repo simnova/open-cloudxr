@@ -76,6 +76,10 @@ type ServerConfig struct {
 	certCheckInterval time.Duration
 }
 
+// FovK is the strength of the fixed centre-weighted warp: the centre of the picture
+// gets 1+FovK encoded pixels for each one it would get from a flat picture.
+const FovK = 0.40
+
 // StatusSnapshot is served at GET /api/status for the WebXR viewer and tooling.
 type StatusSnapshot struct {
 	Version          string    `json:"version"`
@@ -129,6 +133,8 @@ type StatusSnapshot struct {
 	FoveationTier          uint8   `json:"foveationTier"`
 	FoveationK             float64 `json:"foveationK"`
 	BrowserScene           bool    `json:"browserScene"` // the viewer sharpens these itself
+	EncodeWidth            uint16  `json:"encodeWidth"`  // stream size per eye
+	EncodeHeight           uint16  `json:"encodeHeight"`
 	// LTREnabled reports whether single-eye LTR recovery is configured
 	// (opt-in hooks installed); false renders as "Off", never Unknown.
 	LTREnabled bool `json:"ltrEnabled"`
@@ -386,7 +392,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		// Analytical Möbius ray-gen (Tier 1 fixed k=0.40): 1.40x linear / 1.96x foveal
 		// pixel area with zero extra GPU pass and exact fp32 WebGL2 unwarp on Quest 3.
 		initFovTier = controller.FovTierAdaptiveFixed
-		initFovK = 0.40
+		initFovK = FovK
 	}
 
 	// Clinical privacy (--no-trace): leave s.trace nil so no 6-DoF ring,
@@ -882,6 +888,8 @@ func (s *Server) Status() StatusSnapshot {
 		FoveationTier:          fovTier,
 		FoveationK:             fovK,
 		BrowserScene:           s.cfg.BrowserScene,
+		EncodeWidth:            s.cfg.Width,
+		EncodeHeight:           s.cfg.Height,
 		LTREnabled:             s.ltrEnabled(),
 		LTRUsable:              s.ltrUsable(),
 		HealthSummary:          healthSummary,

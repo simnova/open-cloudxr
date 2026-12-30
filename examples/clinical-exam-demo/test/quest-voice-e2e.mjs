@@ -913,7 +913,7 @@ export function viewerUrl(hash, wt, layerScale = null) {
 }
 
 // Calibrated-dims check (pure, offline-testable): decoded transport tex is a
-// RASTER x RASTER square, while the XR projection layer must equal the
+// raster x raster square (the encoded size from /api/status), while the XR projection layer must equal the
 // calibrated IWER geometry for the scale (width = 2*round(1680*scale),
 // height = round(1760*scale)). Never compare tex to projection sizes.
 export function calibratedDimsOk(actual, scale, raster) {
@@ -1065,6 +1065,11 @@ async function main() {
     const status = await httpJson(`${HOST_BASE}/api/status`);
     checkAborted();
     evidence.perf.statusRttMs = Date.now() - t0status;
+    // The recorder keeps the encoder's own pictures, and nothing undoes the warp there.
+    if (cli.record && mac && status.foveationK > 0) {
+      throw new Error('Recording needs an unwarped stream: start the demo with CLINIC_FOVEATION=off');
+    }
+    const streamSize = status.encodeWidth || raster;
     const hash = status.certHash;
     if (!hash || typeof hash !== 'string' || hash.length < 32) {
       throw new Error('live /api/status returned no usable certHash; refusing to hardcode one');
@@ -1288,7 +1293,7 @@ async function main() {
             Buffer.from(snap.dataUrl.replace(/^data:image\/\w+;base64,/, ''), 'base64'));
         }
         const visProblems = validateVisemes(vis, { expectedActor: f.target, expectedTtsVersion: health?.ttsVersion ?? null });
-        // Calibrated-layer geometry: decoded tex is a RASTER x RASTER square
+        // Calibrated-layer geometry: decoded tex is the encoded square
         // (transport) and the XR layer must match the IWER calibration for
         // this scale. Mismatch fails the run.
         const calibExpected = expectedCalibratedDims(layerScale);
@@ -1297,7 +1302,7 @@ async function main() {
           texHeight: mAfter?.texHeight ?? null,
           layerWidth: mAfter?.layerWidth ?? null,
           layerHeight: mAfter?.layerHeight ?? null,
-        }, layerScale, raster);
+        }, layerScale, streamSize);
         let score;
         if (observer) {
           const limit = Date.now() + 2500;

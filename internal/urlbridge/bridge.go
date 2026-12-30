@@ -24,6 +24,11 @@ import (
 	"github.com/simnova/open-cloudxr/internal/encoder"
 )
 
+// FoveatedEncodeSize is the encoded size of a page drawn at render pixels when it is
+// warped with FovK 0.40: the centre keeps the page's detail and the encoder has about
+// a third less to do. A multiple of 64, as the encoder prefers.
+func FoveatedEncodeSize(render int) int { return render * 84 / 100 / 64 * 64 }
+
 //go:embed webxr_shim.js
 var webxrShimJS string
 
@@ -34,6 +39,9 @@ type Config struct {
 	ChromeBin         string // optional explicit browser binary
 	EyeWidth          int
 	EyeHeight         int
+	EncodeWidth       int     // per eye; 0 means EyeWidth
+	EncodeHeight      int     // per eye; 0 means EyeHeight
+	FovK              float64 // centre-weighted warp strength; 0 encodes the page as drawn
 	BitrateMbpsPerEye int
 	Visible           bool // show host Chrome window instead of --headless=new
 	AutoEnterVR       bool
@@ -256,6 +264,12 @@ func New(cfg Config) (*Bridge, error) {
 	}
 	if cfg.EyeHeight <= 0 {
 		cfg.EyeHeight = 1792
+	}
+	if cfg.EncodeWidth <= 0 {
+		cfg.EncodeWidth = cfg.EyeWidth
+	}
+	if cfg.EncodeHeight <= 0 {
+		cfg.EncodeHeight = cfg.EyeHeight
 	}
 	if cfg.BitrateMbpsPerEye <= 0 {
 		cfg.BitrateMbpsPerEye = 35
@@ -806,6 +820,9 @@ func (b *Bridge) preparePage(s *chromeSession, cdpPort int) error {
 		"wsUrl":      b.cfg.BridgeWSURL,
 		"eyeW":       b.cfg.EyeWidth,
 		"eyeH":       b.cfg.EyeHeight,
+		"encW":       b.cfg.EncodeWidth,
+		"encH":       b.cfg.EncodeHeight,
+		"fovK":       b.cfg.FovK,
 		"bitrateBps": b.cfg.BitrateMbpsPerEye * 1_000_000,
 	})
 	if mErr != nil {
