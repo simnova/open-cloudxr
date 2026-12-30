@@ -359,6 +359,11 @@ func runServe(args []string) error {
 					srv.SetCaptureViews(pairID, views)
 				}
 			},
+			OnPageTiming: func(pairID uint64, eye, queued int, waitMs, renderMs, encodeMs float32) {
+				if srv != nil {
+					srv.NotePageTiming(pairID, eye, queued, waitMs, renderMs, encodeMs)
+				}
+			},
 			OnHostDRS: func(scalePct, autoMode uint8, fpsX10, p50X10, p90X10 uint16) {
 				if srv != nil {
 					srv.NoteHostDRS(scalePct, autoMode, fpsX10, p50X10, p90X10)

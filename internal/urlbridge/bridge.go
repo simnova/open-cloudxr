@@ -69,6 +69,10 @@ type Config struct {
 	// sent before that pair's frames so the transport can stamp the real
 	// capture matrices used for reprojection.
 	OnCaptureViews func(pairID uint64, views [64]float32)
+	// OnPageTiming reports the page's own steps for one eye of a pair (0x09),
+	// in ms: pose received to render start, render start to encode call, and
+	// encode call to encoded frame. queued counts frames already in the encoder.
+	OnPageTiming func(pairID uint64, eye, queued int, waitMs, renderMs, encodeMs float32)
 }
 
 // Bridge manages the host Chromium process, CDP injection, and binary pose/HEVC
@@ -559,6 +563,13 @@ func (b *Bridge) Handler() http.Handler {
 			if msg[0] == 0x08 {
 				if pairID, views, ok := parseCaptureViewsMessage(msg); ok && b.cfg.OnCaptureViews != nil {
 					b.cfg.OnCaptureViews(pairID, views)
+				}
+				continue
+			}
+			if msg[0] == 0x09 && len(msg) >= 28 {
+				if b.cfg.OnPageTiming != nil {
+					f32 := func(off int) float32 { return math.Float32frombits(binary.LittleEndian.Uint32(msg[off:])) }
+					b.cfg.OnPageTiming(binary.LittleEndian.Uint64(msg[8:]), int(msg[1]), int(msg[2]), f32(16), f32(20), f32(24))
 				}
 				continue
 			}
