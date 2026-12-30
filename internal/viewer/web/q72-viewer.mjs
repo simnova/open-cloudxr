@@ -930,6 +930,7 @@ export class Q72Viewer {
     this.orphanOutputs = 0;
     this.reconfigs = 0;
     this.drawErrors = 0;
+    this.decoderErrors = 0;
     this.drawErrorFirst = null;
     this._glCheckedDraws = 0;
     this.outOfRange = 0;
@@ -943,7 +944,8 @@ export class Q72Viewer {
     this.feedbackSent = 0;
     this._fbPrevStalls = 0;
     this._fbPrevOutOfRange = 0;
-    this._fbPrevDrawErr = 0;
+    this._fbPrevDecoderErr = 0;
+    this._fbPendingLossFlags = 0; // flags in an unsent (backpressured) packet, retried next send
     this.enableHud = opts.enableHud ?? new URLSearchParams(globalThis.location?.search).get("hud") === "1";
     this.hudAuBytes = 0;
     this.lastAuBytes = [0, 0];
@@ -1442,6 +1444,7 @@ export class Q72Viewer {
   }
 
   onDecoderError(eye, e) {
+    this.decoderErrors++;
     // Drop flight map, mark unconfigured, demand key. Per WebCodecs the decoder
     // is already closed when its error callback fires and can never be reused:
     // discard it here; the next paired key creates and configures a new one.
@@ -2038,6 +2041,7 @@ export class Q72Viewer {
         return;
       }
       case "decoder-error":
+        this.decoderErrors++;
         this.applyWorkerStats(data.statsDelta);
         this.log(data.message || "decoder error");
         return;
@@ -2500,13 +2504,18 @@ export class Q72Viewer {
           rttMs = tail[Math.floor(tail.length / 2)];
         }
         const gapMs = this.laterEyeGaps.length > 0 ? this.laterEyeGaps[this.laterEyeGaps.length - 1] : 12;
-        let lossFlags = 0;
-        if (this.drawErrors > this._fbPrevDrawErr) lossFlags |= LOSS_DECODER_ERROR;
+        // Loss flags are derived from monotonic counters and latched into
+        // _fbPendingLossFlags until a packet actually goes out: if
+        // sendLatest drops this packet under backpressure, the baselines
+        // below stay put (and the latch keeps even the gap flag, whose
+        // gapMs sample may shrink before the retry), so every flag rides
+        // the next sent packet exactly once. Draw/render errors are
+        // telemetry only and never set LOSS_DECODER_ERROR.
+        let lossFlags = this._fbPendingLossFlags || 0;
+        if (this.decoderErrors > this._fbPrevDecoderErr) lossFlags |= LOSS_DECODER_ERROR;
         if (gapMs > 50 && this.ingressStalls > this._fbPrevStalls) lossFlags |= LOSS_GAP50;
         if (this.outOfRange > this._fbPrevOutOfRange) lossFlags |= LOSS_BORDER_CLAMP;
-        this._fbPrevDrawErr = this.drawErrors;
-        this._fbPrevStalls = this.ingressStalls;
-        this._fbPrevOutOfRange = this.outOfRange;
+        this._fbPendingLossFlags = lossFlags;
 
         const nowFb = performance.now();
         const ageDrawMs =
@@ -2541,7 +2550,13 @@ export class Q72Viewer {
           tier: (fov.kx ?? 0) > 0.01 ? FOV_TIER_ADAPTIVE_FIXED : FOV_TIER_OFF,
           flags: 0,
         });
-        if (this.sendLatest(pkt)) this.feedbackSent++;
+        if (this.sendLatest(pkt)) {
+          this.feedbackSent++;
+          this._fbPrevDecoderErr = this.decoderErrors;
+          this._fbPrevStalls = this.ingressStalls;
+          this._fbPrevOutOfRange = this.outOfRange;
+          this._fbPendingLossFlags = 0;
+        }
       } catch {
         /* never gates media path */
       }
@@ -3933,6 +3948,7 @@ export class Q72Viewer {
       mismatchRefused: this.asm.mismatchRefused,
       supersededClosed: this.asm.slots[0].superseded + this.asm.slots[1].superseded,
       drawErrors: this.drawErrors,
+      decoderErrors: this.decoderErrors,
       drawErrorFirst: this.drawErrorFirst,
       outOfRange: this.outOfRange,
       xrRafHz: this.xrRafHz(), // exact-90 readback on device; 0 until XR RAF runs
