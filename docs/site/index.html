@@ -303,7 +303,10 @@
         Pass any unmodified public WebXR URL to <code>opencloudxr serve --url</code> to render scenes standalone
         headsets cannot handle on your Mac's Metal GPU, hardware-encode dual <code>1792&times;1792</code> HEVC eyes
         via zero-copy WebCodecs (<strong>zero macOS Screen Recording permissions</strong>), and stream at 90 Hz
-        with rotational reprojection to Meta Quest 3.
+        with rotational reprojection to Meta Quest 3. This needs a
+        <a href="./quickstart.html#install">build from source</a>; the alpha.2 download does not include it.
+        The current source also keeps small text sharper and shows
+        head movement sooner: <a href="./architecture.html#browser-delay">see the measured delay</a>.
       </p>
 
       <div class="code-wrap">
@@ -464,8 +467,9 @@
           <h3>Cross-Platform Ready by Design</h3>
           <p>
             MIT-licensed, portable across M1–M5+ today via live hardware probing — with an OS-agnostic
-            controller, WebTransport server, and WebXR viewer ready for future <strong>Windows</strong> and
-            <strong>Linux</strong> GPU encoder backends.
+            controller, WebTransport server, and WebXR viewer. An experimental ffmpeg encoder for
+            <strong>Windows</strong> and <strong>Linux</strong> builds and passes its tests, but has not been
+            verified on NVIDIA, AMD or Intel hardware.
           </p>
         </div>
         <div class="card">

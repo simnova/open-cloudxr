@@ -309,6 +309,8 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   const fetchFn = deps.fetchFn ?? fetch;
   const WebSocketImpl = deps.WebSocketImpl ?? globalThis.WebSocket;
   const childEnv = { ...env, CLINIC_RASTER: raster };
+  // The recorder keeps the encoder's pictures, so they must not be warped.
+  if (opts.record && !String(env.CLINIC_FOVEATION ?? "").trim()) childEnv.CLINIC_FOVEATION = "off";
   const demoDir = deps.demoDir ?? DEMO_DIR;
   const signals = deps.signals ?? process;
   const readyTimeoutMs = deps.readyTimeoutMs ?? LAUNCH_READY_TIMEOUT_MS;

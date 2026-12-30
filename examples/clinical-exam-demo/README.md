@@ -99,8 +99,9 @@ DEMO_PROFILE=high make demo        # or balanced | light
 
 `auto` (the default) picks a profile from chip and RAM. Explicit
 `CLINIC_RASTER` / `CLINIC_BITRATE` / `CLINIC_HOST_HZ` overrides win over
-the profile. Start the demo with `CLINIC_FOVEATION=off` before `make demo-record`:
-the recorder keeps the encoder's pictures, which are otherwise warped.
+the profile. The Mac normally warps pictures before encoding them. `make demo-record`
+turns that off, because the recorder keeps the encoder's pictures. If you record from a
+stack you started yourself, start it with `CLINIC_FOVEATION=off`.
 
 ### In the headset
 

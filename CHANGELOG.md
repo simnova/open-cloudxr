@@ -6,6 +6,13 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- Small text in `serve --url` scenes is sharper. The viewer draws a larger layer (`layerScale=1.35`) and sharpens it on the headset (`sharpen=0.2`). `?sharpen=0&layerScale=1.1` turns both off.
+- `serve --url` scenes are warped before encoding, so `--raster 2176` is encoded at 1792 with the centre's detail kept. `--foveation off` encodes every pixel.
+- Pages paced with `ocxrHostHz` draw when a head pose arrives. With the encoding change, the clinical scene's median delay on Quest 3 fell from about 58 to 46 ms over USB and from 67 to 55 ms over Wi-Fi.
+- `displayHz=120` works in browser scenes. The Mac used to forward head poses at most every 8.5 ms, which queued them.
+- `make demo-record` turns the encoder warp off by itself, so recordings keep an ordinary picture.
+- `tools/latency/latency.mjs` prints the time each step takes from head pose to drawn picture. `tools/usblink/usblink.sh` streams over the USB cable.
+- On a weak link the bitrate drops when backlogs keep coming, and late poses no longer add pictures.
 - SonarQube now counts macOS-only Go code as tested when the macOS tests cover it. A pull request that changes `*_darwin.go` runs those tests with coverage on a macOS runner.
 - `prefetch` and `serve --url` can use the same asset cache at the same time. Changes to the cache now happen under a cross-process file lock and re-read `index.json` first. Before, opening the cache deleted the other process's running downloads, and one cache hit could drop every asset the other process had stored. If the lock is unavailable, assets load from the network.
 - The Linux/Windows ffmpeg encoder no longer loses its last frames when a session closes. Output still in the pipe when ffmpeg exited could be dropped or cut short.

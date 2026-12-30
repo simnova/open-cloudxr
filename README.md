@@ -16,7 +16,7 @@ Stream stereo 3D experiences from your desktop GPU directly to standalone VR hea
 
 > **Platform Support & Roadmap:**
 > - **macOS (Apple Silicon `M1`–`M5+`):** Supported today (`v0.1`) via Metal + dual-engine VideoToolbox `hevc.rtvc` (`internal/encoder/encoder_darwin.go`).
-> - **Windows & Linux (`v0.2`):** The `!darwin` FFmpeg HEVC backend (`internal/encoder/encoder_other.go`: NVENC → VA-API → QSV → software libx265 → pure-Go fallback) covers Linux/Windows, and `make clinic-gate` cross-compiles/verifies `linux/amd64` + `windows/amd64` builds. The 90 Hz controller (`internal/controller`), HTTP/3 WebTransport server (`internal/transport`), and embedded WebXR/WebCodecs viewer (`internal/viewer`) are already 100% OS-agnostic.
+> - **Windows & Linux (`v0.2`):** The `!darwin` FFmpeg HEVC backend (`internal/encoder/encoder_other.go`: NVENC → VA-API → QSV → software libx265 → pure-Go fallback) covers Linux/Windows but is experimental: NVENC, VA-API and QSV have not been verified on hardware. `make clinic-gate` cross-compiles/verifies `linux/amd64` + `windows/amd64` builds. The 90 Hz controller (`internal/controller`), HTTP/3 WebTransport server (`internal/transport`), and embedded WebXR/WebCodecs viewer (`internal/viewer`) are already 100% OS-agnostic.
 
 > **Documentation:** [developers.simnova.com/open-cloudxr](https://developers.simnova.com/open-cloudxr) (or run `make docs` locally to browse [`docs/site/`](docs/site/index.html), complete with interactive SVG pipeline diagrams, a live Möbius foveation visualizer, 3-path Quickstart, and a [CloudXR.js Inspiration & Clean-Room Differences](docs/site/cloudxr-js.html) guide).
 
@@ -43,7 +43,15 @@ sudo mv ./opencloudxr /usr/local/bin/opencloudxr
 
 *(Optional checksum verification: download `SHA256SUMS.txt` from the release and run `shasum -a 256 -c SHA256SUMS.txt`.)*
 
-Now probe your Mac, verify live hardware encoding, and start streaming:
+The alpha.2 download, from 5 December 2026, has the test pattern, `probe`, `encode-check` and `version`:
+
+```sh
+opencloudxr probe
+opencloudxr encode-check
+opencloudxr serve --test-pattern
+```
+
+**Everything below needs a [build from source](#option-b-build-from-source-contributors)**, where the program is `./bin/opencloudxr`:
 
 ```sh
 opencloudxr doctor
@@ -265,7 +273,7 @@ the viewer link, set `wt=https%3A%2F%2F127.0.0.1%3A4433%2Fq72b` and open it as
 `http://127.0.0.1:8080/...` after `adb reverse tcp:8080 tcp:8080`.
 
 The clinical exam scene at 2176×2176 per eye, M1 Max and an unworn Quest 3 held
-still, 30 December 2026, same build:
+still, 30 December 2026, same build for both rows (before the delay changes below):
 
 | Link | Pictures per second | Pose to draw, median | Gaps over 50 ms |
 |---|---|---|---|
@@ -298,10 +306,13 @@ The headset can show a picture only when its display refreshes, so a faster disp
 shows it sooner: add `displayHz=120` to the viewer link. The clinical scene over USB,
 pose to draw, in 15-second runs with the headset lying still:
 
-| Display | Median | 95th percentile | Headset GPU |
-|---|---|---|---|
-| 90 Hz (default) | 46 ms | 58 ms | 64% |
-| 120 Hz | 43 ms | 52 to 55 ms | 61 to 64% |
+| Display | Median | 95th percentile |
+|---|---|---|
+| 90 Hz (default) | 46 ms | 57 ms |
+| 120 Hz | 43 ms | 53 ms |
+
+With the headset's GPU at its top clock level, load was 47% at 90 Hz and 61% to 64% at 120 Hz.
+Over shared Wi-Fi at 90 Hz the median was 55 ms, down from 67 ms before these changes.
 
 At 120 Hz pictures are spaced less evenly: about 4 gaps over 25 ms a second, against 2.
 `displayHz=72` without `ocxrHostHz` shows each picture exactly once, for the evenest
@@ -354,16 +365,17 @@ Validated against three real 90 Hz Meta Quest 3 recordings (up to `602 deg/s` ya
 
 ```text
 opencloudxr/
-├── cmd/opencloudxr/      # Single executable CLI (serve, replay, doctor, init-clinic, probe, encode-check, bench, version)
+├── cmd/opencloudxr/      # Single executable CLI (serve, prefetch, replay, doctor, init-clinic, probe, encode-check, bench, version)
 ├── internal/
 │   ├── audio/            # Zero-alloc 48 kHz binaural ITD/ILD spatial audio + macOS 14.2+ CoreAudio Process Tap
 │   ├── controller/       # 90 Hz AIMD, projective trig + keystone overscan, 48B feedback/gaze, 3-tier foveation
 │   ├── encoder/          # CGO bridge to Apple Silicon dual-engine VideoToolbox + Metal PBR (Contact AO + 6-DoF grab)
 │   ├── transport/        # HTTP/3 WebTransport server, persistent Q72S streams, unified CaptureLaw, flight recorder, /dashboard
 │   ├── urlbridge/        # External --url WebXR host Chromium bridge (stdlib WS, CDP, Touch v3/Hands, Audio/Mic, AIMD/DRS 0x05/0x07)
-│   └── viewer/           # Embedded WebXR/WebCodecs viewer, 6-DoF planar-parallax warp, AudioWorklet PLL, ISO QR Dashboard + 91 Node tests
+│   └── viewer/           # Embedded WebXR/WebCodecs viewer, 6-DoF planar-parallax warp, AudioWorklet PLL, ISO QR Dashboard + Node tests
 ├── examples/             # Standalone WebGL2 stereo stress scenes + custom scene template
 ├── bench/                # No-headset-required real Metal + hevc.rtvc optical foveation benchmark
+├── tools/                # Scene baker, per-step latency report, USB-cable link
 ├── docs/
 │   ├── ARCHITECTURE.md   # Deep technical guide: wire formats, VideoToolbox quirks, overscan & foveation math
 │   ├── CROSS_PLATFORM_ENCODER.md # Encoder boundary + exact build-tag recipe for Linux/Windows GPU backends
@@ -377,7 +389,7 @@ opencloudxr/
 ## Testing & Benchmarks
 
 ```sh
-make test          # Go vet + race tests (including Q72S WebTransport loopback & CaptureLaw) + 91 Node viewer/wire/reproject/audio/dashboard tests
+make test          # Go vet + race tests (including Q72S WebTransport loopback & CaptureLaw) + Node viewer/wire/reproject/audio/dashboard tests
 make clinic-gate   # Offline, Quest-free clinical gate: make test + make build + linux/windows cross-builds + init-clinic/HTTPS auth/pairing/mic-stream smoke + doc hygiene
 ./bin/opencloudxr bench --markdown            # Real Apple Silicon Metal + VideoToolbox + Audio + Q72 wire hardware scorecard
 ./bin/opencloudxr replay trace.jsonl.gz --recorded-rtt --demo  # 6-DoF motion comfort + live GPU/HEVC cross-scene replay scorecard
