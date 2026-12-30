@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { joinHops, summarize, formatTable } from '../../../tools/latency/latency.mjs';
+import { findAdb, joinHops, summarize, formatTable } from '../../../tools/latency/latency.mjs';
 
 const host = (poseSeq, sampleMs) => ({
   poseSeq, sampleMs, poseRx: 1000, prep: 1001, pageWait: 2, pageRender: 3, pageEncode: [20, 25], pageQueue: 0,
@@ -32,4 +32,11 @@ test('gaps are counted and charged to the pair that ended them', () => {
   assert.equal(s.gapsOver50, 1);
   assert.equal(s.steps.find((r) => r.key === 'total').slow, 690 - 503);
   assert.match(formatTable(s), /gaps over 50 ms: 1/);
+});
+
+test("adb comes from the SDK or an absolute PATH entry, never the current folder", () => {
+  const has = (...files) => (f) => files.includes(f);
+  assert.equal(findAdb({ ANDROID_HOME: "/sdk", PATH: "/bin" }, has("/sdk/platform-tools/adb", "/bin/adb")), "/sdk/platform-tools/adb");
+  assert.equal(findAdb({ PATH: ".::bin:/opt/bin" }, has("adb", "bin/adb", "/opt/bin/adb")), "/opt/bin/adb");
+  assert.throws(() => findAdb({ PATH: "." }, has("adb")), /not installed/);
 });

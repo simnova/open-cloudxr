@@ -14,7 +14,8 @@
 // clock sync. The network row is what is left: headset send to receive, minus the time
 // the host held the pair.
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { delimiter, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const PORT = 8080;
@@ -117,7 +118,16 @@ export function formatTable(s) {
   ].join("\n");
 }
 
-const adb = (...args) => execFileSync("adb", args, { encoding: "utf8" }).trim();
+// Finds adb in the Android SDK or on PATH. Relative PATH entries are skipped, so a
+// file named adb in the current folder is never run.
+export function findAdb(env, isFile = existsSync) {
+  const dirs = [env.ANDROID_HOME && join(env.ANDROID_HOME, "platform-tools"), ...(env.PATH ?? "").split(delimiter)];
+  const found = dirs.filter((d) => d && isAbsolute(d)).map((d) => join(d, "adb")).find((f) => isFile(f));
+  if (!found) throw new Error("adb is not installed: put it on PATH or set ANDROID_HOME");
+  return found;
+}
+
+const adb = (...args) => execFileSync(findAdb(process.env), args, { encoding: "utf8" }).trim();
 
 async function connect(wsUrl) {
   const ws = new WebSocket(wsUrl);
