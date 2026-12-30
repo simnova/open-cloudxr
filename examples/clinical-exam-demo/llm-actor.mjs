@@ -175,7 +175,15 @@ function explicitAddressee(text) {
 // nurse chart/vitals topics. Related forms (pulses/pulseless, charted/
 // charting) stay nurse topics.
 const NURSE_RE =
-  /(blood\s*pressure|\bbp\b|\bvitals?\b|heart\s*rate|\bpulse|spo2|oxygen\s*(?:saturation|level)|temperature|\becg\b|\bekg\b|\bchart(?:s|ed|ing)?\b|\blabs?\b|test\s*results?|results?\b.*\border|\border.*results?|\borders?\b|\bordered\b)/i;
+  /(blood\s*pressure|\bbp\b|\bvitals?\b|heart\s*rate|\bpulse|spo2|oxygen\s*saturation|temperature|\becg\b|\bekg\b|\bchart(?:s|ed|ing)?\b|\blabs?\b|test\s*results?|results?\b.*\border|\border.*results?|\borders?\b|\bordered\b)/i;
+const OXYGEN_READING_RE = /\boxygen\s*(?:saturation|level)/i;
+// What the scripted nurse answers with the charted vitals line.
+const VITALS_ASK_RES = [
+  /blood\s*pressure|vitals?|\bbp\b|pulse|heart\s*rate/i,
+  /spo2|temperature|36 point 8|36\.8/i,
+  /138 over 86|138\s*\/\s*86/i,
+  OXYGEN_READING_RE,
+];
 const PATIENT_RE =
   /(pain|pressure|radiat\w*|chest|ache|sore|hurt|symptom|history|sweat\w*|diaphoresis|jaw|medication|medicine|\bmeds?\b|lisinopril|penicillin|allerg\w*|breath\w*|shortness of breath|winded)/i;
 
@@ -205,7 +213,7 @@ export function routeActor(text = "", phase = "history", opts = {}) {
   const gazeActor = opts?.gazeActor;
   const gazeValid = gazeActor === "patient" || gazeActor === "nurse";
   if (opts?.preferGaze === true && gazeValid) return gazeActor;
-  if (NURSE_RE.test(t)) return "nurse";
+  if (NURSE_RE.test(t) || OXYGEN_READING_RE.test(t)) return "nurse";
   if (PATIENT_RE.test(t)) return "patient";
   if (gazeValid) return gazeActor;
   const lastActor = opts?.lastActor;
@@ -1148,7 +1156,7 @@ export function scriptedReply(text, phase = "history", actor, routeOpts = {}) {
   if (routed === "nurse") {
     const nurse = DEFAULT_SCRIPT?.nurse ?? {};
     const t = String(text ?? "");
-    if (/(blood\s*pressure|vitals?|\bbp\b|pulse|heart\s*rate|spo2|oxygen\s*(?:saturation|level)|temperature|36 point 8|36\.8|138 over 86|138\s*\/\s*86)/i.test(t)) {
+    if (VITALS_ASK_RES.some((re) => re.test(t))) {
       return {
         actor: "nurse",
         text: "Blood pressure 138 over 86, heart rate 92, oxygen 97 percent, temperature 36 point 8 degrees.",

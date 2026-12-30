@@ -196,3 +196,19 @@ test("scripted nurse gives charted vitals for oxygen saturation/level", () => {
     assert.equal(routed.text, NURSE_VITALS_LINE, q);
   }
 });
+
+test("timing questions about medicines, allergy, breath or sweat never get the pain's onset", () => {
+  for (const q of [
+    "When did you start taking your medication?",
+    "How long have you been taking that medication?",
+    "How long have you had this allergy?",
+    "When did that rash start?",
+    "When did the sweating start?",
+    "When did it get hard to breathe, and when did the breathing trouble start?",
+  ]) {
+    assert.notEqual(respond(q, "history").text, ONSET_LINE, q);
+  }
+  assert.equal(respond("What started the pain?", "history").text, PAIN_LINE);
+  // Naming the pain still asks for its onset, whatever else is mentioned.
+  assert.equal(respond("Did the pain start before the sweating?", "history").text, ONSET_LINE);
+});

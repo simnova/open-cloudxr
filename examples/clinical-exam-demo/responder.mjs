@@ -68,15 +68,32 @@ const BP_MEDS_RE =
 const RADIATE_RE =
   /(\bradiat\w*|\bspread\w*\s+(?:to|into)\b|\b(?:jaw|neck|arm|shoulder)s?\b)/i;
 const ALLERGY_RE = /(allerg\w*|penicillin|rash|hives|reaction)/i;
+// Topics with their own charted line, which the pain's onset must not answer.
+const OTHER_TOPIC_RE = anyOf(BREATH_RE, SWEAT_RE, ALLERGY_RE, MEDS_RE);
 // Symptom-timing asks ("when did the pain start?", "how long have you had
 // this pain?") get the onset line. A bare "today"/"yesterday" is NOT a
 // timing ask ("Did you eat today?" must defer, not claim onset), so those
 // words alone never match here. "how long" needs a symptom/this/that/it
 // referent (or to stand alone as a follow-up) so unrelated durations cannot
-// claim onset. Tested before the pain line so a timing question about the
-// pain is not answered with severity.
-const ONSET_RE =
-  /(\bhow long\b[^.?!]*\b(?:pains?|pressure|chest|aches?|hurts?|tightness|discomfort|symptoms?|this|that|it)\b|\bhow long\s*\??\s*$|\bwhen did\b[^.?!]*\b(?:start|started|begin|began|come on)\b|\bwhen\b[^.?!]*\b(?:started|began)\b|\b(?:pain|pressure|chest|it|this|that)\b[^.?!]{0,30}\b(?:start|started|begin|began)\b|\bsince when\b|\bonset\b|\bduration\b)/i;
+// claim onset. Each sentence is checked on its own.
+const HOW_LONG_RE = /\bhow long\b/i;
+const HOW_LONG_ALONE_RE = /\bhow long$/i;
+const TIMED_THING_RE =
+  /\b(?:pains?|pressure|chest|aches?|hurts?|tightness|discomfort|symptoms?|this|that|it)\b/i;
+const WHEN_RE = /\bwhen\b/i;
+const BEGIN_RE = /\b(?:start|started|begin|began|come on)\b/i;
+const ONSET_WORD_RE = /\b(?:since when|onset|duration)\b/i;
+const ONSET_RE = {
+  test: (text) =>
+    text.split(/[.?!]/).some((sentence) => {
+      const s = sentence.trim();
+      if (ONSET_WORD_RE.test(s) || HOW_LONG_ALONE_RE.test(s)) return true;
+      const begin = s.search(BEGIN_RE);
+      // "it started" is timing; "what started the pain?" asks for the cause.
+      if (begin >= 0 && (WHEN_RE.test(s) || TIMED_THING_RE.test(s.slice(0, begin)))) return true;
+      return HOW_LONG_RE.test(s) && TIMED_THING_RE.test(s);
+    }),
+};
 // "how much" is severity only with a pain/symptom word, which PAIN_RE
 // already matches ("how much pain?", "how much does it hurt?"); a bare
 // "how much do you drink?" is not a severity ask and defers below. The
@@ -164,7 +181,11 @@ export function createResponder(script = DEFAULT_SCRIPT) {
     // "how long have you had this pain?" ask for onset, not severity.
     // Non-timing pain asks ("did the pain come back?", "how painful is
     // it?", "how bad?") do not match ONSET_RE and stay on the pain line.
-    if (ONSET_RE.test(t)) return pick(script.history.default);
+    // Timing asks about medicines, the allergy, breathing or sweating keep
+    // their own line below: the case dates only the pain.
+    if (ONSET_RE.test(t) && (PAIN_RE.test(t) || !OTHER_TOPIC_RE.test(t))) {
+      return pick(script.history.default);
+    }
     if (PAIN_RE.test(t) || SEVERITY_RE.test(t)) return pick(script.history.pain);
     // Radiation / jaw follow-ups belong to the pain story. A bare "does it
     // spread?" is only meaningful after pain context; without any pain
