@@ -175,7 +175,7 @@ function explicitAddressee(text) {
 // nurse chart/vitals topics. Related forms (pulses/pulseless, charted/
 // charting) stay nurse topics.
 const NURSE_RE =
-  /(blood\s*pressure|\bbp\b|\bvitals?\b|heart\s*rate|\bpulse|spo2|oxygen\s*saturation|temperature|\becg\b|\bekg\b|\bchart(?:s|ed|ing)?\b|\blabs?\b|test\s*results?|results?\b.*\border|\border.*results?|\borders?\b|\bordered\b)/i;
+  /(blood\s*pressure|\bbp\b|\bvitals?\b|heart\s*rate|\bpulse|spo2|oxygen\s*(?:saturation|level)|temperature|\becg\b|\bekg\b|\bchart(?:s|ed|ing)?\b|\blabs?\b|test\s*results?|results?\b.*\border|\border.*results?|\borders?\b|\bordered\b)/i;
 const PATIENT_RE =
   /(pain|pressure|radiat\w*|chest|ache|sore|hurt|symptom|history|sweat\w*|diaphoresis|jaw|medication|medicine|\bmeds?\b|lisinopril|penicillin|allerg\w*|breath\w*|shortness of breath|winded)/i;
 
@@ -1148,7 +1148,7 @@ export function scriptedReply(text, phase = "history", actor, routeOpts = {}) {
   if (routed === "nurse") {
     const nurse = DEFAULT_SCRIPT?.nurse ?? {};
     const t = String(text ?? "");
-    if (/(blood\s*pressure|vitals?|\bbp\b|pulse|heart\s*rate|spo2|temperature|36 point 8|36\.8|138 over 86|138\s*\/\s*86)/i.test(t)) {
+    if (/(blood\s*pressure|vitals?|\bbp\b|pulse|heart\s*rate|spo2|oxygen\s*(?:saturation|level)|temperature|36 point 8|36\.8|138 over 86|138\s*\/\s*86)/i.test(t)) {
       return {
         actor: "nurse",
         text: "Blood pressure 138 over 86, heart rate 92, oxygen 97 percent, temperature 36 point 8 degrees.",
