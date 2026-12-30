@@ -121,7 +121,10 @@ const adb = (...args) => execFileSync("adb", args, { encoding: "utf8" }).trim();
 
 async function connect(wsUrl) {
   const ws = new WebSocket(wsUrl);
-  await new Promise((ok, bad) => ((ws.onopen = ok), (ws.onerror = bad)));
+  await new Promise((ok, bad) => {
+    ws.onopen = ok;
+    ws.onerror = bad;
+  });
   const waiting = new Map();
   let id = 0;
   ws.onmessage = (e) => {

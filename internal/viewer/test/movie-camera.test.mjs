@@ -4,14 +4,9 @@
 // sends the exact matrices to Go as a 0x08 packet before the video frames
 // and reuses the step-start renderMs as the tap timestamp.
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { runShim } from './load-shim.mjs';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const shimPath = path.resolve(here, '../../urlbridge/webxr_shim.js');
-const shimSrc = fs.readFileSync(shimPath, 'utf8');
 const realSetTimeout = globalThis.setTimeout;
 const flush = () => new Promise((r) => realSetTimeout(r, 0));
 
@@ -87,7 +82,7 @@ Object.defineProperty(globalThis, 'WebSocket', { value: FakeWebSocket, configura
 Object.defineProperty(globalThis, 'MessageChannel', { value: FakeMessageChannel, configurable: true, writable: true });
 globalThis.document = { addEventListener() {}, createElement: () => new FakeCanvas() };
 window.__OPENCLOUDXR_BRIDGE_CFG = { wsUrl: 'ws://test.local/api/url-bridge' };
-new Function(shimSrc)();
+runShim();
 
 // ---- Helpers ---------------------------------------------------------------
 let session = null;

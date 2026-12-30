@@ -2,13 +2,9 @@
 // inputsourceschange / select* / squeeze* events, vertical-aim pose math, and
 // the ~200 ms Q72M microphone pre-roll ring.
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { runShim } from './load-shim.mjs';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const shimPath = path.resolve(here, '../../urlbridge/webxr_shim.js');
 
 // ---- Browser stubs -------------------------------------------------------
 class FakeCanvas {
@@ -105,7 +101,7 @@ function installStubs() {
 
 // Load the shim exactly once (its IIFE installs into the shared global realm).
 installStubs();
-new Function(fs.readFileSync(shimPath, 'utf8'))();
+runShim();
 
 // ---- Helpers -------------------------------------------------------------
 const flush = () => new Promise((r) => setTimeout(r, 0));

@@ -7,14 +7,12 @@
 // reconfigure per 5 s during a 10 Hz AIMD ramp, and a drop during the
 // wait applying at once in place of the deferred increase.
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { runShim } from './load-shim.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const shimPath = path.resolve(here, '../../urlbridge/webxr_shim.js');
-const shimSrc = fs.readFileSync(shimPath, 'utf8');
 
 // ---- Browser stubs (copied from host-pacing.test.mjs) -----------------------
 class FakeCanvas {
@@ -157,7 +155,7 @@ function loadShim(search) {
   FakeVideoEncoder.calls = [];
   FakeVideoEncoder.configureCalls = [];
   installVirtualClock();
-  new Function(shimSrc)();
+  runShim();
 }
 
 function poseMsg(pairID) {
