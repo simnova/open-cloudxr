@@ -30,7 +30,7 @@ const status = el('status'), caption = el('caption');
 function sync() {
   state = link.state;
   roomSync.update(state);
-  caption.textContent = state.activeLine || "";
+  caption.textContent = (state.activeLine || "").replace(/\bE C G\b/g, "ECG");
 }
 async function connect() {
   try {

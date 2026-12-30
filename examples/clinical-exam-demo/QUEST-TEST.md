@@ -102,6 +102,9 @@ words, replies, the visible chart, and both sides of the audio.
 - `clinical`: gaze-only clinical turns with expected-answer comparison —
   patient pressure question expects `6 of 10` + `pressure`; nurse vitals
   expects `138` + `86`.
+- `scenarios/bedside-assessment`: the six questions in the website's video.
+  The arm raise needs the optional `motion-mlx.py` service running and
+  `MOTION_LOCAL_URL` pointing at it; without it the other replies still work.
 - `--repeat N` / `--long`: loops the set (long defaults to 3); per-turn and
   aggregate timing/perf land in `evidence.perf`.
 - `--idle S`: keeps the viewer up for `S` seconds after the turns, then

@@ -1334,7 +1334,8 @@ export function createRoom(scene) {
   // Only nurse/patient speech reaches the glass; raw prompts, interim
   // transcripts and engine tags stay off screen. Bracket tags are stripped.
   function cleanDialogueText(text) {
-    const t = String(text ?? "").replace(/\[[^\]]*\]/g, " ").replace(/\s+/g, " ").trim();
+    const t = String(text ?? "").replace(/\[[^\]]*\]/g, " ").replace(/\s+/g, " ")
+      .replace(/\bE C G\b/g, "ECG").trim(); // spelled out for the voice only
     if (!t) return "";
     const low = t.toLowerCase();
     const looksEngine = /(transcrib|hearing you|prep voice|responding|processing|listening|captur|synthes|voice engine|reply source|raw prompt|\bstt\b|\btts\b)/.test(low);

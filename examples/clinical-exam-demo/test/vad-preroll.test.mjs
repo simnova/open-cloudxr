@@ -278,3 +278,11 @@ test("thresholds and hang time are unchanged", () => {
   assert.equal(vad.capturing, false);
   assert.equal(starts, 1);
 });
+
+test("tailFrames keeps the quiet end of an utterance and never repeats it", () => {
+  const vad = new VadSegmenter({ tailFrames: 5 });
+  driveLoud(vad, range(1000, SPEECH_FRAMES));
+  const done = driveSilence(vad, range(100, HANG_FRAMES));
+  assert.deepEqual(frameTags(done[0]), [...range(1000, SPEECH_FRAMES), ...range(100, 5)]);
+  assert.equal(vad.preRoll.length, Math.min(HANG_FRAMES - 5, vad.preRollFrames));
+});

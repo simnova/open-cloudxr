@@ -64,7 +64,7 @@
       <section class="sample-intro" aria-labelledby="bedside-preview">
         <video aria-label="A clinician conducts a focused bedside chest-pain assessment with Robert and reviews vitals and ECG status with Maria" controls playsinline preload="metadata" poster="./assets/bedside.jpg" src="./assets/bedside.mp4"><track default kind="captions" srclang="en" label="English" src="./assets/bedside.vtt"></video>
         <div>
-          <span class="badge blue">Quest 3 demo · 90 seconds</span>
+          <span class="badge blue">Quest 3 demo · 2 minutes</span>
           <h2 id="bedside-preview">Bedside rounds</h2>
           <p>Conduct a focused chest-pain assessment with Robert—including live Kimodo-MLX physical exam motion—then turn to Maria for vitals and ECG status. Everything runs locally on Apple Silicon.</p>
           <a class="btn secondary" href="./bedside.html">Set up the bedside demo &rarr;</a>
@@ -214,79 +214,81 @@
         </table>
       </div>
 
-      <h2 id="visual-compare">Native Quest 3 OpenXR vs. OpenCloudXR (4.76M-Triangle PBR Shootout)</h2>
+      <h2 id="visual-compare">Rendered on Quest 3 vs. streamed from the Mac (4.76M triangles)</h2>
       <p>
-        Drag the slider to compare pixel-aligned Eye-0 captures of the <strong>exact same 4.76M-triangle Khronos Sponza +
-        ABeautifulGame PBR scene</strong> rendered locally on standalone <strong>Meta Quest 3 (Native OpenXR 1.1 + GLES 3.2,
-        Adreno 740)</strong> versus streamed wirelessly from an <strong>Apple M1 Max</strong> via OpenCloudXR (real post-HEVC
-        <code>40 Mbps/eye</code> decoded frame). Notice the sharper lion carvings, razor-sharp 16&times; anisotropic marble floor
-        tiles, gold chessboard inlay, clearcoat highlights, and volumetric Mediterranean sunbeams. Heads-up on honesty:
-        these slider frames are the pixel-aligned <strong>2048&sup2; 40 Mbps/eye Eye-0 shootout</strong> captures — the
-        certified shipping default runs even faster at <strong>87.3–88.6 Hz / 18 Mbps/eye M&ouml;bius foveated k=0.40</strong>.
+        Drag the slider to compare the <strong>same 4.76M-triangle Khronos Sponza + ABeautifulGame scene</strong> from the
+        same viewpoint. On the left, Quest 3 renders it itself (native OpenXR app, Adreno 740). On the right, an
+        <strong>Apple M1 Max</strong> renders it and streams it over Wi-Fi. The right picture is read back from the headset
+        <strong>after decoding, reprojection and sharpening</strong>, so it is what the headset's browser hands to the display.
+      </p>
+      <p>
+        The streamed side keeps more detail where surfaces are seen at a shallow angle, such as the far floor tiles and
+        the table's edge. Surfaces facing you, such as the lion relief, look about the same on both sides or slightly
+        softer when streamed. The two renderers also light the scene slightly differently.
       </p>
 
       <div class="compare-card" data-compare-card>
         <div class="compare-head">
           <div class="compare-title">
             Interactive Frame Comparison
-            <span data-compare-caption>2.5&times; center detail — Lion relief, marble floor anisotropy &amp; banners</span>
+            <span data-compare-caption>Far floor, enlarged &mdash; tile lines and stone grain behind the chess pieces</span>
           </div>
           <div class="compare-views" role="group" aria-label="Comparison view preset">
             <button class="compare-view-btn active" type="button" aria-pressed="true"
-              data-before="./assets/compare-native-zoom.webp"
-              data-after="./assets/compare-opencloudxr-zoom.webp"
-              data-caption="2.5× center detail — Lion relief, marble floor anisotropy &amp; banners">2.5&times; Detail Zoom</button>
+              data-before="./assets/compare-native-floor.webp"
+              data-after="./assets/compare-opencloudxr-floor.webp"
+              data-caption="Far floor, enlarged — tile lines and stone grain behind the chess pieces">Far Floor</button>
             <button class="compare-view-btn" type="button" aria-pressed="false"
-              data-before="./assets/compare-native-chess.webp"
-              data-after="./assets/compare-opencloudxr-chess.webp"
-              data-caption="Chess &amp; marble close-up — Clearcoat pieces, gold inlay &amp; floor tile sharpness">Chess &amp; Marble</button>
+              data-before="./assets/compare-native-edge.webp"
+              data-after="./assets/compare-opencloudxr-edge.webp"
+              data-caption="Table edge, enlarged — marble grain on a surface seen almost edge-on">Table Edge</button>
             <button class="compare-view-btn" type="button" aria-pressed="false"
               data-before="./assets/compare-native-full.webp"
               data-after="./assets/compare-opencloudxr-full.webp"
-              data-caption="Full matched Eye-0 courtyard — 1680×1680 native vs 2048×2048 post-HEVC">Full Courtyard</button>
+              data-caption="Whole left-eye picture — same viewpoint and lens angles on both sides">Full Courtyard</button>
           </div>
         </div>
 
         <div class="compare-stage">
-          <img class="compare-img compare-img-after" src="./assets/compare-opencloudxr-zoom.webp"
-               alt="OpenCloudXR Apple M1 Max Metal 2048x2048 post-HEVC Eye-0 capture at 81 FPS" />
-          <img class="compare-img compare-img-before" src="./assets/compare-native-zoom.webp"
-               alt="Standalone Meta Quest 3 Native OpenXR 1680x1760 Eye-0 capture at 13.9 to 18.3 FPS" />
+          <img class="compare-img compare-img-after" src="./assets/compare-opencloudxr-floor.webp"
+               alt="Left-eye picture streamed from an M1 Max, as Quest 3 draws it after reprojection" />
+          <img class="compare-img compare-img-before" src="./assets/compare-native-floor.webp"
+               alt="Left-eye picture rendered on Quest 3 by the native OpenXR app at 1680x1760" />
           <div class="compare-badge left">
-            <strong>Native Quest 3 OpenXR</strong>
-            1680&times;1760 &middot; 18.3 FPS &middot; Adreno 740
+            <strong>Rendered on Quest 3</strong>
+            1680&times;1760 &middot; 18.3 FPS
           </div>
           <div class="compare-badge right">
-            <strong>OpenCloudXR (M1 Max &rarr; HEVC)</strong>
-            2048&sup2; shootout frame &middot; 40 Mbps/eye Eye-0
+            <strong>Streamed, after reprojection</strong>
+            2048&sup2; &middot; 40 Mbps/eye &middot; 75 FPS
           </div>
           <div class="compare-divider" aria-hidden="true">
             <div class="compare-knob">&lsaquo;&rsaquo;</div>
           </div>
           <input class="compare-range" type="range" min="2" max="98" value="50"
-                 aria-label="Compare Native Quest 3 OpenXR (left) versus OpenCloudXR (right)" />
+                 aria-label="Compare rendered on Quest 3 (left) with streamed from the Mac after reprojection (right)" />
         </div>
 
         <div class="compare-highlights">
           <div class="compare-hl">
-            <div class="k">Per-Eye Capture</div>
+            <div class="k">Streamed Picture</div>
             <div class="v">2048&sup2; @ 40 Mbps/eye</div>
-            <div class="d">Pixel-aligned Eye-0 shootout frame; shipping default is 1536&sup2; @ 18 Mbps/eye (k=0.40)</div>
+            <div class="d">Quality settings with a 1.35&times; layer; the default is 1536&sup2; @ 18 Mbps/eye</div>
           </div>
           <div class="compare-hl">
-            <div class="k">Texture Sharpness</div>
-            <div class="v">16&times; Aniso + Tile CAS</div>
-            <div class="d">Crisp marble tiles &amp; lion relief vs grazing-angle blur</div>
+            <div class="k">Shallow Angles</div>
+            <div class="v">16&times; anisotropic</div>
+            <div class="d">Tile lines stay visible to the far wall</div>
           </div>
           <div class="compare-hl">
-            <div class="k">M1 Max PBR Effects</div>
-            <div class="v">Volumetrics + Clearcoat</div>
-            <div class="d">Shadow-mapped sun shafts, clearcoat GGX &amp; torch glow</div>
+            <div class="k">How It Was Captured</div>
+            <div class="v">Same viewpoint</div>
+            <div class="d">Headset lying still, head pose fixed to match the native capture</div>
           </div>
           <div class="compare-hl">
-            <div class="k">Certified Performance</div>
-            <div class="v">87.3–88.6 Hz vs 18.3 FPS</div>
-            <div class="d">4.8&times; faster on identical 4.76M-tri scene; 96.3% &le;15 ms smooth</div>
+            <div class="k">Speed In These Captures</div>
+            <div class="v">75 vs 18.3 FPS</div>
+            <div class="d">Left and right eye drawn together, over Wi-Fi, no draw errors</div>
           </div>
         </div>
       </div>

@@ -6,6 +6,11 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- `--scene` pictures no longer show a brightness line across walls and curtains 2.5 m above the floor, or a dot pattern where sunbeams are partly in shadow.
+- Asked about medicines and allergies in one question, the demo's patient answers both. The nurse answers ECG and lab questions directly; she used to say she did not have the information, or the reply was rejected and retried. The monitor shows "ECG", not "E C G".
+- The demo no longer cuts off quiet final sounds: 100 ms after the last loud moment is kept, so "worse" is not heard as "work".
+- `scenarios/bedside-assessment` is the six-question conversation in the website's video.
+- The website's comparison slider shows what Quest 3 draws after reprojection next to what it renders itself, from the same viewpoint.
 - Small text in `serve --url` scenes is sharper. The viewer draws a larger layer (`layerScale=1.35`) and sharpens it on the headset (`sharpen=0.2`). `?sharpen=0&layerScale=1.1` turns both off.
 - `serve --url` scenes are warped before encoding, so `--raster 2176` is encoded at 1792 with the centre's detail kept. `--foveation off` encodes every pixel.
 - Pages paced with `ocxrHostHz` draw when a head pose arrives. With the encoding change, the clinical scene's median delay on Quest 3 fell from about 58 to 46 ms over USB and from 67 to 55 ms over Wi-Fi.

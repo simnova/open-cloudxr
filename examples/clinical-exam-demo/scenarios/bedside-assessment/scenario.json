@@ -1,0 +1,68 @@
+{
+  "title": "Bedside assessment — chest pressure",
+  "turns": [
+    {
+      "name": "onset",
+      "target": "patient",
+      "wav": "onset.wav",
+      "text": "When did the chest pressure start, and does walking make it worse?",
+      "expect": [
+        "yesterday"
+      ],
+      "pauseMs": 500
+    },
+    {
+      "name": "severity",
+      "target": "patient",
+      "wav": "severity.wav",
+      "text": "Where do you feel that pressure, how bad is it on a scale of 0 to 10, and can you raise your left arm for me?",
+      "expect": [
+        "six"
+      ],
+      "pauseMs": 500
+    },
+    {
+      "name": "radiation",
+      "target": "patient",
+      "wav": "radiation.wav",
+      "text": "Does that pressure spread to your jaw, and have you been sweating with it?",
+      "expect": [
+        "jaw"
+      ],
+      "pauseMs": 500
+    },
+    {
+      "name": "medications",
+      "target": "patient",
+      "wav": "medications.wav",
+      "text": "Robert, before we go any further, are you taking any medications, and do you have any allergies?",
+      "expect": [
+        "lisinopril",
+        "penicillin"
+      ],
+      "pauseMs": 500
+    },
+    {
+      "name": "vitals",
+      "target": "nurse",
+      "wav": "vitals.wav",
+      "text": "Maria, show me the monitor and give me his latest vital signs.",
+      "expect": [
+        "138",
+        "86",
+        "92"
+      ],
+      "pauseMs": 500
+    },
+    {
+      "name": "ecg",
+      "target": "nurse",
+      "wav": "ecg.wav",
+      "text": "Maria, is an ECG or any lab result available yet?",
+      "expect": [
+        "available"
+      ],
+      "pauseMs": 500
+    }
+  ]
+}

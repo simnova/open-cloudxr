@@ -212,6 +212,7 @@ test("dialogue shows two readable word-wrapped lines", () => {
   assert.equal(fns.lastLine({ transcript: [{ role: "system", text: "transcribing..." }] }), "");
   assert.ok(fns.lastLine({ transcript: [{ role: "nurse", text: vitalsText }] }).startsWith("Nurse: "), "nurse vitals must be shown");
   assert.ok(!fns.lastLine({ activeLine: "transcribing interim result" }), "activeLine engine status must be hidden");
+  assert.equal(fns.lastLine({ activeLine: "No E C G result is available yet." }), "No ECG result is available yet.");
   assert.ok(fns.lastLine({ activeLine: `Nurse: ${vitalsText}` }).startsWith("Nurse: "), "activeLine nurse vitals must be shown");
 });
 

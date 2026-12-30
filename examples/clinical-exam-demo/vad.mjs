@@ -53,6 +53,7 @@ export class VadSegmenter {
     minFrames = Math.round(MIN_UTTERANCE_MS / FRAME_MS),
     preRollFrames = PRE_ROLL_FRAMES,
     maxFrames = MAX_UTTERANCE_FRAMES,
+    tailFrames = 0,
     onSpeechStart = null,
     onSpeechDiscard = null,
   } = {}) {
@@ -62,6 +63,8 @@ export class VadSegmenter {
     this.minFrames = minFrames;
     this.preRollFrames = Math.max(0, preRollFrames | 0);
     this.maxFrames = Math.max(1, maxFrames | 0);
+    // Silent frames kept after the last loud one, for quiet final sounds.
+    this.tailFrames = Math.max(0, tailFrames | 0);
     this.onSpeechStart = typeof onSpeechStart === "function" ? onSpeechStart : null;
     this.onSpeechDiscard = typeof onSpeechDiscard === "function" ? onSpeechDiscard : null;
     this.reset();
@@ -174,7 +177,7 @@ export class VadSegmenter {
   // early-STT speculation; segmentation (_close) is unchanged.
   snapshotVoiced() {
     if (!this.inSpeech || !this.frames || this.frames.length === 0) return null;
-    const keep = this.frames.length - this.silenceRun;
+    const keep = this.frames.length - this._cutFrames();
     if (keep <= 0) return null;
     const width = this.framesFrameLen(this.frames);
     const out = new Int16Array(keep * width);
@@ -186,11 +189,15 @@ export class VadSegmenter {
     return out;
   }
 
+  // Trailing silent frames left out of the utterance.
+  _cutFrames() {
+    return Math.max(0, this.silenceRun - this.tailFrames);
+  }
+
   _close() {
-    const keep = this.frames.length - this.silenceRun;
+    const keep = this.frames.length - this._cutFrames();
     const speechFrames = this.speechFrames;
     const frames = this.frames;
-    const silenceRun = this.silenceRun;
     this.inSpeech = false;
     this.frames = [];
     this.speechFrames = 0;
@@ -201,8 +208,8 @@ export class VadSegmenter {
     // MAX_UTTERANCE_FRAMES) silenceRun is 0 and nothing is seeded, so
     // voiced audio is never repeated.
     this.preRoll = [];
-    if (this.preRollFrames > 0 && silenceRun > 0 && frames.length > 0) {
-      const seedCount = Math.min(silenceRun, this.preRollFrames);
+    if (this.preRollFrames > 0 && keep < frames.length) {
+      const seedCount = Math.min(frames.length - keep, this.preRollFrames);
       this.preRoll = frames.slice(frames.length - seedCount).map((f) => f.slice());
     }
     if (speechFrames < this.minFrames || keep <= 0) {

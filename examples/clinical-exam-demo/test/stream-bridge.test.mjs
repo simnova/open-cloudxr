@@ -406,9 +406,9 @@ test("(s3) PCM alignment preserved across drained odd-boundary chunks", async ()
         const stats = await streamMicOnce(new AbortController().signal);
         assert.ok(seen, "utterance should have been transcribed");
         assert.equal(stats.utterances, 1);
-        // VAD strips trailing hang silence and there is no pre-roll
-        // (stream starts loud after a reset): exactly the loud frames.
-        assert.equal(seen.length, 8000);
+        // There is no pre-roll (stream starts loud after a reset): the loud
+        // frames plus the 100 ms tail kept for quiet final sounds.
+        assert.equal(seen.length, 8000 + 1600);
         assert.equal(seen[0], expectedFirst);
       } finally {
         await mic.close();

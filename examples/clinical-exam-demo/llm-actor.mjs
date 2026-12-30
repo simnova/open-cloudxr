@@ -679,7 +679,7 @@ export function validateActorOutput(routed, text, questionText = "", history = [
     // order state is tracked, so any such claim is confabulation.
     // Remove only explicit negative availability clauses. Additional claims
     // in the same line still have to pass the findings and advice checks.
-    const claims = t.replace(/\bno\s+(?:e\s*[ck]\s*g|tracing|labs?|blood\s+(?:work|test)|troponin)(?:\s+results?)?\s+(?:is\s+|are\s+)?available\b/gi, "");
+    const claims = t.replace(/\bno\s+(?:e\s*[ck]\s*g|tracing|labs?|blood\s+(?:work|test)|troponin)(?:\s+results?)?(?:\s+(?:or|and)\s+(?:e\s*[ck]\s*g|labs?)(?:\s+results?)?)?\s+(?:is\s+|are\s+)?available\b/gi, "");
     if (/\b(?:e\s*[ck]\s*g|electrocardiogram|tracing|lab results?)\b/i.test(q) &&
         /he can describe|ask (?:him|the patient)/i.test(t)) {
       return { ok: false, reason: "nurse-test-deferral" };
@@ -688,7 +688,8 @@ export function validateActorOutput(routed, text, questionText = "", history = [
         /\b(?:e\s*[ck]\s*g|tracing)(?: results?)? (?:is|was|looks?|shows?|showed|came back) (?:normal|abnormal|clear|fine|negative|positive|ready|back)\b/i.test(claims)) {
       return { ok: false, reason: "nurse-ecg-pretend" };
     }
-    if (LAB_RESULT_CLAIM_RE.test(claims)) {
+    if (LAB_RESULT_CLAIM_RE.test(claims) ||
+        /\b(?:e\s*[ck]\s*g|labs?)(?:\s+results?)?\s+(?:is|are)\s+(?:now\s+)?available\b/i.test(claims)) {
       return { ok: false, reason: "nurse-lab-claim" };
     }
     if (

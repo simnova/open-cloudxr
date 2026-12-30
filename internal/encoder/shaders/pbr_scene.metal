@@ -210,8 +210,10 @@ static inline float sampleShadowPCF(depth2d<float> shadowMap, sampler shSmp, flo
     return shadowMap.sample_compare(shSmp, uv, sc.z - 0.0007f);
 }
 
-// Apple Silicon M1 Max exclusive: single mid-ray jittered shadow-mapped
-// volumetric sunbeam tap pouring through Sponza's open upper courtyard
+constant uint SUN_TAPS = 8u;
+
+// Apple Silicon M1 Max exclusive: jittered shadow-mapped volumetric sunbeam
+// taps along the view ray, pouring through Sponza's open upper courtyard
 // arches (with Henyey-Greenstein phase).
 static inline float3 evalVolumetricSun(depth2d<float> shadowMap, sampler shSmp,
                                        float4x4 lightViewProj, float3 camPos, float3 worldPos,
@@ -228,18 +230,22 @@ static inline float3 evalVolumetricSun(depth2d<float> shadowMap, sampler shSmp,
     float phase = (1.0f - g * g) / max(4.0f * 3.14159f * hgBase * sqrt(hgBase), 0.12f);
     // Spatially interleaved jitter removes volumetric banding
     float jitter = fract(52.9829189f * fract(dot(float2(pix), float2(0.06711056f, 0.00583715f))));
+    // One sample per pixel printed this jitter as a fixed dot screen wherever a
+    // beam was only partly in shadow, so spread several along the ray.
     float lit = 0.0f;
-    float t = (0.20f + 0.65f * jitter) * dist;
-    float3 sp = camPos + rd * t;
-    // Concentrate warm golden sunlit dust inside the upper atrium (y = 0.5..9.5m)
-    float hFade = smoothstep(0.0f, 1.4f, sp.y) * smoothstep(10.5f, 4.5f, sp.y);
-    if (hFade > 0.01f) {
+    for (uint i = 0u; i < SUN_TAPS; i++) {
+        float t = (0.20f + 0.65f * (float(i) + jitter) / float(SUN_TAPS)) * dist;
+        float3 sp = camPos + rd * t;
+        // Concentrate warm golden sunlit dust inside the upper atrium (y = 0.5..9.5m)
+        float hFade = smoothstep(0.0f, 1.4f, sp.y) * smoothstep(10.5f, 4.5f, sp.y);
+        if (hFade <= 0.01f) continue;
         float3 sc = (lightViewProj * float4(sp, 1.0f)).xyz; // orthographic: w == 1.0f
         float2 suv = sc.xy * float2(0.5f, -0.5f) + 0.5f;
         if (suv.x > 0.01f && suv.x < 0.99f && suv.y > 0.01f && suv.y < 0.99f && sc.z > 0.0f && sc.z < 1.0f) {
-            lit = shadowMap.sample_compare(shSmp, suv, sc.z - 0.002f) * hFade;
+            lit += shadowMap.sample_compare(shSmp, suv, sc.z - 0.002f) * hFade;
         }
     }
+    lit /= float(SUN_TAPS);
     float scatter = lit * (dist / 16.0f) * clamp(0.28f + phase * 0.48f, 0.0f, 1.6f);
     return float3(1.0f, 0.84f, 0.58f) * scatter * 0.16f;
 }
@@ -358,7 +364,10 @@ static inline float3 pbr_shade_core(PbrOut in,
     // 3b. Fast analytical contact AO (fwidth crevice + floor/chessboard graze)
     float aoStrength = clamp(u.teleMeta.w, 0.0f, 1.0f);
     if (aoStrength > 0.01f) {
-        float contact = (in.worldPos.y < 2.5f) ? clamp(0.65f + 0.35f * shadow, 0.0f, 1.0f) : 1.0f;
+        // Fade out with height: a cutoff at 2.5 m drew a brightness line across
+        // every wall and curtain it crossed.
+        float contact = mix(clamp(0.65f + 0.35f * shadow, 0.0f, 1.0f), 1.0f,
+                            smoothstep(0.0f, 2.5f, in.worldPos.y));
         float curv = clamp(length(fwidth(N)) * 1.8f, 0.0f, 1.0f);
         float crev = 1.0f - curv * 0.30f * step(0.35f, fwidth(in.worldPos.y) * 8.0f);
         float hBand = smoothstep(0.45f, 0.0f, abs(in.worldPos.y)) * 0.5f
