@@ -38,6 +38,46 @@ type Session struct {
 	shaderTmpDir string
 	startupRep   string
 	closed       bool
+
+	// In-flight native calls, guarded by mu. Close waits for calls to reach
+	// zero before it frees anything; scene replacement waits for sceneCalls.
+	// idle (on mu) signals both, and the end of a scene replacement.
+	idle       sync.Cond
+	calls      int
+	sceneCalls int
+	sceneSwap  bool
+}
+
+// beginCall returns the native encoder and keeps it alive until endCall, or
+// returns nil once the session is closed. mu is not held during the call, so
+// frame callbacks can use the session at any time.
+func (s *Session) beginCall() C.q72e_t {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.handle == nil {
+		return nil
+	}
+	s.calls++
+	return s.handle
+}
+
+func (s *Session) endCall() {
+	s.mu.Lock()
+	s.calls--
+	if s.calls == 0 && s.closed {
+		s.idle.Broadcast()
+	}
+	s.mu.Unlock()
+}
+
+func (s *Session) endSceneCall() {
+	s.mu.Lock()
+	s.calls--
+	s.sceneCalls--
+	if s.sceneCalls == 0 && (s.closed || s.sceneSwap) {
+		s.idle.Broadcast()
+	}
+	s.mu.Unlock()
 }
 
 //export cloudxrGoFrameCallback
@@ -150,7 +190,7 @@ func Open(cfg Config, onFrame FrameHandler) (*Session, error) {
 		return nil, fmt.Errorf("encoder: create failed (rc=%d): %s", int(rc), errStr)
 	}
 
-	return &Session{
+	s := &Session{
 		handle:       raw,
 		raster:       cfg.Raster,
 		encW:         encW,
@@ -158,7 +198,9 @@ func Open(cfg Config, onFrame FrameHandler) (*Session, error) {
 		cbHandle:     cbHandle,
 		shaderTmpDir: tmpDir,
 		startupRep:   cStringFromBuf(propBuf),
-	}, nil
+	}
+	s.idle.L = &s.mu
+	return s, nil
 }
 
 // StartupReport returns the per-property VideoToolbox set-vs-readback report.
@@ -168,13 +210,11 @@ func (s *Session) StartupReport() string {
 
 // IsBusy reports whether either VideoToolbox eye still has an in-flight pair.
 func (s *Session) IsBusy() bool {
-	s.mu.Lock()
-	h := s.handle
-	closed := s.closed
-	s.mu.Unlock()
-	if closed || h == nil {
+	h := s.beginCall()
+	if h == nil {
 		return true
 	}
+	defer s.endCall()
 	return C.q72e_is_busy(h) != 0
 }
 
@@ -202,7 +242,9 @@ func (s *Session) SubmitDemoPair(pairID uint64, ptsMicros int64, scene DemoScene
 	}
 	h := s.handle
 	d := s.demo
+	s.calls++
 	s.mu.Unlock()
+	defer s.endCall()
 
 	var cscene C.cloudxr_demo_scene_params_t
 	packDemoSceneParams(&cscene, scene)
@@ -258,14 +300,30 @@ func (s *Session) LoadScene(scenePath string) error {
 }
 
 // LoadSceneWithOptions is LoadScene with optional geometry LOD. Rendering stays
-// at the native raster; see SceneStats.
+// at the native raster; see SceneStats. Replacing a scene waits for the pair
+// being rendered; SubmitScenePair waits for the replacement. Do not call it from
+// a frame handler.
 func (s *Session) LoadSceneWithOptions(scenePath string, opts SceneOptions) error {
 	if err := opts.Validate(); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for s.sceneSwap && !s.closed {
+		s.idle.Wait()
+	}
 	if s.closed || s.handle == nil {
+		return errors.New("encoder: session closed")
+	}
+	s.sceneSwap = true
+	defer func() {
+		s.sceneSwap = false
+		s.idle.Broadcast()
+	}()
+	for s.sceneCalls > 0 {
+		s.idle.Wait()
+	}
+	if s.closed {
 		return errors.New("encoder: session closed")
 	}
 	if s.scene != nil {
@@ -363,16 +421,23 @@ func (s *Session) CopyLastSceneLuma(eye int) ([]byte, int, int, error) {
 func (s *Session) SubmitScenePair(pairID uint64, ptsMicros int64, scene DemoSceneParams,
 	leftC2W, leftProj, rightC2W, rightProj [16]float32) error {
 	s.mu.Lock()
+	for s.sceneSwap && !s.closed {
+		s.idle.Wait()
+	}
 	if s.closed || s.handle == nil {
 		s.mu.Unlock()
 		return errors.New("encoder: session closed")
 	}
 	h := s.handle
 	sc := s.scene
-	s.mu.Unlock()
 	if sc == nil {
+		s.mu.Unlock()
 		return errors.New("encoder: no .cxrscene loaded")
 	}
+	s.calls++
+	s.sceneCalls++
+	s.mu.Unlock()
+	defer s.endSceneCall()
 	var cscene C.cloudxr_demo_scene_params_t
 	packDemoSceneParams(&cscene, scene)
 	rc := C.cloudxr_scene_render_submit(
@@ -395,13 +460,11 @@ func (s *Session) SubmitScenePair(pairID uint64, ptsMicros int64, scene DemoScen
 // SubmitSyntheticPair renders an animated stereo BT.709 NV12 test pattern and
 // submits it through both VideoToolbox sessions.
 func (s *Session) SubmitSyntheticPair(pairID uint64, ptsMicros int64) error {
-	s.mu.Lock()
-	h := s.handle
-	closed := s.closed
-	s.mu.Unlock()
-	if closed || h == nil {
+	h := s.beginCall()
+	if h == nil {
 		return errors.New("encoder: session closed")
 	}
+	defer s.endCall()
 	rc := C.cloudxr_submit_synthetic_nv12_pair(h, C.uint64_t(pairID), C.int64_t(ptsMicros))
 	if rc == 1 {
 		return ErrBusy
@@ -414,13 +477,11 @@ func (s *Session) SubmitSyntheticPair(pairID uint64, ptsMicros int64) error {
 
 // SetBitrateDRL dynamically updates per-eye AverageBitRate and DataRateLimits.
 func (s *Session) SetBitrateDRL(eye, bps, drlBytes int, drlSec float64) error {
-	s.mu.Lock()
-	h := s.handle
-	closed := s.closed
-	s.mu.Unlock()
-	if closed || h == nil {
+	h := s.beginCall()
+	if h == nil {
 		return errors.New("encoder: session closed")
 	}
+	defer s.endCall()
 	if rc := C.q72e_live_set_bitrate_drl(h, C.int(eye), C.int(bps), C.int(drlBytes), C.double(drlSec)); rc != 0 {
 		return fmt.Errorf("encoder: live bitrate update failed (rc=%d)", int(rc))
 	}
@@ -429,13 +490,11 @@ func (s *Session) SetBitrateDRL(eye, bps, drlBytes int, drlSec float64) error {
 
 // SetMaxQP dynamically updates per-eye MaxAllowedFrameQP.
 func (s *Session) SetMaxQP(eye, maxQP int) error {
-	s.mu.Lock()
-	h := s.handle
-	closed := s.closed
-	s.mu.Unlock()
-	if closed || h == nil {
+	h := s.beginCall()
+	if h == nil {
 		return errors.New("encoder: session closed")
 	}
+	defer s.endCall()
 	if rc := C.q72e_live_set_max_qp(h, C.int(eye), C.int(maxQP)); rc != 0 {
 		return fmt.Errorf("encoder: live max QP update failed (rc=%d)", int(rc))
 	}
@@ -444,11 +503,8 @@ func (s *Session) SetMaxQP(eye, maxQP int) error {
 
 // RequestKeyframe bumps the codec epoch and forces an IDR pair on the next submit.
 func (s *Session) RequestKeyframe() {
-	s.mu.Lock()
-	h := s.handle
-	closed := s.closed
-	s.mu.Unlock()
-	if !closed && h != nil {
+	if h := s.beginCall(); h != nil {
+		defer s.endCall()
 		C.q72e_request_keyframe(h)
 	}
 }
@@ -456,13 +512,11 @@ func (s *Session) RequestKeyframe() {
 // AckLTRToken acknowledges a previously reported LTR token for one eye.
 // Returns true when the token was accepted by the active LTR-enabled session.
 func (s *Session) AckLTRToken(eye int, token int64) bool {
-	s.mu.Lock()
-	h := s.handle
-	closed := s.closed
-	s.mu.Unlock()
-	if closed || h == nil {
+	h := s.beginCall()
+	if h == nil {
 		return false
 	}
+	defer s.endCall()
 	return C.q72e_ack_ltr_token(h, C.int(eye), C.int64_t(token)) == 0
 }
 
@@ -470,25 +524,21 @@ func (s *Session) AckLTRToken(eye int, token int64) bool {
 // eye. Returns true when an LTR refresh was scheduled; false means the caller
 // should fall back to RequestKeyframe().
 func (s *Session) RequestLTRRecovery(eye int) bool {
-	s.mu.Lock()
-	h := s.handle
-	closed := s.closed
-	s.mu.Unlock()
-	if closed || h == nil {
+	h := s.beginCall()
+	if h == nil {
 		return false
 	}
+	defer s.endCall()
 	return C.q72e_request_ltr_recovery(h, C.int(eye)) != 0
 }
 
 // Stats returns a thread-safe snapshot of encoder telemetry.
 func (s *Session) Stats() Stats {
-	s.mu.Lock()
-	h := s.handle
-	closed := s.closed
-	s.mu.Unlock()
-	if closed || h == nil {
+	h := s.beginCall()
+	if h == nil {
 		return Stats{}
 	}
+	defer s.endCall()
 	var cs C.q72e_stats_t
 	C.q72e_stats(h, &cs)
 	return Stats{
@@ -506,6 +556,10 @@ func (s *Session) Stats() Stats {
 }
 
 // Close destroys both VideoToolbox sessions and releases temporary shader files.
+// It refuses new calls, waits for the ones in flight, then frees the native
+// objects. Frame handlers may still run, and call other Session methods, until
+// Close returns; they must not call Close themselves. A repeated Close returns
+// nil at once.
 func (s *Session) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -513,6 +567,10 @@ func (s *Session) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.idle.Broadcast()
+	for s.calls > 0 {
+		s.idle.Wait()
+	}
 	h := s.handle
 	s.handle = nil
 	d := s.demo

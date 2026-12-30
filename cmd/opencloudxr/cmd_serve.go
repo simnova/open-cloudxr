@@ -265,17 +265,19 @@ func runServe(args []string) error {
 	var assetCache *assetcache.Cache
 	var bridgeHandler http.Handler
 	var srv *transport.Server
-	var enc *encoder.Session
+	// Opened after srv.Start, while transport callbacks may already read it.
+	var liveEnc atomic.Pointer[encoder.Session]
 	var spatialAudio *audio.SpatialEngine
 	var onLTRAck func(int, uint64)
 	var onEyeLTRRecovery func(int) bool
 	if *ltrRecoveryFlag {
 		onLTRAck = func(eye int, token uint64) {
-			if enc != nil {
+			if enc := liveEnc.Load(); enc != nil {
 				enc.AckLTRToken(eye, int64(token))
 			}
 		}
 		onEyeLTRRecovery = func(eye int) bool {
+			enc := liveEnc.Load()
 			if enc == nil {
 				return false
 			}
@@ -454,7 +456,7 @@ func runServe(args []string) error {
 		OnRenderScale:       renderScaleFn,
 		ActiveURL:           activeURLFn,
 		OnIDRRequest: func() {
-			if enc != nil {
+			if enc := liveEnc.Load(); enc != nil {
 				enc.RequestKeyframe()
 			}
 			if bridge != nil {
@@ -469,7 +471,7 @@ func runServe(args []string) error {
 			}
 			// Native hevc.rtvc: only update VideoToolbox on significant (>= 20%) bitrate steps
 			// to avoid unnecessary rate-control stalls during gentle AIMD tracking.
-			if enc != nil {
+			if enc := liveEnc.Load(); enc != nil {
 				prev := lastNativeBps.Load()
 				if prev == 0 || int64(bpsPerEye) < int64(prev)*80/100 || int64(bpsPerEye) > int64(prev)*120/100 {
 					lastNativeBps.Store(bpsPerEye)
@@ -569,11 +571,12 @@ func runServe(args []string) error {
 		ecfg.FoveatedEncode = foveatedEncode
 		ecfg.BitrateMbpsPerEye = *bitrate
 		ecfg.EnableLTR = *ltrRecoveryFlag
-		enc, err = encoder.Open(ecfg, srv.SendEyeFrame)
-		if err != nil {
+		enc, openErr := encoder.Open(ecfg, srv.SendEyeFrame)
+		if openErr != nil {
 			_ = srv.Shutdown(context.Background())
-			return fmt.Errorf("open VideoToolbox encoder: %w", err)
+			return fmt.Errorf("open VideoToolbox encoder: %w", openErr)
 		}
+		liveEnc.Store(enc)
 		defer func() { _ = enc.Close() }()
 		logEncoderStartupReport(logger, enc.StartupReport())
 
@@ -586,7 +589,17 @@ func runServe(args []string) error {
 			useScene = true
 		}
 
-		go runTestPatternLoop(ctx, srv, enc, useScene, logger)
+		loopCtx, stopLoop := context.WithCancel(ctx)
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			frameLoop(loopCtx, srv, enc, useScene, logger)
+		}()
+		// Runs before the deferred enc.Close, on every return path.
+		defer func() {
+			stopLoop()
+			<-loopDone
+		}()
 		if spatialAudio != nil {
 			go runSpatialAudioLoop(ctx, srv, spatialAudio)
 		}
@@ -959,6 +972,9 @@ func runSpatialAudioLoop(ctx context.Context, srv *transport.Server, eng *audio.
 		rtpTs += audio.FrameSamples10ms
 	}
 }
+
+// frameLoop is a variable so tests can replace it.
+var frameLoop = runTestPatternLoop
 
 func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder.Session, useScene bool, log *slog.Logger) {
 	const (
