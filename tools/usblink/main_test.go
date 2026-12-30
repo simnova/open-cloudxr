@@ -44,7 +44,7 @@ func TestDatagramsCrossTheLinkAndBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = udp.Close() }()
-	go func() { _ = runHeadset(udp, ln.Addr().String()) }()
+	go func() { _ = runHeadset(udp, ln.Addr().String(), idleLimit) }()
 
 	for _, name := range []string{"left", "right"} { // two browser sockets stay apart
 		c, err := net.Dial("udp4", udp.LocalAddr().String())
@@ -63,5 +63,37 @@ func TestDatagramsCrossTheLinkAndBack(t *testing.T) {
 			}
 		}
 		_ = c.Close()
+	}
+}
+
+// A browser that reconnects leaves its old socket behind without a word.
+func TestQuietLinkIsClosed(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = udp.Close() }()
+	go func() { _ = runHeadset(udp, ln.Addr().String(), 50*time.Millisecond) }()
+	c, err := net.Dial("udp4", udp.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	if _, err = c.Write([]byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	link, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = link.Close() }()
+	_ = link.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err := readFrames(link, func([]byte) {}); err != io.EOF {
+		t.Fatalf("the quiet link was not closed: %v", err)
 	}
 }
