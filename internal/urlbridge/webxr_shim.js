@@ -43,8 +43,8 @@
   const HEADROOM_STARTUP_MS = 1000;
   const HEADROOM_IDLE_MS = 2000;
   let hostNextAt = 0;
+  let encoderBlockedAt = null; // when the encoder last held up a pose, until one renders
   let hostTimer = null;
-  let hostTimerArmed = false;
 
   // ---- 1. Hook WebGL context creation so stereo canvas stays high-performance & XR-compatible ----
   const origGetContext = HTMLCanvasElement.prototype.getContext;
@@ -587,7 +587,9 @@
       if (typeof tap === 'function' && Number.isFinite(renderMs)) tap(buf, renderMs);
     } catch { /* host movie tap must never break streaming */ }
     encodedFrames[eye]++;
-    if (activeSession && pendingPairID !== 0n) {
+    // Wakes a pose the encoder held up. A paced pose that is only waiting to be
+    // replaced by the next one must not be woken: it is already old.
+    if (activeSession && pendingPairID !== 0n && (!HOST_HZ || encoderBlockedAt !== null)) {
       schedulePump();
     }
   }
@@ -1276,11 +1278,8 @@
   }
   function resetHostPacing() {
     hostNextAt = 0;
-    if (hostTimer !== null) {
-      try { clearTimeout(hostTimer); } catch { /* noop */ }
-      hostTimer = null;
-    }
-    hostTimerArmed = false;
+    encoderBlockedAt = null;
+    clearHostTimer();
   }
   function schedulePumpImmediate() {
     if (pumpScheduled) return;
@@ -1296,24 +1295,33 @@
     }
   }
   // Paced path (?ocxrHostHz=72|60): deadline scheduling against HOST_PERIOD_MS.
-  // Latest pose always wins (pendingPairID overwrite); a single timer fires at
-  // most once per period, never bursts, never busy-waits, never drops the tail.
+  // A pose within half a period of the deadline is rendered as it arrives. An
+  // earlier one waits for the next pose to replace it, not for the deadline: a pose
+  // that sleeps is an older picture. At 90 poses and 72 pictures a second this
+  // renders four poses in five, the rhythm in which the display shows them. The
+  // timer only catches a last pose that nothing replaces.
   function schedulePacedPump() {
     if (!activeSession) return;
     if (pendingPairID === 0n && pendingScalePct === 0 && pendingBitrateBps === 0) return;
-    if (pumpScheduled || hostTimerArmed) return;
-    const now = performance.now();
-    if (hostNextAt === 0 || now >= hostNextAt) {
+    if (pumpScheduled) return;
+    const slack = hostPeriodMs(activeSession) / 2;
+    if (hostNextAt === 0 || performance.now() >= hostNextAt - slack) {
+      clearHostTimer();
       schedulePumpImmediate();
       return;
     }
-    const delay = Math.max(0, hostNextAt - now);
-    hostTimerArmed = true;
+    armHostTimer(hostNextAt + 2 * slack); // later than a late replacement
+  }
+  function clearHostTimer() {
+    if (hostTimer !== null) clearTimeout(hostTimer);
+    hostTimer = null;
+  }
+  function armHostTimer(at) {
+    if (hostTimer !== null) return;
     hostTimer = setTimeout(() => {
-      hostTimerArmed = false;
       hostTimer = null;
-      pumpNextFrame();
-    }, delay);
+      if (!pumpScheduled) pumpNextFrame();
+    }, Math.max(0, at - performance.now()));
   }
   function schedulePump() {
     if (HOST_HZ > 0) {
@@ -1346,6 +1354,15 @@
       deferredBitrateBps = 0;
       schedulePump();
     }, delay);
+  }
+
+  // A pose the encoder holds up for a moment still makes its picture. Only a hold of
+  // about a whole period costs one, so only that counts as a skip.
+  function noteEncoderHold(now, period) {
+    if (!HOST_HZ || encoderBlockedAt === null || now - encoderBlockedAt < 0.9 * period) return;
+    encoderBlockedAt = now;
+    skippedQueue++;
+    notePressureOpportunity(activeSession, true, now);
   }
 
   function pumpNextFrame() {
@@ -1423,20 +1440,21 @@
     // so Auto-DRS does not downscale a VideoToolbox stall.
     if ((encoders[0] && encoders[1] && (encoders[0].encodeQueueSize >= 2 || encoders[1].encodeQueueSize >= 2)) ||
         (ws && ws.bufferedAmount > 4 * 1024 * 1024)) {
-      skippedQueue++;
-      notePressureOpportunity(activeSession, true, performance.now());
+      const now = performance.now();
+      if (HOST_HZ > 0) noteEncoderHold(now, period);
+      else skippedQueue++;
+      encoderBlockedAt ??= now;
       clearDRSWindow();
-      // Paced mode: advance the deadline before rearming so sustained pressure
-      // waits one period instead of busy-spinning immediate pumps.
-      if (HOST_HZ > 0) {
-        hostNextAt = performance.now() + period;
-        schedulePacedPump();
-      }
+      // Paced mode: the next pose or finished picture tries again; the timer is for
+      // when neither comes. Never an immediate pump, which would spin.
+      if (HOST_HZ > 0) armHostTimer(now + period);
       return;
     }
     const pid = pendingPairID;
     pendingPairID = 0n;
     const t0 = performance.now();
+    noteEncoderHold(t0, period);
+    encoderBlockedAt = null;
     stepStartedAt = t0;
     stepWaitMs = Math.max(0, t0 - poseRxAt);
     notePressureOpportunity(activeSession, false, t0);

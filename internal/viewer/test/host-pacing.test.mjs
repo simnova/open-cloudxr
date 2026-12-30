@@ -1,5 +1,6 @@
 // host-pacing.test.mjs — optional ?ocxrHostHz=72|60 deadline pacing for webxr_shim.js.
-// Virtual-clock tests: steady 90 Hz poses hit the chosen cadence, bursts
+// Virtual-clock tests: steady 90 Hz poses hit the chosen cadence (a pose renders as
+// it arrives, so gaps are one or two pose intervals: 11.1 or 22.2 ms), bursts
 // coalesce to the latest pose, the tail is never lost, DRS stays put on a
 // healthy paced stream (and can step back up), true FPS telemetry is kept.
 // setHostComputeBusy(true) drops a paced host to ~36 Hz until cleared (or the
@@ -64,11 +65,15 @@ class FakeVideoEncoder {
     FakeVideoEncoder.instances.push(this);
   }
   configure() { this.state = 'configured'; }
-  encode() { FakeVideoEncoder.calls.push(this.eye); }
+  encode(frame) { FakeVideoEncoder.calls.push(this.eye); this.timestamp = frame.timestamp; }
+  // Delivers a finished picture, stamped as the last one encoded.
+  finish() {
+    this._output({ type: 'delta', timestamp: this.timestamp, byteLength: 8, copyTo() {} }, {});
+  }
   close() { this.state = 'closed'; }
 }
 class FakeVideoFrame {
-  constructor() {}
+  constructor(_source, options) { this.timestamp = options.timestamp; }
   close() {}
 }
 
@@ -220,7 +225,7 @@ test('ocxrHostHz=72 paces steady 90 Hz input near target, no bursts, keeps tail'
     for (let i = 1; i < times.length; i++) {
       const gap = times[i] - times[i - 1];
       assert.ok(gap >= 10, `burst at frame ${i}: gap ${gap.toFixed(2)} ms`);
-      assert.ok(gap <= 22, `stall at frame ${i}: gap ${gap.toFixed(2)} ms`);
+      assert.ok(gap <= 23, `stall at frame ${i}: gap ${gap.toFixed(2)} ms`);
     }
     // Coalescing happened (fewer frames than poses) and the tail survived.
     assert.ok(times.length < 180, 'expected coalescing: frames < poses');
@@ -243,10 +248,79 @@ test('ocxrHostHz=60 paces steady 90 Hz input near target', async () => {
     assert.ok(times.length >= 112 && times.length <= 128, `expected ~120 frames, got ${times.length}`);
     for (let i = 1; i < times.length; i++) {
       const gap = times[i] - times[i - 1];
-      assert.ok(gap >= 12, `burst at frame ${i}: gap ${gap.toFixed(2)} ms`);
-      assert.ok(gap <= 26, `stall at frame ${i}: gap ${gap.toFixed(2)} ms`);
+      assert.ok(gap >= 11, `burst at frame ${i}: gap ${gap.toFixed(2)} ms`);
+      // Nothing replaces the last pose, so the timer renders it a period later.
+      assert.ok(gap <= (i === times.length - 1 ? 40 : 26), `stall at frame ${i}: gap ${gap.toFixed(2)} ms`);
     }
     assert.equal(String(pids[pids.length - 1]), String(last));
+  } finally {
+    restoreRealClock();
+  }
+});
+
+test('at 90 poses a second no rendered pose has waited', async () => {
+  loadShim('?ocxrHostHz=72');
+  try {
+    const session = await navigator.xr.requestSession('immersive-vr');
+    new window.XRWebGLLayer(session, { canvas: { width: 1792 * 2, height: 1792 } });
+    const { times } = attachLoop(session);
+    const sock = FakeWebSocket.latest();
+    const arrivals = [];
+    for (let i = 1; i <= 180; i++) {
+      sock.deliver(poseMsg(i));
+      arrivals.push(now);
+      advance(5); // the encoder finishes a picture between two poses
+      FakeVideoEncoder.instances[0]?.finish();
+      advance(100 / 9 - 5);
+    }
+    const late = times.filter((t) => !arrivals.some((a) => Math.abs(a - t) < 1e-6));
+    assert.deepEqual(late, []);
+    assert.ok(times.length >= 140 && times.length <= 148, `about four poses in five, got ${times.length}`);
+  } finally {
+    restoreRealClock();
+  }
+});
+
+test('late poses do not let an old one render first', async () => {
+  for (const poseHz of [80, 90]) {
+    loadShim('?ocxrHostHz=72');
+    try {
+      const session = await navigator.xr.requestSession('immersive-vr');
+      const { times } = attachLoop(session);
+      const sock = FakeWebSocket.latest();
+      for (let i = 1; i <= 400; i++) {
+        const late = [0, 3, 1, 0, 2, 4, 1][i % 7];
+        advance((i * 1000) / poseHz + late - now);
+        sock.deliver(poseMsg(i));
+        advance(0);
+      }
+      assertGapsInRange(times, 7, 31);
+    } finally {
+      restoreRealClock();
+    }
+  }
+});
+
+test('short encoder holds do not count as pressure', async () => {
+  loadShim('?ocxrHostHz=72');
+  try {
+    const session = await navigator.xr.requestSession('immersive-vr');
+    new window.XRWebGLLayer(session, { canvas: { width: 1792 * 2, height: 1792 } });
+    const { times } = attachLoop(session);
+    drivePoses(0, 5, 100 / 9, 1);
+    const sock = FakeWebSocket.latest();
+    const [left, right] = FakeVideoEncoder.instances;
+    const before = times.length;
+    for (let i = 6; i <= 185; i++) {
+      left.encodeQueueSize = right.encodeQueueSize = i % 3 ? 0 : 2;
+      sock.deliver(poseMsg(i));
+      advance(3);
+      left.encodeQueueSize = right.encodeQueueSize = 0;
+      left.finish();
+      advance(100 / 9 - 3);
+    }
+    assert.ok(times.length - before >= 136, `held poses still render, got ${times.length - before}`);
+    assert.equal(stats().skippedQueue, 0);
   } finally {
     restoreRealClock();
   }
@@ -414,7 +488,7 @@ test('setHostComputeBusy(true) drops 72/60 paced host to ~36 Hz, false restores 
       const session = await navigator.xr.requestSession('immersive-vr');
       assert.equal(typeof session.setHostComputeBusy, 'function');
       const { times, pids } = attachLoop(session);
-      const minGap = hz === 72 ? 10 : 12;
+      const minGap = hz === 72 ? 10 : 11;
       drivePoses(0, 45, 100 / 9, 1); // 0.5 s warm-up at the paced cadence
       const busyStart = times.length;
       session.setHostComputeBusy(true); // speech starts, mid-stream
@@ -433,7 +507,7 @@ test('setHostComputeBusy(true) drops 72/60 paced host to ~36 Hz, false restores 
       const expected = hz * 2;
       assert.ok(normalTimes.length >= expected - 8 && normalTimes.length <= expected + 8,
         `restored ${hz} Hz host: expected ~${expected} frames, got ${normalTimes.length}`);
-      assertGapsInRange(normalTimes, minGap, hz === 72 ? 22 : 26);
+      assertGapsInRange(normalTimes.slice(0, -1), minGap, hz === 72 ? 23 : 26);
       assert.equal(String(pids[pids.length - 1]), String(last), 'last pose must render');
       for (let i = 1; i < pids.length; i++) assert.ok(pids[i] > pids[i - 1], 'pairIDs must increase');
       await session.end();
@@ -477,7 +551,7 @@ test('setHostComputeBusy is per-session and ignored when unpaced', async () => {
     advance(50);
     assert.ok(times.length >= 136 && times.length <= 152,
       `new session: expected ~144 frames at 72 Hz, got ${times.length}`);
-    assertGapsInRange(times, 10, 22);
+    assertGapsInRange(times, 10, 23);
     assert.equal(String(pids[pids.length - 1]), String(last));
     await session.end();
   } finally {
@@ -571,7 +645,7 @@ test('busy+inference: 36 Hz without pressure, 24 Hz extra headroom after sustain
     // 4) Release restores 72 Hz; after several healthy seconds the measured
     //    pressure clears, so the next inference turn is back to 36 Hz.
     session.setHostComputeBusy(false);
-    assertRate(drive(3), 72, 10, 22, 'released host');
+    assertRate(drive(3), 72, 10, 23, 'released host');
     drive(4); // several healthy idle seconds: fresh blocks clear the heavy latch
     session.setHostComputeBusy(true, true);
     assertRate(drive(3), 36, 22, 34, 'inference after healthy seconds');
