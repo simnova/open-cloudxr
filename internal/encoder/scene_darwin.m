@@ -131,7 +131,7 @@ struct cloudxr_scene {
     id<MTLCommandQueue>  cmdq;
     id<MTLBuffer>        vb;
     id<MTLBuffer>        ib;
-    id<MTLBuffer>        ib16;       // full-detail indices relative to baseVertex
+    id<MTLBuffer>        ib16;       // full-detail indices relative to the draw's baseVertex
     uint32_t            *baseVertex; // per draw; UINT32_MAX = needs 32-bit indices
     id<MTLBuffer>        handVB;
     uint32_t             handVertCount;
@@ -1306,6 +1306,7 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
             [re setDepthStencilState:sc->depthWriteState];
             [re setFrontFacingWinding:MTLWindingCounterClockwise];
             [re setVertexBuffer:sc->vb offset:0 atIndex:0];
+            NSUInteger lastVBOffset = 0;
             [re setVertexBytes:&fu length:sizeof(fu) atIndex:1];
             [re setFragmentBytes:&fu length:sizeof(fu) atIndex:0];
             [re setFragmentTexture:sc->shadowDepth atIndex:3];
@@ -1361,22 +1362,19 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
                     indexCount = lod->indexCount;
                 }
                 submittedTris += indexCount / 3;
-                if (firstIndex == dr->firstIndex && sc->baseVertex[d] != UINT32_MAX) {
-                    [re drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                                    indexCount:indexCount
-                                     indexType:MTLIndexTypeUInt16
-                                   indexBuffer:sc->ib16
-                             indexBufferOffset:(NSUInteger)firstIndex * 2
-                                 instanceCount:1
-                                    baseVertex:(NSInteger)sc->baseVertex[d]
-                                  baseInstance:0];
-                    continue;
+                // The base goes into the buffer offset: with drawIndexedPrimitives'
+                // baseVertex, GitHub's virtual Mac GPU drew nothing.
+                const BOOL shortIdx = firstIndex == dr->firstIndex && sc->baseVertex[d] != UINT32_MAX;
+                const NSUInteger vbOffset = shortIdx ? (NSUInteger)sc->baseVertex[d] * CXR_VERTEX_FLOATS * sizeof(float) : 0;
+                if (vbOffset != lastVBOffset) {
+                    [re setVertexBufferOffset:vbOffset atIndex:0];
+                    lastVBOffset = vbOffset;
                 }
                 [re drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                                 indexCount:indexCount
-                                 indexType:MTLIndexTypeUInt32
-                               indexBuffer:sc->ib
-                         indexBufferOffset:(NSUInteger)firstIndex * 4];
+                                 indexType:(shortIdx ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32)
+                               indexBuffer:(shortIdx ? sc->ib16 : sc->ib)
+                         indexBufferOffset:(NSUInteger)firstIndex * (shortIdx ? 2 : 4)];
             }
 
             // 2b. Sky dome drawn AFTER opaque/masked geometry (Early-Z skips 85% occluded pixels!)

@@ -29,7 +29,7 @@ All notable changes to `opencloudxr` are documented here. The format follows
 - `bench --scene` reports GPU wall time per pair (the two eyes overlap) and submitted triangles.
 - Per-stage GPU timestamps for scene profiling (`TestSceneStageProfile`).
 - `TestSceneStageProfile` can render without the encoder, so GPU times are compared at full clock, and `TestSceneLumaAgainstReference` checks a renderer change against saved frames.
-- Metal scenes use 16-bit indices for every full-detail draw that spans fewer than 65536 vertices. On `sponza_chess` this takes about 10% off GPU time per stereo pair at full clock, with the same picture.
+- Metal scenes use 16-bit indices for every full-detail draw that spans fewer than 65536 vertices. On `sponza_chess` this takes about 6% off GPU time per stereo pair at full clock, with the same picture.
 - `doctor` no longer calls a `.part` file that a running `serve --url`/`prefetch` download still owns a leftover that is safe to delete. Locked (or lock-unprovable) temporary files are reported separately as in use by a running download and excluded from the orphan count; only provably unlocked leftovers warn as orphaned.
 
 ## [0.2.0] - 2026-12-14

@@ -209,9 +209,9 @@ GPU time per stereo pair at full GPU clock on an M1 Max: medians of 3 interleave
 
 | Mode | Triangles/pair | GPU wall ms/pair | vs. native | PSNR vs. native |
 |---|---:|---:|---:|---:|
-| Native | 9.39M | 3.76 | – | – |
-| `--lod-error-px 1` | 5.37M | 3.49 | -7% | 54.7 dB |
-| `--lod-error-px 2` | 3.44M | 3.30 | -12% | 50.6 dB |
+| Native | 9.39M | 3.78 | – | – |
+| `--lod-error-px 1` | 5.37M | 3.48 | -8% | 54.7 dB |
+| `--lod-error-px 2` | 3.44M | 3.28 | -13% | 50.6 dB |
 
 At a paced 90 Hz these savings do not lower frame latency: with less work, the GPU runs at a lower clock and takes about as long. They leave room for heavier scenes and other GPU work.
 

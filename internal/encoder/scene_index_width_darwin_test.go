@@ -12,7 +12,7 @@ import (
 
 // shiftSceneVertices copies a one-draw scene with unused vertices in front of the
 // mesh. The picture stays the same, but every index is now past what 16 bits can
-// hold, so it only draws correctly relative to a base vertex. With wide set, the
+// hold, so it only draws correctly relative to its lowest vertex. With wide set, the
 // first index uses a copy of its vertex at 0, so the draw spans too many vertices
 // for 16-bit indices altogether.
 func shiftSceneVertices(t *testing.T, path string, wide bool) string {
@@ -44,7 +44,7 @@ func shiftSceneVertices(t *testing.T, path string, wide bool) string {
 	return shifted
 }
 
-// Draws that fit use 16-bit indices from a base vertex, and wider draws keep
+// Draws that fit use 16-bit indices from their lowest vertex, and wider draws keep
 // 32-bit indices. All must draw the same mesh.
 func TestSceneIndexWidthsDrawTheSameMesh(t *testing.T) {
 	sess, err := Open(DefaultConfig(), func(EncodedFrame) {})
@@ -64,7 +64,7 @@ func TestSceneIndexWidthsDrawTheSameMesh(t *testing.T) {
 		t.Fatal("the mesh is not visible, so this test cannot see a wrong index")
 	}
 	if got := psnr(want, render(shiftSceneVertices(t, mesh, false))); got < 60 {
-		t.Errorf("16-bit indices with a base vertex drew something else: PSNR %.1f dB", got)
+		t.Errorf("16-bit indices past the first 65536 vertices drew something else: PSNR %.1f dB", got)
 	}
 	if got := psnr(want, render(shiftSceneVertices(t, mesh, true))); got < 60 {
 		t.Errorf("a draw too wide for 16-bit indices drew something else: PSNR %.1f dB", got)
