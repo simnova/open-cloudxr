@@ -105,6 +105,7 @@ test('with foveation the encoder gets the warped canvas at the encoded size', as
   assert.deepEqual([r.configs[0].width, r.configs[0].height], [ENC, ENC]);
   const uniforms = Object.fromEntries(r.gl.filter(([n]) => n.startsWith('uniform')).map(([, k, ...v]) => [k, v]));
   assert.deepEqual(uniforms, { uEnc: [ENC, ENC], uK: [0.4], uPage: [EYE * 2, EYE], uEye: [EYE, EYE] });
+  assert.deepEqual(r.gl.filter(([n]) => n === 'pixelStorei'), [['pixelStorei', 'UNPACK_PREMULTIPLY_ALPHA_WEBGL', true]]);
   // One program for the whole session.
   assert.equal(r.gl.filter(([n]) => n === 'linkProgram').length, 1);
 });
@@ -116,7 +117,7 @@ test('without foveation the page canvas goes to the encoder untouched', async ()
   assert.equal(r.gl.length, 0);
 });
 
-test('a warp that cannot be built is reported once and sends no pictures', async () => {
+test('a warp that cannot be built sends no pictures and is not retried on every frame', async () => {
   const r = await run({ fovK: 0.4, encW: ENC, linked: false, poses: 4 });
   assert.equal(r.frames.length, 0);
   assert.equal(r.errors.filter((e) => e.includes('warp failed')).length, 1);

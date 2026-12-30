@@ -676,18 +676,20 @@
       color = vec4(clamp((c + (l + r + a + b) * w) / (1.0 + 4.0 * w), 0.0, 1.0), 1.0);
     }`;
   let warp = null;
-  let warpFailed = false;
+  let warpRetryAt = 0;
 
   // The viewer expects a warped picture, so without the warp nothing is sent.
   function warpFailure(reason) {
-    warpFailed = true;
+    // A lost GPU context can come back, so try again, but not on every frame.
+    warpRetryAt = performance.now() + 1000;
     console.error('[opencloudxr-urlbridge] no picture, the warp failed:', reason);
     return null;
   }
 
   function ensureWarp() {
-    if (warpFailed || (warp && !warp.gl.isContextLost())) return warp;
+    if (warp && !warp.gl.isContextLost()) return warp;
     warp = null;
+    if (performance.now() < warpRetryAt) return null;
     const canvas = document.createElement('canvas');
     canvas.width = ENC_W * 2;
     canvas.height = ENC_H;
@@ -715,6 +717,8 @@
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    // Keep a transparent page's colours as drawn, not divided by their alpha.
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     gl.viewport(0, 0, ENC_W * 2, ENC_H);
     gl.uniform2f(gl.getUniformLocation(program, 'uEnc'), ENC_W, ENC_H);
     gl.uniform1f(gl.getUniformLocation(program, 'uK'), FOV_K);

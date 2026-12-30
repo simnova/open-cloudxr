@@ -99,7 +99,8 @@ DEMO_PROFILE=high make demo        # or balanced | light
 
 `auto` (the default) picks a profile from chip and RAM. Explicit
 `CLINIC_RASTER` / `CLINIC_BITRATE` / `CLINIC_HOST_HZ` overrides win over
-the profile.
+the profile. Start the demo with `CLINIC_FOVEATION=off` before `make demo-record`:
+the recorder keeps the encoder's pictures, which are otherwise warped.
 
 ### In the headset
 

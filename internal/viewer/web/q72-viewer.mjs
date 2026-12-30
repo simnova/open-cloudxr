@@ -178,7 +178,7 @@ export function statusIsCaTrusted(j) {
 // unit-test harness without a server) yields { hashHex: null,
 // caTrusted: false } and the caller keeps its manual hash untouched.
 export async function fetchLiveCertInfo(opts = {}) {
-  const empty = { hashHex: null, caTrusted: false, certMode: null, micCodec: null };
+  const empty = { hashHex: null, caTrusted: false, certMode: null, micCodec: null, foveationK: null };
   const fetchFn = opts.fetchImpl ?? (typeof fetch === "function" ? fetch : null);
   if (!fetchFn) return empty;
   const url = opts.url ?? "/api/status";
@@ -230,6 +230,7 @@ export async function fetchLiveCertInfo(opts = {}) {
       caTrusted,
       certMode: caTrusted ? "ca" : typeof j?.certMode === "string" ? j.certMode : null,
       micCodec,
+      foveationK: Number.isFinite(j?.foveationK) ? j.foveationK : null,
     };
   } catch {
     return empty;
@@ -691,6 +692,13 @@ export function resolveSharpen(opts = {}, search = globalThis.location?.search) 
   return n > 0 ? Math.min(n, SHARPEN_MAX) : 0;
 }
 
+// The unwarp must match the warp of the server this connection reaches, which can
+// change across a restart. A ?fovK= in the viewer link (fixed) wins.
+export function useStreamFoveation(k) {
+  if (k === null || typeof window === "undefined" || window.__q72Fov?.fixed) return;
+  window.__q72Fov = { cx: 0.5, cy: 0.5, kx: k, ky: k };
+}
+
 export function linkProgram(gl, vs, fs, name) {
   const program = gl.createProgram();
   for (const [type, source] of [
@@ -1052,6 +1060,7 @@ export class Q72Viewer {
       if (genAtStart !== this.gen) return;
       // ?micCodec= (already in this.micCodec) wins over the live server hint.
       if (!this.micCodec && liveInfo.micCodec) this.micCodec = liveInfo.micCodec;
+      useStreamFoveation(liveInfo.foveationK);
       if (liveInfo.caTrusted) {
         this.caTrusted = true;
         this.certHashHex = "";
@@ -1291,6 +1300,7 @@ export class Q72Viewer {
       const liveInfo = await fetchLiveCertInfo({ timeoutMs: 1500, token: this.token });
       if (this._stopping || !this.running || genAtStart !== this.gen) return;
       if (!this.micCodec && liveInfo.micCodec) this.micCodec = liveInfo.micCodec;
+      useStreamFoveation(liveInfo.foveationK);
       if (liveInfo.caTrusted) {
         this.caTrusted = true;
         this.certHashHex = "";

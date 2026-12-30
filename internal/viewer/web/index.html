@@ -108,7 +108,7 @@ if (params.get('hud') === '1') $('vrHud').checked = true;
 const fovOverride = params.get('fovK');
 if (fovOverride !== null && Number.isFinite(parseFloat(fovOverride))) {
   const k = Math.max(0, Math.min(0.8, parseFloat(fovOverride)));
-  window.__q72Fov = { cx: 0.5, cy: 0.5, kx: k, ky: k };
+  window.__q72Fov = { cx: 0.5, cy: 0.5, kx: k, ky: k, fixed: true };
 }
 const syncStatus = () => {
   const ctrl = new AbortController();

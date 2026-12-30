@@ -233,7 +233,11 @@ export function selectStream({ env = process.env } = {}) {
     bitrate = parsed;
     bitrateReason = "explicit CLINIC_BITRATE";
   }
-  return { raster, bitrate, reason: `${rasterReason} + ${bitrateReason}` };
+  const foveation = s(env.CLINIC_FOVEATION) || "auto";
+  if (foveation !== "auto" && foveation !== "off") {
+    throw Error(`Invalid CLINIC_FOVEATION=${env.CLINIC_FOVEATION}. Use auto or off.`);
+  }
+  return { raster, bitrate, foveation, reason: `${rasterReason} + ${bitrateReason}` };
 }
 
 export function selectClinicProfile(opts = {}) {

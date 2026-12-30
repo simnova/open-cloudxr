@@ -43,7 +43,7 @@ describe('Phase 10 token hygiene', () => {
       };
     };
     const info = await fetchLiveCertInfo({ fetchImpl, token: 'abc123' });
-    assert.deepEqual(info, { hashHex: null, caTrusted: false, certMode: null, micCodec: null });
+    assert.deepEqual(info, { hashHex: null, caTrusted: false, certMode: null, micCodec: null, foveationK: null });
     assert.equal(calls[0].url, '/api/status');
     assert.equal(calls[0].init.headers['X-OpenCloudXR-Token'], 'abc123');
   });
