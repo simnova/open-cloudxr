@@ -272,14 +272,51 @@ function denialOriginReportsVitals(clauses, idx) {
   );
 }
 
+// "... but that is wrong", "That can't be right": takes back what was just said.
+const RETRACTION_RE =
+  /^(?:(?:and|or|so|actually|sorry|no|although|though|which)\s+)*(?:(?:i\s+think|i[’']m\s+not\s+sure)\s+)?(?:(?:if|that|this|it|those|these|they|which)\b[’']?s?\s*)+(?:\w+(?:[’']t)?\s+){0,3}?(?:wrong|incorrect|inaccurate|(?:right|correct|accurate))\b/i;
+const DOUBT_RE = /(?:\bnot|n[’']t)\s+(?:\w+\s+)?(?:sure|certain)\b|\b(?:unsure|uncertain)\b/i;
+// A clause that is only doubt ("I'm not sure") is about the reading beside it;
+// "I'm not sure about his diet" is about something else.
+const BARE_DOUBT_RE = new RegExp(`(?:${DOUBT_RE.source}|\\bdon[’']t\\s+know)\\s*$`, "i");
+
+function takesBackReading(clause) {
+  if (BARE_DOUBT_RE.test(clause)) return true;
+  if (!RETRACTION_RE.test(clause)) return false;
+  // "That is right" confirms; it needs a negative word to take anything back.
+  return DOUBT_RE.test(clause) || wordsOf(clause).some(isNegationCue) || /\binaccurate\b/i.test(clause);
+}
+
+const reportsVitals = (clause) => VITALS_PARTS.some((part) => part.re.test(clause));
+
+// Readings the nurse doubts or takes back in a neighbouring clause. Taking
+// back covers the unbroken run of readings just before it.
+function withdrawnClauses(clauses) {
+  const withdrawn = new Set();
+  clauses.forEach(({ text }, idx) => {
+    if (reportsVitals(text)) {
+      const before = clauses[idx - 1]?.text;
+      if (DOUBT_RE.test(text) || (before && BARE_DOUBT_RE.test(before) && !reportsVitals(before))) {
+        withdrawn.add(idx);
+      }
+      return;
+    }
+    if (!takesBackReading(text)) return;
+    for (let i = idx - 1; i >= 0 && reportsVitals(clauses[i].text); i -= 1) withdrawn.add(i);
+  });
+  return withdrawn;
+}
+
 // Vitals count only from the nurse: the chart is hers to report. Requires
 // an explicit vitals question plus at least one reported vitals number.
 function vitalsPartsFor(turn) {
   if (turn.actor !== "nurse") return [];
   if (!Q_VITALS_RE.test(turn.question)) return [];
   const clauses = clausesOf(turn.answer);
+  const withdrawn = withdrawnClauses(clauses);
   const found = new Set();
   clauses.forEach((clause, clauseIdx) => {
+    if (withdrawn.has(clauseIdx)) return;
     if (clause.denied && denialOriginReportsVitals(clauses, clauseIdx)) return;
     for (const part of VITALS_PARTS) {
       if (!found.has(part.text) && clauseHasPositiveReading(clause.text, part.re)) {
