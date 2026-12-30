@@ -1078,7 +1078,7 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
                                 const cloudxr_demo_scene_params_t *scene,
                                 const float *left_c2w, const float *left_proj,
                                 const float *right_c2w, const float *right_proj) {
-    if (!sc || !e || !left_c2w || !left_proj || !right_c2w || !right_proj) return -1;
+    if (!sc || !left_c2w || !left_proj || !right_c2w || !right_proj) return -1;
     @autoreleasepool {
         uint32_t idx = sc->slotIdx++ % SCENE_POOL_N;
         CVPixelBufferRef pbL = sc->pool[0][idx];
@@ -1377,6 +1377,11 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
         [cb[1] commit];
 
         [cb[0] waitUntilCompleted];
+        if (!e) {
+            [cb[1] waitUntilCompleted];
+            scene_record_frame(sc, idx, cb[0], cb[1], submittedTris);
+            return 0;
+        }
         (void)q72e_wait_eye_ready(e, 0, 10000);
         int forceKey = 0;
         uint32_t epoch = 0;

@@ -420,6 +420,14 @@ func (s *Session) CopyLastSceneLuma(eye int) ([]byte, int, int, error) {
 // submits it through both VideoToolbox sessions.
 func (s *Session) SubmitScenePair(pairID uint64, ptsMicros int64, scene DemoSceneParams,
 	leftC2W, leftProj, rightC2W, rightProj [16]float32) error {
+	return s.renderScenePair(true, pairID, ptsMicros, scene, leftC2W, leftProj, rightC2W, rightProj)
+}
+
+// renderScenePair is SubmitScenePair with encoding optional. Without it, pairs
+// render back to back, so GPU times are not skewed by the clock dropping while
+// the GPU waits for the encoder.
+func (s *Session) renderScenePair(encode bool, pairID uint64, ptsMicros int64, scene DemoSceneParams,
+	leftC2W, leftProj, rightC2W, rightProj [16]float32) error {
 	s.mu.Lock()
 	for s.sceneSwap && !s.closed {
 		s.idle.Wait()
@@ -438,6 +446,9 @@ func (s *Session) SubmitScenePair(pairID uint64, ptsMicros int64, scene DemoScen
 	s.sceneCalls++
 	s.mu.Unlock()
 	defer s.endSceneCall()
+	if !encode {
+		h = nil
+	}
 	var cscene C.cloudxr_demo_scene_params_t
 	packDemoSceneParams(&cscene, scene)
 	rc := C.cloudxr_scene_render_submit(
