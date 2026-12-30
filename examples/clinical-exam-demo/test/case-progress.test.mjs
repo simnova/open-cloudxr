@@ -386,3 +386,111 @@ test("(C28) a denial does not hide a finding stated after it", () => {
     { label: "Onset", value: "Today" },
   ]);
 });
+
+const nurseVitals = (answer, question = "Nurse, what are the vitals?") =>
+  caseProgress([{ actor: "nurse", question, answer }]);
+
+test("(C29) vitals chart despite 'not right' about the stated number", () => {
+  const r = nurseVitals(
+    "No, that is not right. His blood pressure is 138 over 86.",
+    "Is his blood pressure 120 over 80?",
+  );
+  assert.equal(r.vitalsRevealed, true);
+  assert.equal(r.phase, "vitals");
+  assert.deepEqual(r.timeline, [{ label: "Vitals", value: "BP 138/86" }]);
+});
+
+test("(C30) 'not' about eating does not hide BP and heart rate", () => {
+  const r = nurseVitals(
+    "His blood pressure is 138 over 86 and heart rate 92, and he has not eaten.",
+    "Is his blood pressure 120 over 80?",
+  );
+  assert.deepEqual(r.timeline, [{ label: "Vitals", value: "BP 138/86, HR 92" }]);
+});
+
+test("(C31) 'not on oxygen' does not hide HR, SpO2 and decimal temperature", () => {
+  const r = nurseVitals(
+    "Heart rate is 92, oxygen 97 percent, temperature 36.8, not on oxygen.",
+  );
+  assert.deepEqual(r.timeline, [
+    { label: "Vitals", value: "HR 92, SpO2 97%, T 36.8C" },
+  ]);
+});
+
+test("(C32) a reading negated itself still charts nothing (straight and curly)", () => {
+  for (const answer of [
+    "His blood pressure is not 138 over 86.",
+    "138 over 86 is incorrect.",
+    "138 over 86 is wrong.",
+    "I cannot confirm 138 over 86.",
+    "I can't confirm 138 over 86.",
+    "I can’t confirm 138 over 86.",
+  ]) {
+    const r = nurseVitals(answer);
+    assert.equal(r.vitalsRevealed, false, answer);
+    assert.deepEqual(r.timeline, [], answer);
+  }
+});
+
+test("(C33) negation of fever does not hide the temperature reading", () => {
+  for (const answer of [
+    "He is not febrile at 36.8 degrees.",
+    "No fever, temperature 36.8, heart rate 92.",
+  ]) {
+    const r = nurseVitals(answer);
+    assert.equal(r.vitalsRevealed, true, answer);
+    assert.match(r.timeline.find((t) => t.label === "Vitals").value, /T 36\.8C/, answer);
+  }
+  assert.match(
+    nurseVitals("No fever, temperature 36.8, heart rate 92.").timeline[0].value,
+    /HR 92/,
+  );
+});
+
+test("(C34) negated HR/SpO2/temperature readings chart nothing", () => {
+  for (const answer of [
+    "His heart rate is not 92.",
+    "Heart rate 92 is incorrect.",
+    "Oxygen 97 percent is wrong.",
+    "SpO2 is not 97.",
+    "Temperature 36.8 is incorrect.",
+    "I cannot confirm his heart rate is 92.",
+    "I can’t confirm his heart rate is 92.",
+  ]) {
+    const r = nurseVitals(answer);
+    assert.equal(r.vitalsRevealed, false, answer);
+    assert.deepEqual(r.timeline, [], answer);
+  }
+});
+
+test("(C35) a reading the nurse takes back or doubts charts nothing", () => {
+  for (const answer of [
+    "The monitor says 138 over 86 but that is wrong.",
+    "138 over 86, heart rate 92, but that can't be right.",
+    "138 over 86. That is not correct.",
+    "138 over 86, but I'm not sure that's right.",
+    "I'm not sure, maybe 138 over 86.",
+    "I’m not certain, but it might be 138 over 86.",
+    "I'm not sure if it is 138 over 86.",
+    "138 over 86, but I'm not sure.",
+  ]) {
+    assert.deepEqual(nurseVitals(answer).timeline, [], answer);
+  }
+});
+
+test("(C36) doubt or a correction about something else keeps the reading", () => {
+  for (const answer of [
+    "That is wrong. His blood pressure is 138 over 86.",
+    "138 over 86, and that is right.",
+    "138 over 86, not 120 over 80.",
+    "I'm not sure about his diet, but his blood pressure is 138 over 86.",
+    "I'm not sure. Let me check. It is 138 over 86.",
+    "138 over 86. The chart you have is wrong.",
+  ]) {
+    assert.deepEqual(
+      nurseVitals(answer).timeline,
+      [{ label: "Vitals", value: "BP 138/86" }],
+      answer,
+    );
+  }
+});
