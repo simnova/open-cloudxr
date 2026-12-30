@@ -163,6 +163,49 @@ export function appendTokenToUrl(url, token) {
   }
 }
 
+// The server no longer accepts this browser's session (server restart, logout,
+// or the 8 h limit). Retrying cannot help: the user has to pair again.
+class StreamAuthError extends Error {
+  constructor() {
+    super("session ended: pair this headset again");
+    this.name = "StreamAuthError";
+  }
+}
+
+// Browsers send no cookie on WebTransport, so a viewer unlocked by cookie
+// trades it for a single-use ticket that opens the stream at wtUrl once.
+// Returns "" when the server needs none. Throws StreamAuthError on 401 and a
+// plain Error on anything worth retrying. The ticket must never be logged.
+async function fetchStreamTicket(wtUrl) {
+  const res = await fetch("/api/auth/stream-ticket", {
+    method: "POST",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ host: new URL(wtUrl).hostname }),
+    signal: AbortSignal.timeout(5000),
+  });
+  if (res.status === 401) throw new StreamAuthError();
+  if (res.status === 404) return ""; // viewer served without the auth API
+  if (!res.ok) throw new Error(`stream ticket request failed: HTTP ${res.status}`);
+  // A JSON parse error may quote the body, so it is not passed on.
+  const j = await res.json().catch(() => {
+    throw new Error("stream ticket response unreadable");
+  });
+  return typeof j?.ticket === "string" ? j.ticket : "";
+}
+
+// The URL for ONE WebTransport open: ?token= when the page has the token,
+// otherwise a fresh ?ticket=. Contains a secret; never log it.
+async function authorizedStreamUrl(url, token) {
+  const withToken = appendTokenToUrl(url, token);
+  if (/[?&]token=/.test(withToken)) return withToken;
+  const ticket = await fetchStreamTicket(url);
+  if (!ticket) return url;
+  const u = new URL(url);
+  u.searchParams.set("ticket", ticket);
+  return u.toString();
+}
+
 // CA mode: a CA-signed --cert/--key server needs no SHA-256 pin at all.
 export function statusIsCaTrusted(j) {
   return !!j && (j.certMode === "ca" || j.caTrusted === true);
@@ -754,7 +797,8 @@ export class Q72Viewer {
     this.certHashHex = opts.certHashHex;
     // CA-signed mode (--cert/--key): no SHA-256 pin is used at all. The
     // optional auth token (never logged) authenticates /api/status fetches
-    // via header and the WebTransport handshake via ?token=.
+    // via header and the WebTransport handshake via ?token=. Without it, each
+    // handshake uses a single-use ticket (authorizedStreamUrl).
     this.caTrusted = opts.caTrusted === true || opts.certMode === "ca";
     this.token = resolveAuthToken(opts);
     if (this.caTrusted) this.certHashHex = "";
@@ -1077,9 +1121,17 @@ export class Q72Viewer {
       }
     }
     if (this.caTrusted) this.certHashHex = "";
-    // Browsers cannot set headers on WebTransport: the token rides as
-    // ?token= on the handshake URL (when not already present). Never log it.
-    const wtUrl = appendTokenToUrl(this.url, this.token);
+    // Browsers send neither headers nor cookies on WebTransport: the
+    // credential rides on the handshake URL. Never log it.
+    let wtUrl;
+    try {
+      wtUrl = await authorizedStreamUrl(this.url, this.token);
+    } catch (e) {
+      if (genAtStart !== this.gen) return;
+      if (e instanceof StreamAuthError) await this._stopForAuth();
+      throw e;
+    }
+    if (genAtStart !== this.gen) return;
     if (this.caTrusted) {
       this.transport = new WebTransport(wtUrl, { allowPooling: false });
     } else {
@@ -1203,6 +1255,14 @@ export class Q72Viewer {
     }, delay);
   }
 
+  // The session is gone: end the run, and leave VR so the page can ask for a
+  // new pairing code. A start() that failed early has not taken over the
+  // pre-requested XR session yet, so stop() would not end it.
+  async _stopForAuth() {
+    if (!this.xrSession) this.xrSessionPromise?.then((s) => s?.end()).catch(() => {});
+    await this.stop("auth");
+  }
+
   // Tear down ONLY transport-bound state: transport, readers, decode worker,
   // VideoDecoders. this.xrSession / xrRefSpace / GL textures and programs stay
   // alive so the headset never leaves immersive mode or re-requests a session.
@@ -1314,7 +1374,8 @@ export class Q72Viewer {
       }
       if (this.caTrusted) this.certHashHex = "";
       this._teardownTransportForRebind();
-      const wtUrl = appendTokenToUrl(this.url, this.token);
+      const wtUrl = await authorizedStreamUrl(this.url, this.token);
+      if (this._stopping || !this.running || genAtStart !== this.gen) return;
       let transport;
       if (this.caTrusted) {
         transport = new WebTransport(wtUrl, { allowPooling: false });
@@ -1370,7 +1431,8 @@ export class Q72Viewer {
       this.log(`transport rebind failed: ${(e && e.message) || e}`);
       if (genAtStart === this.gen) {
         this._transportClosed = true;
-        retry = !this._stopping;
+        if (e instanceof StreamAuthError) await this._stopForAuth();
+        else retry = !this._stopping;
       }
     } finally {
       this._reconnecting = false;

@@ -149,7 +149,7 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	}
 	// Auth before Upgrade and before touching s.sess: a bad-token attempt
 	// must never kick (or replace) a live headset session.
-	if !s.authorize(w, r, s.checkToken) {
+	if !s.authorize(w, r, s.checkStreamAuth) {
 		return
 	}
 	sess, err := s.wtSrv.Upgrade(w, r)

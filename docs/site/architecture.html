@@ -625,10 +625,22 @@
               <td>Same <code>ocx_session</code> cookie in Quest Browser</td>
             </tr>
             <tr>
-              <td>Stream</td>
-              <td>WebTransport <code>/q72b</code>, <code>/api/*</code></td>
+              <td>API</td>
+              <td><code>/api/*</code></td>
               <td><code>ocx_session</code> cookie, <code>X-OpenCloudXR-Token</code>, or Bearer</td>
               <td>Authorized</td>
+            </tr>
+            <tr>
+              <td>Stream ticket</td>
+              <td><code>POST /api/auth/stream-ticket</code></td>
+              <td><code>ocx_session</code> cookie (or session token)</td>
+              <td>Single-use random ticket, 30 s TTL</td>
+            </tr>
+            <tr>
+              <td>Stream</td>
+              <td>WebTransport <code>/q72b</code></td>
+              <td><code>?ticket=</code> (browsers), <code>X-OpenCloudXR-Token</code>, or Bearer</td>
+              <td>Authorized once per ticket</td>
             </tr>
             <tr>
               <td>Handoff</td>
@@ -645,8 +657,8 @@
         (8 Crockford base32 characters, 40 bits, alphabet omits <code>I</code>, <code>L</code>,
         <code>O</code>, <code>U</code>, 120 s TTL); a replay returns <code>401</code>, and a
         dedicated per-IP limiter returns <code>429</code> after <strong>5 failures in 60 s</strong>.
-        The same cookie authenticates <code>/api/*</code> and the WebTransport
-        <code>/q72b</code> upgrade exactly like the header or Bearer carriers.
+        The cookie authenticates <code>/api/*</code>. Browsers send no cookie on WebTransport, so
+        the viewer trades it for a new single-use ticket before every <code>/q72b</code> connection.
       </p>
       <p>
         Full clinician shift workflow (preflight, unlock, pairing, in-session controls, handoff,

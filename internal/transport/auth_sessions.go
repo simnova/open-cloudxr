@@ -1,8 +1,8 @@
-// auth_sessions.go -- Phase 14: in-memory browser session cookies and
-// single-use headset pairing codes.
+// auth_sessions.go -- Phase 14: in-memory browser session cookies,
+// single-use headset pairing codes, and single-use stream tickets.
 //
 // Nothing in this file is ever persisted: a server restart wipes every
-// session and pairing code. It is only touched on HTTP/handshake auth paths,
+// session, pairing code, and ticket. It is only touched on HTTP/handshake auth paths,
 // never on the 90 Hz media hot path.
 
 package transport
@@ -30,6 +30,13 @@ const (
 	pairingCodeChars = 8
 	// crockfordAlphabet omits I, L, O, and U to avoid visual ambiguity.
 	crockfordAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+	// streamTicketTTL covers one WebTransport handshake after minting.
+	streamTicketTTL = 30 * time.Second
+	// streamTicketBytes is 32 random bytes -> 64 lowercase hex characters.
+	streamTicketBytes = 32
+	// streamTicketMax caps unused tickets; the oldest is dropped beyond it.
+	streamTicketMax = 1024
 
 	// authStorePruneEvery bounds how often expired entries are swept.
 	authStorePruneEvery = 30 * time.Second
@@ -224,4 +231,75 @@ func formatPairingCode(code string) string {
 		return code
 	}
 	return code[:4] + "-" + code[4:]
+}
+
+// streamTicket is one unused ticket. sessionID is the ocx_session that minted
+// it, or "" when the session token itself did.
+type streamTicket struct {
+	expires   time.Time
+	sessionID string
+}
+
+// streamTicketStore is a mutex-guarded, in-memory ticket map. Tickets open the
+// /q72b WebTransport stream only, because browsers send neither cookies nor
+// custom headers on that request.
+type streamTicketStore struct {
+	mu      sync.Mutex
+	tickets map[string]streamTicket
+	now     func() time.Time // injectable for tests
+}
+
+func newStreamTicketStore() *streamTicketStore {
+	return &streamTicketStore{
+		tickets: make(map[string]streamTicket),
+		now:     time.Now,
+	}
+}
+
+// Mint returns a fresh random ticket bound to sessionID ("" for none).
+func (st *streamTicketStore) Mint(sessionID string) (string, error) {
+	var raw [streamTicketBytes]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	id := hex.EncodeToString(raw[:])
+	now := st.now()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.makeRoomLocked(now)
+	st.tickets[id] = streamTicket{expires: now.Add(streamTicketTTL), sessionID: sessionID}
+	return id, nil
+}
+
+// Consume deletes the ticket, live or expired, and reports whether it was live
+// together with the session it is bound to. A second Consume always fails.
+func (st *streamTicketStore) Consume(id string) (sessionID string, ok bool) {
+	if id == "" {
+		return "", false
+	}
+	now := st.now()
+	st.mu.Lock()
+	t, found := st.tickets[id]
+	delete(st.tickets, id)
+	st.mu.Unlock()
+	if !found || !now.Before(t.expires) {
+		return "", false
+	}
+	return t.sessionID, true
+}
+
+// makeRoomLocked drops expired tickets, then the oldest one if still full.
+func (st *streamTicketStore) makeRoomLocked(now time.Time) {
+	var oldestID string
+	var oldest time.Time
+	for id, t := range st.tickets {
+		if !now.Before(t.expires) {
+			delete(st.tickets, id)
+		} else if oldestID == "" || t.expires.Before(oldest) {
+			oldestID, oldest = id, t.expires
+		}
+	}
+	if len(st.tickets) >= streamTicketMax {
+		delete(st.tickets, oldestID)
+	}
 }

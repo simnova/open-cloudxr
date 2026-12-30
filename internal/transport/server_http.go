@@ -52,8 +52,8 @@ func constantTimeTokenMatch(candidates []string, want [32]byte) bool {
 // When no token is configured every request is allowed (backward compatible).
 // Accepted carriers: X-OpenCloudXR-Token, Authorization: Bearer, ?token=, and
 // (Phase 14) a live HttpOnly ocx_session cookie minted by /api/auth/unlock or
-// /api/auth/pair. The cookie path authorizes /api/*, /dashboard, and the
-// WebTransport /q72b upgrade exactly like the header/bearer/query token.
+// /api/auth/pair. Browsers send the cookie on /api/* but never on a
+// WebTransport request, so /q72b also accepts a ticket (checkStreamAuth).
 func (s *Server) checkToken(r *http.Request) bool {
 	if !s.tokenSet {
 		return true
@@ -65,6 +65,17 @@ func (s *Server) checkToken(r *http.Request) bool {
 		return true
 	}
 	return false
+}
+
+// checkStreamAuth authorizes the WebTransport /q72b upgrade: any checkToken
+// credential, or a single-use ?ticket= from /api/auth/stream-ticket. A ticket
+// minted by a cookie session dies with that session (logout or expiry).
+func (s *Server) checkStreamAuth(r *http.Request) bool {
+	if s.checkToken(r) {
+		return true
+	}
+	sessionID, ok := s.tickets.Consume(r.URL.Query().Get("ticket"))
+	return ok && (sessionID == "" || s.sessions.Validate(sessionID))
 }
 
 // checkMetricsToken authorizes /api/metrics. A dedicated metrics token, when
@@ -285,6 +296,55 @@ func (s *Server) handlePairMint(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"code":   code,
 		"ttlSec": int(pairingCodeTTL.Seconds()),
+	})
+}
+
+// handleStreamTicket mints one single-use ticket for the next /q72b upgrade.
+// The route is wrapped in requireToken. The viewer names the WebTransport host
+// it is about to open and is refused when that is not this server, so a crafted
+// ?wt= link cannot make a paired headset hand a live ticket to another host.
+func (s *Server) handleStreamTicket(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.checkViewerOrigin(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.tokenSet {
+		// Open dev mode: /q72b needs no credential.
+		writeJSON(w, http.StatusOK, map[string]string{"ticket": ""})
+		return
+	}
+	var req struct {
+		Host string `json:"host"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if !s.allowedViewerHost(strings.ToLower(strings.Trim(req.Host, "[]"))) {
+		http.Error(w, "stream host is not this server", http.StatusForbidden)
+		return
+	}
+	sessionID := ""
+	if c, err := r.Cookie(sessionCookieName); err == nil && s.sessions.Validate(c.Value) {
+		sessionID = c.Value
+	} else if !constantTimeTokenMatch(requestTokenCandidates(r), s.tokenHash) {
+		// The session ended after requireToken: never mint an unbound ticket.
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	ticket, err := s.tickets.Mint(sessionID)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ticket": ticket,
+		"ttlSec": int(streamTicketTTL.Seconds()),
 	})
 }
 
@@ -890,6 +950,7 @@ func (s *Server) buildHTTPServer() {
 	// Minting requires an authenticated session (cookie or session token);
 	// the metrics token is never accepted here.
 	httpMux.Handle("/api/pair/mint", s.requireToken(http.HandlerFunc(s.handlePairMint)))
+	httpMux.Handle("/api/auth/stream-ticket", s.requireToken(http.HandlerFunc(s.handleStreamTicket)))
 	httpMux.Handle("/api/status", s.requireToken(http.HandlerFunc(s.handleStatus)))
 	// Stream health grading shares /api/status's exact policy: the
 	// session token (or cookie), never the metrics token.

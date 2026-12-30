@@ -159,8 +159,10 @@ If the code expires, click **Pair Headset** again for a fresh one.
 3. Enter the 8-character code (hyphen optional) and confirm.
 
 This sends `POST /api/auth/pair`, which sets the **same HttpOnly `ocx_session` cookie** in the
-headset browser, unlocks the **Enter VR** button, and authenticates both **`/api/*`** and the
-**WebTransport `/q72b`** upgrade. There is no token in the headset URL.
+headset browser, unlocks the **Enter VR** button, and authenticates **`/api/*`**. Browsers send
+no cookie on WebTransport, so for each **`/q72b`** connection the page trades the cookie for a
+**single-use, 30-second stream ticket** (`POST /api/auth/stream-ticket`). The long-lived token is
+never in the headset or its URL.
 
 4. Press **Enter VR**.
 
@@ -216,6 +218,7 @@ Then:
 | **`401`** after **Logout** | Expected: the session cookie was invalidated. | Unlock again with the session token if you need the dashboard. |
 | `--url http://<remote-host>` rejected | Fail-closed scheme validation: remote plaintext is refused. | Use `https://`. Plain `http://localhost` / `http://127.0.0.1` is allowed for development only. |
 | Dashboard shows the unlock shell after a server restart | In-memory sessions were wiped by design. | Paste the session token again (step 2), then re-pair the headset. |
+| Headset leaves VR and asks for a new pairing code | Its session ended: server restart, or the 8-hour limit. | Click **Pair Headset** on `/dashboard` and enter the new code. |
 | Headset shows **Resume VR** | The clinician kicked it (fatal close code `1`), or Quest slept. | Tap **Resume VR** on the headset to re-enter, or re-pair if the code expired. |
 
 ### Quick verification (no token in any URL)
