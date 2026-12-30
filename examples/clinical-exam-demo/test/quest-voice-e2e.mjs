@@ -71,7 +71,6 @@ import { createRequire } from 'node:module';
 // import-safe: pure helpers + guarded main). Re-exported below so existing
 // `mod.layerScaleForRaster` / `mod.resolveClinicRaster` imports keep working.
 import {
-  LAYER_SCALE_DEFAULT,
   CLINIC_LAYER_SCALE_BY_RASTER,
   IWER_EYE_CAP,
   layerScaleForRaster,
@@ -81,7 +80,6 @@ import {
 } from '../quest-viewer.mjs';
 
 export {
-  LAYER_SCALE_DEFAULT,
   CLINIC_LAYER_SCALE_BY_RASTER,
   IWER_EYE_CAP,
   layerScaleForRaster,
@@ -909,8 +907,7 @@ export function viewerUrl(hash, wt, layerScale = null) {
     hash, wt, mode: 'xr', audio: '1', mic: '1', micCodec: 'mulaw', aec: '1',
   });
   if (layerScale !== null && layerScale !== undefined && layerScale !== '') {
-    const n = validateLayerScale(layerScale);
-    if (Math.abs(n - LAYER_SCALE_DEFAULT) > 1e-9) p.set('layerScale', String(n));
+    p.set('layerScale', String(validateLayerScale(layerScale)));
   }
   return `http://127.0.0.1:8080/?${p.toString()}`;
 }

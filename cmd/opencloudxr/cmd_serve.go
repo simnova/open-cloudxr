@@ -444,6 +444,7 @@ func runServe(args []string) error {
 		Height:              uint16(encH),
 		BitrateMbpsPerEye:   *bitrate,
 		FoveationMode:       fovMode,
+		BrowserScene:        bridge != nil,
 		AudioSource:         audioSource,
 		PreferredMicCodec:   preferredMicCodec,
 		SceneLabel:          sceneLabel,

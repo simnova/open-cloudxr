@@ -8,6 +8,7 @@ import {
   LAYER_SCALE_MAX,
   parseLayerScale,
   resolveLayerScale,
+  resolveSharpen,
   layerScaleCandidates,
 } from '../web/q72-viewer.mjs';
 
@@ -75,4 +76,19 @@ test('layerScaleCandidates: invalid request falls back to default first', () => 
   assert.deepEqual(layerScaleCandidates('sharp', 1.0), [1.10, 1.0]);
   assert.deepEqual(layerScaleCandidates(9, 1.25), [1.10, 1.25, 1.0]);
   assert.deepEqual(layerScaleCandidates(undefined, NaN), [1.10, 1.0]);
+});
+
+test('browser scenes default to the largest layer and full sharpening', () => {
+  assert.equal(resolveLayerScale({ browserScene: true }, ''), 1.35);
+  assert.equal(resolveSharpen({ browserScene: true }, ''), 0.2);
+  assert.equal(resolveSharpen({}, ''), 0);
+});
+
+test('the viewer link overrides both, and sharpening stays in range', () => {
+  assert.equal(resolveLayerScale({ browserScene: true }, '?layerScale=1.1'), 1.1);
+  assert.equal(resolveSharpen({ browserScene: true }, '?sharpen=0'), 0);
+  assert.equal(resolveSharpen({}, '?sharpen=0.1'), 0.1);
+  assert.equal(resolveSharpen({}, '?sharpen=5'), 0.2);
+  assert.equal(resolveSharpen({}, '?sharpen=abc'), 0);
+  assert.equal(resolveSharpen({ sharpen: 0.15 }, '?sharpen=0'), 0.15);
 });

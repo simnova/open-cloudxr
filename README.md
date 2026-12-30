@@ -272,6 +272,15 @@ still, 30 December 2026, same build:
 | Wi-Fi with 5 Mbps of real throughput | 6 to 8 | 188 to 252 ms | 49 to 57 in 26 to 30 s |
 | USB cable | 72 | 64 ms | 0 in 21 s |
 
+#### Small text in browser scenes
+
+For `serve --url` scenes the viewer draws to a larger layer (`layerScale=1.35`) and
+sharpens the picture on the headset (`sharpen=0.2`). In a test through the real encoder
+and the viewer's shader, text detail at 6 cycles per degree kept 49% of its contrast,
+up from 27%. On Quest 3 the clinical scene kept its 72 pictures a second and its delay;
+GPU load rose from 49% to 64%. `?sharpen=0&layerScale=1.1` in the viewer link turns both
+off. Scenes drawn by the Mac's own renderer are sharpened there and are unchanged.
+
 #### Scenes made at 72 Hz
 
 Add `displayHz=72` to the viewer link when the scene runs at 72 Hz, and leave

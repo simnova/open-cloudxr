@@ -31,6 +31,7 @@ type ServerConfig struct {
 	Height            uint16 // encoded eye height (default 1792)
 	BitrateMbpsPerEye int    // initial per-eye target bitrate (default 15)
 	FoveationMode     string // "auto", "off", "fixed", "eye"
+	BrowserScene      bool   // the pictures come from a web page (serve --url)
 	AudioSource       string // "spatial", "system-tap", "url-bridge", "off"
 	PreferredMicCodec string // "mulaw" (zero-CGO native host) or "opus" (--url bridge), advertised via /api/status
 	SceneLabel        string // optional scene/URL label stamped into trace metadata
@@ -127,6 +128,7 @@ type StatusSnapshot struct {
 	ControllerState        string  `json:"controllerState"`
 	FoveationTier          uint8   `json:"foveationTier"`
 	FoveationK             float64 `json:"foveationK"`
+	BrowserScene           bool    `json:"browserScene"` // the viewer sharpens these itself
 	// LTREnabled reports whether single-eye LTR recovery is configured
 	// (opt-in hooks installed); false renders as "Off", never Unknown.
 	LTREnabled bool `json:"ltrEnabled"`
@@ -879,6 +881,7 @@ func (s *Server) Status() StatusSnapshot {
 		ControllerState:        ctrlState,
 		FoveationTier:          fovTier,
 		FoveationK:             fovK,
+		BrowserScene:           s.cfg.BrowserScene,
 		LTREnabled:             s.ltrEnabled(),
 		LTRUsable:              s.ltrUsable(),
 		HealthSummary:          healthSummary,
