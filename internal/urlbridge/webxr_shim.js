@@ -143,6 +143,25 @@
     return out;
   }
 
+  const IDENTITY_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+
+  // Yaw-only origin for the 'local' reference space: keep the position and
+  // the heading (horizontal part of the back/Z column), drop pitch and roll.
+  // When the head looks straight up/down that column is vertical, so recover
+  // the heading from the X column instead (Zx=-Xz, Zz=Xx for a yaw rotation).
+  function yawOnlyMat4(m) {
+    let zx = m[8], zz = m[10];
+    if (Math.hypot(zx, zz) < 1e-6) { zx = -m[2]; zz = m[0]; }
+    const zl = Math.hypot(zx, zz) || 1;
+    zx /= zl; zz /= zl;
+    return new Float32Array([
+      zz, 0, -zx, 0,
+      0, 1, 0, 0,
+      zx, 0, zz, 0,
+      m[12], m[13], m[14], 1,
+    ]);
+  }
+
   // Per-space previous basis, so roll is parallel-transported frame to frame.
   // No globally continuous perpendicular field exists on a sphere (hairy-ball),
   // so a stateless blend always flips somewhere; carrying the previous right/up
@@ -964,6 +983,9 @@
       this._rafId = 1;
       this._rafQueue = new Map();
       this._ended = false;
+      // 'local' reference-space origin in local-floor world coordinates,
+      // captured from the first pose rendered in this session (see _stepFrame).
+      this._localOriginMat = null;
       // Session-local extra-headroom state (see notePressureOpportunity).
       this._computeBusy = false;
       this._computeInference = false;
@@ -1110,13 +1132,59 @@
       midC2W[14] = 0.5 * (c2wL[14] + c2wR[14]);
 
       const session = this;
+      // The 'local' origin is fixed per session from the first pose rendered
+      // in it: midpoint head position, yaw only. Spaces requested before
+      // that first pose resolve through this field when a frame reads them.
+      if (!session._localOriginMat) session._localOriginMat = yawOnlyMat4(midC2W);
+
+      // Resolve a space to its matrix in incoming local-floor world
+      // coordinates: IDENTITY_MAT4 for the floor identity, or null when a
+      // grip/ray/joint space is not tracked this frame. Reference spaces
+      // resolve by type -- local-floor/bounded-floor/unbounded are the floor
+      // identity, 'local' is the captured session origin above, and 'viewer'
+      // is this frame's mid-eye head pose -- with getOffsetReferenceSpace
+      // offsets composing after the root (world = root * offset) for
+      // every type.
+      const spaceWorldMatrix = (space) => {
+        if (!space) return null;
+        if (typeof space._type === 'string') {
+          let root = null;
+          if (space._type === 'viewer') root = midC2W;
+          else if (space._type === 'local') root = session._localOriginMat;
+          if (!space._offsetMat) return root || IDENTITY_MAT4;
+          return root ? mulMat4(root, space._offsetMat) : space._offsetMat;
+        }
+        if (space._kind === 'grip-0' || space._kind === 'ray-0') {
+          if (state.hands[0].mode === 0) return null;
+          return lookMat4(state.hands[0].grip, state.hands[0].aim, space._kind);
+        }
+        if (space._kind === 'grip-1' || space._kind === 'ray-1') {
+          if (state.hands[1].mode === 0) return null;
+          return lookMat4(state.hands[1].grip, state.hands[1].aim, space._kind);
+        }
+        if (typeof space._kind === 'string' && space._kind.startsWith('joint-')) {
+          const parts = space._kind.split('-');
+          const h = state.hands[Number(parts[1])];
+          if (!h || h.mode !== 2) return null;
+          let pos = h.grip;
+          if (parts[2] === 'tip') {
+            const tip = h.tips[Number(parts[3])];
+            if (!tip || tip[3] < 0.5) return null;
+            pos = [tip[0], tip[1], tip[2]];
+          }
+          return lookMat4(pos, h.aim, space._kind);
+        }
+        return midC2W;
+      };
+
       const frame = {
         session,
         getViewerPose(refSpace) {
-          const invOff = refSpace?._offsetMat ? invertRigidMat4(refSpace._offsetMat) : null;
-          const mL = invOff ? mulMat4(invOff, c2wL) : c2wL;
-          const mR = invOff ? mulMat4(invOff, c2wR) : c2wR;
-          const mH = invOff ? mulMat4(invOff, midC2W) : midC2W;
+          const refWorld = refSpace ? spaceWorldMatrix(refSpace) : null;
+          const invRef = refWorld && refWorld !== IDENTITY_MAT4 ? invertRigidMat4(refWorld) : null;
+          const mL = invRef ? mulMat4(invRef, c2wL) : c2wL;
+          const mR = invRef ? mulMat4(invRef, c2wR) : c2wR;
+          const mH = invRef ? mulMat4(invRef, midC2W) : midC2W;
           return {
             transform: new VirtualXRRigidTransform(mH),
             emulatedPosition: false,
@@ -1128,33 +1196,18 @@
         },
         getPose(space, baseSpace) {
           if (!space) return null;
-          let m = null;
-          if (space._kind === 'grip-0' || space._kind === 'ray-0') {
-            if (state.hands[0].mode === 0) return null;
-            m = lookMat4(state.hands[0].grip, state.hands[0].aim, space._kind);
-          } else if (space._kind === 'grip-1' || space._kind === 'ray-1') {
-            if (state.hands[1].mode === 0) return null;
-            m = lookMat4(state.hands[1].grip, state.hands[1].aim, space._kind);
-          } else {
-            m = midC2W;
-          }
-          if (baseSpace?._offsetMat) m = mulMat4(invertRigidMat4(baseSpace._offsetMat), m);
+          let m = spaceWorldMatrix(space);
+          if (!m) return null;
+          const baseWorld = baseSpace ? spaceWorldMatrix(baseSpace) : null;
+          if (baseWorld && baseWorld !== IDENTITY_MAT4) m = mulMat4(invertRigidMat4(baseWorld), m);
           return { transform: new VirtualXRRigidTransform(m), emulatedPosition: false };
         },
         getJointPose(jointSpace, baseSpace) {
           if (!jointSpace || typeof jointSpace._kind !== 'string' || !jointSpace._kind.startsWith('joint-')) return null;
-          const parts = jointSpace._kind.split('-');
-          const hi = Number(parts[1]);
-          const h = state.hands[hi];
-          if (!h || h.mode !== 2) return null;
-          let pos = h.grip;
-          if (parts[2] === 'tip') {
-            const tip = h.tips[Number(parts[3])];
-            if (!tip || tip[3] < 0.5) return null;
-            pos = [tip[0], tip[1], tip[2]];
-          }
-          let m = lookMat4(pos, h.aim, jointSpace._kind);
-          if (baseSpace?._offsetMat) m = mulMat4(invertRigidMat4(baseSpace._offsetMat), m);
+          let m = spaceWorldMatrix(jointSpace);
+          if (!m) return null;
+          const baseWorld = baseSpace ? spaceWorldMatrix(baseSpace) : null;
+          if (baseWorld && baseWorld !== IDENTITY_MAT4) m = mulMat4(invertRigidMat4(baseWorld), m);
           return { transform: new VirtualXRRigidTransform(m), radius: 0.008, emulatedPosition: false };
         },
       };
