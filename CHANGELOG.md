@@ -11,7 +11,9 @@ All notable changes to `opencloudxr` are documented here. The format follows
 - Pages paced with `ocxrHostHz` draw when a head pose arrives. With the encoding change, the clinical scene's median delay on Quest 3 fell from about 58 to 46 ms over USB and from 67 to 55 ms over Wi-Fi.
 - `displayHz=120` works in browser scenes. The Mac used to forward head poses at most every 8.5 ms, which queued them.
 - `make demo-record` turns the encoder warp off by itself, so recordings keep an ordinary picture.
-- `tools/latency/latency.mjs` prints the time each step takes from head pose to drawn picture. `tools/usblink/usblink.sh` streams over the USB cable.
+- The bedside demo's picture has fewer flaws: no torn-looking hems and sleeves, no cracks in the patient's gown, no black gaps in the window blind, the heart rate no longer covers its label, and the ECG sign no longer covers the visit card.
+- The demo's speech works when the checkout has a long path. espeak-ng ignores data paths of 160 bytes or more, so the data is copied to a short temporary path first.
+- `tools/latency/latency.mjs` prints the time each step takes from head pose to drawn picture, and closes the headset tab it opened. `tools/usblink/usblink.sh` streams over the USB cable.
 - On a weak link the bitrate drops when backlogs keep coming, and late poses no longer add pictures.
 - SonarQube now counts macOS-only Go code as tested when the macOS tests cover it. A pull request that changes `*_darwin.go` runs those tests with coverage on a macOS runner.
 - `prefetch` and `serve --url` can use the same asset cache at the same time. Changes to the cache now happen under a cross-process file lock and re-read `index.json` first. Before, opening the cache deleted the other process's running downloads, and one cache hit could drop every asset the other process had stored. If the lock is unavailable, assets load from the network.

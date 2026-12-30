@@ -223,7 +223,7 @@ function gownMaterial() {
     side: THREE.DoubleSide,
   });
   m.polygonOffset = true;
-  m.polygonOffsetFactor = -4;
+  m.polygonOffsetFactor = 0; // units only, see clinical-wardrobe.mjs
   m.polygonOffsetUnits = -4;
   const print = fabricPrint();
   if (print) {
@@ -243,7 +243,7 @@ function bindingMaterial() {
     side: THREE.DoubleSide,
   });
   m.polygonOffset = true;
-  m.polygonOffsetFactor = -6;
+  m.polygonOffsetFactor = 0; // units only, see clinical-wardrobe.mjs
   m.polygonOffsetUnits = -6;
   const print = fabricPrint();
   if (print) {

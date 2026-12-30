@@ -714,9 +714,16 @@ export function createRoom(scene) {
 
   // ---------------------------------------------------------- window daylight
   // Bright unlit view quad just outside the opening + glass + blind slats.
+  // Wider than the opening: from the bedside the far edge is seen at an angle,
+  // and an opening-sized view leaves black gaps between the slats. The picture
+  // keeps its scale and is mirrored past its own edges.
+  const viewW = 2.6;
   const viewTex = track(canvasTexture(windowViewCanvas()));
+  viewTex.wrapS = THREE.MirroredRepeatWrapping;
+  viewTex.repeat.x = viewW / 1.6;
+  viewTex.offset.x = (1 - viewTex.repeat.x) / 2;
   const viewMesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(1.6, 1.2),
+    new THREE.PlaneGeometry(viewW, 1.2),
     track(new THREE.MeshBasicMaterial({ map: viewTex })),
   );
   viewMesh.rotation.y = Math.PI / 2;
@@ -1445,7 +1452,7 @@ export function createRoom(scene) {
     S.fillText(
       fitLine(hr ? String(CASE_VITALS.hr) : "--", 244, "700 108px system-ui, sans-serif"),
       980,
-      206,
+      238,
     );
     S.textAlign = "left";
 
@@ -1463,7 +1470,7 @@ export function createRoom(scene) {
     S.fillText(
       fitLine(spo2 ? String(CASE_VITALS.spo2) : "--", 260, "700 88px system-ui, sans-serif"),
       44,
-      rowY + 110,
+      rowY + 124,
     );
     S.strokeStyle = spo2 ? "#38bdf8" : "#1e4a5f";
     S.lineWidth = 5;

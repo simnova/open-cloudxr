@@ -152,6 +152,13 @@ async function connect(wsUrl) {
   return { evaluate, close: () => ws.close() };
 }
 
+// The viewer pages open on the headset; none while its browser is still starting.
+const viewerTabs = () =>
+  fetch(`http://127.0.0.1:${CDP_PORT}/json`)
+    .then((r) => r.json())
+    .then((tabs) => tabs.filter((t) => t.type === "page" && t.url.startsWith(`http://127.0.0.1:${PORT}/`)))
+    .catch(() => []);
+
 async function capture({ seconds, query, keepAwake, usb }) {
   const res = await fetch(`http://127.0.0.1:${PORT}/api/status`);
   if (!res.ok) throw new Error(`/api/status answered ${res.status}: start opencloudxr without a token to measure it`);
@@ -167,17 +174,15 @@ async function capture({ seconds, query, keepAwake, usb }) {
   adb("reverse", `tcp:${PORT}`, `tcp:${PORT}`);
   adb("shell", "input", "keyevent", "KEYCODE_WAKEUP");
   adb("shell", "am", "broadcast", "-a", "com.oculus.vrpowermanager.prox_close"); // awake without a wearer
+  let tab;
   try {
     await sleep(1500);
-    adb("shell", `am start -a android.intent.action.VIEW -d '${page}' com.oculus.browser`);
     adb("forward", `tcp:${CDP_PORT}`, "localabstract:chrome_devtools_remote");
-    let tab;
+    const already = new Set((await viewerTabs()).map((t) => t.id));
+    adb("shell", `am start -a android.intent.action.VIEW -d '${page}' com.oculus.browser`);
     for (let i = 0; i < 20 && !tab; i++) {
       await sleep(1000);
-      const tabs = await fetch(`http://127.0.0.1:${CDP_PORT}/json`)
-        .then((r) => r.json())
-        .catch(() => []); // the browser is still starting
-      tab = tabs.find((t) => t.type === "page" && t.url.startsWith(`http://127.0.0.1:${PORT}/`));
+      tab = (await viewerTabs()).find((t) => !already.has(t.id));
     }
     if (!tab) throw new Error("the viewer page did not open in Quest Browser");
     const cdp = await connect(tab.webSocketDebuggerUrl);
@@ -205,6 +210,8 @@ async function capture({ seconds, query, keepAwake, usb }) {
     if (!viewer) throw new Error(`the viewer exported nothing. Its log ends with:\n${log}`);
     return { page, host, viewer: JSON.parse(viewer), metrics: metrics ? JSON.parse(metrics) : null };
   } finally {
+    // Every run opens a tab. Left open, they pile up and block `make demo-record`.
+    if (tab) await fetch(`http://127.0.0.1:${CDP_PORT}/json/close/${tab.id}`).catch(() => {});
     if (!keepAwake) adb("shell", "am", "broadcast", "-a", "com.oculus.vrpowermanager.automation_disable");
   }
 }
