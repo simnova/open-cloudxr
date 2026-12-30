@@ -6,10 +6,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { respond } from "../responder.mjs";
+import { scriptedReply } from "../llm-actor.mjs";
 import { caseProgress } from "../case-progress.mjs";
 
 const DEFERRAL = { text: "I do not have that information.", anim: "nod" };
 const PAIN_LINE = "Pressure, 6 of 10, worse on exertion.";
+const ONSET_LINE = "It started yesterday afternoon.";
+const INTRO_LINE = "I've had chest pressure since yesterday.";
+const NURSE_VITALS_LINE =
+  "Blood pressure 138 over 86, heart rate 92, oxygen 97 percent, temperature 36 point 8 degrees.";
 
 function exchange(q, phase = "history", history) {
   const answer = history ? respond(q, phase, history) : respond(q, phase);
@@ -124,4 +129,86 @@ test("everyday wording still reaches the charted lines", () => {
   for (const q of ["Any back pain?", "Is your lower back sore?", "Does the pain go through to your back?"]) {
     assert.deepEqual(respond(q, "history"), DEFERRAL, q);
   }
+});
+
+test("unrecognised questions defer (never the onset line) and chart nothing", () => {
+  for (const q of [
+    "Do you have a fever?",
+    "Do you have asthma?",
+    "Are you diabetic?",
+    "Did your father have a heart attack?",
+    "How old are you?",
+    "Did you pass out?",
+    "Did you eat today?",
+    "How much do you drink?",
+  ]) {
+    const { answer, progress } = exchange(q);
+    assert.deepEqual(answer, DEFERRAL, q);
+    assert.deepEqual(progress.timeline, [], `timeline for ${q}`);
+  }
+});
+
+test("caseProgress charts no Onset for \"Did you eat today?\"", () => {
+  const { answer, progress } = exchange("Did you eat today?");
+  assert.deepEqual(answer, DEFERRAL);
+  assert.ok(!progress.timeline.some((t) => t.label === "Onset"));
+  assert.deepEqual(progress.timeline, []);
+});
+
+test("symptom-timing questions get onset; non-timing pain asks stay on pain", () => {
+  for (const q of [
+    "When did the pain start?",
+    "How long have you had this pain?",
+    "How long have you had this pressure?",
+    "how long has this been going on?",
+    "Let's go back to when it started",
+  ]) {
+    assert.equal(respond(q, "history").text, ONSET_LINE, q);
+  }
+  for (const q of [
+    "Did the pain come back?",
+    "How painful is it?",
+    "How bad is it?",
+    "How much pain do you have?",
+    "How much does it hurt?",
+  ]) {
+    assert.equal(respond(q, "history").text, PAIN_LINE, q);
+  }
+});
+
+test("broad openers give the charted complaint, not the deferral", () => {
+  for (const q of ["What brings you in today?", "How are you feeling?"]) {
+    assert.equal(respond(q, "history").text, INTRO_LINE, q);
+  }
+});
+
+test("scripted nurse gives charted vitals for oxygen saturation/level", () => {
+  for (const q of [
+    "What's the oxygen saturation?",
+    "What is his oxygen level?",
+    "What's his SpO2?",
+  ]) {
+    const explicit = scriptedReply(q, "history", "nurse");
+    assert.equal(explicit.actor, "nurse", q);
+    assert.equal(explicit.text, NURSE_VITALS_LINE, q);
+    const routed = scriptedReply(q, "history");
+    assert.equal(routed.actor, "nurse", q);
+    assert.equal(routed.text, NURSE_VITALS_LINE, q);
+  }
+});
+
+test("timing questions about medicines, allergy, breath or sweat never get the pain's onset", () => {
+  for (const q of [
+    "When did you start taking your medication?",
+    "How long have you been taking that medication?",
+    "How long have you had this allergy?",
+    "When did that rash start?",
+    "When did the sweating start?",
+    "When did it get hard to breathe, and when did the breathing trouble start?",
+  ]) {
+    assert.notEqual(respond(q, "history").text, ONSET_LINE, q);
+  }
+  assert.equal(respond("What started the pain?", "history").text, PAIN_LINE);
+  // Naming the pain still asks for its onset, whatever else is mentioned.
+  assert.equal(respond("Did the pain start before the sweating?", "history").text, ONSET_LINE);
 });
