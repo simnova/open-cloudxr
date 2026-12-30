@@ -131,6 +131,8 @@ struct cloudxr_scene {
     id<MTLCommandQueue>  cmdq;
     id<MTLBuffer>        vb;
     id<MTLBuffer>        ib;
+    id<MTLBuffer>        ib16;       // full-detail indices relative to baseVertex
+    uint32_t            *baseVertex; // per draw; UINT32_MAX = needs 32-bit indices
     id<MTLBuffer>        handVB;
     uint32_t             handVertCount;
 
@@ -462,6 +464,25 @@ static int validate_scene_refs(const cxr_header_t *hdr, const uint32_t *indices,
     return 0;
 }
 
+// Fills dst with each draw's indices relative to its lowest vertex, at the same
+// offsets as src. Draws spanning more than 65535 vertices get base UINT32_MAX.
+// 0xFFFF is never written: Metal always treats it as a primitive restart.
+static void build_short_indices(const uint32_t *src, const cxr_draw_t *draws, uint32_t numDraws,
+                                uint16_t *dst, uint32_t *base) {
+    for (uint32_t d = 0; d < numDraws; d++) {
+        const uint32_t first = draws[d].firstIndex, end = first + draws[d].indexCount;
+        uint32_t lo = UINT32_MAX, hi = 0;
+        for (uint32_t i = first; i < end; i++) {
+            lo = MIN(lo, src[i]);
+            hi = MAX(hi, src[i]);
+        }
+        base[d] = UINT32_MAX;
+        if (first >= end || hi - lo >= UINT16_MAX) continue;
+        base[d] = lo;
+        for (uint32_t i = first; i < end; i++) dst[i] = (uint16_t)(src[i] - lo);
+    }
+}
+
 int cloudxr_scene_create(int raster, int encW, int encH, const char *scene_path, const char *metal_src, cloudxr_scene_t *out) {
     return cloudxr_scene_create_ex(raster, encW, encH, scene_path, metal_src, 0.0f, out);
 }
@@ -616,11 +637,19 @@ int cloudxr_scene_create_ex(int raster, int encW, int encH,
                 memcpy((uint8_t *)ibStage.contents + iBase, lodSet.indices, iBytes - iBase);
             }
         }
+        // 16-bit indices for full-detail draws: the GPU spends measurably less
+        // time on geometry with them.
+        id<MTLBuffer> ib16Stage = [dev newBufferWithLength:MAX(iBase / 2, 2u) options:MTLResourceStorageModeShared];
+        sc->baseVertex = (uint32_t *)malloc(MAX(sc->numDraws, 1u) * sizeof(uint32_t));
+        if (ib16Stage && sc->baseVertex) {
+            build_short_indices((const uint32_t *)iData, sc->draws, sc->numDraws, (uint16_t *)ib16Stage.contents, sc->baseVertex);
+        }
         cxr_lods_free(&lodSet);
         free(vData); free(iData);
-        if (!vbStage || !ibStage) { fclose(fp); cloudxr_scene_destroy(sc); return -19; }
+        if (!vbStage || !ibStage || !ib16Stage || !sc->baseVertex) { fclose(fp); cloudxr_scene_destroy(sc); return -19; }
         sc->vb = [dev newBufferWithLength:vBytes options:MTLResourceStorageModePrivate];
         sc->ib = [dev newBufferWithLength:iBytes options:MTLResourceStorageModePrivate];
+        sc->ib16 = [dev newBufferWithLength:ib16Stage.length options:MTLResourceStorageModePrivate];
         sc->handVB = build_unit_cylinder_vb(dev, &sc->handVertCount);
         sc->dummyWhite  = make_solid_tex(dev, 255, 255, 255, 255, YES);
         sc->dummyNormal = make_solid_tex(dev, 128, 128, 255, 255, NO);
@@ -633,6 +662,7 @@ int cloudxr_scene_create_ex(int raster, int encW, int encH,
         id<MTLBlitCommandEncoder> blit = [mipCB blitCommandEncoder];
         [blit copyFromBuffer:vbStage sourceOffset:0 toBuffer:sc->vb destinationOffset:0 size:vBytes];
         [blit copyFromBuffer:ibStage sourceOffset:0 toBuffer:sc->ib destinationOffset:0 size:iBytes];
+        [blit copyFromBuffer:ib16Stage sourceOffset:0 toBuffer:sc->ib16 destinationOffset:0 size:ib16Stage.length];
         for (uint32_t t = 0; t < hdr.numTextures; t++) {
             cxr_tex_hdr_t th;
             if (fread(&th, sizeof(th), 1, fp) != 1) { [blit endEncoding]; fclose(fp); cloudxr_scene_destroy(sc); return -9; }
@@ -836,7 +866,7 @@ void cloudxr_scene_destroy(cloudxr_scene_t sc) {
         sc->stageSamples = nil;
         sc->shadowDepth = nil;
         sc->textures = nil;
-        sc->vb = nil; sc->ib = nil; sc->handVB = nil;
+        sc->vb = nil; sc->ib = nil; sc->ib16 = nil; sc->handVB = nil;
         sc->dummyWhite = nil; sc->dummyNormal = nil;
         sc->pbrSmp = nil; sc->shadowSmp = nil;
         sc->shadowPSO = nil; sc->skyPSO = nil; sc->pbrPSO = nil; sc->pbrMaskedPSO = nil; sc->handPSO = nil; sc->resolvePSO = nil;
@@ -844,6 +874,7 @@ void cloudxr_scene_destroy(cloudxr_scene_t sc) {
         sc->cmdq = nil; sc->dev = nil;
         free(sc->draws);
         free(sc->mats);
+        free(sc->baseVertex);
         free(sc->lods);
         free(sc->lodLevel);
         free(sc);
@@ -1330,6 +1361,17 @@ int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
                     indexCount = lod->indexCount;
                 }
                 submittedTris += indexCount / 3;
+                if (firstIndex == dr->firstIndex && sc->baseVertex[d] != UINT32_MAX) {
+                    [re drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                    indexCount:indexCount
+                                     indexType:MTLIndexTypeUInt16
+                                   indexBuffer:sc->ib16
+                             indexBufferOffset:(NSUInteger)firstIndex * 2
+                                 instanceCount:1
+                                    baseVertex:(NSInteger)sc->baseVertex[d]
+                                  baseInstance:0];
+                    continue;
+                }
                 [re drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                                 indexCount:indexCount
                                  indexType:MTLIndexTypeUInt32
