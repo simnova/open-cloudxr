@@ -1595,6 +1595,16 @@
   let audioEncInit = false;
   const tappedContexts = new WeakMap();
   const tappedMediaEls = new WeakSet();
+  // Every tapped context feeds one shared 48 kHz stream. A single leader
+  // context paces emission: on each leader block we mix in one queued block
+  // from each other context (if any) and encode once, so N contexts produce
+  // one 10 ms packet per 10 ms instead of N. Queues are short and drop the
+  // oldest so clock skew never builds up delay. If the leader stops for
+  // ~30 ms (or closes), the next delivering context takes over.
+  const audioMixEntries = new Set();
+  let audioMixLeader = null;
+  const AUDIO_MIX_QUEUE_MAX = 3;
+  const AUDIO_MIX_LEADER_TIMEOUT_MS = 30;
 
   // Compact G.711 u-law tables for zero-config fallback when AudioEncoder/AudioDecoder lacks opus
   const ulawToLin = new Int16Array(256);
@@ -1711,10 +1721,19 @@
     return out;
   }
 
-  function emitTappedBlock(lRaw, rRaw, srcRate) {
-    if (!lRaw || !rRaw || !ws || ws.readyState !== WebSocket.OPEN) return;
-    const l = (srcRate && srcRate !== 48000) || lRaw.length !== 480 ? resampleTo48k(lRaw, srcRate || 48000) : lRaw;
-    const r = (srcRate && srcRate !== 48000) || rRaw.length !== 480 ? resampleTo48k(rRaw, srcRate || 48000) : rRaw;
+  function pruneClosedMixEntries() {
+    for (const e of Array.from(audioMixEntries)) {
+      let closed = false;
+      try { closed = !!e.ctx && e.ctx.state === 'closed'; } catch { closed = false; }
+      if (!closed) continue;
+      audioMixEntries.delete(e);
+      if (Array.isArray(e.queue)) e.queue.length = 0;
+      if (audioMixLeader === e) audioMixLeader = null;
+    }
+  }
+
+  // Encode one already-mixed 480-sample stereo block (Opus, else mu-law).
+  function encodeMixedBlock(l, r) {
     if (audioUseOpus && audioEnc && audioEnc.state === 'configured') {
       const tsUs = Math.round((audioRtpTs * 1_000_000) / 48000);
       audioRtpTs = (audioRtpTs + 480) >>> 0;
@@ -1741,6 +1760,64 @@
       ulaw[i * 2 + 1] = floatToUlaw(r[i]);
     }
     sendPageAudio(1, 3, 480, ulaw); // codec=MULAW, flags=STEREO|PLC_OK
+  }
+
+  // Entry point for both taps (AudioWorklet and ScriptProcessor). Resamples
+  // to 48 kHz, then either queues the block (follower) or mixes and encodes
+  // (leader). Queued blocks are copied: ScriptProcessor reuses its buffers.
+  // Never throws: a tap failure must not break page audio.
+  function emitTappedBlock(lRaw, rRaw, srcRate, entry) {
+    try {
+      if (!lRaw || !rRaw || !ws || ws.readyState !== WebSocket.OPEN) return;
+      const l = (srcRate && srcRate !== 48000) || lRaw.length !== 480 ? resampleTo48k(lRaw, srcRate || 48000) : lRaw;
+      const r = (srcRate && srcRate !== 48000) || rRaw.length !== 480 ? resampleTo48k(rRaw, srcRate || 48000) : rRaw;
+      if (!entry || !audioMixEntries.has(entry)) { encodeMixedBlock(l, r); return; }
+      pruneClosedMixEntries();
+      if (!audioMixEntries.has(entry)) return; // this context closed
+      const now = performance.now();
+      entry.lastAt = now;
+      if (audioMixLeader !== entry) {
+        if (!audioMixLeader || !audioMixEntries.has(audioMixLeader)) {
+          audioMixLeader = entry;
+        } else {
+          const leader = audioMixLeader;
+          let leaderStopped = false;
+          try {
+            const st = leader.ctx && leader.ctx.state;
+            leaderStopped = st === 'closed' || st === 'suspended';
+          } catch { leaderStopped = false; }
+          if (leaderStopped || now - (leader.lastAt || 0) >= AUDIO_MIX_LEADER_TIMEOUT_MS) {
+            audioMixLeader = entry;
+          }
+        }
+      }
+      if (audioMixLeader !== entry) {
+        if (!Array.isArray(entry.queue)) entry.queue = [];
+        entry.queue.push({ l: Float32Array.from(l), r: Float32Array.from(r) });
+        while (entry.queue.length > AUDIO_MIX_QUEUE_MAX) entry.queue.shift();
+        return;
+      }
+      // Leader: discard blocks queued while this context was a follower
+      // (stale by up to the handover window), mix one queued block from
+      // each other context, clamp the sum, and encode exactly once. With
+      // a single context this is the block itself, sent immediately.
+      if (Array.isArray(entry.queue)) entry.queue.length = 0;
+      const mixL = Float32Array.from(l);
+      const mixR = Float32Array.from(r);
+      for (const other of audioMixEntries) {
+        if (other === entry || !Array.isArray(other.queue) || other.queue.length === 0) continue;
+        const b = other.queue.shift();
+        for (let i = 0; i < 480; i++) {
+          mixL[i] += b.l[i] || 0;
+          mixR[i] += b.r[i] || 0;
+        }
+      }
+      for (let i = 0; i < 480; i++) {
+        mixL[i] = Math.max(-1, Math.min(1, mixL[i]));
+        mixR[i] = Math.max(-1, Math.min(1, mixR[i]));
+      }
+      encodeMixedBlock(mixL, mixR);
+    } catch { /* never break page audio */ }
   }
 
   const origNodeConnect = (typeof AudioNode !== 'undefined' && AudioNode.prototype?.connect)
@@ -1790,7 +1867,7 @@
         for (let i = 0; i < c0.length; i++) {
           accL[pos] = c0[i]; accR[pos] = c1[i]; pos++;
           if (pos >= blkN) {
-            emitTappedBlock(accL, accR, ctx.sampleRate || 48000);
+            emitTappedBlock(accL, accR, ctx.sampleRate || 48000, entry);
             pos = 0;
           }
         }
@@ -1813,9 +1890,10 @@
     if (!ctx || ctx.__ocxrInternal) return null;
     if (tappedContexts.has(ctx)) return tappedContexts.get(ctx);
     keepAlive(ctx);
-    const entry = { bus: ctx.createGain(), node: null, sink: null, ready: false };
+    const entry = { bus: ctx.createGain(), node: null, sink: null, ready: false, ctx, queue: [], lastAt: 0 };
     entry.bus.gain.value = 1.0;
     tappedContexts.set(ctx, entry);
+    audioMixEntries.add(entry);
     ensurePageAudioEncoder().catch(() => {});
     const sr = ctx.sampleRate || 48000;
     if (ctx.audioWorklet) {
@@ -1830,7 +1908,7 @@
         z.gain.value = 0;
         node.port.onmessage = (ev) => {
           const { l, r } = ev.data || {};
-          emitTappedBlock(l, r, sr);
+          emitTappedBlock(l, r, sr, entry);
         };
         if (origNodeConnect) {
           origNodeConnect.call(entry.bus, node);
