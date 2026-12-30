@@ -640,10 +640,11 @@ export function fastScopeForActor(actor, text, history) {
     }
     if (isHowAreYouQuestion(t)) return "Answer only about you, the nurse. No patient details.";
     if (/\becg\b|\bekg\b|electrocardiogram|tracing/i.test(t)) {
-      return "No E C G result is available yet.";
+      if (/\blabs?\b|blood work|blood test|troponin/i.test(t)) return "Tell the examinee directly: No E C G or lab results are available yet. Do not refer the question to him.";
+      return "Tell the examinee directly: No E C G result is available yet. Do not refer the question to him.";
     }
     if (/\blabs?\b|lab (result|test)|blood work|blood test|troponin/i.test(t)) {
-      return "No lab result is available yet.";
+      return "Tell the examinee directly: No lab result is available yet. Do not refer the question to him.";
     }
     if (isLocationSeverityQuestion(t)) {
       return "His chest pressure since yesterday afternoon. Defer severity: he can describe it best.";
@@ -677,6 +678,9 @@ export function fastScopeForActor(actor, text, history) {
     if (asksOnsetAndActivity(t)) return "In first person, one sentence: I've had this pressure since yesterday afternoon and walking makes it worse.";
     if (/sweat|clammy|perspir|damp|diaphor/i.test(t) && /jaw|radiat|spread|travel|go anywhere|move anywhere/i.test(t)) {
       return "Answer both in first person: I've been sweating and it goes to my left jaw. Mention nothing else.";
+    }
+    if (/allerg/i.test(t) && /\bmeds\b|medications?|medicines?|\bpills?\b|tablets?|prescriptions?/i.test(t)) {
+      return "Answer both in first person, one sentence: I take lisinopril for blood pressure and penicillin gives me a rash. Mention nothing else.";
     }
     if (isLocationSeverityQuestion(t)) {
       return "Give BOTH in first person, one sentence: heavy pressure in my chest AND six out of ten, for example I feel heavy pressure in my chest, about six out of ten.";

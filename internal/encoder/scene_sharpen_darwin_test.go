@@ -33,7 +33,13 @@ func writeDetailScene(t *testing.T) string {
 			}
 		}
 	}
-	path := filepath.Join(t.TempDir(), "detail.cxrscene")
+	return writePlainScene(t, 0.7, [6]float32{-half, 1.6 - half, z - 0.01, half, 1.6 + half, z + 0.01}, verts, idx)
+}
+
+// writePlainScene bakes one untextured light-grey mesh.
+func writePlainScene(t *testing.T, roughness float32, bounds [6]float32, verts [][12]float32, idx []uint32) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "plain.cxrscene")
 	f, err := os.Create(path)
 	if err != nil {
 		t.Fatal(err)
@@ -42,8 +48,8 @@ func writeDetailScene(t *testing.T) string {
 		[4]byte{'C', 'X', 'R', 'S'},
 		[7]uint32{1, uint32(len(verts)), uint32(len(idx)), 1, 1, 0, 0},
 		verts, idx,
-		[4]uint32{0, uint32(len(idx)), 0, 0}, [6]float32{-half, 1.6 - half, z - 0.01, half, 1.6 + half, z + 0.01},
-		[8]float32{0.8, 0.8, 0.8, 1, 0, 0.7, 0, 0}, [4]int32{-1, -1, -1, 0},
+		[4]uint32{0, uint32(len(idx)), 0, 0}, bounds,
+		[8]float32{0.8, 0.8, 0.8, 1, 0, roughness, 0, 0}, [4]int32{-1, -1, -1, 0},
 	} {
 		if err := binary.Write(f, binary.LittleEndian, v); err != nil {
 			t.Fatal(err)

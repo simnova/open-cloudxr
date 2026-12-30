@@ -914,6 +914,10 @@ html { scroll-padding-top: 76px; }
   html { scroll-padding-top: 106px; }
 }
 @media (max-width: 680px) {
+  .compare-badge { max-width: calc(50% - 18px); padding: 5px 8px; font-size: 10px; }
+  .compare-badge.left { left: 10px; }
+  .compare-badge.right { right: 10px; }
+  .compare-badge strong { font-size: 11px; }
   .sample-intro { flex-direction: column; gap: 8px; }
   .sample-intro video { width: 100%; }
   .sample-link { flex-direction: column; gap: 12px; align-items: start; }

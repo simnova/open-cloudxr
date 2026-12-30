@@ -153,6 +153,10 @@ test("nurse never claims an order state on lab or ECG questions",()=>{
   assert.equal(validateActorOutput("nurse","No lab results are available yet.",labQ).ok,true);
   assert.equal(validateActorOutput("nurse","No lab results are available yet. One must be ordered first.",labQ).ok,true);
   assert.equal(validateActorOutput("nurse","No lab results available yet.",labQ).ok,true);
+  const bothQ="Maria, is an ECG or any lab result available yet?";
+  assert.equal(validateActorOutput("nurse","No E C G or lab result is available yet.",bothQ).ok,true);
+  assert.equal(validateActorOutput("nurse","No, the E C G and lab results are not available yet.",bothQ).ok,true);
+  assert.equal(validateActorOutput("nurse","E C G and lab results are available.",bothQ).ok,false);
   assert.equal(validateActorOutput("nurse","No blood work available yet.",labQ).ok,true);
   assert.equal(validateActorOutput("nurse","No blood work is available yet.",labQ).ok,true);
   assert.equal(validateActorOutput("nurse","No troponin is available yet.",labQ).ok,true);

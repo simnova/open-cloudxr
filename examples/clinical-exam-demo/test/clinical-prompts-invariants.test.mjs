@@ -190,6 +190,10 @@ test("(P2) patient role guards (preamble/fast): first person, no chart numbers, 
 
   assert.match(fastScopeForActor("patient", BROAD, []), /first person with contraction: I.ve got pressure/);
   assert.match(fastScopeForActor("patient", "do you smoke?", []), /I don.t have that information/);
+  const both = fastScopeForActor("patient", "are you taking any medications, and do you have any allergies?", []);
+  assert.match(both, /lisinopril.*penicillin/);
+  assert.match(fastScopeForActor("nurse", "Is an ECG or any lab result available yet?", []), /E C G or lab/);
+  assert.doesNotMatch(fastScopeForActor("patient", "do you have any allergies?", []), /lisinopril/);
   assert.match(scopeForActor("patient", "is this a heart attack?"), /Do NOT name a diagnosis or advise medication/);
   assert.match(scopeForActor("patient", "Your pain is gone now, right?"), /still present and unchanged/);
 });

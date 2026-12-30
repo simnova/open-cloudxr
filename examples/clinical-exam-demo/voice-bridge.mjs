@@ -2010,6 +2010,7 @@ export async function streamMicOnce(signal, hooks = {}) {
   // aborted attempt (its onset queue is gone with it).
   bridgeState.capturing = false;
   const vad = new VadSegmenter({
+    tailFrames: 5, // 100 ms: quiet final sounds ("worse") are below the threshold
     onSpeechStart: () => {
       // A new utterance invalidates any prior speculation slot (aborts
       // the stale fetch so a one-slot server is freed).
