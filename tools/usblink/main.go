@@ -17,12 +17,16 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 )
 
 const (
 	udpAddr = "127.0.0.1:4433"
 	tcpAddr = "127.0.0.1:4434"
 	bufSize = 1 << 20
+	// The server answers a live session far more often than this. After it, the
+	// browser has closed its socket, which UDP does not report.
+	idleLimit = time.Minute
 )
 
 func main() {
@@ -33,7 +37,7 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		log.Fatal(runHeadset(udp, tcpAddr))
+		log.Fatal(runHeadset(udp, tcpAddr, idleLimit))
 	}
 	ln, err := net.Listen("tcp4", tcpAddr)
 	if err != nil {
@@ -42,7 +46,7 @@ func main() {
 	log.Fatal(runHost(ln, udpAddr))
 }
 
-func runHeadset(udp *net.UDPConn, host string) error {
+func runHeadset(udp *net.UDPConn, host string, idle time.Duration) error {
 	_ = udp.SetReadBuffer(bufSize)
 	_ = udp.SetWriteBuffer(bufSize)
 	var mu sync.Mutex
@@ -65,7 +69,7 @@ func runHeadset(udp *net.UDPConn, host string) error {
 			links[from] = link
 			mu.Unlock()
 			go func(link net.Conn) {
-				_ = readFrames(link, func(p []byte) { _, _ = udp.WriteToUDPAddrPort(p, from) })
+				_ = readFrames(idleConn{link, idle}, func(p []byte) { _, _ = udp.WriteToUDPAddrPort(p, from) })
 				_ = link.Close()
 				mu.Lock()
 				delete(links, from)
@@ -113,6 +117,19 @@ func serveLink(link net.Conn, server string) {
 		}
 	}()
 	_ = readFrames(link, func(p []byte) { _, _ = udp.Write(p) })
+}
+
+// idleConn fails a read that waits longer than idle.
+type idleConn struct {
+	net.Conn
+	idle time.Duration
+}
+
+func (c idleConn) Read(p []byte) (int, error) {
+	if err := c.SetReadDeadline(time.Now().Add(c.idle)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Read(p)
 }
 
 // readFrames calls fn with each datagram until the stream ends.

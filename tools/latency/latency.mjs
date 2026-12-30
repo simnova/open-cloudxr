@@ -4,6 +4,8 @@
 // Start `opencloudxr serve --url <page>`, put the headset on the same Wi-Fi, connect
 // it over USB and run:
 //   node tools/latency/latency.mjs [--seconds 60] [--out run.json] [--query 'layerScale=1.1']
+// --usb measures over the cable; run tools/usblink/usblink.sh first.
+// The server must run without a token: this tool puts no secret into the headset.
 // --keep-awake skips handing sleep back to the headset, for several runs in a row.
 // It opens the viewer in Quest Browser, enters VR, records, leaves VR, and prints one
 // table. `--in run.json` prints a saved run again.
@@ -138,7 +140,9 @@ async function connect(wsUrl) {
 }
 
 async function capture({ seconds, query, keepAwake, usb }) {
-  const status = await (await fetch(`http://127.0.0.1:${PORT}/api/status`)).json();
+  const res = await fetch(`http://127.0.0.1:${PORT}/api/status`);
+  if (!res.ok) throw new Error(`/api/status answered ${res.status}: start opencloudxr without a token to measure it`);
+  const status = await res.json();
   const pairing = new URL(status.pairingURLs.find((u) => !/127\.0\.0\.1|localhost/.test(u)) ?? status.pairingURLs[0]);
   // Quest Browser only gives WebXR to secure pages, and localhost counts as one.
   pairing.protocol = "http:";
