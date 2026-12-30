@@ -86,8 +86,8 @@ tar -xzf "$file" &amp;&amp;
         <div class="tab-panel">
           <p>
             Requires macOS 14+ on Apple Silicon, Xcode Command Line Tools (<code>xcode-select --install</code>),
-            and Go 1.26+ (<code>brew install go</code>). <em>Windows and Linux host encoder backends are planned
-            for future releases; the Go controller, transport, and WebXR viewer already compile cross-platform.</em>
+            and Go 1.26+ (<code>brew install go</code>). <em>The Windows and Linux ffmpeg encoder is experimental and
+            not yet verified on GPU hardware.</em>
           </p>
           <div class="code-wrap">
             <div class="code-head"><span>shell · build from source</span><button class="copy-btn" type="button">Copy</button></div>
@@ -97,6 +97,16 @@ make build
 ./bin/opencloudxr version</code></pre>
           </div>
         </div>
+      </div>
+
+      <div class="callout amber">
+        <strong>What the download includes</strong>
+        <p>
+          The alpha.2 download, from 5 December 2026, has the test pattern, <code>probe</code>, <code>encode-check</code>
+          and <code>version</code>. Everything else on this page needs a build from source: <code>--url</code>, the
+          dashboard, sound, sign-in, <code>doctor</code> and the other commands. After building, type
+          <code>./bin/opencloudxr</code> where a command below says <code>./opencloudxr</code>.
+        </p>
       </div>
 
       <h2 id="paths">2. Start streaming</h2>
@@ -144,7 +154,7 @@ make build
                 <pre><code>./opencloudxr serve --test-pattern --bitrate 15 --foveation auto</code></pre>
               </div>
               <p style="color: var(--text-muted); font-size: 0.88rem; margin-top: -8px;">
-                By default the server mints a fresh 7-day ECDSA P-256 certificate (pinned by SHA-256, inside
+                By default the server mints a 7-day ECDSA P-256 certificate and renews it while running (pinned by SHA-256, inside
                 Chromium's 14-day WebTransport pin limit), binds HTTP (<code>:8080</code>) and HTTP/3
                 WebTransport (<code>:4433</code>), and prints your LAN pairing URL. Pass
                 <code>--cert</code>/<code>--key</code> for CA-signed HTTPS instead (see
@@ -161,7 +171,7 @@ make build
               <p style="color: var(--text-muted); font-size: 0.9rem;">
                 Open <code>http://&lt;mac-ip&gt;:8080/dashboard</code> to scan the ISO QR code (optionally tick
                 <strong>Include In-VR Telemetry HUD (<code>?hud=1</code>)</strong>), or open the printed LAN URL
-                directly in Meta Quest Browser — endpoint and SHA-256 cert pin auto-fill automatically.
+                directly in Meta Quest Browser (the download has no dashboard, so use the link) — endpoint and SHA-256 cert pin auto-fill automatically.
                 Use <code>?audio=0</code> or <code>?mic=1</code> to override speaker/mic defaults.
               </p>
             </li>
@@ -180,6 +190,7 @@ make build
           <p>
             <code>opencloudxr</code> is completely scene-agnostic. Stream <strong>any public external WebXR URL</strong>
             directly from your Mac GPU with zero changes to the website, or run your own WebGL2 / Metal renderer.
+            This needs a build from source.
           </p>
           <ol class="steps">
             <li>
@@ -204,6 +215,34 @@ make build
                 <code>examples/clinical-webxr-verify.html</code> (serve it locally and pass
                 <code>--url http://localhost:8090/clinical-webxr-verify.html</code>).
               </p>
+              <h3>Settings for browser scenes</h3>
+                            <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Where</th><th>Setting</th><th>What it does</th></tr></thead>
+                  <tbody>
+                    <tr>
+                      <td>Scene URL</td>
+                      <td><code>ocxrHostHz=72</code></td>
+                      <td>Draws 72 pictures a second, each on the newest suitable head pose. The bedside demo uses it.</td>
+                    </tr>
+                    <tr>
+                      <td>Viewer link</td>
+                      <td><code>displayHz=120</code></td>
+                      <td>Runs the headset display at 120 Hz to show pictures sooner. Pictures are spaced less evenly. Off by default.</td>
+                    </tr>
+                    <tr>
+                      <td>Viewer link</td>
+                      <td><code>sharpen=0&amp;layerScale=1.1</code></td>
+                      <td>Turns off the sharper small text, to save headset GPU.</td>
+                    </tr>
+                    <tr>
+                      <td><code>serve</code></td>
+                      <td><code>--foveation off</code></td>
+                      <td>Encodes every pixel. By default <code>--raster 2176</code> is encoded at 1792, with full detail kept in the centre.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
             </li>
             <li>
               <strong>Launch the multi-scene stereo WebGL2 server</strong>
@@ -243,6 +282,7 @@ make build
       <p>
         Optional for local testing, recommended on a shared network or for clinical deployments.
         <code>opencloudxr doctor</code> validates the certificate and auth posture before you serve.
+        This section needs a build from source.
       </p>
       <div class="code-wrap">
         <div class="code-head"><span>shell · CA HTTPS, token-file auth, privacy mode, host mic sink</span><button class="copy-btn" type="button">Copy</button></div>
@@ -350,6 +390,7 @@ chmod 600 ./opencloudxr.token
       </div>
 
       <h2 id="cli">CLI Reference</h2>
+      <p>For a build from the current source. The download has only <code>serve --test-pattern</code>, <code>probe</code>, <code>encode-check</code> and <code>version</code>.</p>
       <div class="table-wrap">
         <table>
           <thead>
@@ -362,8 +403,18 @@ chmod 600 ./opencloudxr.token
           <tbody>
             <tr>
               <td><code>opencloudxr serve</code></td>
-              <td><code>--url https://...</code>, <code>--scene world.cxrscene</code>, <code>--raster 1680|1792|2048|2176</code>, <code>--bitrate 8..60</code>, <code>--audio</code>, <code>--system-audio</code>, <code>--audio-loopback</code>, <code>--mic-out quest-mic.wav</code>, <code>--foveation auto|fixed|eye|off</code>, <code>--test-pattern</code>, <code>--cert cert.pem --key key.pem</code>, <code>--token-file token</code>, <code>--metrics-token secret</code>, <code>--token secret</code> (discouraged), <code>--no-trace</code>, <code>--record-trace file.jsonl.gz</code>, <code>--replay-trace file.jsonl.gz</code>, <code>--visible</code></td>
+              <td><code>--url https://...</code>, <code>--scene world.cxrscene</code>, <code>--raster 1680|1792|2048|2176</code>, <code>--bitrate 8..60</code>, <code>--audio</code>, <code>--system-audio</code>, <code>--audio-loopback</code>, <code>--mic-out quest-mic.wav</code>, <code>--foveation auto|fixed|eye|off</code>, <code>--test-pattern</code>, <code>--cert cert.pem --key key.pem</code>, <code>--token-file token</code>, <code>--metrics-token secret</code>, <code>--token secret</code> (discouraged), <code>--no-trace</code>, <code>--record-trace file.jsonl.gz</code>, <code>--replay-trace file.jsonl.gz</code>, <code>--asset-cache</code>, <code>--lod-error-px 0..8</code>, <code>--ltr-recovery</code>, <code>--visible</code></td>
               <td>Runs HTTP/3 WebTransport server with persistent <code>Q72S</code> per-eye streams + embedded WebXR viewer with transport-only auto-reconnect watchdog (<code>?hud=1</code>, <code>?mic=1</code>) + <code>/dashboard</code> (ISO QR, clinician mic mute/RMS + 1-click kick, uptime/auth/Wi-Fi badges, <code>/api/switch-url</code>, Auto-DRS <code>/api/render-scale</code>, <code>/api/trace/save</code>, Prometheus <code>/api/metrics</code>) + 48 kHz bidirectional audio, host mic sink, optional CA HTTPS/token-file auth/privacy mode, and <code>Q72H</code> haptics.</td>
+            </tr>
+            <tr>
+              <td><code>opencloudxr prefetch</code></td>
+              <td><code>--url https://...</code>, <code>--asset-cache-dir DIR</code>, <code>--asset-cache-max-mb 4096</code>, <code>--no-auto-enter-vr</code></td>
+              <td>Downloads the assets a page loads into a verified disk cache on the Mac. Serve them with <code>serve --url ... --asset-cache</code>.</td>
+            </tr>
+            <tr>
+              <td><code>opencloudxr init-clinic</code></td>
+              <td><code>--dir DIR</code>, <code>--dns NAME</code>, <code>--ip ADDR</code>, <code>--ca-days N</code>, <code>--leaf-days N</code>, <code>--renew-leaf</code>, <code>--force</code></td>
+              <td>Creates a clinic CA, a server certificate and token files. <code>--renew-leaf</code> renews only the server certificate, so headsets keep trusting the same CA.</td>
             </tr>
             <tr>
               <td><code>opencloudxr replay</code></td>
@@ -372,7 +423,7 @@ chmod 600 ./opencloudxr.token
             </tr>
             <tr>
               <td><code>opencloudxr bench</code></td>
-              <td><code>--raster 1680|1792|2048|2176</code>, <code>--bitrate 24</code>, <code>--frames 180</code>, <code>--json</code>, <code>--markdown</code></td>
+              <td><code>--raster 1680|1792|2048|2176</code>, <code>--bitrate 24</code>, <code>--frames 180</code>, <code>--scene world.cxrscene</code>, <code>--lod-error-px 0..8</code>, <code>--runs N</code>, <code>--compare baseline.json</code>, <code>--max-regression-pct 15</code>, <code>--json</code>, <code>--markdown</code></td>
               <td>Runs a 4-second Apple Silicon hardware scorecard measuring Metal PBR + dual VideoToolbox <code>hevc.rtvc</code> 90 Hz throughput/latency, 48 kHz binaural audio headroom, and zero-alloc Q72 wire codecs.</td>
             </tr>
             <tr>
@@ -406,6 +457,14 @@ chmod 600 ./opencloudxr.token
           <p>
             Shared 5 GHz Wi-Fi works for testing (83–89 Hz verified), but for zero-stall production streaming use
             a <strong>dedicated 6 GHz / Wi-Fi 6E access point</strong> wired to your Mac via Ethernet.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Weak Wi-Fi: use the USB cable</h3>
+          <p>
+            <code>tools/usblink/usblink.sh</code> in the source carries the stream over the cable. Setup is in the
+            <a href="https://github.com/simnova/open-cloudxr#weak-wi-fi-stream-over-the-usb-cable">README</a>.
+            <code>node tools/latency/latency.mjs</code> shows where the delay comes from.
           </p>
         </div>
         <div class="card">

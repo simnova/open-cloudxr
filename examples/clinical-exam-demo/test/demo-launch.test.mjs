@@ -357,6 +357,7 @@ test("non-record: clinic+viewer, SIGINT stops clinic (130), removes own reverse 
   const clinicCall = h.calls.spawn.find((c) => c.args[0] === "start-clinic.mjs");
   assert.deepEqual(clinicCall.args, ["start-clinic.mjs", "--rounds"]);
   assert.equal(clinicCall.opts.env.CLINIC_RASTER, "2176");
+  assert.equal(clinicCall.opts.env.CLINIC_FOVEATION, undefined, "only recording turns the warp off");
 });
 
 test("ANDROID_SERIAL selects among multiple ready devices", async () => {
@@ -408,6 +409,8 @@ test("record: viewer -> unique idle -> runner (base+extras), exit 0, own mapping
     tabs: (n) => (n === 1 ? [] : [VIEWER_TAB]),
   });
   const code = await main(["--record", "--out", "ev1"], h.deps);
+  const recordedClinic = h.calls.spawn.find((c) => c.args[0] === "start-clinic.mjs");
+  assert.equal(recordedClinic.opts.env.CLINIC_FOVEATION, "off", "the recorder needs an unwarped stream");
   assert.equal(code, 0);
   assert.deepEqual(h.spawnedScripts(), [
     "start-clinic.mjs", "quest-viewer.mjs", "test/quest-voice-e2e.mjs",

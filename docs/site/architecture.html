@@ -55,7 +55,7 @@
         Every layer of <code>opencloudxr</code> is designed around one invariant: sustain deterministic
         <strong>90 Hz stereo frames</strong> without queuing stale poses or dropping into software fallbacks.
         The controller, HTTP/3 transport, and WebXR viewer are 100% OS-agnostic — macOS Apple Silicon is the
-        first production encoder backend, with Windows and Linux GPU backends planned next.
+        first production encoder backend. The Windows and Linux ffmpeg backend is experimental and not yet verified on GPU hardware.
       </p>
 
       <!-- DIAGRAM 1: Interactive End-to-End Pipeline -->
@@ -447,7 +447,8 @@
       <h3>6.2 Endurance &amp; WebXR Stereo Cadence</h3>
       <p>
         Measured on physical Apple M1 Max + Meta Quest 3 (<code>1792×1792/eye</code>, <code>15 Mbps/eye</code>,
-        shared 5 GHz Wi-Fi).
+        shared 5 GHz Wi-Fi). These runs predate the browser-scene changes in
+        <a href="#browser-delay">6.3</a>.
       </p>
       <div class="table-wrap">
         <table>
@@ -530,7 +531,52 @@
         </table>
       </div>
 
-      <h3>6.3 Multi-Raster Apple M1 Max Hardware Scorecard (<code>opencloudxr bench --bitrate 24</code>)</h3>
+      <h3 id="browser-delay">6.3 Delay in Browser Scenes (<code>serve --url</code>)</h3>
+      <p>
+        The clinical exam scene with <code>ocxrHostHz=72</code>, M1 Max to Quest 3, 30 December 2026. It is drawn at
+        2176&times;2176 per eye and encoded at 1792&times;1792. Every run showed 70 to 72 pictures a second. The
+        headset lay still and unworn, and runs were about 15 seconds.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Link and display</th>
+              <th class="num">Pose to draw, median</th>
+              <th class="num">95th percentile</th>
+              <th class="num">Before these changes</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>USB cable, 90 Hz (default)</td>
+              <td class="num"><strong>46 ms</strong></td>
+              <td class="num">57 ms</td>
+              <td class="num">57 to 59 / 70 to 71 ms</td>
+            </tr>
+            <tr>
+              <td>USB cable, <code>displayHz=120</code></td>
+              <td class="num"><strong>43 ms</strong></td>
+              <td class="num">53 ms</td>
+              <td class="num">not measured</td>
+            </tr>
+            <tr>
+              <td>Shared Wi-Fi, 90 Hz</td>
+              <td class="num"><strong>55 ms</strong></td>
+              <td class="num">86 to 89 ms</td>
+              <td class="num">67 / 89 to 95 ms</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <ul>
+        <li><strong>Head movement:</strong> the page draws when a head pose arrives and skips the poses between.</li>
+        <li><strong>Encoding:</strong> the Mac warps each picture so the centre keeps its detail and there are fewer pixels to encode. Detail in the headset's outer sevenths fell by 6% to 15%.</li>
+        <li><strong>Small text:</strong> the headset draws a larger layer and sharpens it. On a test chart, fine text kept 48% of its contrast, up from 27%.</li>
+        <li><strong>Pacing:</strong> pictures arrive less evenly than before, with about 2 gaps over 25 ms a second at 90 Hz over USB and 4 at 120 Hz.</li>
+      </ul>
+
+      <h3>6.4 Multi-Raster Apple M1 Max Hardware Scorecard (<code>opencloudxr bench --bitrate 24</code>)</h3>
       <div class="table-wrap">
         <table>
           <thead>
