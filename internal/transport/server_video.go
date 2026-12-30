@@ -143,6 +143,36 @@ func newAimdState(s *Server) *aimdState {
 	return st
 }
 
+const (
+	// backlogBackoffMs is how long the bitrate keeps falling after a backlog that
+	// came back.
+	backlogBackoffMs = 1000
+	// backlogQuietMs without a dropped backlog ends a congested stretch.
+	backlogQuietMs = 2000
+	// backlogOneStallMs of drops can still be one Wi-Fi stall on a fast link.
+	backlogOneStallMs = 500
+)
+
+// backlogTracker tells a link too slow for the encoder from one that stalled once.
+type backlogTracker struct{ first, last int64 }
+
+// again notes a dropped backlog and reports whether the link keeps producing them.
+func (b *backlogTracker) again(nowMs int64) bool {
+	if b.last == 0 || nowMs-b.last > backlogQuietMs {
+		b.first = nowMs
+	}
+	b.last = nowMs
+	return nowMs-b.first > backlogOneStallMs
+}
+
+// backlogHolds reports whether the link keeps dropping backlogs, so it carries less
+// than the encoder makes. One 10 Hz step lowers the rate by only 1.5%, so the
+// controller has to keep lowering it for a while.
+func (s *Server) backlogHolds(nowMs float64) bool {
+	at := s.backlogMs.Load()
+	return at > 0 && nowMs-float64(at) < backlogBackoffMs
+}
+
 func (s *Server) aimdLoop() {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -211,6 +241,7 @@ func (s *Server) aimdTick(st *aimdState, nowMs float64) (uint32, bool, bool) {
 		// belong to the previous link. (A drop on the new link before this
 		// first tick is ignored too; later ones count.)
 		netDrop = false
+		s.backlogMs.Store(0)
 		st.cleanTicks = delayGlideDropTicks
 		// Nor may its congested bitrate. The no-feedback rate and the
 		// controller both start at the operator ceiling (the controller's
@@ -274,7 +305,7 @@ func (s *Server) aimdTick(st *aimdState, nowMs float64) (uint32, bool, bool) {
 			}
 		}
 		loss := fbLoss&(controller.LossDecoderError|controller.LossIncompleteAU) != 0 ||
-			netDrop
+			netDrop || s.backlogHolds(nowMs)
 		// Mirror the controller's own backoff predicate (loss or
 		// queuing age > 16 ms) for the read-only Wi-Fi badge.
 		aimdBackoff = loss || congestionAgeMs > 16
@@ -580,6 +611,7 @@ func (s *Server) pairSendLoop() {
 	// channel for this eye is nearly full (>= 14 frames = >155 ms stale),
 	// fast-forward to the newest frame. Normal 30-105 ms Wi-Fi TXOP/DTIM
 	// bursts queue 3-10 frames and drain smoothly without breaking HEVC DPB.
+	var backlogs backlogTracker
 	drainSevere := func(eye int, f encoder.EncodedFrame) (encoder.EncodedFrame, bool) {
 		if len(s.sendCh[eye]) < 14 {
 			return f, false
@@ -597,6 +629,10 @@ func (s *Server) pairSendLoop() {
 	drained:
 		if skipped > 0 && !f.IsKey {
 			s.countDrop(eye, dropCauseQueue, uint64(skipped+1))
+			s.netDrops[eye].Add(uint64(skipped + 1))
+			if now := time.Since(s.start).Milliseconds(); backlogs.again(now) {
+				s.backlogMs.Store(now)
+			}
 			s.markEyeNeedsIDR(eye)
 			return f, true
 		}

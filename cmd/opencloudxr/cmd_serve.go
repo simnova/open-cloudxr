@@ -748,7 +748,12 @@ func runURLBridgeLoop(ctx context.Context, srv *transport.Server, bridge *urlbri
 	const (
 		targetPeriod    = time.Second / 90
 		minPoseInterval = 8500 * time.Microsecond
-		fallbackPeriod  = 18000 * time.Microsecond
+		// Without a new pose, the last one is drawn again. A late pose still gets
+		// its own picture, so an early repeat is one picture more than the headset
+		// shows, and it waits in the headset's queue. Wait well past normal jitter
+		// first, then keep the scene moving for as long as the poses stay away.
+		latePose       = 36 * time.Millisecond
+		fallbackPeriod = 18 * time.Millisecond
 	)
 	start := time.Now()
 	var pairID uint64
@@ -775,6 +780,7 @@ func runURLBridgeLoop(ctx context.Context, srv *transport.Server, bridge *urlbri
 		}
 
 		wait := time.Until(nextTick)
+		quiet := fallbackPeriod
 		if wait > 0 {
 			timer := time.NewTimer(wait)
 			select {
@@ -782,6 +788,7 @@ func runURLBridgeLoop(ctx context.Context, srv *transport.Server, bridge *urlbri
 				timer.Stop()
 				return
 			case <-poseCh:
+				quiet = latePose
 				if !lastSubmit.IsZero() {
 					if rem := minPoseInterval - time.Since(lastSubmit); rem > 0 {
 						timer.Stop()
@@ -811,7 +818,7 @@ func runURLBridgeLoop(ctx context.Context, srv *transport.Server, bridge *urlbri
 		scene := srv.DemoSceneParams(float32(elapsed.Seconds()))
 		link.note(bridge.PushPose(pairID, uint32(pairID), lC2W, lProj, rC2W, rProj, &scene.Hands))
 		if srv.PosesReceived() > 0 {
-			nextTick = now.Add(fallbackPeriod)
+			nextTick = now.Add(quiet)
 		} else {
 			nextTick = nextTick.Add(targetPeriod)
 			if now.After(nextTick.Add(2 * targetPeriod)) {
