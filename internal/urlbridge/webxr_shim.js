@@ -10,6 +10,11 @@
   const WS_URL = cfg.wsUrl || 'ws://127.0.0.1:8080/api/url-bridge';
   const EYE_W = Number(cfg.eyeW) || 1792;
   const EYE_H = Number(cfg.eyeH) || 1792;
+  // Encoded size per eye. With FOV_K > 0 the page's picture is warped to it: the
+  // centre keeps its detail and the edges give theirs up. The viewer undoes the warp.
+  const ENC_W = Number(cfg.encW) || EYE_W;
+  const ENC_H = Number(cfg.encH) || EYE_H;
+  const FOV_K = Number(cfg.fovK) || 0;
   const BITRATE_BPS = Number(cfg.bitrateBps) || 35_000_000;
   // Long 60 s safety GOP (matches dualvt_darwin.m) so steady-state WebXR scenes
   // never suffer a rhythmic 3-second metronome IDR spike; recovery IDRs remain instant.
@@ -523,8 +528,8 @@
   let hapticSeq = 0;
   const baseEncCfg = {
     codec: 'hvc1.1.6.L153.B0',
-    width: EYE_W,
-    height: EYE_H,
+    width: ENC_W,
+    height: ENC_H,
     bitrate: BITRATE_BPS,
     framerate: 90,
     hardwareAcceleration: 'prefer-hardware',
@@ -620,7 +625,7 @@
       pendingKey[eye] = true;
       frameCounters[eye] = 0;
     }
-    console.log('[opencloudxr-urlbridge] Dual hardware HEVC VideoEncoders ready:', EYE_W + 'x' + EYE_H, (BITRATE_BPS / 1e6).toFixed(0) + ' Mbps/eye');
+    console.log('[opencloudxr-urlbridge] Dual hardware HEVC VideoEncoders ready:', ENC_W + 'x' + ENC_H, (BITRATE_BPS / 1e6).toFixed(0) + ' Mbps/eye');
   }
 
   function ensureDRSCanvas() {
@@ -635,6 +640,97 @@
       }
     }
     return drsCanvas;
+  }
+
+  // Same warp as internal/encoder's foveated_bgra_nv12.metal. Where the encoder keeps
+  // the page's pixels it sharpens, to make up for the resampling; towards the edges,
+  // where several page pixels share one, it averages them so that they do not shimmer.
+  const WARP_VS = `#version 300 es
+    in vec2 p; out vec2 v;
+    void main() { v = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }`;
+  const WARP_FS = `#version 300 es
+    precision highp float;
+    in vec2 v; out vec4 color;
+    uniform sampler2D t;
+    uniform vec2 uPage;   // page canvas size in pixels
+    uniform vec2 uEye;    // drawn size of one eye in pixels
+    uniform vec2 uEnc;    // encoded size of one eye in pixels
+    uniform float uK;
+    void main() {
+      float eye = step(0.5, v.x);
+      vec2 d = vec2(v.x * 2.0 - eye, 1.0 - v.y) - 0.5;
+      vec2 e = abs(d) * 2.0;
+      vec2 den = 1.0 + uK - uK * e;
+      vec2 at = (0.5 + sign(d) * 0.5 * e / den) * uEye;
+      vec2 perPixel = uEye / uEnc * (1.0 + uK) / (den * den);
+      vec2 lo = vec2(eye * uEye.x + 0.5, 0.5), hi = lo + uEye - 1.0;
+      at.x += eye * uEye.x;
+      vec3 c = texture(t, clamp(at, lo, hi) / uPage).rgb;
+      vec3 l = texture(t, clamp(at - vec2(1.0, 0.0), lo, hi) / uPage).rgb;
+      vec3 r = texture(t, clamp(at + vec2(1.0, 0.0), lo, hi) / uPage).rgb;
+      vec3 a = texture(t, clamp(at - vec2(0.0, 1.0), lo, hi) / uPage).rgb;
+      vec3 b = texture(t, clamp(at + vec2(0.0, 1.0), lo, hi) / uPage).rgb;
+      vec3 mn = min(c, min(min(l, r), min(a, b))), mx = max(c, max(max(l, r), max(a, b)));
+      vec3 sharpen = -0.2 * sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+      vec3 w = mix(sharpen, vec3(0.15), clamp((max(perPixel.x, perPixel.y) - 1.0) * 1.4, 0.0, 1.0));
+      color = vec4(clamp((c + (l + r + a + b) * w) / (1.0 + 4.0 * w), 0.0, 1.0), 1.0);
+    }`;
+  let warp = null;
+  let warpFailed = false;
+
+  // The viewer expects a warped picture, so without the warp nothing is sent.
+  function warpFailure(reason) {
+    warpFailed = true;
+    console.error('[opencloudxr-urlbridge] no picture, the warp failed:', reason);
+    return null;
+  }
+
+  function ensureWarp() {
+    if (warpFailed || (warp && !warp.gl.isContextLost())) return warp;
+    warp = null;
+    const canvas = document.createElement('canvas');
+    canvas.width = ENC_W * 2;
+    canvas.height = ENC_H;
+    const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance' });
+    if (!gl) return warpFailure('no WebGL2');
+    const program = gl.createProgram();
+    for (const [type, src] of [[gl.VERTEX_SHADER, WARP_VS], [gl.FRAGMENT_SHADER, WARP_FS]]) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, src);
+      gl.compileShader(shader);
+      gl.attachShader(program, shader);
+    }
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      return warpFailure(gl.getProgramInfoLog(program));
+    }
+    gl.useProgram(program);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const p = gl.getAttribLocation(program, 'p');
+    gl.enableVertexAttribArray(p);
+    gl.vertexAttribPointer(p, 2, gl.FLOAT, false, 0, 0);
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.viewport(0, 0, ENC_W * 2, ENC_H);
+    gl.uniform2f(gl.getUniformLocation(program, 'uEnc'), ENC_W, ENC_H);
+    gl.uniform1f(gl.getUniformLocation(program, 'uK'), FOV_K);
+    warp = { canvas, gl, uPage: gl.getUniformLocation(program, 'uPage'), uEye: gl.getUniformLocation(program, 'uEye') };
+    return warp;
+  }
+
+  function warpForEncoder(page) {
+    const w = ensureWarp();
+    if (!w) return null;
+    const { gl } = w;
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, page);
+    gl.uniform2f(w.uPage, page.width, page.height);
+    gl.uniform2f(w.uEye, renderW, renderH);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    return w.canvas;
   }
 
   function captureAndEncodeStereo(pairID, overrideRenderMs) {
@@ -655,7 +751,10 @@
     }
 
     let encSource = srcCanvas;
-    if (renderScalePct !== 100 || srcCanvas.width !== EYE_W * 2 || srcCanvas.height !== EYE_H) {
+    if (FOV_K > 0) {
+      encSource = warpForEncoder(srcCanvas);
+      if (!encSource) return;
+    } else if (renderScalePct !== 100 || srcCanvas.width !== EYE_W * 2 || srcCanvas.height !== EYE_H) {
       const dst = ensureDRSCanvas();
       if (!drsCtx) return;
       drsCtx.drawImage(srcCanvas, 0, 0, renderW * 2, renderH, 0, 0, EYE_W * 2, EYE_H);
@@ -685,11 +784,11 @@
       pendingKey[eye] = false;
       frameCounters[eye]++;
       // Zero-copy GPU VideoFrame directly at 100% scale, or bilinear-blitted fixed
-      // EYE_W*2 x EYE_H canvas during live DRS (zero VideoEncoder reconfigure/IDR).
+      // canvas during live DRS (zero VideoEncoder reconfigure/IDR).
       const vf = new VideoFrame(encSource, {
         timestamp: ts,
         duration: 11111,
-        visibleRect: { x: eye * EYE_W, y: 0, width: EYE_W, height: EYE_H },
+        visibleRect: { x: eye * ENC_W, y: 0, width: ENC_W, height: ENC_H },
       });
       try {
         encoders[eye].encode(vf, { keyFrame: isKey });

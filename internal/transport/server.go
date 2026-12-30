@@ -77,6 +77,10 @@ type ServerConfig struct {
 }
 
 // StatusSnapshot is served at GET /api/status for the WebXR viewer and tooling.
+// FovK is the strength of the fixed centre-weighted warp: the centre of the picture
+// gets 1+FovK encoded pixels for each one it would get from a flat picture.
+const FovK = 0.40
+
 type StatusSnapshot struct {
 	Version          string    `json:"version"`
 	CertHash         string    `json:"certHash"` // empty in CA mode (no pin advertised); the token is never included here
@@ -386,7 +390,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		// Analytical Möbius ray-gen (Tier 1 fixed k=0.40): 1.40x linear / 1.96x foveal
 		// pixel area with zero extra GPU pass and exact fp32 WebGL2 unwarp on Quest 3.
 		initFovTier = controller.FovTierAdaptiveFixed
-		initFovK = 0.40
+		initFovK = FovK
 	}
 
 	// Clinical privacy (--no-trace): leave s.trace nil so no 6-DoF ring,

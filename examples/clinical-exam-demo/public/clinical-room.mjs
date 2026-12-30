@@ -946,13 +946,13 @@ export function createRoom(scene) {
     new THREE.PlaneGeometry(0.62, 0.465),
     track(new THREE.MeshStandardMaterial({ map: boardTex, roughness: 0.35 })),
   );
-  boardMesh.position.set(-2.16, 1.60, -3.19);
+  boardMesh.position.set(-2.21, 1.60, -3.19);
   scene.add(boardMesh);
-  boxAt(B.arch, 0.68, 0.525, 0.02, -2.16, 1.60, -3.205, 0x8a97a0);
-  boxAt(B.arch, 0.50, 0.03, 0.06, -2.16, 1.34, -3.16, 0xb9c4ca); // marker tray
-  boxAt(B.plastic, 0.10, 0.015, 0.015, -2.26, 1.36, -3.16, 0x2b3a44);
-  boxAt(B.plastic, 0.10, 0.015, 0.015, -2.12, 1.36, -3.16, 0xb3402e);
-  rboxAt(B.plastic, 0.09, 0.03, 0.05, 0.01, -2.00, 1.365, -3.16, 0x3a3f45); // eraser
+  boxAt(B.arch, 0.68, 0.525, 0.02, -2.21, 1.60, -3.205, 0x8a97a0);
+  boxAt(B.arch, 0.50, 0.03, 0.06, -2.21, 1.34, -3.16, 0xb9c4ca); // marker tray
+  boxAt(B.plastic, 0.10, 0.015, 0.015, -2.31, 1.36, -3.16, 0x2b3a44);
+  boxAt(B.plastic, 0.10, 0.015, 0.015, -2.17, 1.36, -3.16, 0xb3402e);
+  rboxAt(B.plastic, 0.09, 0.03, 0.05, 0.01, -2.05, 1.365, -3.16, 0x3a3f45); // eraser
   const hygTex = track(canvasTexture(hygieneCanvas()));
   const hygMesh = new THREE.Mesh(
     new THREE.PlaneGeometry(0.30, 0.394),

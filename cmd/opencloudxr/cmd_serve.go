@@ -310,15 +310,16 @@ func runServe(args []string) error {
 		spatialAudio = audio.NewSpatialEngine(*audioLoopback)
 	}
 
-	if *targetURL != "" {
-		// External WebXR URLs render uniform rectilinear stereo eyes in host Chromium.
-		fovMode = "off"
-	}
 	// Ratchet #22: foveated 1792 raster still shades 1792x1792 4x MSAA HDR.
-	// NV12/HEVC and the Q72S header shrink to 1536x1536. URL mode stays matched.
+	// NV12/HEVC and the Q72S header shrink to 1536x1536.
 	foveatedEncode := *targetURL == "" && *scenePath != "" && fovMode != "off" && encRaster == encoder.Raster1792x1792
 	if foveatedEncode {
 		encW, encH = encoder.FoveatedEncodeWH, encoder.FoveatedEncodeWH
+	}
+	var urlFovK float64
+	if *targetURL != "" && fovMode != "off" {
+		urlFovK = transport.FovK
+		encW, encH = urlbridge.FoveatedEncodeSize(renderW), urlbridge.FoveatedEncodeSize(renderH)
 	}
 	if *targetURL != "" {
 		// IS-82: optional persistent asset cache (--asset-cache* flags or
@@ -328,8 +329,11 @@ func runServe(args []string) error {
 		bridge, err = urlbridge.New(urlbridge.Config{
 			TargetURL:         *targetURL,
 			ChromeBin:         *chromeBin,
-			EyeWidth:          encW,
-			EyeHeight:         encH,
+			EyeWidth:          renderW,
+			EyeHeight:         renderH,
+			EncodeWidth:       encW,
+			EncodeHeight:      encH,
+			FovK:              urlFovK,
 			BitrateMbpsPerEye: *bitrate,
 			Visible:           *visibleChrome,
 			AutoEnterVR:       *autoEnterVR,
@@ -695,7 +699,7 @@ func runServe(args []string) error {
 	}
 	switch {
 	case bridge != nil:
-		fmt.Printf("  External WebXR:    %s (%dx%d/eye @ 90 Hz, %d Mbps/eye via host GPU)\n", *targetURL, encW, encH, *bitrate)
+		fmt.Printf("  External WebXR:    %s (render %dx%d encode %dx%d/eye @ 90 Hz, %d Mbps/eye via host GPU)\n", *targetURL, renderW, renderH, encW, encH, *bitrate)
 		if assetCache != nil {
 			fmt.Printf("  Asset cache:       %s (%d MiB cap, %d assets cached)\n", assetCache.Dir(), assetCache.MaxBytes()>>20, assetCache.Len())
 		}
