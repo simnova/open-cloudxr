@@ -210,6 +210,82 @@ test('inputsourceschange fires on first activation, then select*/squeeze* edges'
   assert.equal(swap[0].ev.added[0].hand !== null, true);
 });
 
+test('held trigger and grip get selectend/squeezeend before removal on dropout', async () => {
+  const session = await createSession();
+  const events = [];
+  for (const t of ['inputsourceschange', 'selectstart', 'select', 'selectend', 'squeezestart', 'squeeze', 'squeezeend']) {
+    session.addEventListener(t, (ev) => events.push({ type: t, ev }));
+  }
+
+  await step(session, [{ mode: 1, trigger: 1, squeeze: 1 }, { mode: 1 }]);
+  assert.deepEqual(events.map((e) => e.type), ['inputsourceschange', 'selectstart', 'squeezestart']);
+
+  events.length = 0;
+  await step(session, [{ mode: 0 }, { mode: 1 }]);
+  assert.deepEqual(events.map((e) => e.type), ['selectend', 'squeezeend', 'inputsourceschange'],
+    'releases must precede the inputsourceschange that removes the source');
+  const removed = events[2].ev.removed;
+  assert.equal(removed.length, 1);
+  assert.equal(events[0].ev.inputSource, removed[0]);
+  assert.equal(events[1].ev.inputSource, removed[0]);
+  assert.equal(events.filter((e) => e.type === 'select').length, 0, 'dropout is cancelled: no select');
+  assert.equal(events.filter((e) => e.type === 'squeeze').length, 0, 'dropout is cancelled: no squeeze');
+
+  // Exactly once: staying disconnected must not re-fire the releases.
+  events.length = 0;
+  await step(session, [{ mode: 0 }, { mode: 1 }]);
+  assert.deepEqual(events.map((e) => e.type), []);
+});
+
+test('controller -> hand switch releases before removal, starts after', async () => {
+  const session = await createSession();
+  const events = [];
+  for (const t of ['inputsourceschange', 'selectstart', 'select', 'selectend', 'squeezestart', 'squeeze', 'squeezeend']) {
+    session.addEventListener(t, (ev) => events.push({ type: t, ev }));
+  }
+
+  await step(session, [{ mode: 1, trigger: 1 }, { mode: 0 }]);
+  assert.deepEqual(events.map((e) => e.type), ['inputsourceschange', 'selectstart']);
+
+  events.length = 0;
+  await step(session, [{ mode: 2, trigger: 1 }, { mode: 0 }]);
+  assert.deepEqual(events.map((e) => e.type), ['selectend', 'inputsourceschange', 'selectstart']);
+  const change = events[1].ev;
+  assert.equal(change.removed.length, 1);
+  assert.equal(change.added.length, 1);
+  assert.equal(events[0].ev.inputSource, change.removed[0]);
+  assert.equal(events[2].ev.inputSource, change.added[0]);
+
+  // A normal release on the new hand still fires selectend + select.
+  events.length = 0;
+  await step(session, [{ mode: 2 }, { mode: 0 }]);
+  assert.deepEqual(events.map((e) => e.type), ['selectend', 'select']);
+});
+
+test('dropping one hand does not release a button held on the other', async () => {
+  const session = await createSession();
+  const events = [];
+  for (const t of ['inputsourceschange', 'selectstart', 'select', 'selectend', 'squeezestart', 'squeeze', 'squeezeend']) {
+    session.addEventListener(t, (ev) => events.push({ type: t, ev }));
+  }
+
+  await step(session, [{ mode: 1, trigger: 1 }, { mode: 1, trigger: 1, squeeze: 1 }]);
+  const rightSource = session.inputSources[1];
+  assert.ok(rightSource);
+
+  events.length = 0;
+  await step(session, [{ mode: 0 }, { mode: 1, trigger: 1, squeeze: 1 }]);
+  assert.deepEqual(events.map((e) => e.type), ['selectend', 'inputsourceschange']);
+  assert.equal(events[0].ev.inputSource, events[1].ev.removed[0]);
+  assert.notEqual(events[0].ev.inputSource, rightSource);
+
+  // The right hand is still tracked as held and releases normally.
+  events.length = 0;
+  await step(session, [{ mode: 0 }, { mode: 1 }]);
+  assert.deepEqual(events.map((e) => e.type), ['selectend', 'select', 'squeezeend', 'squeeze']);
+  assert.equal(events[0].ev.inputSource, rightSource);
+});
+
 test('oninputsourceschange handler property also receives the event', async () => {
   const session = await createSession();
   let got = null;

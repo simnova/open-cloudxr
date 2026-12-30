@@ -1162,6 +1162,27 @@
       // Sync stable gamepad axes/buttons in place before rAF callbacks read cached refs
       for (let i = 0; i < 2; i++) this._inputs[i]._syncGamepad();
 
+      // Release held buttons before announcing a removal: consumers such as
+      // three.js drop the source's slot on inputsourceschange and then ignore
+      // its events, so a later selectend/squeezeend would be lost and a held
+      // object would stay grabbed. A dropout is a cancelled action, so no
+      // select/squeeze follows. Clearing prev* here lets a still-pressed new
+      // source (controller<->hand switch) fire selectstart after the change.
+      for (let i = 0; i < 2; i++) {
+        const removedSrc = this._announcedInputs[i];
+        if (!removedSrc) continue;
+        const mode = state.hands[i].mode | 0;
+        if (mode !== 0 && mode === this._announcedModes[i]) continue;
+        if (state.prevTrigger[i]) {
+          state.prevTrigger[i] = false;
+          this._fireXR('selectend', frame, removedSrc);
+        }
+        if (state.prevSqueeze[i]) {
+          state.prevSqueeze[i] = false;
+          this._fireXR('squeezeend', frame, removedSrc);
+        }
+      }
+
       // Announce connected/disconnected controllers and hands. Three.js
       // XRControllerModelFactory and A-Frame attach their models from this event,
       // so it must fire on the first active Q72I input, not only on later changes.
