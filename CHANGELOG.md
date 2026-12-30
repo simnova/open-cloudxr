@@ -27,6 +27,7 @@ All notable changes to `opencloudxr` are documented here. The format follows
   bounded by projected pixel error and shared by both eyes. Off by default.
 - Opt-in geometry LOD keeps open mesh boundaries, including edges shared by two draws, at their original positions so simplification cannot open a cross-draw gap.
 - `bench --scene` reports GPU wall time per pair (the two eyes overlap) and submitted triangles.
+- Metal scene sharpening covers the whole picture. It skipped the edge pixels of every 16x16 block, leaving a faint grid of softer lines across fine detail.
 - Per-stage GPU timestamps for scene profiling (`TestSceneStageProfile`).
 - `doctor` no longer calls a `.part` file that a running `serve --url`/`prefetch` download still owns a leftover that is safe to delete. Locked (or lock-unprovable) temporary files are reported separately as in use by a running download and excluded from the orphan count; only provably unlocked leftovers warn as orphaned.
 

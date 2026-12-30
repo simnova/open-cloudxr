@@ -562,11 +562,15 @@ kernel void resolve_hdr_to_nv12(texture2d<float, access::sample> srcHDR    [[tex
     if (inBounds) {
         float yf = dot(rgb255, K_Y);
         float casK = u.center.z;
-        if (casK > 0.001f && lid.x > 0u && lid.x < 15u && lid.y > 0u && lid.y < 15u) {
-            float yn = float(tileY[lid.y - 1u][lid.x]);
-            float ys = float(tileY[lid.y + 1u][lid.x]);
-            float yw = float(tileY[lid.y][lid.x - 1u]);
-            float ye = float(tileY[lid.y][lid.x + 1u]);
+        if (casK > 0.001f) {
+            // Neighbors past the threadgroup or image edge are not in tileY, so
+            // the opposite neighbor stands in for them.
+            bool hasN = lid.y > 0u, hasW = lid.x > 0u;
+            bool hasS = lid.y < 15u && gid.y + 1u < H, hasE = lid.x < 15u && gid.x + 1u < W;
+            float yn = float(tileY[hasN ? lid.y - 1u : lid.y + 1u][lid.x]);
+            float ys = float(tileY[hasS ? lid.y + 1u : lid.y - 1u][lid.x]);
+            float yw = float(tileY[lid.y][hasW ? lid.x - 1u : lid.x + 1u]);
+            float ye = float(tileY[lid.y][hasE ? lid.x + 1u : lid.x - 1u]);
             float mn = min(min(min(yn, ys), min(yw, ye)), yf);
             float mx = max(max(max(yn, ys), max(yw, ye)), yf);
             float amp = clamp(min(mn, 255.0f - mx) / max(mx, 1.0f), 0.0f, 1.0f);
