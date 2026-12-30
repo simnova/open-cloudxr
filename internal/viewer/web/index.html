@@ -95,6 +95,7 @@ const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const authToken = params.get('token') || '';
 let certCaTrusted = false;
+let browserScene = false;
 if (params.get('wt')) $('url').value = params.get('wt');
 if (params.get('hash')) $('hash').value = params.get('hash');
 if (params.get('mode') === 'noxr' || params.get('mode') === 'xr') $('mode').value = params.get('mode');
@@ -125,6 +126,7 @@ const syncStatus = () => {
     // on TLS pin mismatch. (Q72Viewer.start() re-checks again before WebTransport.)
     $('hash').value = s.certHash;
   }
+  browserScene = s.browserScene === true;
   if (!params.get('wt') && s.webtransportURL) $('url').value = s.webtransportURL;
   if (fovOverride === null && typeof s.foveationK === 'number') {
     window.__q72Fov = { cx: 0.5, cy: 0.5, kx: s.foveationK, ky: s.foveationK };
@@ -238,6 +240,7 @@ $('start').onclick = () => {
       caTrusted: certCaTrusted,
       token: authToken,
       overscan: parseFloat($('os').value),
+      browserScene,
       mode,
       turnMode: $('turnMode').value,
       enableAudio,

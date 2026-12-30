@@ -675,7 +675,20 @@ export function resolveLayerScale(opts = {}, search) {
   } catch {
     raw = null;
   }
-  return parseLayerScale(raw) ?? LAYER_SCALE_DEFAULT;
+  // Browser scenes get no sharpening on the Mac, so they use the largest layer.
+  return parseLayerScale(raw) ?? (opts?.browserScene ? LAYER_SCALE_MAX : LAYER_SCALE_DEFAULT);
+}
+
+// Contrast-adaptive sharpening on the headset: ?sharpen=0..0.2 (URL) or
+// opts.sharpen. It undoes the blur of resizing the stream to the layer and the
+// layer to the panel. Browser scenes default to the maximum. Metal scenes default
+// to 0, a single-tap draw, because the Mac sharpens them before the encoder.
+export const SHARPEN_MAX = 0.2;
+export function resolveSharpen(opts = {}, search = globalThis.location?.search) {
+  const raw = opts.sharpen ?? new URLSearchParams(search || "").get("sharpen");
+  if (raw === null || raw === "") return opts.browserScene ? SHARPEN_MAX : 0;
+  const n = Number(raw);
+  return n > 0 ? Math.min(n, SHARPEN_MAX) : 0;
 }
 
 // Ordered projection-layer scaleFactor attempts: the validated request
@@ -716,6 +729,7 @@ export class Q72Viewer {
     if (this.caTrusted) this.certHashHex = "";
     this.overscan = opts.overscan ?? 0.07;
     this.layerScale = resolveLayerScale(opts);
+    this.sharpen = resolveSharpen(opts);
     this.mode = opts.mode ?? "xr"; // 'xr' | 'noxr'
     this.turnMode = opts.turnMode ?? "snap";
     this.enableAudio = opts.enableAudio ?? true;
@@ -2836,10 +2850,10 @@ export class Q72Viewer {
     const vs = `precision highp float;uniform mat3 H;attribute vec2 p;varying vec3 vC;void main(){vC = H * vec3(p, 1.0);gl_Position = vec4(p, 0.0, 1.0);}`;
     // CRITICAL: precision highp float (IEEE fp32) is mandatory on Adreno 740;
     // mediump (fp16) quantizes UVs to ~2px steps across a 2048x2048 eye texture!
-    // Single-tap blit keeps Adreno 740 locked at 90.0 Hz (CAS pre-sharpening
-    // runs on the Mac Metal GPU at <0.2 ms before HEVC encode).
+    // Metal scenes draw with a single tap: their CAS runs on the Mac before the
+    // encoder. With uSharpen > 0 the same filter runs here, on four more taps.
     const fs = `precision highp float;varying vec3 vC;uniform sampler2D t;
-      uniform vec2 uFovCenter;uniform vec2 uFovK;uniform float uFlipY;
+      uniform vec2 uFovCenter;uniform vec2 uFovK;uniform float uFlipY;uniform float uSharpen;uniform vec2 uTexSize;
       vec2 fovFwd1D(vec2 u,vec2 c,vec2 k){vec2 uc=clamp(u,0.,1.);vec2 pos=step(c,uc);
         vec2 span=mix(max(c,vec2(0.00001)),max(1.-c,vec2(0.00001)),pos);
         vec2 s=clamp(abs(uc-c)/span,0.,1.);vec2 e=(1.+k)*s/(1.+k*s);
@@ -2849,7 +2863,14 @@ export class Q72Viewer {
       vec2 cuv=clamp(uv,0.,1.);
       vec2 encUV=fovFwd1D(cuv,uFovCenter,uFovK);
       if(uFlipY>0.5)encUV.y=1.-encUV.y;
-      gl_FragColor=texture2D(t, encUV);}`;
+      vec4 e=texture2D(t, encUV);
+      if(uSharpen>0.){vec2 px=1./uTexSize;
+        vec3 n=texture2D(t,encUV-vec2(0.,px.y)).rgb,s=texture2D(t,encUV+vec2(0.,px.y)).rgb;
+        vec3 w=texture2D(t,encUV-vec2(px.x,0.)).rgb,r=texture2D(t,encUV+vec2(px.x,0.)).rgb;
+        vec3 lo=min(e.rgb,min(min(n,s),min(w,r))),hi=max(e.rgb,max(max(n,s),max(w,r)));
+        vec3 k=-uSharpen*sqrt(clamp(min(lo,1.-hi)/max(hi,vec3(1e-4)),0.,1.));
+        e.rgb=clamp((e.rgb+(n+s+w+r)*k)/(1.+4.*k),0.,1.);}
+      gl_FragColor=e;}`;
     const comp = (t, s) => {
       const o = gl.createShader(t);
       gl.shaderSource(o, s);
@@ -2876,11 +2897,14 @@ export class Q72Viewer {
       uFovCenter: gl.getUniformLocation(pr, "uFovCenter"),
       uFovK: gl.getUniformLocation(pr, "uFovK"),
       uFlipY: gl.getUniformLocation(pr, "uFlipY"),
+      uSharpen: gl.getUniformLocation(pr, "uSharpen"),
+      uTexSize: gl.getUniformLocation(pr, "uTexSize"),
     };
     // Sampler unit is invariant for the whole session: set it once at init
     // (uniforms are per-program state) instead of per eye per frame.
     gl.useProgram(this.rprog);
     gl.uniform1i(this.rloc.t, 0);
+    if (this.sharpen > 0) gl.uniform1f(this.rloc.uSharpen, this.sharpen);
     const quad = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, quad);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
@@ -3638,6 +3662,7 @@ export class Q72Viewer {
         const _fov = (typeof window !== "undefined" && window.__q72Fov) || DEFAULT_FOV;
         if (this.rloc.uFovCenter) gl.uniform2f(this.rloc.uFovCenter, _fov.cx ?? 0.5, _fov.cy ?? 0.5);
         if (this.rloc.uFovK) gl.uniform2f(this.rloc.uFovK, _fov.kx ?? 0, _fov.ky ?? 0);
+        if (this.sharpen > 0) gl.uniform2f(this.rloc.uTexSize, this.texDims[eye][0], this.texDims[eye][1]);
       }
       if (this.rloc.uFlipY)
         gl.uniform1f(this.rloc.uFlipY, this.texTopDown && this.texTopDown[eye] ? 1.0 : 0.0);
@@ -3939,6 +3964,7 @@ export class Q72Viewer {
       layerWidth: this.layerWidth,
       layerHeight: this.layerHeight,
       layerScaleFactor: this.layerScaleFactor,
+      sharpen: this.sharpen,
       texWidth: this.texDims[0][0],
       texHeight: this.texDims[0][1],
       locomotor: this.locomotor
