@@ -60,8 +60,9 @@ export const IV_POLE = {
 
 // Wall dressing (all generic: no values, no findings, no invented results).
 export const WALL_DRESSING = {
-  // "12-LEAD ECG" placard on the right wall above the cart (faces -X).
-  placard: { pos: { x: 2.584, y: 1.72, z: -1.25 }, size: [0.52, 0.26] },
+  // "12-LEAD ECG" placard on the right wall by the cart (faces -X), clear of
+  // the visit-steps card (z -1.93..-1.28).
+  placard: { pos: { x: 2.584, y: 1.72, z: -1.04 }, size: [0.42, 0.21] },
   // Blank medical-gas panel + coiled hose on the FRONT wall (faces +Z).
   gasPanel: { pos: { x: -0.6, y: 1.55, z: -3.185 }, size: [0.5, 0.2] },
   hoseLoop: { pos: { x: -0.6, y: 1.24, z: -3.14 }, r: 0.12 },
@@ -112,7 +113,7 @@ export const SIGHTLINES = [
   { id: "monitor-screen", to: [-1.02, 1.3, -1.3] },
   { id: "mayo-tray", to: [0.22, 0.82, -0.92] },
   { id: "steps-card", to: [2.585, 1.62, -1.6] },
-  { id: "ecg-placard", to: [2.584, 1.72, -1.25] },
+  { id: "ecg-placard", to: [2.584, 1.72, -1.04] },
   { id: "gas-panel", to: [-0.6, 1.55, -3.185] },
 ];
 

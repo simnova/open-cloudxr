@@ -1,4 +1,6 @@
 // Correct the original gown hem and the depth bias at clothing seams.
+import { FrontSide } from "three";
+
 // Gown hem in bind space: everything below this follows the knees.
 const HEM_Y = 0.78;
 // Fraction of near-knee-link weight moved onto the ipsilateral thigh link.
@@ -32,9 +34,14 @@ function polishGarmentMaterials(scene, nameTest) {
     for (const m of mats) {
       if (!m || typeof m !== "object" || !("polygonOffset" in m)) continue;
       // Garment wins where it is coplanar with skin (armholes, collar).
+      // Units only: a slope factor grows without limit on cloth seen edge-on
+      // and pulls the far side of a sleeve through the near side.
       m.polygonOffset = true;
-      m.polygonOffsetFactor = -2;
+      m.polygonOffsetFactor = 0;
       m.polygonOffsetUnits = -2;
+      // The scrub shirt is modelled with its own lining. Drawing the lining's
+      // back faces shows it as torn triangles along the hem.
+      if (/scrub_shirt/.test(o.name)) m.side = FrontSide;
       n++;
     }
   }

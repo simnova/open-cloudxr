@@ -24,8 +24,11 @@ work is G2P + forward only.
 
 from __future__ import annotations
 
+import atexit
 import os
 import random
+import shutil
+import tempfile
 import threading
 from pathlib import Path
 
@@ -233,6 +236,31 @@ def resolve_voices(model_dir: Path | None = None) -> list[str]:
     return found or ["af_heart", "am_adam"]
 
 
+# espeak-ng copies its data path into a 160-byte buffer. A longer path is ignored
+# and the library exits the process, looking for the folder it was built in.
+ESPEAK_PATH_MAX = 159
+
+
+def short_espeak_data_path(path: str) -> str:
+    """Return *path*, or a temporary copy of it when espeak-ng cannot open it.
+
+    A link would not help: phonemizer resolves it back to the long path.
+    """
+    if len(os.fsencode(os.path.realpath(path))) <= ESPEAK_PATH_MAX:
+        return path
+    folder = tempfile.mkdtemp(prefix="ocx-espeak-")
+    atexit.register(shutil.rmtree, folder, ignore_errors=True)
+    return shutil.copytree(path, os.path.join(folder, "data"))
+
+
+def _shorten_espeak_data_path() -> None:
+    import espeakng_loader
+    import misaki.espeak  # noqa: F401  sets the packaged path when imported
+    from phonemizer.backend.espeak.wrapper import EspeakWrapper
+
+    EspeakWrapper.set_data_path(short_espeak_data_path(espeakng_loader.get_data_path()))
+
+
 def _load_once(model_dir: Path):
     global _backend, _backend_dir
     if _backend is not None and _backend_dir == str(model_dir):
@@ -242,6 +270,7 @@ def _load_once(model_dir: Path):
     from mlx_audio.tts.models.kokoro.pipeline import KokoroPipeline
     from mlx_audio.tts.utils import load_model
 
+    _shorten_espeak_data_path()
     model = load_model(str(model_dir))
     pipeline = KokoroPipeline(
         lang_code="a",
