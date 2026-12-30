@@ -252,7 +252,9 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 // streamed live over Wi-Fi to Quest 3 across any scene.
 func (s *Server) InjectPose(pose PoseDatagram) {
 	s.replayPoseActive.Store(true)
-	s.handlePose(s.currentSessGen(), pose)
+	// Replay poses are locally generated in order, never reordered by the
+	// network: skip the stale-seq drop applied to headset datagrams.
+	s.handlePoseInternal(s.currentSessGen(), pose, false)
 }
 
 func (s *Server) handleClientIDRFlag(sessGen uint64, flags uint32) {
@@ -373,9 +375,11 @@ func (s *Server) onDatagram(sess *webtransport.Session, sessGen uint64, dg []byt
 			s.mu.Unlock()
 			return
 		}
-		s.inputsReceived.Add(1)
-		s.latestInput = in
-		s.hasInput = true
+		if !s.hasInput || !seqIsOlder(in.Seq, s.latestInput.Seq) {
+			s.inputsReceived.Add(1)
+			s.latestInput = in
+			s.hasInput = true
+		}
 		s.mu.Unlock()
 		if s.replayPoseActive.Load() {
 			s.handleClientIDRFlag(sessGen, pose.Flags)
@@ -404,9 +408,11 @@ func (s *Server) onDatagram(sess *webtransport.Session, sessGen uint64, dg []byt
 			s.mu.Unlock()
 			return
 		}
-		s.inputsReceived.Add(1)
-		s.latestInput = in
-		s.hasInput = true
+		if !s.hasInput || !seqIsOlder(in.Seq, s.latestInput.Seq) {
+			s.inputsReceived.Add(1)
+			s.latestInput = in
+			s.hasInput = true
+		}
 		s.mu.Unlock()
 
 	case len(dg) == controller.FeedbackSize:
@@ -463,7 +469,40 @@ func (s *Server) poseIDRCooldown() time.Duration {
 	return idrCooldownHealthy
 }
 
+// seqIsOlder reports whether newSeq predates lastSeq in uint32 wrap
+// arithmetic. The viewer increments pose seq by 1 per sample, wrapping from
+// 0xffffffff to 1 (never 0), and input seq follows the same rule, so the
+// signed difference is negative exactly for older sequences — including
+// across the wrap, where seq 1 correctly follows 0xffffffff. Allocation-free.
+func seqIsOlder(newSeq, lastSeq uint32) bool {
+	return int32(newSeq-lastSeq) < 0
+}
+
+// requestIDRLocked records a paired-eye IDR request when the cooldown has
+// elapsed and reports whether OnIDRRequest must be called (after unlocking).
+// The caller must hold s.mu.
+func (s *Server) requestIDRLocked(now time.Time, cooldown time.Duration) bool {
+	if s.cfg.OnIDRRequest == nil || now.Sub(s.lastIDRTime) < cooldown {
+		return false
+	}
+	s.lastIDRTime = now
+	s.eyeNeedsIDR = [2]bool{true, true}
+	s.lossGen[0]++
+	s.lossGen[1]++
+	s.soloCount = [2]uint8{}
+	s.lastSoloIDR = [2]time.Time{}
+	s.drainSendChLocked(0)
+	s.drainSendChLocked(1)
+	return true
+}
+
+// handlePose applies a headset-received pose, dropping sequences older than
+// the newest accepted one in this session (QUIC datagrams can reorder).
 func (s *Server) handlePose(sessGen uint64, pose PoseDatagram) {
+	s.handlePoseInternal(sessGen, pose, true)
+}
+
+func (s *Server) handlePoseInternal(sessGen uint64, pose PoseDatagram, dropStaleSeq bool) {
 	// Drop non-finite poses before any state change: a NaN/Inf in any matrix
 	// float or SampleMs would otherwise poison CaptureLaw permanently and
 	// be recorded in latestPose/the trace. Allocation-free scan.
@@ -487,6 +526,21 @@ func (s *Server) handlePose(sessGen uint64, pose PoseDatagram) {
 		s.mu.Unlock()
 		return
 	}
+	if dropStaleSeq && s.hasPose && seqIsOlder(pose.Seq, s.latestPose.Seq) {
+		// Late/out-of-order datagram: leave latestPose, CaptureLaw, trace
+		// and counters untouched so the next picture is not drawn from an
+		// old head position (or a reversed velocity) for a frame. An IDR
+		// flag on the dropped pose is still honoured, with the existing
+		// cooldown, so a keyframe request is never lost to reordering.
+		if pose.Flags&PoseFlagIDRRequest != 0 {
+			needIDR = s.requestIDRLocked(now, s.poseIDRCooldown())
+		}
+		s.mu.Unlock()
+		if needIDR {
+			s.cfg.OnIDRRequest()
+		}
+		return
+	}
 	n := s.posesReceived.Add(1)
 	s.captureLaw.ObservePose(c2wL, pose.SampleMs, now)
 	s.latestPose = pose
@@ -497,27 +551,9 @@ func (s *Server) handlePose(sessGen uint64, pose PoseDatagram) {
 	// while the initial IDR pair is still in flight across Wi-Fi).
 	if !s.sessFirstPose {
 		s.sessFirstPose = true
-		if s.cfg.OnIDRRequest != nil && now.Sub(s.lastIDRTime) >= 500*time.Millisecond {
-			s.lastIDRTime = now
-			s.eyeNeedsIDR = [2]bool{true, true}
-			s.lossGen[0]++
-			s.lossGen[1]++
-			s.soloCount = [2]uint8{}
-			s.lastSoloIDR = [2]time.Time{}
-			s.drainSendChLocked(0)
-			s.drainSendChLocked(1)
-			needIDR = true
-		}
-	} else if pose.Flags&PoseFlagIDRRequest != 0 && s.cfg.OnIDRRequest != nil && now.Sub(s.lastIDRTime) >= s.poseIDRCooldown() {
-		s.lastIDRTime = now
-		s.eyeNeedsIDR = [2]bool{true, true}
-		s.lossGen[0]++
-		s.lossGen[1]++
-		s.soloCount = [2]uint8{}
-		s.lastSoloIDR = [2]time.Time{}
-		s.drainSendChLocked(0)
-		s.drainSendChLocked(1)
-		needIDR = true
+		needIDR = s.requestIDRLocked(now, 500*time.Millisecond)
+	} else if pose.Flags&PoseFlagIDRRequest != 0 {
+		needIDR = s.requestIDRLocked(now, s.poseIDRCooldown())
 	}
 	var traceSample TraceSample
 	recordTrace := s.trace != nil
