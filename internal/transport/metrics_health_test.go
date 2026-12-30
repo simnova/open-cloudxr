@@ -65,8 +65,12 @@ func setMetricsHealthSummaryState(t *testing.T, srv *Server, sent, dropped [2]ui
 	srv.ltrSessionRecovery.Store(recovery)
 	srv.ltrSessionAck.Store(ack)
 	srv.ltrSessionFallback.Store(fallback)
+	// Status/metrics grade the recent-window drop rate, not the lifetime
+	// counters seeded above; put the window in the state where the two
+	// agree (baseline 0, then the seeded totals).
+	seedServerDropWindow(srv)
 	if congested {
-		srv.wifiHealth.observe(time.Now(), 1_000_000, true)
+		srv.wifiHealth.observe(time.Now(), 1_000_000, true, 0)
 		if got := srv.wifiHealth.get(); got != wifiHealthCongested {
 			t.Fatalf("precondition: WiFiHealth = %q, want congested", got)
 		}
@@ -342,9 +346,12 @@ func TestHealthTierMetricCodePrometheusMapping(t *testing.T) {
 }
 
 // TestMetricsHealthSummaryPrometheusDropRateFormatting verifies
-// opencloudxr_frame_drop_rate is dropped/(sent+dropped) across both eyes,
-// formatted cleanly to six decimals, including the empty and all-dropped
-// edges.
+// opencloudxr_frame_drop_rate is the recent-window dropped/(sent+dropped)
+// across both eyes (seeded into the window by the helper, where it equals
+// the seeded lifetime ratio), formatted cleanly to six decimals, including
+// the empty and all-dropped edges. Non-empty cases hold at least
+// dropWindowMinFrames attempts so the windowed rate is reported rather
+// than gated to 0.
 func TestMetricsHealthSummaryPrometheusDropRateFormatting(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -354,8 +361,8 @@ func TestMetricsHealthSummaryPrometheusDropRateFormatting(t *testing.T) {
 		{"no frames observed", [2]uint64{0, 0}, [2]uint64{0, 0}},
 		{"one percent across eyes", [2]uint64{50, 49}, [2]uint64{1, 0}},
 		{"five percent across eyes", [2]uint64{60, 35}, [2]uint64{3, 2}},
-		{"one third rounds at six decimals", [2]uint64{1, 1}, [2]uint64{1, 0}},
-		{"all dropped", [2]uint64{0, 0}, [2]uint64{7, 3}},
+		{"one third rounds at six decimals", [2]uint64{100, 100}, [2]uint64{100, 0}},
+		{"all dropped", [2]uint64{0, 0}, [2]uint64{700, 300}},
 		{"clean stream", [2]uint64{1234, 876}, [2]uint64{0, 0}},
 	}
 	for _, tc := range tests {
@@ -495,8 +502,8 @@ func TestMetricsHealthSummaryPrometheusHTTPAuthNoTrace(t *testing.T) {
 		if srv.trace != nil {
 			t.Fatalf("precondition: srv.trace non-nil under DisableTrace")
 		}
-		// 10 sent / 10 dropped = 0.333333; fallback 2/(2+2) = 0.5 critical.
-		setMetricsHealthSummaryState(t, srv, [2]uint64{10, 10}, [2]uint64{5, 5}, 2, 0, 2, false)
+		// 200 sent / 100 dropped = 0.333333 windowed; fallback 2/(2+2) = 0.5 critical.
+		setMetricsHealthSummaryState(t, srv, [2]uint64{100, 100}, [2]uint64{50, 50}, 2, 0, 2, false)
 		base := "http://" + srv.HTTPAddr() + "/api/metrics"
 
 		status, body, _ := metricsHealthSummaryGet(t, base, "X-OpenCloudXR-Token", sessionSecret)

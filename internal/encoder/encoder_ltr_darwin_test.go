@@ -244,15 +244,26 @@ func TestLTRKeyframeForgetsEarlierAcks(t *testing.T) {
 		}
 	}
 
+	// Frames are encoded in the background, and an ack counts only once the next
+	// frame has been encoded with it.
+	waitForRecovery := func(what string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for !sess.RequestLTRRecovery(0) {
+			if time.Now().After(deadline) {
+				t.Fatalf("recovery refused %s", what)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+
 	submit(4)
 	old := next("before the key frame")
 	if !sess.AckLTRToken(0, old.LTRToken) {
 		t.Fatal("ack before the key frame refused")
 	}
 	submit(2)
-	if !sess.RequestLTRRecovery(0) {
-		t.Fatal("recovery refused after an ack")
-	}
+	waitForRecovery("after an ack")
 
 	sess.RequestKeyframe()
 	keyPair := pair + 1
@@ -271,7 +282,5 @@ func TestLTRKeyframeForgetsEarlierAcks(t *testing.T) {
 		t.Fatal("ack after the key frame refused")
 	}
 	submit(2)
-	if !sess.RequestLTRRecovery(0) {
-		t.Fatal("recovery refused after a fresh ack")
-	}
+	waitForRecovery("after a fresh ack")
 }

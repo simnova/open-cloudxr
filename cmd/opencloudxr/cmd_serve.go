@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -120,6 +121,23 @@ func advertisedWebTransportURL(ip net.IP, wtAddr string) string {
 		}
 	}
 	return transport.WebTransportURL(ip.String(), port)
+}
+
+// logEncoderStartupReport logs the encoder's StartupReport after a
+// successful encoder.Open so the selected backend is visible to the
+// operator. The synthetic test-double (Linux/Windows) is logged at warning
+// level whatever led to it, so serve --test-pattern never silently runs on
+// it; so is a backend used because a better one was rejected. Any other
+// report is informational. An empty report logs nothing.
+func logEncoderStartupReport(logger *slog.Logger, report string) {
+	if logger == nil || strings.TrimSpace(report) == "" {
+		return
+	}
+	if strings.Contains(report, "synthetic") || strings.Contains(report, "; rejected ") {
+		logger.Warn("encoder startup report", "report", report)
+		return
+	}
+	logger.Info("encoder startup report", "report", report)
 }
 
 // resolveSceneOptions validates --lod-error-px for serve and bench.
@@ -231,12 +249,14 @@ func runServe(args []string) error {
 	// --mic-out: 48 kHz mono PCM16LE sink. Independent of speaker/spatial/URL
 	// routing, so the microphone can be captured even with --audio=false.
 	var micSink *audio.MicSink
+	var micTimeline *audio.MicTimeline
 	if *micOut != "" {
 		sink, sinkErr := audio.OpenMicSink(*micOut)
 		if sinkErr != nil {
 			return fmt.Errorf("open --mic-out: %w", sinkErr)
 		}
 		micSink = sink
+		micTimeline = audio.NewMicTimeline(sink)
 		defer func() { _ = micSink.Close() }()
 	}
 
@@ -496,8 +516,12 @@ func runServe(args []string) error {
 			}
 			// --mic-out sink is written BEFORE any --url/spatial/audio early
 			// return so host-side capture never depends on speaker routing.
-			if micSink != nil && n > 0 {
-				if _, werr := micSink.WritePCM16(mono[:n]); werr != nil {
+			// The timeline fills RTP gaps (lost packets and the muted
+			// periods dropped above) with silence in regular files, so
+			// the recording stays in real time; muted samples never
+			// reach it because the mute gate returns first.
+			if micTimeline != nil && n > 0 {
+				if _, werr := micTimeline.Write(hdr.Seq, hdr.RTPTs, mono[:n]); werr != nil {
 					logger.Warn("mic-out write failed", "err", werr)
 				}
 			}
@@ -554,6 +578,7 @@ func runServe(args []string) error {
 		}
 		liveEnc.Store(enc)
 		defer func() { _ = enc.Close() }()
+		logEncoderStartupReport(logger, enc.StartupReport())
 
 		useScene := false
 		if *scenePath != "" {

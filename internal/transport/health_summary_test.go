@@ -221,7 +221,9 @@ func TestComputeHealthSummaryFromStatus(t *testing.T) {
 			name: "sums both eyes and reads wifi badge",
 			st: StatusSnapshot{
 				WiFiHealth: "healthy",
-				FramesSent: [2]uint64{90, 9}, FramesDropped: [2]uint64{1, 0}, // 1/100 = 0.01
+				FramesSent: [2]uint64{90, 9}, FramesDropped: [2]uint64{1, 0}, // lifetime 99/1, echoed only
+				// The graded rate is the embedded recent-window rate.
+				HealthSummary: HealthSummary{FrameDropRate: 0.01},
 			},
 			ltr:          LTRCounters{Recovery: 2, Ack: 2},
 			wantTier:     HealthTierDegraded,
@@ -445,9 +447,11 @@ func TestHealthSummaryNoCredentialFields(t *testing.T) {
 	// may leak into the summary's formatted or JSON rendering.
 	const canary = "CANARY-SECRET-VALUE-1234"
 	st := StatusSnapshot{
-		WiFiHealth:      "congested",
-		FramesSent:      [2]uint64{90, 10},
-		FramesDropped:   [2]uint64{5, 5},
+		WiFiHealth:    "congested",
+		FramesSent:    [2]uint64{90, 10},
+		FramesDropped: [2]uint64{5, 5},
+		// Embedded recent-window rate (10/110 lifetime-equivalent here).
+		HealthSummary:   HealthSummary{FrameDropRate: 10.0 / 110.0},
 		PairingURLs:     []string{"https://viewer.invalid/?token=" + canary},
 		WebTransportURL: "https://viewer.invalid/q72b?token=" + canary,
 	}
@@ -631,6 +635,10 @@ func TestServerStatusPopulatesHealthSummary(t *testing.T) {
 				srv.framesSent[eye].Store(tc.framesSent[eye])
 				srv.framesDropped[eye].Store(tc.framesDropped[eye])
 			}
+			// Status grades the recent-window rate, not the lifetime
+			// counters seeded above; put the window in the state where
+			// the two agree (baseline 0, then the seeded totals).
+			seedServerDropWindow(srv)
 			srv.ltrRecovery.Store(tc.ltrRecovery)
 			srv.ltrAck.Store(tc.ltrAck)
 			srv.ltrFallback.Store(tc.ltrFallback)
@@ -638,7 +646,7 @@ func TestServerStatusPopulatesHealthSummary(t *testing.T) {
 			srv.ltrSessionAck.Store(tc.ltrAck)
 			srv.ltrSessionFallback.Store(tc.ltrFallback)
 			if tc.congestedWiFi {
-				srv.wifiHealth.observe(time.Now(), 1_000_000, true)
+				srv.wifiHealth.observe(time.Now(), 1_000_000, true, 0)
 				if got := srv.wifiHealth.get(); got != "congested" {
 					t.Fatalf("precondition: WiFiHealth = %q, want congested", got)
 				}
@@ -1106,15 +1114,17 @@ func TestComputeStreamHealthReportFromStatus(t *testing.T) {
 		}
 	})
 
-	t.Run("hand-built snapshot frames alone grade critical", func(t *testing.T) {
+	t.Run("hand-built snapshot windowed rate grades critical", func(t *testing.T) {
 		st := StatusSnapshot{
 			Connected:        true,
 			WiFiHealth:       "congested",
 			FramesSent:       [2]uint64{95, 0},
-			FramesDropped:    [2]uint64{5, 0}, // 5/100 = 5%
+			FramesDropped:    [2]uint64{5, 0}, // lifetime 95/5, echoed only
 			TargetBitrateBps: 20_000_000,
-			// HealthSummary intentionally zero: the adapter recomputes
-			// it from the snapshot's top-level fields.
+			// The graded drop rate is the embedded recent-window rate
+			// (5%); the adapter no longer recomputes it from the
+			// lifetime top-level counters.
+			HealthSummary: HealthSummary{WiFiHealth: "congested", FrameDropRate: 0.05},
 		}
 		got := ComputeStreamHealthReportFromStatus(st, 10, streamHealthTestTime)
 		if got.Grade != StreamQualityCritical {
@@ -1466,9 +1476,12 @@ func TestStreamHealthEndpointReflectsLiveState(t *testing.T) {
 
 	for eye := 0; eye < 2; eye++ {
 		srv.framesSent[eye].Store([2]uint64{60, 35}[eye])
-		srv.framesDropped[eye].Store([2]uint64{3, 2}[eye]) // 5/100 = 5% critical
+		srv.framesDropped[eye].Store([2]uint64{3, 2}[eye]) // lifetime 95/5
 	}
-	srv.wifiHealth.observe(time.Now(), 1_000_000, true) // backoff -> congested
+	// The endpoint grades the recent-window rate (5% here), not the
+	// lifetime counters seeded above.
+	seedServerDropWindow(srv)
+	srv.wifiHealth.observe(time.Now(), 1_000_000, true, 0) // backoff -> congested
 	if got := srv.wifiHealth.get(); got != wifiHealthCongested {
 		t.Fatalf("precondition: WiFiHealth = %q, want congested", got)
 	}

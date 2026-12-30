@@ -53,9 +53,14 @@ type assetCacheStatus struct {
 	EntryCount        int64  `json:"entry_count"`
 	TotalBytes        int64  `json:"total_bytes"`
 	OrphanedTempFiles int64  `json:"orphaned_temp_files"`
-	CorruptIndexes    int64  `json:"corrupt_indexes"`
-	CorruptEntries    int64  `json:"corrupt_entries"`
-	Remediation       string `json:"remediation,omitempty"`
+	// ActiveTempFiles counts *.tmp/*.part files that a running download
+	// still owns (locked, or lock state unprovable). They are excluded
+	// from OrphanedTempFiles: a live download is not a leftover, and
+	// telling the operator it is safe to remove would break the download.
+	ActiveTempFiles int64  `json:"active_temp_files"`
+	CorruptIndexes  int64  `json:"corrupt_indexes"`
+	CorruptEntries  int64  `json:"corrupt_entries"`
+	Remediation     string `json:"remediation,omitempty"`
 
 	// scanProblem is the first corrupt/walk problem found by
 	// scanAssetCacheRoot, folded into the human detail (not JSON).
@@ -615,8 +620,8 @@ func matchesLANIP(sanIPs []net.IP) bool {
 // every asset-cache detail string, so human output carries the same fields
 // as the JSON report.
 func formatAssetCacheStatus(st *assetCacheStatus) string {
-	return fmt.Sprintf("dir: %s; exists: %t; writable: %t; entries: %d; total_bytes: %d; orphaned_temp_files: %d",
-		st.Dir, st.Exists, st.Writable, st.EntryCount, st.TotalBytes, st.OrphanedTempFiles)
+	return fmt.Sprintf("dir: %s; exists: %t; writable: %t; entries: %d; total_bytes: %d; orphaned_temp_files: %d; active_temp_files: %d",
+		st.Dir, st.Exists, st.Writable, st.EntryCount, st.TotalBytes, st.OrphanedTempFiles, st.ActiveTempFiles)
 }
 
 // checkAssetCache reports asset-cache readiness and structural integrity
@@ -624,7 +629,10 @@ func formatAssetCacheStatus(st *assetCacheStatus) string {
 // OPENCLOUDXR_ASSET_CACHE_DIR, then the per-user default). An empty or
 // not-yet-created cache is only a WARN — doctor must not fail solely
 // because prefetch has not run — as are orphaned *.tmp/*.part leftovers
-// from interrupted downloads. An unwritable cache location, a path that
+// from interrupted downloads. A *.tmp/*.part file a running download
+// still owns (it holds a lock on its .part file) is neither a leftover
+// nor safe to remove, so it is counted separately and never warned about
+// as an orphan. An unwritable cache location, a path that
 // is not a directory, or corrupt indexes/entries FAIL, mirroring what
 // assetcache.Open would refuse or discard.
 func checkAssetCache(dirFlag string) doctorCheck {
@@ -690,30 +698,54 @@ func checkAssetCache(dirFlag string) doctorCheck {
 		return fail(fmt.Sprintf("%s; corrupt_indexes: %d; corrupt_entries: %d; %s; %s",
 			summary, st.CorruptIndexes, st.CorruptEntries, st.scanProblem, st.Remediation))
 	}
+	// Temporary files a running download still owns were counted apart
+	// from the orphans (see scanAssetCacheRoot): name them as in use by
+	// that download, never as leftovers that are safe to remove.
+	activeNote := ""
+	if st.ActiveTempFiles > 0 {
+		activeNote = fmt.Sprintf("; %d temporary file(s) (*.tmp/*.part) in use by a running download (not orphaned, left alone)", st.ActiveTempFiles)
+	}
 	if st.EntryCount == 0 {
 		st.Remediation = prefetchHint
-		detail := fmt.Sprintf("%s; cache is empty (not yet prefetched); %s", summary, st.Remediation)
+		detail := fmt.Sprintf("%s; cache is empty (not yet prefetched)%s; %s", summary, activeNote, st.Remediation)
 		if st.OrphanedTempFiles > 0 {
-			detail = fmt.Sprintf("%s; cache is empty (not yet prefetched) with %d orphaned temporary file(s) (*.tmp/*.part) from interrupted downloads (safe to remove; the next cache open cleans them); %s",
-				summary, st.OrphanedTempFiles, st.Remediation)
+			detail = fmt.Sprintf("%s; cache is empty (not yet prefetched) with %d orphaned temporary file(s) (*.tmp/*.part) from interrupted downloads (safe to remove; the next cache open cleans them)%s; %s",
+				summary, st.OrphanedTempFiles, activeNote, st.Remediation)
 		}
 		return doctorCheck{ID: id, Name: name, Status: doctorWarn, AssetCache: st, Detail: detail}
 	}
 	if st.OrphanedTempFiles > 0 {
 		st.Remediation = fmt.Sprintf("orphaned temporary files are leftovers from interrupted downloads (safe to remove, or %s; the next cache open cleans them)", prefetchHint)
 		return doctorCheck{ID: id, Name: name, Status: doctorWarn, AssetCache: st,
-			Detail: fmt.Sprintf("%s; %d orphaned temporary file(s) (*.tmp/*.part) from interrupted downloads; %s",
-				summary, st.OrphanedTempFiles, st.Remediation)}
+			Detail: fmt.Sprintf("%s; %d orphaned temporary file(s) (*.tmp/*.part) from interrupted downloads%s; %s",
+				summary, st.OrphanedTempFiles, activeNote, st.Remediation)}
 	}
 	return doctorCheck{ID: id, Name: name, Status: doctorPass, AssetCache: st,
-		Detail: fmt.Sprintf("%s; indexed entries verified present with matching sizes", summary)}
+		Detail: fmt.Sprintf("%s; indexed entries verified present with matching sizes%s", summary, activeNote)}
+}
+
+// countTempFile counts one *.tmp/*.part file. A live download holds a lock on
+// its .part file while it streams. Never call such a file a leftover that is
+// safe to remove, and never wait for its lock: only a provably unlocked
+// temporary file counts as orphaned.
+func countTempFile(path string, st *assetCacheStatus) {
+	if inUse, err := assetcache.PartInUse(path); err != nil || inUse {
+		st.ActiveTempFiles++
+	} else {
+		st.OrphanedTempFiles++
+	}
 }
 
 // scanAssetCacheRoot fills the counters of st by walking the cache root:
 // every index.json found (one per origin subdir, or the root itself when
 // pointed straight at an origin dir) contributes its entries, each of
 // which must name a present regular blob of the indexed size, and every
-// leftover *.tmp/*.part file counts as an orphaned temporary. Full
+// *.tmp/*.part file counts as an orphaned temporary — unless a running
+// download still owns it. Doctor may run alongside serve --url or
+// prefetch, and such a file is live work, so scanAssetCacheRoot probes
+// each temporary file with assetcache.PartInUse (read-only, never waits,
+// never deletes): locked files — and files whose lock state cannot be
+// proven free — count as active, not orphaned. Full
 // sha256 verification happens on cache reads (assetcache.Get), exactly
 // as the cache's own open-time pruning checks structure and size.
 func scanAssetCacheRoot(root string, st *assetCacheStatus) {
@@ -734,7 +766,7 @@ func scanAssetCacheRoot(root string, st *assetCacheStatus) {
 		}
 		lower := strings.ToLower(d.Name())
 		if strings.HasSuffix(lower, ".tmp") || strings.HasSuffix(lower, ".part") {
-			st.OrphanedTempFiles++
+			countTempFile(path, st)
 			return nil
 		}
 		if d.Name() != "index.json" {
@@ -954,20 +986,80 @@ func checkADB(timeout time.Duration) doctorCheck {
 		return doctorCheck{ID: "adb", Name: "ADB headset",
 			Status: doctorWarn, Detail: strings.TrimSpace("adb query failed: " + stderr + " " + err.Error())}
 	}
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	n := 0
-	for _, ln := range lines[1:] {
+	return adbDoctorCheck(string(out))
+}
+
+// parseADBDevices parses `adb devices -l` output into a usable count and
+// the states of attached-but-unusable devices. Only the exact state in
+// the second column ("device") counts as usable: later fields such as
+// "device:<name>" on a recovery line, or the developer.android.com URL
+// on a Linux "no permissions" line, must not count. Header and daemon
+// start-up lines are skipped wherever they appear. Serials (the first
+// column) are never retained.
+func parseADBDevices(out string) (usable int, unusable []string) {
+	for _, ln := range strings.Split(out, "\n") {
 		ln = strings.TrimSpace(ln)
-		if ln == "" || strings.HasPrefix(ln, "*") || strings.HasPrefix(ln, "List ") {
+		if ln == "" || strings.HasPrefix(ln, "*") || strings.HasPrefix(ln, "List of devices") {
 			continue
 		}
-		if strings.Contains(ln, "device") && !strings.Contains(ln, "offline") && !strings.Contains(ln, "unauthorized") {
-			n++
+		fields := strings.Fields(ln)
+		if len(fields) < 2 {
+			continue
+		}
+		state := fields[1]
+		// Linux reports this state as two words.
+		if state == "no" && len(fields) >= 3 && fields[2] == "permissions" {
+			state = "no permissions"
+		}
+		if state == "device" {
+			usable++
+		} else {
+			unusable = append(unusable, state)
 		}
 	}
-	if n > 0 {
-		return doctorCheck{ID: "adb", Name: "ADB headset",
-			Status: doctorPass, Detail: fmt.Sprintf("%d device(s) connected", n)}
+	return usable, unusable
+}
+
+// formatADBUnusableStates renders unusable states (deduplicated, in
+// first-seen order) with a short next step for the known states. Other
+// states are named as-is. It never includes device serials.
+func formatADBUnusableStates(states []string) string {
+	seen := make(map[string]bool, len(states))
+	parts := make([]string, 0, len(states))
+	for _, state := range states {
+		if seen[state] {
+			continue
+		}
+		seen[state] = true
+		switch state {
+		case "unauthorized":
+			parts = append(parts, "unauthorized (accept the USB debugging prompt in the headset)")
+		case "offline":
+			parts = append(parts, "offline (reconnect the cable)")
+		case "no permissions":
+			parts = append(parts, "no permissions (fix the udev rules)")
+		default:
+			parts = append(parts, state)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// adbDoctorCheck grades raw `adb devices -l` output. It is informational
+// only and never returns FAIL.
+func adbDoctorCheck(out string) doctorCheck {
+	usable, unusable := parseADBDevices(out)
+	if usable > 0 {
+		detail := fmt.Sprintf("%d device(s) connected", usable)
+		if len(unusable) > 0 {
+			detail += fmt.Sprintf("; %d device(s) not usable: %s", len(unusable), formatADBUnusableStates(unusable))
+		}
+		return doctorCheck{ID: "adb", Name: "ADB headset", Status: doctorPass, Detail: detail}
+	}
+	if len(unusable) > 0 {
+		return doctorCheck{ID: "adb", Name: "ADB headset", Status: doctorWarn,
+			Detail: fmt.Sprintf("no usable headset attached (%d device(s) not usable: %s; optional, Quest Browser pairing needs no ADB)",
+				len(unusable), formatADBUnusableStates(unusable))}
 	}
 	return doctorCheck{ID: "adb", Name: "ADB headset",
 		Status: doctorWarn, Detail: "no headset attached (optional; Quest Browser pairing needs no ADB)"}

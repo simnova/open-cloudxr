@@ -180,6 +180,11 @@ func (s *Server) aimdTick(st *aimdState, nowMs float64) (uint32, bool, bool) {
 	if s == nil || st == nil {
 		return 0, false, false
 	}
+	// Sample the lifetime frame counters into the recent-drop window for
+	// the health tier (10 Hz, off the 90 Hz path). Done on every tick --
+	// including disconnected ones -- so the window ages out on its own
+	// and a session-generation change is picked up immediately.
+	s.sampleDropWindow()
 	curDrops := s.netDrops[0].Load() + s.netDrops[1].Load()
 	netDrop := curDrops > st.prevDrops
 	st.prevDrops = curDrops
@@ -334,7 +339,7 @@ func (s *Server) aimdTick(st *aimdState, nowMs float64) (uint32, bool, bool) {
 		// Read-only clinical Wi-Fi badge: hysteresis over the same 10 Hz AIMD
 		// signal. Runs on the rate-control goroutine, never the 90 Hz path.
 		if s.wifiHealth != nil {
-			s.wifiHealth.observe(time.Now(), nextBps, aimdBackoff)
+			s.wifiHealth.observe(time.Now(), nextBps, aimdBackoff, ceilBps)
 		}
 		if s.cfg.OnBitrateUpdate != nil {
 			diff := int64(nextBps) - int64(st.lastSentBps)

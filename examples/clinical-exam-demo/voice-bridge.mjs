@@ -89,7 +89,11 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { VadSegmenter, pcmBytesToInt16, FRAME_MS } from "./vad.mjs";
-import { replyWithFallback } from "./llm-actor.mjs";
+import { replyWithFallback, EXAM_POST_TIMEOUT_MS } from "./llm-actor.mjs";
+
+// Re-exported so the bridge window and the LLM budget below it are one
+// shared constant (see llm-actor.mjs), not two copied numbers.
+export { EXAM_POST_TIMEOUT_MS };
 
 // Mic base resolved per call so tests can point the streamer at an
 // ephemeral fake mic server via process.env.OPENCLOUDXR_BASE_URL.
@@ -463,7 +467,9 @@ export function resetVoiceStatusForTests() {
 // POST /hook/voice-status on transitions only (server endpoint is added
 // separately: refused connections / non-2xx are swallowed but NOT marked
 // as sent, so the next transition retries). Returns true only on HTTP 2xx.
-export async function postVoiceStatus(stage, actor = "", engine) {
+// Stages of a learner's turn pass its encounterId so the server can refuse
+// them after a reset; microphone stages (listening, offline) omit it.
+export async function postVoiceStatus(stage, actor = "", engine, encounterId) {
   if (!VOICE_STAGES.includes(stage)) return false;
   const a = actor === "patient" || actor === "nurse" ? actor : "";
   const key = `${stage}|${a}|${engine || ""}`;
@@ -482,6 +488,7 @@ export async function postVoiceStatus(stage, actor = "", engine) {
           stage,
           actor: a,
           ...(engine ? { engine } : {}),
+          ...(encounterId ? { encounterId } : {}),
         }),
         signal: AbortSignal.timeout(3000),
       });
@@ -521,6 +528,29 @@ export const bridgeState = {
   drainedWhileSuppressed: 0,
 };
 
+// Encounter ids from the exam server (absent on older servers). Each turn keeps
+// the id it started under and sends it with every call, so the server refuses
+// (HTTP 409) work that an operator reset has overtaken.
+let knownEncounterId;
+let spokenEncounterId; // encounter of the reply now holding the echo guard
+let lastResetCheckAt = 0;
+function noteEncounter(id) {
+  if (typeof id === "string" && id) knownEncounterId = id;
+}
+
+// A reset stops the reply in the page, so stop muting the microphone for the
+// rest of it. Called by the pending poller, which otherwise idles while muted.
+export async function releaseEchoGuardAfterReset() {
+  const spoken = spokenEncounterId;
+  if (!spoken || bridgeState.busy || !isSuppressed()) return;
+  if (Date.now() - lastResetCheckAt < 500) return;
+  lastResetCheckAt = Date.now();
+  const { encounterId } = await examGetHealth();
+  if (!encounterId || encounterId === spoken || spokenEncounterId !== spoken) return;
+  spokenEncounterId = undefined;
+  bridgeState.suppressUntil = Math.min(bridgeState.suppressUntil, Date.now() + echoTailMs());
+}
+
 // Last completed mic turn's timing telemetry (numbers/enums only, never
 // transcript text or secrets). Recorded by handleMicUtterance at every
 // exit; peekLastTurnTiming() returns a copy or null.
@@ -537,7 +567,8 @@ export function isSuppressed(now = Date.now()) {
 }
 
 // Mark the mic inhibited for a reply playback of durationMs plus tail.
-export function noteReplyAudio(durationMs, { tailMs } = {}) {
+export function noteReplyAudio(durationMs, { tailMs, encounterId } = {}) {
+  spokenEncounterId = encounterId;
   const tail = tailMs !== undefined ? tailMs : echoTailMs();
   const dur = Number.isFinite(Number(durationMs)) && Number(durationMs) > 0
     ? Number(durationMs)
@@ -560,6 +591,8 @@ export function resetBridgeStateForTests() {
   bridgeState.drainedWhileBusy = 0;
   bridgeState.drainedWhileSuppressed = 0;
   lastTurnTiming = null;
+  knownEncounterId = spokenEncounterId = undefined;
+  lastResetCheckAt = 0;
 }
 
 // Shared speaking -> listening fallback. Timers can fire slightly early;
@@ -634,13 +667,16 @@ export function peekOnsetGaze(maxAgeMs = 20000) {
 // snapshots via the global.
 export async function snapshotGazeAtOnset() {
   const gen = onsetGeneration;
+  // The id known when speech began wins over the /health answer: a reset may
+  // land in between, and that speech belongs to the old encounter.
+  const startedIn = knownEncounterId;
   try {
     const health = await examGetHealth();
     const gazeActor =
       health.gazeActor === "patient" || health.gazeActor === "nurse"
         ? health.gazeActor
         : undefined;
-    const snap = { gazeActor, phase: health.phase, at: Date.now(), gen };
+    const snap = { gazeActor, phase: health.phase, encounterId: startedIn ?? health.encounterId, at: Date.now(), gen };
     if (gen === onsetGeneration) onsetGaze = snap;
     return { ...snap };
   } catch {
@@ -1158,7 +1194,7 @@ async function examPost(pathname, body) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(EXAM_POST_TIMEOUT_MS),
   });
   if (!resp.ok) throw new Error(`${pathname} -> HTTP ${resp.status}`);
   return resp.json().catch(() => ({}));
@@ -1169,7 +1205,9 @@ async function examGetHealth() {
     signal: AbortSignal.timeout(5000),
   });
   if (!resp.ok) throw new Error(`/health -> HTTP ${resp.status}`);
-  return resp.json();
+  const health = await resp.json();
+  noteEncounter(health?.encounterId);
+  return health;
 }
 
 // POST /hook/utterance without duplicating server-side work on uncertain
@@ -1182,15 +1220,16 @@ async function examGetHealth() {
 //                  NEVER run a local fallback generation.
 //   unreachable -> connection refused / DNS before any response; the exam
 //                  server is down, so the local fallback may speak.
-async function postUtteranceToExam(clean, gazeActor) {
+async function postUtteranceToExam(clean, gazeActor, encounterId) {
   try {
     const posted = await examPost("/hook/utterance", {
       role: "examinee",
       text: clean,
       source: "voice-bridge",
       gazeActor,
+      encounterId,
     });
-    return { status: "ok", reply: posted?.reply || null };
+    return { status: "ok", reply: posted?.reply || null, encounterId: posted?.encounterId };
   } catch (err) {
     const msg = String(err?.message ?? err);
     if (
@@ -1263,12 +1302,15 @@ async function examineePipeline(clean, routeOpts = {}) {
   const snap = routeOpts.onset ? await routeOpts.onset : (source === "mic" ? peekOnsetGaze() : null);
   if (!gazeActor && snap?.gazeActor) gazeActor = snap.gazeActor;
   if (snap?.phase) phase = snap.phase;
+  let encounterId = snap?.encounterId ?? routeOpts.encounterId;
   try {
     const health = (!snap || Date.now() - snap.at > 5000)
       ? await examGetHealth()
       : null;
     if (health) {
       phase = health.phase || phase;
+      // Never relabel speech that started under an earlier encounter.
+      encounterId ??= health.encounterId;
       // Head-gaze target last reported by the headset client (ExamState
       // is mirrored into /health): ambiguous follow-ups route to the
       // gazed-at actor even for mic/stdin speech with no onset snapshot.
@@ -1286,9 +1328,10 @@ async function examineePipeline(clean, routeOpts = {}) {
   // gaze network: only the already-resolved snapshot / live health above).
   // A failed post returns false and rolls back dedupe so the next
   // transition retries; an empty actor still posts with "".
-  await postVoiceStatus("thinking", gazeActor === "patient" || gazeActor === "nurse" ? gazeActor : "").catch(() => {});
+  await postVoiceStatus("thinking", gazeActor === "patient" || gazeActor === "nurse" ? gazeActor : "", undefined, encounterId).catch(() => {});
   const tThink0 = Date.now();
-  const posted = await postUtteranceToExam(clean, gazeActor);
+  const posted = await postUtteranceToExam(clean, gazeActor, encounterId);
+  encounterId ??= posted.encounterId;
   if (posted.status === "uncertain") {
     logKv("exam utterance uncertain, skipping local fallback", { source });
     await postVoiceStatus("listening", "").catch(() => {});
@@ -1319,9 +1362,9 @@ async function examineePipeline(clean, routeOpts = {}) {
   }
   const replyText = reply.text;
   const actor = reply.actor === "nurse" ? "nurse" : "patient";
-  await postVoiceStatus("thinking", actor);
+  await postVoiceStatus("thinking", actor, undefined, encounterId);
   const tSynth0 = Date.now();
-  await postVoiceStatus("synthesizing", actor);
+  await postVoiceStatus("synthesizing", actor, undefined, encounterId);
   let tts;
   try {
     tts = await synthesizeSpeechWithMeta(replyText, actor);
@@ -1334,6 +1377,7 @@ async function examineePipeline(clean, routeOpts = {}) {
   const playMs = Math.max(400, wavDurationMs(tts.wav));
   try {
     await examPost("/hook/speak", {
+      encounterId,
       actor,
       text: replyText,
       anim: reply.anim,
@@ -1355,9 +1399,9 @@ async function examineePipeline(clean, routeOpts = {}) {
     // speaking cue with the shared guarded fallback instead of posting
     // listening immediately. Unreachable/rejected failures arm nothing.
     if (classifySpeakFailure(err) === "uncertain") {
-      noteReplyAudio(playMs);
+      noteReplyAudio(playMs, { encounterId });
       logKv("hook/speak uncertain, echo guard armed", { actor, error: err?.message ?? err });
-      await postVoiceStatus("speaking", actor, tts.engine).catch(() => {});
+      await postVoiceStatus("speaking", actor, tts.engine, encounterId).catch(() => {});
       scheduleSpeakingFallback();
     } else {
       logKv("hook/speak failed", { actor, error: err?.message ?? err });
@@ -1365,8 +1409,8 @@ async function examineePipeline(clean, routeOpts = {}) {
     }
     return null;
   }
-  noteReplyAudio(playMs);
-  await postVoiceStatus("speaking", actor, tts.engine);
+  noteReplyAudio(playMs, { encounterId });
+  await postVoiceStatus("speaking", actor, tts.engine, encounterId);
   logKv("reply", {
     source,
     actor,
@@ -1435,9 +1479,12 @@ async function drainPendingTts() {
       }
       if (!resp.ok) return 0;
       const body = await resp.json().catch(() => ({}));
+      // Even an empty answer names the encounter. Without it, the first speech
+      // after a reset would carry the old id and be refused.
+      noteEncounter(body?.encounterId);
       const fetched = body?.jobs?.[0];
       if (!fetched) return 0;
-      pendingJob = fetched;
+      pendingJob = { ...fetched, encounterId: body.encounterId };
       // The fetch above awaited: recheck the mic before claiming the
       // turn. Capture or suppression that started mid-fetch keeps its
       // turn; the job stays cached for the next tick (no loss: nothing
@@ -1449,12 +1496,13 @@ async function drainPendingTts() {
     // observes busy and drains instead of speaking over this job, and a
     // second poll tick observes busy via its own recheck.
     const job = pendingJob;
+    const { encounterId } = job;
     pendingJob = null;
     bridgeState.busy = true;
     try {
       const actor = job.actor === "nurse" ? "nurse" : "patient";
       const jobChars = String(job.text ?? "").length;
-      await postVoiceStatus("synthesizing", actor);
+      await postVoiceStatus("synthesizing", actor, undefined, encounterId);
       logKv("browser utterance queued", { actor, chars: jobChars });
       let tts;
       try {
@@ -1467,6 +1515,7 @@ async function drainPendingTts() {
       const playMs = Math.max(400, wavDurationMs(tts.wav));
       try {
         await examPost("/hook/speak", {
+          encounterId,
           actor,
           text: job.text,
           anim: job.anim,
@@ -1483,9 +1532,9 @@ async function drainPendingTts() {
           // the shared guarded fallback instead of posting listening
           // immediately. The job is dropped either way: replaying it
           // could speak twice.
-          noteReplyAudio(playMs);
+          noteReplyAudio(playMs, { encounterId });
           logKv("pending-tts speak uncertain, echo guard armed", { actor, error: err?.message ?? err });
-          await postVoiceStatus("speaking", actor, tts.engine).catch(() => {});
+          await postVoiceStatus("speaking", actor, tts.engine, encounterId).catch(() => {});
           scheduleSpeakingFallback();
         } else if (outcome === "unreachable") {
           // The server never got the WAV (refused/DNS/reset before any
@@ -1504,8 +1553,8 @@ async function drainPendingTts() {
         }
         return 0;
       }
-      noteReplyAudio(playMs);
-      await postVoiceStatus("speaking", actor, tts.engine);
+      noteReplyAudio(playMs, { encounterId });
+      await postVoiceStatus("speaking", actor, tts.engine, encounterId);
       logKv("browser utterance spoken", {
         actor,
         engine: tts.engine,
@@ -1530,6 +1579,7 @@ function startPendingPoller(intervalMs = 160) {
     if (polling) return;
     polling = true;
     try {
+      await releaseEchoGuardAfterReset();
       await drainPendingTts();
     } catch {
       // exam server not up yet; keep polling quietly
@@ -1669,6 +1719,9 @@ export async function handleMicUtterance(samples, opts = {}) {
   };
   let onsetActor = "";
   let gazeSnap = null;
+  // Fixed before any await: speech from before a reset must stay labelled
+  // with its own encounter. The onset snapshot, when present, is more exact.
+  let encounterId = knownEncounterId;
   try {
     // Gaze-gated mic (CLINIC_REQUIRE_GAZE=1): without a real patient/nurse
     // onset snapshot the frame is skipped before STT. Stdin/text never
@@ -1688,6 +1741,7 @@ export async function handleMicUtterance(samples, opts = {}) {
         return { skipped: "no-gaze", timing: recordTiming("no-gaze") };
       }
       gazeSnap = snap;
+      encounterId = snap.encounterId ?? encounterId;
       onsetActor = snap.gazeActor;
       opts = { ...opts, onset: Promise.resolve(snap) };
     }
@@ -1743,20 +1797,23 @@ export async function handleMicUtterance(samples, opts = {}) {
           const o = opts.onset;
           if (o && typeof o.then === "function") {
             const snap = await o;
+            encounterId = snap?.encounterId ?? encounterId;
             if (snap?.gazeActor === "patient" || snap?.gazeActor === "nurse") onsetActor = snap.gazeActor;
             // Keep the resolved snapshot for the pipeline (no re-fetch).
             opts = { ...opts, onset: Promise.resolve(snap) };
           } else if (o && typeof o === "object") {
+            encounterId = o.encounterId ?? encounterId;
             if (o.gazeActor === "patient" || o.gazeActor === "nurse") onsetActor = o.gazeActor;
           } else {
             const cached = peekOnsetGaze();
+            encounterId = cached?.encounterId ?? encounterId;
             if (cached?.gazeActor === "patient" || cached?.gazeActor === "nurse") onsetActor = cached.gazeActor;
           }
         } catch {
           // onset failure leaves actor "" (failed snapshot already cleared)
         }
       }
-      if (!bridgeState.capturing) void postVoiceStatus("transcribing", onsetActor).catch(() => {});
+      if (!bridgeState.capturing) void postVoiceStatus("transcribing", onsetActor, undefined, encounterId).catch(() => {});
       const sttResult = await sttPromise;
       clean = sttResult.text;
       timing.sttPath = sttResult.path;
@@ -1771,20 +1828,23 @@ export async function handleMicUtterance(samples, opts = {}) {
           const o = opts.onset;
           if (o && typeof o.then === "function") {
             const snap = await o;
+            encounterId = snap?.encounterId ?? encounterId;
             if (snap?.gazeActor === "patient" || snap?.gazeActor === "nurse") onsetActor = snap.gazeActor;
             // Keep the resolved snapshot for the pipeline (no re-fetch).
             opts = { ...opts, onset: Promise.resolve(snap) };
           } else if (o && typeof o === "object") {
+            encounterId = o.encounterId ?? encounterId;
             if (o.gazeActor === "patient" || o.gazeActor === "nurse") onsetActor = o.gazeActor;
           } else {
             const cached = peekOnsetGaze();
+            encounterId = cached?.encounterId ?? encounterId;
             if (cached?.gazeActor === "patient" || cached?.gazeActor === "nurse") onsetActor = cached.gazeActor;
           }
         } catch {
           // onset failure leaves actor "" (failed snapshot already cleared)
         }
       }
-      if (!bridgeState.capturing) await postVoiceStatus("transcribing", onsetActor).catch(() => {});
+      if (!bridgeState.capturing) await postVoiceStatus("transcribing", onsetActor, undefined, encounterId).catch(() => {});
       const earlyText = await takeEarlyStt(samples, { closedAt }).catch(() => null);
       applyTakeTelemetry();
       if (earlyText) {
@@ -1828,8 +1888,8 @@ export async function handleMicUtterance(samples, opts = {}) {
         return { skipped: "unreliable-transcript", reason, sttMs, timing: recordTiming("unreliable-transcript") };
       }
       logKv("unreliable transcript, asking for clarification", { reason, actor: onsetActor, chars: clean.length });
-      await postVoiceStatus("thinking", onsetActor).catch(() => {});
-      await postVoiceStatus("synthesizing", onsetActor).catch(() => {});
+      await postVoiceStatus("thinking", onsetActor, undefined, encounterId).catch(() => {});
+      await postVoiceStatus("synthesizing", onsetActor, undefined, encounterId).catch(() => {});
       const clarification = clarificationForActor(onsetActor);
       let tts;
       try {
@@ -1842,6 +1902,7 @@ export async function handleMicUtterance(samples, opts = {}) {
       const playMs = Math.max(400, wavDurationMs(tts.wav));
       try {
         await examPost("/hook/speak", {
+          encounterId,
           actor: onsetActor,
           text: clarification,
           anim: "nod",
@@ -1857,9 +1918,9 @@ export async function handleMicUtterance(samples, opts = {}) {
           // Uncertain delivery (timeout/abort/5xx): the WAV may already be
           // playing, so keep the guard and the speaking cue with the
           // shared guarded fallback instead of posting listening too early.
-          noteReplyAudio(playMs);
+          noteReplyAudio(playMs, { encounterId });
           logKv("clarification speak uncertain, echo guard armed", { actor: onsetActor, error: err?.message ?? err });
-          await postVoiceStatus("speaking", onsetActor, tts.engine).catch(() => {});
+          await postVoiceStatus("speaking", onsetActor, tts.engine, encounterId).catch(() => {});
           scheduleSpeakingFallback();
         } else {
           logKv("clarification speak failed", { actor: onsetActor, error: err?.message ?? err });
@@ -1867,8 +1928,8 @@ export async function handleMicUtterance(samples, opts = {}) {
         }
         return { skipped: "unreliable-transcript", reason, actor: onsetActor, sttMs, timing: recordTiming("unreliable-transcript") };
       }
-      noteReplyAudio(playMs);
-      await postVoiceStatus("speaking", onsetActor, tts.engine);
+      noteReplyAudio(playMs, { encounterId });
+      await postVoiceStatus("speaking", onsetActor, tts.engine, encounterId);
       logKv("clarification reply", { actor: onsetActor, reason, engine: tts.engine, replyChars: clarification.length });
       scheduleSpeakingFallback();
       return {
@@ -1904,6 +1965,7 @@ export async function handleMicUtterance(samples, opts = {}) {
     });
     const pipelineResult = await examineePipeline(clean, {
       ...opts,
+      encounterId,
       source: "mic",
       sttMs,
       closeToTranscriptMs: timing.closeToTranscriptMs,

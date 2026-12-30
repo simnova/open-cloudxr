@@ -321,33 +321,33 @@ func TestPhase12WiFiHealthHysteresis(t *testing.T) {
 	t0 := time.Unix(1_700_000_000, 0)
 
 	h := newWiFiHealthTracker()
-	if got := h.observe(t0, high, false); got != wifiHealthHealthy {
+	if got := h.observe(t0, high, false, 0); got != wifiHealthHealthy {
 		t.Fatalf("initial = %q, want healthy", got)
 	}
 	// One transient dip (< 2 consecutive checks) must not flap the badge.
-	h.observe(t0.Add(100*time.Millisecond), low, false)
+	h.observe(t0.Add(100*time.Millisecond), low, false, 0)
 	if got := h.get(); got != wifiHealthHealthy {
 		t.Fatalf("after one dip = %q, want healthy", got)
 	}
-	h.observe(t0.Add(200*time.Millisecond), high, false)
+	h.observe(t0.Add(200*time.Millisecond), high, false, 0)
 	if got := h.get(); got != wifiHealthHealthy {
 		t.Fatalf("after dip recovery = %q, want healthy", got)
 	}
 	// Two consecutive low checks are a real congestion signal.
-	h.observe(t0.Add(300*time.Millisecond), low, false)
-	h.observe(t0.Add(400*time.Millisecond), low, false)
+	h.observe(t0.Add(300*time.Millisecond), low, false, 0)
+	h.observe(t0.Add(400*time.Millisecond), low, false, 0)
 	if got := h.get(); got != wifiHealthCongested {
 		t.Fatalf("after 2 low checks = %q, want congested", got)
 	}
 
 	// Recovery hysteresis: high bitrate alone is not enough before 3 s.
 	rec := t0.Add(time.Second)
-	h.observe(rec, high, false)
-	h.observe(rec.Add(2900*time.Millisecond), high, false)
+	h.observe(rec, high, false, 0)
+	h.observe(rec.Add(2900*time.Millisecond), high, false, 0)
 	if got := h.get(); got != wifiHealthCongested {
 		t.Fatalf("2.9 s after recovery = %q, want still congested", got)
 	}
-	h.observe(rec.Add(3*time.Second), high, false)
+	h.observe(rec.Add(3*time.Second), high, false, 0)
 	if got := h.get(); got != wifiHealthHealthy {
 		t.Fatalf("3 s after recovery = %q, want healthy", got)
 	}
@@ -355,28 +355,28 @@ func TestPhase12WiFiHealthHysteresis(t *testing.T) {
 	// AIMD backoff enters congested immediately (no 2-check streak needed),
 	// and a fresh dip during recovery restarts the 3 s window.
 	b := newWiFiHealthTracker()
-	b.observe(t0, high, false)
-	b.observe(t0.Add(100*time.Millisecond), high, true)
+	b.observe(t0, high, false, 0)
+	b.observe(t0.Add(100*time.Millisecond), high, true, 0)
 	if got := b.get(); got != wifiHealthCongested {
 		t.Fatalf("after backoff = %q, want congested", got)
 	}
-	b.observe(t0.Add(200*time.Millisecond), high, false) // recovery window starts
-	b.observe(t0.Add(2*time.Second), high, false)        // 1.8 s, still congested
-	b.observe(t0.Add(2100*time.Millisecond), low, false) // dip restarts the window
-	b.observe(t0.Add(2200*time.Millisecond), high, false)
-	b.observe(t0.Add(5100*time.Millisecond), high, false) // 2.9 s: not yet
+	b.observe(t0.Add(200*time.Millisecond), high, false, 0) // recovery window starts
+	b.observe(t0.Add(2*time.Second), high, false, 0)        // 1.8 s, still congested
+	b.observe(t0.Add(2100*time.Millisecond), low, false, 0) // dip restarts the window
+	b.observe(t0.Add(2200*time.Millisecond), high, false, 0)
+	b.observe(t0.Add(5100*time.Millisecond), high, false, 0) // 2.9 s: not yet
 	if got := b.get(); got != wifiHealthCongested {
 		t.Fatalf("2.9 s after restarted window = %q, want congested", got)
 	}
-	b.observe(t0.Add(5200*time.Millisecond), high, false) // 3.0 s
+	b.observe(t0.Add(5200*time.Millisecond), high, false, 0) // 3.0 s
 	if got := b.get(); got != wifiHealthHealthy {
 		t.Fatalf("3 s after restarted window = %q, want healthy", got)
 	}
 
 	// Exactly 8 Mbps/eye is the healthy side of the boundary.
 	edge := newWiFiHealthTracker()
-	edge.observe(t0, 8_000_000, false)
-	edge.observe(t0.Add(100*time.Millisecond), 8_000_000, false)
+	edge.observe(t0, 8_000_000, false, 0)
+	edge.observe(t0.Add(100*time.Millisecond), 8_000_000, false, 0)
 	if got := edge.get(); got != wifiHealthHealthy {
 		t.Fatalf("8 Mbps boundary = %q, want healthy", got)
 	}
@@ -394,7 +394,7 @@ func TestPhase12StatusExposesClinicalHealth(t *testing.T) {
 	base := "http://" + srv.HTTPAddr()
 
 	// Drive the badge congested before any headset exists.
-	srv.wifiHealth.observe(time.Now(), 4_000_000, true)
+	srv.wifiHealth.observe(time.Now(), 4_000_000, true, 0)
 
 	decode := func() map[string]any {
 		t.Helper()

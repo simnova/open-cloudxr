@@ -20,6 +20,8 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 const (
@@ -31,7 +33,17 @@ const (
 	wsOpPing     = 0x9
 	wsOpPong     = 0xA
 	wsMaxPayload = 16 << 20 // 16 MiB safety bound per message
+
+	// defaultWSWriteTimeout bounds a single frame write (header + payload).
+	// A host page that stops reading its socket must not block the 90 Hz
+	// pose loop forever once the TCP buffers fill.
+	defaultWSWriteTimeout = 2 * time.Second
 )
+
+// wsWriteTimeout is the per-frame write deadline used when a WSConn does
+// not carry its own override. It is a var so tests can shrink the package
+// default; production code should not assign it.
+var wsWriteTimeout = defaultWSWriteTimeout
 
 // WSConn is a minimal, zero-dependency RFC 6455 WebSocket connection used both
 // for localhost Chrome DevTools Protocol (CDP) control and the high-throughput
@@ -41,6 +53,25 @@ type WSConn struct {
 	br       *bufio.Reader
 	isClient bool
 	wmu      sync.Mutex
+	// writeTimeout, when > 0, overrides wsWriteTimeout for this
+	// connection. Tests use it to shrink the bound without mutating
+	// package state. Zero means "use wsWriteTimeout".
+	writeTimeout time.Duration
+	// closed is set before the underlying connection is closed (by
+	// Close or by a failed frame write) so later writes fail at once
+	// instead of queueing on wmu behind a dead connection.
+	closed atomic.Bool
+}
+
+// frameWriteTimeout returns the bounded deadline for one frame write.
+func (c *WSConn) frameWriteTimeout() time.Duration {
+	if c.writeTimeout > 0 {
+		return c.writeTimeout
+	}
+	if wsWriteTimeout > 0 {
+		return wsWriteTimeout
+	}
+	return defaultWSWriteTimeout
 }
 
 // UpgradeWS upgrades an incoming HTTP/1.1 request to a server-side WSConn.
@@ -93,10 +124,62 @@ func DialWS(ctx context.Context, rawURL string) (*WSConn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("urlbridge: dial %s: %w", u.Host, err)
 	}
+
+	// Bound the rest of the handshake by ctx: DialContext only covers the
+	// TCP connect, so a peer that accepts but never answers the HTTP
+	// upgrade would otherwise block the write/read below forever. A
+	// watcher goroutine (one per dial, not per frame) closes the
+	// connection if ctx is done before the handshake completes. No
+	// socket deadline is set for the handshake, so none can remain on
+	// the returned connection. cleanup linearizes the race at the
+	// success boundary: once it has run (handshakeDone under hsMu,
+	// watcher joined), a cancel can no longer close the connection.
+	// The success path runs cleanup explicitly and then checks
+	// whether the watcher already closed the connection, so the
+	// boundary outcome is deterministic either way.
+	var hsMu sync.Mutex
+	handshakeDone := false
+	watcherClosed := false
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-ctx.Done():
+			hsMu.Lock()
+			if !handshakeDone {
+				watcherClosed = true
+				_ = conn.Close()
+			}
+			hsMu.Unlock()
+		case <-stopWatch:
+		}
+	}()
+	var cleanupOnce sync.Once
+	cleanup := func() {
+		cleanupOnce.Do(func() {
+			hsMu.Lock()
+			handshakeDone = true
+			hsMu.Unlock()
+			close(stopWatch)
+			<-watchDone
+		})
+	}
+	defer cleanup()
+	// fail closes the connection and, when ctx is the reason the
+	// handshake aborted, surfaces the ctx error so callers can match
+	// it with errors.Is.
+	fail := func(err error) (*WSConn, error) {
+		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("urlbridge: dial handshake: %w: %w", ctxErr, err)
+		}
+		return nil, err
+	}
+
 	var keyBytes [16]byte
 	if _, randErr := rand.Read(keyBytes[:]); randErr != nil {
-		_ = conn.Close()
-		return nil, randErr
+		return fail(randErr)
 	}
 	key := base64.StdEncoding.EncodeToString(keyBytes[:])
 	path := u.RequestURI()
@@ -108,26 +191,22 @@ func DialWS(ctx context.Context, rawURL string) (*WSConn, error) {
 		path, u.Host, key,
 	)
 	if _, writeErr := io.WriteString(conn, req); writeErr != nil {
-		_ = conn.Close()
-		return nil, writeErr
+		return fail(fmt.Errorf("urlbridge: write upgrade request: %w", writeErr))
 	}
 	br := bufio.NewReaderSize(conn, 64*1024)
 	statusLine, statusErr := br.ReadString('\n')
 	if statusErr != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("urlbridge: read upgrade status: %w", statusErr)
+		return fail(fmt.Errorf("urlbridge: read upgrade status: %w", statusErr))
 	}
 	if !strings.Contains(statusLine, "101") {
-		_ = conn.Close()
-		return nil, fmt.Errorf("urlbridge: unexpected upgrade status: %s", strings.TrimSpace(statusLine))
+		return fail(fmt.Errorf("urlbridge: unexpected upgrade status: %s", strings.TrimSpace(statusLine)))
 	}
 	wantAccept := computeWSAccept(key)
 	gotAccept := ""
 	for {
 		line, hdrErr := br.ReadString('\n')
 		if hdrErr != nil {
-			_ = conn.Close()
-			return nil, fmt.Errorf("urlbridge: read upgrade headers: %w", hdrErr)
+			return fail(fmt.Errorf("urlbridge: read upgrade headers: %w", hdrErr))
 		}
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
@@ -138,8 +217,19 @@ func DialWS(ctx context.Context, rawURL string) (*WSConn, error) {
 		}
 	}
 	if gotAccept != wantAccept {
+		return fail(errors.New("urlbridge: invalid Sec-WebSocket-Accept"))
+	}
+	// Success boundary: join the watcher first, then report failure
+	// only if the watcher won the race and closed the connection. A
+	// cancel arriving after cleanup cannot close the connection
+	// returned below, and no handshake deadline remains on it.
+	cleanup()
+	hsMu.Lock()
+	closedByWatcher := watcherClosed
+	hsMu.Unlock()
+	if closedByWatcher {
 		_ = conn.Close()
-		return nil, errors.New("urlbridge: invalid Sec-WebSocket-Accept")
+		return nil, fmt.Errorf("urlbridge: dial handshake: %w", ctx.Err())
 	}
 	return &WSConn{conn: conn, br: br, isClient: true}, nil
 }
@@ -261,6 +351,10 @@ func (c *WSConn) writeFrame(opcode byte, data []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 
+	if c.closed.Load() {
+		return fmt.Errorf("urlbridge: websocket write on closed connection: %w", net.ErrClosed)
+	}
+
 	var hdr [14]byte
 	hdr[0] = 0x80 | (opcode & 0x0F)
 	maskBit := byte(0)
@@ -282,6 +376,7 @@ func (c *WSConn) writeFrame(opcode byte, data []byte) error {
 		off = 10
 	}
 
+	payload := data
 	if c.isClient {
 		var maskKey [4]byte
 		_, _ = rand.Read(maskKey[:])
@@ -291,27 +386,57 @@ func (c *WSConn) writeFrame(opcode byte, data []byte) error {
 		for i := range data {
 			masked[i] = data[i] ^ maskKey[i&3]
 		}
-		if _, err := c.conn.Write(hdr[:off]); err != nil {
-			return err
-		}
-		if n > 0 {
-			_, err := c.conn.Write(masked)
-			return err
-		}
-		return nil
+		payload = masked
 	}
 
-	if _, err := c.conn.Write(hdr[:off]); err != nil {
+	// One bounded deadline per frame, set while holding wmu so it
+	// covers the header and payload writes below (and so time queued
+	// behind another writer does not count against this frame). No
+	// goroutine or allocation is added on this hot path. The deadline
+	// is a write deadline only, refreshed by the next frame, so an
+	// idle but healthy connection is never disturbed by it.
+	if err := c.conn.SetWriteDeadline(time.Now().Add(c.frameWriteTimeout())); err != nil {
+		return c.failWriteLocked(err)
+	}
+	if err := c.writeBytesLocked(hdr[:off]); err != nil {
 		return err
 	}
 	if n > 0 {
-		_, err := c.conn.Write(data)
-		return err
+		if err := c.writeBytesLocked(payload); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
+// writeBytesLocked writes all of b to the connection. The caller must
+// hold wmu and have set the frame write deadline.
+//
+// A timed-out or short (partial) write leaves the frame stream corrupt
+// — the peer may have received a prefix of the frame — so the
+// connection is closed. That unblocks any blocked ReadMessage and,
+// together with the closed flag, makes later writes fail at once.
+func (c *WSConn) writeBytesLocked(b []byte) error {
+	n, err := c.conn.Write(b)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		return c.failWriteLocked(err)
+	}
+	return nil
+}
+
+// failWriteLocked closes the connection after a failed frame write and
+// returns the original error. The caller must hold wmu.
+func (c *WSConn) failWriteLocked(err error) error {
+	c.closed.Store(true)
+	_ = c.conn.Close()
+	return err
+}
+
 // Close closes the underlying TCP connection.
 func (c *WSConn) Close() error {
+	c.closed.Store(true)
 	return c.conn.Close()
 }

@@ -116,6 +116,10 @@ func TestIsLikelyVirtualInterface(t *testing.T) {
 		"UTUN0", "Vmnet1", "DOCKER0",
 		// Docker user-defined network bridges and libvirt bridges.
 		"br-1a2b3c4d5e6f", "BR-1A2B3C4D5E6F", "virbr0", "virbr0-nic",
+		// Container/LXD bridges and Windows hypervisor adapters.
+		"podman0", "PODMAN0", "cni0", "lxcbr0", "lxdbr0", "LXDBR0",
+		"VMware Network Adapter VMnet8", "vmware network adapter vmnet1",
+		"VirtualBox Host-Only Network", "virtualbox host-only network",
 	}
 	for _, name := range virtual {
 		if !IsLikelyVirtualInterface(name) {
@@ -129,6 +133,9 @@ func TestIsLikelyVirtualInterface(t *testing.T) {
 		// bridges or loopback, despite their "br"/"lo" prefixes.
 		"br0", "br-lan", "br-1a2b3c4d5e6", "br-1a2b3c4d5e6f7", "br-1a2b3c4d5e6g",
 		"Local Area Connection", "Local Area Connection 2",
+		// Real adapters and possible host LAN bridges must stay
+		// non-virtual (container/VM patterns above are narrow).
+		"enp3s0", "wlp2s0", "Wi-Fi", "Ethernet", "Ethernet 2",
 	}
 	for _, name := range physical {
 		if IsLikelyVirtualInterface(name) {
@@ -160,6 +167,49 @@ func TestRankLANEndpointsDockerAndLibvirtBridgesBelowRealNIC(t *testing.T) {
 	}
 	if got := epKeys(RankLANEndpoints(rev)); !reflect.DeepEqual(got, want) {
 		t.Fatalf("reversed-input ranked = %v, want %v", got, want)
+	}
+}
+
+func TestRankLANEndpointsRealAdapterBeatsContainerAndVMAdapters(t *testing.T) {
+	// Each pair is a real LAN adapter plus a container/VM adapter that
+	// previously ranked first (they tied on address type and won
+	// alphabetically). The real adapter must rank first in both input
+	// orders.
+	pairs := []struct {
+		name string
+		real LANEndpoint
+		virt LANEndpoint
+	}{
+		{"podman", lanEP("wlp2s0", "192.168.1.20"), lanEP("podman0", "10.88.0.1")},
+		{"lxd", lanEP("wlp2s0", "192.168.1.20"), lanEP("lxdbr0", "10.20.0.1")},
+		{"cni", lanEP("enp3s0", "192.168.1.20"), lanEP("cni0", "10.42.0.1")},
+		{"vmware", lanEP("Wi-Fi", "192.168.1.20"), lanEP("VMware Network Adapter VMnet8", "192.168.80.1")},
+		{"virtualbox", lanEP("Wi-Fi", "192.168.1.20"), lanEP("VirtualBox Host-Only Network", "192.168.56.1")},
+		{"lxcbr", lanEP("enp3s0", "192.168.1.20"), lanEP("lxcbr0", "10.3.0.1")},
+	}
+	for _, tc := range pairs {
+		want := []string{
+			tc.real.Interface + "=" + tc.real.IP.String(),
+			tc.virt.Interface + "=" + tc.virt.IP.String(),
+		}
+		for _, in := range [][]LANEndpoint{
+			{tc.real, tc.virt},
+			{tc.virt, tc.real},
+		} {
+			if got := epKeys(RankLANEndpoints(in)); !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s: ranked %v = %v, want %v", tc.name, epKeys(in), got, want)
+			}
+		}
+		// A virtual adapter is still returned when it is the only one.
+		if got := epKeys(RankLANEndpoints([]LANEndpoint{tc.virt})); !reflect.DeepEqual(got, want[1:]) {
+			t.Fatalf("%s: virtual-only ranked = %v, want %v", tc.name, got, want[1:])
+		}
+		// An explicit --advertise-ip pin on the virtual adapter still
+		// overrides the ranking.
+		got := PrioritizeAdvertisedEndpoint([]LANEndpoint{tc.real, tc.virt}, tc.virt.IP)
+		if len(got) == 0 || epKeys(got[:1])[0] != want[1] {
+			t.Fatalf("%s: advertise-pinned ranked = %v, want first %q", tc.name, epKeys(got), want[1])
+		}
 	}
 }
 

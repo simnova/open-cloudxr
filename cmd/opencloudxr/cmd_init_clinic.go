@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -60,6 +61,14 @@ type initClinicOptions struct {
 	CADays      int
 	LeafDays    int
 	Force       bool
+	// RenewLeaf issues a new server leaf signed by the existing CA in Dir,
+	// replacing only server.crt/server.key and leaving the CA and tokens
+	// byte-identical.
+	RenewLeaf bool
+	// CADaysExplicit records that --ca-days was supplied on the command
+	// line (even if it equals the default), so --renew-leaf can reject
+	// the combination instead of silently ignoring the value.
+	CADaysExplicit bool
 }
 
 // initClinicFile is one generated artifact held in memory until the whole set
@@ -84,22 +93,31 @@ func initClinicMain(args []string, stdout, stderr io.Writer) error {
 	ips := fs.String("ip", "", "Comma-separated extra private LAN IP SANs (auto-detected LAN IPs, 127.0.0.1, and ::1 are always included)")
 	advertiseIP := fs.String("advertise-ip", os.Getenv(transport.AdvertiseIPEnv), "Private LAN IP serve would advertise in the pairing URL/QR, included as a certificate IP SAN (default: "+transport.AdvertiseIPEnv+" env)")
 	caDays := fs.Int("ca-days", initClinicDefaultCADays, "Clinic CA certificate lifetime in days")
-	leafDays := fs.Int("leaf-days", initClinicDefaultLeafDays, "Server leaf certificate lifetime in days (must not exceed --ca-days)")
+	leafDays := fs.Int("leaf-days", initClinicDefaultLeafDays, "Server leaf certificate lifetime in days (must not exceed --ca-days; with --renew-leaf it is clamped to the CA expiry)")
 	force := fs.Bool("force", false, "Overwrite/rotate existing files in --dir")
+	renewLeaf := fs.Bool("renew-leaf", false, "Renew only server.crt/server.key under the existing CA in --dir (ca.crt, ca.key, and tokens stay unchanged)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
 		return fmt.Errorf("init-clinic: unexpected arguments: %s", strings.Join(fs.Args(), " "))
 	}
+	caDaysExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "ca-days" {
+			caDaysExplicit = true
+		}
+	})
 	return initClinic(initClinicOptions{
-		Dir:         *dir,
-		DNSNames:    splitCSV(*dns),
-		ExtraIPs:    splitCSV(*ips),
-		AdvertiseIP: *advertiseIP,
-		CADays:      *caDays,
-		LeafDays:    *leafDays,
-		Force:       *force,
+		Dir:            *dir,
+		DNSNames:       splitCSV(*dns),
+		ExtraIPs:       splitCSV(*ips),
+		AdvertiseIP:    *advertiseIP,
+		CADays:         *caDays,
+		LeafDays:       *leafDays,
+		Force:          *force,
+		RenewLeaf:      *renewLeaf,
+		CADaysExplicit: caDaysExplicit,
 	}, stdout, stderr)
 }
 
@@ -107,6 +125,9 @@ func initClinicMain(args []string, stdout, stderr io.Writer) error {
 // input is validated before the directory is touched, and all material is
 // generated before any file is written.
 func initClinic(opts initClinicOptions, stdout, _ io.Writer) error {
+	if opts.RenewLeaf {
+		return renewClinicLeaf(opts, stdout)
+	}
 	dir := strings.TrimSpace(opts.Dir)
 	if dir == "" {
 		return errors.New("init-clinic: --dir must not be empty")
@@ -180,6 +201,293 @@ func initClinic(opts initClinicOptions, stdout, _ io.Writer) error {
 
 	writeInitClinicSummary(stdout, dir, dnsNames, sanIPs, advertiseIP)
 	return nil
+}
+
+// renewClinicLeaf issues a new server leaf signed by the existing CA in
+// --dir, replacing only server.crt and server.key. ca.crt, ca.key,
+// session.token, and metrics.token are never opened for writing, so they
+// stay byte-identical and headsets keep trusting the same CA. Every input
+// (CA files, current leaf, SAN flags) is validated before anything is
+// written, and both new files are staged before either replaces the old.
+func renewClinicLeaf(opts initClinicOptions, stdout io.Writer) error {
+	dir := strings.TrimSpace(opts.Dir)
+	if dir == "" {
+		return errors.New("init-clinic: --dir must not be empty")
+	}
+	if opts.Force {
+		return errors.New("init-clinic: --renew-leaf cannot be combined with --force (--force rotates the CA and tokens; --renew-leaf keeps them)")
+	}
+	if opts.CADaysExplicit {
+		return errors.New("init-clinic: --renew-leaf cannot be combined with --ca-days (--renew-leaf reuses the existing CA, so --ca-days does not apply)")
+	}
+	if opts.LeafDays < 1 {
+		return fmt.Errorf("init-clinic: --leaf-days must be >= 1, got %d", opts.LeafDays)
+	}
+	if opts.LeafDays > initClinicMaxCADays {
+		return fmt.Errorf("init-clinic: --leaf-days (%d) exceeds maximum of %d days", opts.LeafDays, initClinicMaxCADays)
+	}
+	if err := validateClinicDNSNames(opts.DNSNames); err != nil {
+		return err
+	}
+	advertiseIP, err := parseClinicAdvertiseIP(opts.AdvertiseIP)
+	if err != nil {
+		return err
+	}
+	detectedSANs, err := initClinicSANs(opts.ExtraIPs, advertiseIP)
+	if err != nil {
+		return err
+	}
+
+	caCertPath := filepath.Join(dir, "ca.crt")
+	caKeyPath := filepath.Join(dir, "ca.key")
+	serverCertPath := filepath.Join(dir, "server.crt")
+
+	caCertData, err := readRenewLeafFile(caCertPath)
+	if err != nil {
+		return err
+	}
+	caCert, err := parseClinicCertificatePEM(caCertData)
+	if err != nil {
+		return fmt.Errorf("init-clinic: --renew-leaf: cannot parse CA certificate in %s: %w", caCertPath, err)
+	}
+	if !caCert.IsCA || !caCert.BasicConstraintsValid {
+		return fmt.Errorf("init-clinic: --renew-leaf: %s is not a CA certificate; refusing to renew the leaf", caCertPath)
+	}
+	if caCert.KeyUsage != 0 && caCert.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return fmt.Errorf("init-clinic: --renew-leaf: %s is not a signing CA (no certSign key usage); refusing to renew the leaf", caCertPath)
+	}
+	caKeyData, err := readRenewLeafFile(caKeyPath)
+	if err != nil {
+		return err
+	}
+	caKey, err := parseClinicPrivateKeyPEM(caKeyData)
+	if err != nil {
+		return fmt.Errorf("init-clinic: --renew-leaf: cannot parse CA private key in %s: %w", caKeyPath, err)
+	}
+	certPubDER, err := x509.MarshalPKIXPublicKey(caCert.PublicKey)
+	if err != nil {
+		return fmt.Errorf("init-clinic: --renew-leaf: cannot use public key in %s: %w", caCertPath, err)
+	}
+	keyPubDER, err := x509.MarshalPKIXPublicKey(&caKey.PublicKey)
+	if err != nil {
+		return fmt.Errorf("init-clinic: --renew-leaf: cannot use public key in %s: %w", caKeyPath, err)
+	}
+	if !bytes.Equal(certPubDER, keyPubDER) {
+		return fmt.Errorf("init-clinic: --renew-leaf: %s does not match %s; refusing to renew the leaf", caKeyPath, caCertPath)
+	}
+	now := time.Now()
+	if !now.Before(caCert.NotAfter) {
+		return fmt.Errorf("init-clinic: --renew-leaf: clinic CA in %s expired at %s; --force and a headset reinstall are needed: run init-clinic --force to create a new CA and reinstall ca.crt on every headset", caCertPath, caCert.NotAfter.UTC().Format(time.RFC3339))
+	}
+	if now.Before(caCert.NotBefore) {
+		return fmt.Errorf("init-clinic: --renew-leaf: clinic CA in %s is not yet valid (valid from %s); refusing to renew the leaf", caCertPath, caCert.NotBefore.UTC().Format(time.RFC3339))
+	}
+
+	oldLeafData, err := readRenewLeafFile(serverCertPath)
+	if err != nil {
+		return err
+	}
+	oldLeaf, err := parseClinicCertificatePEM(oldLeafData)
+	if err != nil {
+		return fmt.Errorf("init-clinic: --renew-leaf: cannot parse existing server certificate in %s: %w; server.crt is missing or unreadable, refusing to renew the leaf", serverCertPath, err)
+	}
+
+	dnsNames := mergeClinicDNSNames(oldLeaf.DNSNames, initClinicDNSNames(opts.DNSNames))
+	sanIPs := mergeClinicIPs(oldLeaf.IPAddresses, detectedSANs)
+
+	requestedExpiry := now.Add(time.Duration(opts.LeafDays) * 24 * time.Hour)
+	clamped := requestedExpiry.After(caCert.NotAfter)
+
+	leafCertPEM, leafKeyPEM, err := generateClinicLeaf(caCert, caKey, dnsNames, sanIPs, opts.LeafDays)
+	if err != nil {
+		return err
+	}
+	if err := replaceRenewedClinicLeaf(dir, oldLeafData, leafCertPEM, leafKeyPEM); err != nil {
+		return err
+	}
+	writeRenewLeafSummary(stdout, dir, dnsNames, sanIPs, advertiseIP, caCert.NotAfter, clamped)
+	return nil
+}
+
+// readRenewLeafFile reads a file that --renew-leaf depends on, naming the
+// file clearly when it is missing or unreadable.
+func readRenewLeafFile(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("init-clinic: --renew-leaf: %s is missing; run init-clinic first to create the clinic config in that directory", path)
+		}
+		return nil, fmt.Errorf("init-clinic: --renew-leaf: cannot read %s: %w", path, err)
+	}
+	return data, nil
+}
+
+func parseClinicCertificatePEM(data []byte) (*x509.Certificate, error) {
+	block, _ := pem.Decode(data)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, errors.New("no CERTIFICATE PEM block found")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse certificate: %w", err)
+	}
+	return cert, nil
+}
+
+func parseClinicPrivateKeyPEM(data []byte) (*ecdsa.PrivateKey, error) {
+	block, _ := pem.Decode(data)
+	if block == nil || (block.Type != "PRIVATE KEY" && block.Type != "EC PRIVATE KEY") {
+		return nil, errors.New("no PRIVATE KEY PEM block found")
+	}
+	if priv, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+		ecKey, ok := priv.(*ecdsa.PrivateKey)
+		if !ok {
+			return nil, fmt.Errorf("private key is %T, want an ECDSA private key", priv)
+		}
+		return ecKey, nil
+	}
+	ecKey, err := x509.ParseECPrivateKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse private key: %w", err)
+	}
+	return ecKey, nil
+}
+
+func mergeClinicDNSNames(existing, extra []string) []string {
+	out := make([]string, 0, len(existing)+len(extra))
+	seen := map[string]bool{}
+	for _, name := range append(append([]string{}, existing...), extra...) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, name)
+	}
+	return out
+}
+
+func mergeClinicIPs(existing, extra []net.IP) []net.IP {
+	out := make([]net.IP, 0, len(existing)+len(extra))
+	seen := map[string]bool{}
+	for _, ip := range append(append([]net.IP{}, existing...), extra...) {
+		if ip == nil {
+			continue
+		}
+		key := ip.String()
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, ip)
+	}
+	return out
+}
+
+// replaceRenewedClinicLeaf stages both new files in the clinic directory
+// before replacing either, then renames server.crt and server.key. If the
+// second replacement fails, the first file is restored from the previous
+// bytes so the pair on disk still matches.
+func replaceRenewedClinicLeaf(dir string, oldCertPEM, newCertPEM, newKeyPEM []byte) error {
+	certPath := filepath.Join(dir, "server.crt")
+	keyPath := filepath.Join(dir, "server.key")
+
+	certTmp, err := stageClinicFile(dir, newCertPEM, initClinicCertMode)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(certTmp) }()
+	keyTmp, err := stageClinicFile(dir, newKeyPEM, initClinicSecretMode)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(keyTmp) }()
+
+	if err := os.Rename(certTmp, certPath); err != nil {
+		return fmt.Errorf("init-clinic: --renew-leaf: replace %s: %w", certPath, err)
+	}
+	if err := os.Rename(keyTmp, keyPath); err != nil {
+		if rerr := writeClinicFileReplace(certPath, oldCertPEM, initClinicCertMode); rerr != nil {
+			return fmt.Errorf("init-clinic: --renew-leaf: replace %s: %w; also failed to restore %s: %v", keyPath, err, certPath, rerr)
+		}
+		return fmt.Errorf("init-clinic: --renew-leaf: replace %s: %w (restored %s)", keyPath, err, certPath)
+	}
+	return nil
+}
+
+// stageClinicFile writes data to a synced, chmodded temp file in dir and
+// returns its path; the caller renames it into place (or removes it).
+func stageClinicFile(dir string, data []byte, mode os.FileMode) (string, error) {
+	tmp, err := os.CreateTemp(dir, ".init-clinic-renew-*")
+	if err != nil {
+		return "", fmt.Errorf("init-clinic: create temp file in %s: %w", dir, err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		_ = tmp.Close()
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(mode); err != nil {
+		return "", fmt.Errorf("init-clinic: chmod temp file for %s: %w", tmpName, err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return "", fmt.Errorf("init-clinic: write temp file for %s: %w", tmpName, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return "", fmt.Errorf("init-clinic: sync temp file for %s: %w", tmpName, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("init-clinic: close temp file for %s: %w", tmpName, err)
+	}
+	cleanup = false
+	return tmpName, nil
+}
+
+func writeRenewLeafSummary(w io.Writer, dir string, dns []string, ips []net.IP, advertiseIP net.IP, caNotAfter time.Time, clamped bool) {
+	certPath := filepath.Join(dir, "server.crt")
+	keyPath := filepath.Join(dir, "server.key")
+	sessionPath := filepath.Join(dir, "session.token")
+	metricsPath := filepath.Join(dir, "metrics.token")
+	caCertPath := filepath.Join(dir, "ca.crt")
+	caKeyPath := filepath.Join(dir, "ca.key")
+
+	_, _ = fmt.Fprintf(w, "opencloudxr init-clinic: clinic server leaf renewed in %s\n\n", dir)
+	_, _ = fmt.Fprintf(w, "Renewed files:\n")
+	_, _ = fmt.Fprintf(w, "  %s %04o  %s\n", certPath, initClinicCertMode, "server leaf certificate (signed by ca.crt)")
+	_, _ = fmt.Fprintf(w, "  %s %04o  %s\n", keyPath, initClinicSecretMode, "server leaf private key")
+	_, _ = fmt.Fprintf(w, "\nUnchanged files:\n")
+	_, _ = fmt.Fprintf(w, "  %s %04o  %s\n", caCertPath, initClinicCertMode, "clinic CA certificate (unchanged; headset trust unchanged)")
+	_, _ = fmt.Fprintf(w, "  %s %04o  %s\n", caKeyPath, initClinicSecretMode, "clinic CA private key (unchanged)")
+	_, _ = fmt.Fprintf(w, "  %s %04o  %s\n", sessionPath, initClinicSecretMode, "session auth token (unchanged)")
+	_, _ = fmt.Fprintf(w, "  %s %04o  %s\n", metricsPath, initClinicSecretMode, "read-only metrics token (unchanged)")
+
+	ipStrs := make([]string, len(ips))
+	for i, ip := range ips {
+		ipStrs[i] = ip.String()
+	}
+	_, _ = fmt.Fprintf(w, "\nSANs: DNS %s; IP %s\n", strings.Join(dns, ", "), strings.Join(ipStrs, ", "))
+
+	if clamped {
+		_, _ = fmt.Fprintf(w, "\nLeaf expiry clamped to CA expiry: actual expiry %s\n", caNotAfter.UTC().Format(time.RFC3339))
+	}
+
+	advertiseArg := ""
+	if advertiseIP != nil {
+		advertiseArg = " --advertise-ip " + advertiseIP.String()
+	}
+	_, _ = fmt.Fprintf(w, "\nPreflight:\n")
+	_, _ = fmt.Fprintf(w, "  opencloudxr doctor --cert %s --key %s --token-file %s%s\n",
+		shellQuotePath(certPath), shellQuotePath(keyPath), shellQuotePath(sessionPath), advertiseArg)
+	_, _ = fmt.Fprintf(w, "\nServe:\n")
+	_, _ = fmt.Fprintf(w, "  OPENCLOUDXR_METRICS_TOKEN=\"$(cat %s)\" opencloudxr serve --cert %s --key %s --token-file %s --no-trace%s\n",
+		shellQuotePath(metricsPath), shellQuotePath(certPath), shellQuotePath(keyPath), shellQuotePath(sessionPath), advertiseArg)
 }
 
 // initClinicSANs always includes loopback, adds usable auto-detected LAN

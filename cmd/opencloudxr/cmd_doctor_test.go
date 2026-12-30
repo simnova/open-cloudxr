@@ -1138,6 +1138,74 @@ func TestCheckAssetCacheOrphanedTempsWarn(t *testing.T) {
 	}
 }
 
+// A .part file locked by a running download (serve --url / prefetch holds
+// a lock on its own .part file while streaming) is live work, not a
+// leftover: doctor must exclude it from the orphan count, must not warn
+// that it is safe to remove, and must not delete anything. An unlocked
+// .part in the same cache still warns as orphaned.
+func TestCheckAssetCacheLockedPartIsNotOrphaned(t *testing.T) {
+	root := t.TempDir()
+	writeFakeAssetCache(t, root, map[string][]byte{
+		"http://127.0.0.1:5173/a.glb": []byte("kept body"),
+	})
+	originDir := filepath.Join(root, "0123456789abcdef")
+	livePart := filepath.Join(originDir, "dl-live.part")
+	if err := os.WriteFile(livePart, []byte("streaming"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	release := holdLockedPartForDoctorTest(t, livePart)
+
+	// Only the live download's .part: no orphan warning at all.
+	c := checkAssetCache(root)
+	if c.Status != doctorPass {
+		t.Fatalf("cache with only a locked .part = %s (%s), want PASS", c.Status, c.Detail)
+	}
+	if c.AssetCache.OrphanedTempFiles != 0 || c.AssetCache.ActiveTempFiles != 1 {
+		t.Fatalf("structured status = %+v, want 0 orphaned, 1 active", c.AssetCache)
+	}
+	for _, banned := range []string{"safe to remove", "interrupted", "orphaned temporary"} {
+		if strings.Contains(c.Detail, banned) {
+			t.Fatalf("locked .part detail %q must not contain %q", c.Detail, banned)
+		}
+	}
+	if !strings.Contains(c.Detail, "in use by a running download") {
+		t.Fatalf("locked .part detail %q missing in-use note", c.Detail)
+	}
+	if _, err := os.Stat(livePart); err != nil {
+		t.Fatalf("doctor disturbed the live .part file: %v", err)
+	}
+
+	// Add a genuinely abandoned .part next to the live one: only the
+	// abandoned one counts (and warns) as orphaned.
+	deadPart := filepath.Join(originDir, "dl-abandoned.part")
+	if err := os.WriteFile(deadPart, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c = checkAssetCache(root)
+	if c.Status != doctorWarn {
+		t.Fatalf("locked + unlocked .part = %s (%s), want WARN", c.Status, c.Detail)
+	}
+	if c.AssetCache.OrphanedTempFiles != 1 || c.AssetCache.ActiveTempFiles != 1 {
+		t.Fatalf("structured status = %+v, want 1 orphaned, 1 active", c.AssetCache)
+	}
+	if !strings.Contains(c.Detail, "orphaned_temp_files: 1") || !strings.Contains(c.Detail, "interrupted") {
+		t.Fatalf("mixed detail %q missing the orphan warning for the unlocked file", c.Detail)
+	}
+	for _, p := range []string{livePart, deadPart} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("doctor deleted temporary file %s: %v", p, err)
+		}
+	}
+
+	// Once the download releases its lock, its .part is provably free
+	// and doctor counts it as orphaned like any other leftover.
+	release()
+	c = checkAssetCache(root)
+	if c.Status != doctorWarn || c.AssetCache.OrphanedTempFiles != 2 || c.AssetCache.ActiveTempFiles != 0 {
+		t.Fatalf("after release = %s (%+v), want WARN with 2 orphaned, 0 active", c.Status, c.AssetCache)
+	}
+}
+
 func TestCheckAssetCacheCorruptFails(t *testing.T) {
 	// Corrupt index: FAIL (the cache would be rebuilt empty on open, but
 	// only after discarding every indexed entry, so doctor surfaces it).

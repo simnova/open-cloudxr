@@ -1,6 +1,6 @@
 // Copy the @colyseus/sdk browser bundle into public/vendor/colyseus.js so
-// public/index.html needs zero external references. Run after npm install:
-//   npm run vendor
+// public/index.html needs zero external references. Run after pnpm install:
+//   pnpm run vendor
 // @colyseus/sdk 0.18.x ships a UMD build at dist/colyseus.js (its package
 // "browser" field) which registers window.Colyseus via a classic script tag.
 import { copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
@@ -18,7 +18,7 @@ const srcRel = candidates.find((c) => existsSync(path.join(here, c)));
 if (!srcRel) {
   console.error(
     "[vendor] @colyseus/sdk browser bundle not found under node_modules/. " +
-      "Run `npm install` first.",
+      "Run `pnpm install --frozen-lockfile` first.",
   );
   process.exit(1);
 }
