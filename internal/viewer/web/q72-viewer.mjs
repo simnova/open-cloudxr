@@ -33,6 +33,7 @@ import {
   encodeRtt,
   FixedRing,
   FixedSubmitRing,
+  submitRow,
   FRAME_HDR_LEN,
   HVCC_CAP,
   RING_CAP,
@@ -1620,17 +1621,7 @@ export class Q72Viewer {
       // scan fallback otherwise (same row snapshot as the XR path).
       this.ring.markSubmit(pair.poseSeq, 0, now, pair.L._ringIdx);
       this.ring.markSubmit(pair.poseSeq, 1, now, pair.R._ringIdx);
-      this.submitRing.push([
-        pair.poseSeq,
-        pair.epoch,
-        pair.L._sampleMs,
-        pair.L._recvMs,
-        Math.max(pair.L._decodeMs || 0, pair.R._decodeMs || 0),
-        now,
-        now,
-        1,
-        0,
-      ]);
+      this.submitRing.push(submitRow(pair, now, 1));
       this._pairTimes.push(now);
       // 120 s window within 16,384 pairs: time-evict + hard cap.
       while (this._pairTimes.length > 2 && now - this._pairTimes[0] > 120000) this._pairTimes.shift();
@@ -3325,17 +3316,7 @@ export class Q72Viewer {
           this.eyePresentedPoseSeq[1] = fresh.poseSeq;
           this.eyePresentedSampleMs[0] = fresh.sampleMs || 0;
           this.eyePresentedSampleMs[1] = fresh.sampleMs || 0;
-          this.submitRing.push([
-            fresh.poseSeq,
-            fresh.epoch,
-            fresh.sampleMs,
-            fresh.recvMs,
-            fresh.decodeMs,
-            now,
-            fresh.queuedAtMs,
-            queueLen,
-            fresh.held ? 1 : 0,
-          ]);
+          this.submitRing.push(submitRow(fresh, now, queueLen));
           this.drawTimes.push(now);
           this.cachedPair = {
             poseSeq: fresh.poseSeq,
@@ -3405,17 +3386,7 @@ export class Q72Viewer {
           this.eyePresentedPoseSeq[1] = fresh.poseSeq;
           this.eyePresentedSampleMs[0] = fresh.L._sampleMs || 0;
           this.eyePresentedSampleMs[1] = fresh.R._sampleMs || 0;
-          this.submitRing.push([
-            fresh.poseSeq,
-            fresh.epoch,
-            fresh.L._sampleMs,
-            fresh.L._recvMs,
-            Math.max(fresh.L._decodeMs || 0, fresh.R._decodeMs || 0),
-            now,
-            now,
-            queueLen,
-            fresh.held ? 1 : 0,
-          ]);
+          this.submitRing.push(submitRow(fresh, now, queueLen));
           this.drawTimes.push(now);
           this.cachedPair = {
             poseSeq: fresh.poseSeq,

@@ -4,13 +4,9 @@
 // (same loading style as urlbridge_shim.test.mjs), with globals installed
 // before the shim so its AudioNode hook actually engages.
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { runShim } from './load-shim.mjs';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const shimPath = path.resolve(here, '../../urlbridge/webxr_shim.js');
 
 // ---- Fake Web Audio graph --------------------------------------------------
 // connect(dst, output, input) records a directed edge and returns dst.
@@ -143,7 +139,7 @@ globalThis.document = {
   createElement() { return new FakeCanvas(); },
 };
 
-new Function(fs.readFileSync(shimPath, 'utf8'))();
+runShim();
 
 // ---- Graph helpers ---------------------------------------------------------
 function hasEdge(ctx, from, to, output) {

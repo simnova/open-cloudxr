@@ -7,14 +7,9 @@
 // setHostComputeBusy(true, true) reaches ~24 Hz (stats.extraHeadroom) only
 // under recently measured heavy encoder backpressure at the nonbusy cadence.
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { runShim } from './load-shim.mjs';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const shimPath = path.resolve(here, '../../urlbridge/webxr_shim.js');
-const shimSrc = fs.readFileSync(shimPath, 'utf8');
 
 // ---- Browser stubs ---------------------------------------------------------
 class FakeCanvas {
@@ -140,7 +135,7 @@ function loadShim(search) {
   FakeVideoEncoder.instances = [];
   FakeVideoEncoder.calls = [];
   installVirtualClock();
-  new Function(shimSrc)();
+  runShim();
 }
 
 function poseMsg(pairID) {
