@@ -3859,7 +3859,7 @@ export class Q72Viewer {
       pacedRepeats: this.pacedRepeats,
       stillBurstDraws: this.stillBurstDraws,
       queueAgeShedDrops: this.queueAgeShedDrops | 0, // stale or motion-incompatible draw fronts
-      standingQueueDrops: this.standingQueueDrops | 0, // pairs skipped because the queue never drained
+      standingQueueDrops: this.standingQueueDrops, // pairs skipped because the queue never drained
       reprojectDraws: this.reprojectDraws,
       appDrawHz: drawHz, // actual app draw cadence, distinct from RAF
       decodedL: this.decodedCount[0],

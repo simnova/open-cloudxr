@@ -21,13 +21,44 @@ func TestDroppedBacklogIsReported(t *testing.T) {
 	done := make(chan struct{})
 	go func() { srv.pairSendLoop(); close(done) }()
 	defer func() { cancel(); <-done }()
-	for deadline := time.Now().Add(2 * time.Second); srv.backlogMs.Load() == 0; time.Sleep(time.Millisecond) {
+	for deadline := time.Now().Add(2 * time.Second); srv.netDrops[0].Load() == 0; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the dropped backlog was not reported")
 		}
 	}
-	if srv.netDrops[0].Load() == 0 {
-		t.Fatal("the dropped backlog is not in the drop count")
+}
+
+// Backlogs that keep coming have to start the hold in aimdTick.
+func TestRepeatedBacklogStartsTheHold(t *testing.T) {
+	srv := newMetricsHealthSummaryServer(t, ServerConfig{})
+	srv.start = time.Now().Add(-time.Minute)
+	ctx, cancel := context.WithCancel(context.Background())
+	srv.ctx = ctx
+	done := make(chan struct{})
+	go func() { srv.pairSendLoop(); close(done) }()
+	defer func() { cancel(); <-done }()
+	for deadline := time.Now().Add(5 * time.Second); srv.backlogMs.Load() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("repeated backlogs did not start the hold")
+		}
+		for range cap(srv.sendCh[0]) {
+			select {
+			case srv.sendCh[0] <- encoder.EncodedFrame{Eye: 0, AU: []byte{1}}:
+			default:
+			}
+		}
+	}
+}
+
+func TestOneStallIsNotASlowLink(t *testing.T) {
+	var fast, slow backlogTracker
+	for start := int64(1); start < 60_000; start += 3000 {
+		if fast.again(start) || fast.again(start+200) || fast.again(start+400) {
+			t.Fatal("stalls 3 s apart were taken for a slow link")
+		}
+	}
+	if slow.again(1) || slow.again(300) || !slow.again(900) {
+		t.Fatal("backlogs that keep coming were not taken for a slow link")
 	}
 }
 

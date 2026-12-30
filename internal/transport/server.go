@@ -251,7 +251,7 @@ type Server struct {
 	dropsAdmission     [2]atomic.Uint64 // stale seq / lapped pairMeta rejection
 	dropsBadHeader     [2]atomic.Uint64 // FrameHeader.Encode validation failure
 	dropsNet           [2]atomic.Uint64 // QUIC stream open / magic / write failure
-	backlogMs          atomic.Int64     // when a send backlog was last dropped, in ms since start
+	backlogMs          atomic.Int64     // when a send backlog last came back, in ms since start
 	netDrops           [2]atomic.Uint64 // actual QUIC open/write/close drops (excludes IDR-wait P discards)
 	audioDownPackets   atomic.Uint64
 	audioMicPackets    atomic.Uint64
