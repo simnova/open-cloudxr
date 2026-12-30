@@ -2,11 +2,19 @@
 // node:http mock on 127.0.0.1 (ephemeral port) and checks --raw behaviour
 // when the stdout consumer is well-behaved, exits early, or stalls.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, execFile } from "node:child_process";
 import { once } from "node:events";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { createServer as createTcpServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+
+const execFileAsync = promisify(execFile);
 
 const scriptPath = fileURLToPath(
   new URL("../../../examples/mic-stream-client.mjs", import.meta.url),
@@ -14,15 +22,18 @@ const scriptPath = fileURLToPath(
 const TOKEN = "test-token-must-not-be-printed";
 const CONTENT_TYPE = "audio/L16; rate=16000; channels=1";
 
-async function startMock(handler) {
-  const server = createServer((req, res) => {
+async function startMock(handler, options = {}) {
+  const handlerFn = (req, res) => {
     Promise.resolve()
       .then(() => handler(req, res))
       .catch(() => {
         if (!res.headersSent) res.writeHead(500);
         if (!res.writableEnded) res.end();
       });
-  });
+  };
+  const server = options.key
+    ? createHttpsServer({ key: options.key, cert: options.cert }, handlerFn)
+    : createServer(handlerFn);
   const sockets = new Set();
   server.on("connection", (socket) => {
     sockets.add(socket);
@@ -35,7 +46,7 @@ async function startMock(handler) {
   });
   const { port } = server.address();
   return {
-    baseUrl: `http://127.0.0.1:${port}`,
+    baseUrl: `${options.key ? "https" : "http"}://127.0.0.1:${port}`,
     close: async () => {
       for (const socket of sockets) socket.destroy();
       await new Promise((resolve) => server.close(() => resolve()));
@@ -43,10 +54,12 @@ async function startMock(handler) {
   };
 }
 
-function spawnClient(args) {
-  const child = spawn(process.execPath, [scriptPath, ...args], {
+function spawnClient(args, nodeArgs = []) {
+  const env = { ...process.env, OPENCLOUDXR_TOKEN: TOKEN };
+  delete env.NODE_EXTRA_CA_CERTS;
+  const child = spawn(process.execPath, [...nodeArgs, scriptPath, ...args], {
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, OPENCLOUDXR_TOKEN: TOKEN },
+    env,
   });
   let stderr = "";
   child.stderr.setEncoding("utf8");
@@ -122,8 +135,19 @@ function assertNoLeakOrStack(stderr) {
   assert.doesNotMatch(stderr, /\n\s+at\s+\S+/);
 }
 
+async function getUnusedPort() {
+  const server = createTcpServer();
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const { port } = server.address();
+  await new Promise((resolve) => server.close(() => resolve()));
+  return port;
+}
+
 test(
-  "raw bytes match across odd-sized chunks (odd trailing byte dropped)",
+  "raw bytes match across odd-sized chunks (odd trailing byte dropped); server end before --duration exits 1",
   { timeout: 15000 },
   async () => {
     const payload = Buffer.alloc(10001);
@@ -157,7 +181,10 @@ test(
     try {
       const { code, signal } = await waitForExit(client, 10000);
       assert.equal(signal, null, client.stderr());
-      assert.equal(code, 0, client.stderr());
+      // The mock ends the body long before --duration=10 elapses, which is
+      // now reported as a server-ended stream rather than a clean finish.
+      assert.equal(code, 1, client.stderr());
+      assert.match(client.stderr(), /^mic stream ended by server$/m);
       assert.deepEqual(Buffer.concat(chunks), Buffer.from(expected));
       assert.equal(seenAuth, `Bearer ${TOKEN}`);
       assert.match(seenUrl, /^\/api\/mic\/stream\?rate=16000$/);
@@ -200,6 +227,43 @@ test(
     }
   },
 );
+
+// Which error a vanished reader causes depends on the platform and on timing, so
+// force each one instead of waiting for it to happen.
+for (const [errorCode, wantExit] of [
+  ["EPIPE", 0],
+  ["ENOTCONN", 0],
+  ["ECONNRESET", 0],
+  ["EIO", 1],
+]) {
+  test(
+    `stdout write failing with ${errorCode} exits ${wantExit}`,
+    { timeout: 15000 },
+    async () => {
+      const mock = await startMock(async (req, res) => {
+        res.writeHead(200, { "content-type": CONTENT_TYPE });
+        await pumpForever(res, Buffer.alloc(4096, 0x2a));
+      });
+      const preload = `process.stdout._write = (chunk, encoding, done) =>
+        done(Object.assign(new Error("write ${errorCode}"), { code: "${errorCode}" }));`;
+      const client = spawnClient(
+        ["--raw", `--url=${mock.baseUrl}`],
+        [`--import=data:text/javascript,${encodeURIComponent(preload)}`],
+      );
+      client.child.stdout.resume();
+      try {
+        const { code, signal } = await waitForExit(client, 8000);
+        assert.equal(signal, null, client.stderr());
+        assert.equal(code, wantExit, client.stderr());
+        assert.equal(client.stderr().includes("mic stream error"), wantExit === 1);
+        assertNoLeakOrStack(client.stderr());
+      } finally {
+        killIfRunning(client.child);
+        await mock.close();
+      }
+    },
+  );
+}
 
 test(
   "stalled consumer: --duration still exits on time and server sends stay bounded",
@@ -298,3 +362,170 @@ test("HTTP 401 exits 1", { timeout: 15000 }, async () => {
     await mock.close();
   }
 });
+
+test(
+  "connection refused exits 1 with ECONNREFUSED on one stderr line",
+  { timeout: 15000 },
+  async () => {
+    const port = await getUnusedPort();
+    const client = spawnClient([
+      "--raw",
+      `--url=http://127.0.0.1:${port}`,
+    ]);
+    const chunks = [];
+    client.child.stdout.on("data", (chunk) => chunks.push(chunk));
+    try {
+      const { code, signal } = await waitForExit(client, 8000);
+      assert.equal(signal, null, client.stderr());
+      assert.equal(code, 1, client.stderr());
+      assert.match(client.stderr(), /^mic stream error:.*ECONNREFUSED.*$/m);
+      assert.doesNotMatch(client.stderr(), /NODE_EXTRA_CA_CERTS/);
+      assert.equal(Buffer.concat(chunks).length, 0);
+      assertNoLeakOrStack(client.stderr());
+    } finally {
+      killIfRunning(client.child);
+    }
+  },
+);
+
+test(
+  "untrusted certificate exits 1 with cert code and NODE_EXTRA_CA_CERTS hint",
+  { timeout: 30000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "mic-stream-cert-"));
+    let mock;
+    try {
+      const keyPath = join(dir, "key.pem");
+      const certPath = join(dir, "cert.pem");
+      try {
+        await execFileAsync(
+          "openssl",
+          [
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            keyPath,
+            "-out",
+            certPath,
+            "-days",
+            "1",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+          ],
+          { timeout: 20000 },
+        );
+      } catch (err) {
+        if (err?.code === "ENOENT") {
+          t.skip("openssl not available to generate a runtime test certificate");
+          return;
+        }
+        throw err;
+      }
+      const [key, cert] = await Promise.all([
+        readFile(keyPath),
+        readFile(certPath),
+      ]);
+      mock = await startMock(
+        async (req, res) => {
+          res.writeHead(200, { "content-type": CONTENT_TYPE });
+          res.end(Buffer.alloc(64));
+        },
+        { key, cert },
+      );
+      const client = spawnClient(["--raw", `--url=${mock.baseUrl}`]);
+      const chunks = [];
+      client.child.stdout.on("data", (chunk) => chunks.push(chunk));
+      try {
+        const { code, signal } = await waitForExit(client, 8000);
+        assert.equal(signal, null, client.stderr());
+        assert.equal(code, 1, client.stderr());
+        assert.match(
+          client.stderr(),
+          /DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_VERIFY_LEAF_SIGNATURE/,
+        );
+        assert.match(
+          client.stderr(),
+          /NODE_EXTRA_CA_CERTS=<clinic-config>\/ca\.crt/,
+        );
+        // The hint must sit on the same single error line as the code.
+        assert.match(client.stderr(), /^mic stream error:.*$/m);
+        assert.equal(
+          client
+            .stderr()
+            .split(/\r?\n/)
+            .filter((line) => line.includes("mic stream error:")).length,
+          1,
+        );
+        assert.equal(Buffer.concat(chunks).length, 0);
+        assertNoLeakOrStack(client.stderr());
+      } finally {
+        killIfRunning(client.child);
+      }
+    } finally {
+      await mock?.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "server-ended stream without --duration exits 1",
+  { timeout: 15000 },
+  async () => {
+    const payload = Buffer.from([1, 0, 2, 0, 3, 0, 4, 0]);
+    const mock = await startMock(async (req, res) => {
+      res.writeHead(200, { "content-type": CONTENT_TYPE });
+      res.end(payload);
+    });
+    const client = spawnClient(["--raw", `--url=${mock.baseUrl}`]);
+    const chunks = [];
+    client.child.stdout.on("data", (chunk) => chunks.push(chunk));
+    try {
+      const { code, signal } = await waitForExit(client, 8000);
+      assert.equal(signal, null, client.stderr());
+      assert.equal(code, 1, client.stderr());
+      assert.match(client.stderr(), /^mic stream ended by server$/m);
+      assert.deepEqual(Buffer.concat(chunks), payload);
+      assertNoLeakOrStack(client.stderr());
+    } finally {
+      killIfRunning(client.child);
+      await mock.close();
+    }
+  },
+);
+
+test(
+  "server-ended stream before --duration elapses exits 1",
+  { timeout: 15000 },
+  async () => {
+    const payload = Buffer.from([9, 0, 8, 0, 7, 0]);
+    const mock = await startMock(async (req, res) => {
+      res.writeHead(200, { "content-type": CONTENT_TYPE });
+      res.write(payload);
+      setTimeout(() => res.end(), 50);
+    });
+    const client = spawnClient([
+      "--raw",
+      `--url=${mock.baseUrl}`,
+      "--duration=10",
+    ]);
+    const chunks = [];
+    client.child.stdout.on("data", (chunk) => chunks.push(chunk));
+    try {
+      const { code, signal } = await waitForExit(client, 8000);
+      assert.equal(signal, null, client.stderr());
+      assert.equal(code, 1, client.stderr());
+      assert.match(client.stderr(), /^mic stream ended by server$/m);
+      assert.deepEqual(Buffer.concat(chunks), payload);
+      assertNoLeakOrStack(client.stderr());
+    } finally {
+      killIfRunning(client.child);
+      await mock.close();
+    }
+  },
+);

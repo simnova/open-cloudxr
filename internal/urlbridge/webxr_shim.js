@@ -1593,6 +1593,8 @@
 
   const origNodeConnect = (typeof AudioNode !== 'undefined' && AudioNode.prototype?.connect)
     ? AudioNode.prototype.connect : null;
+  const origNodeDisconnect = (typeof AudioNode !== 'undefined' && AudioNode.prototype?.disconnect)
+    ? AudioNode.prototype.disconnect : null;
 
   function pinRunning(ctx) {
     if (!ctx || ctx.__ocxrPinned) return;
@@ -1707,20 +1709,74 @@
     };
   }
 
-  // Parallel-tap any Web Audio node that connects to ctx.destination (once per node)
-  const tappedNodes = new WeakSet();
+  // Parallel-tap any Web Audio node that connects to ctx.destination, and
+  // keep that tap in step when the page rewires its graph. A disconnect from
+  // the destination (in any of its forms) drops the matching tapped outputs,
+  // so mutes stay muted, setFilter-style rewiring cannot double the tap, and
+  // a node that disconnects then reconnects is tapped again. Tracking is per
+  // output: connect(destination, output) taps that output on to the bus, and
+  // a disconnect naming some other node never touches the tap.
+  const tappedOutputs = new WeakMap(); // node -> Set of tapped output indexes
+  function normalizeOutput(output) {
+    return output === undefined ? 0 : (output >>> 0);
+  }
   if (origNodeConnect) {
     AudioNode.prototype.connect = function hookedConnect(dst, ...rest) {
       const res = origNodeConnect.call(this, dst, ...rest);
       try {
         const ctx = this.context;
-        if (ctx && !ctx.__ocxrInternal && dst === ctx.destination && !tappedNodes.has(this)) {
+        if (ctx && !ctx.__ocxrInternal && dst === ctx.destination) {
           const tap = ensureContextTap(ctx);
           if (tap && this !== tap.bus && this !== tap.sink && (!ctx.__ocxrKeep || this !== ctx.__ocxrKeep.z)) {
-            tappedNodes.add(this);
-            origNodeConnect.call(this, tap.bus);
+            const output = normalizeOutput(rest[0]);
+            let tapped = tappedOutputs.get(this);
+            if (!tapped) {
+              tapped = new Set();
+              tappedOutputs.set(this, tapped);
+            }
+            if (!tapped.has(output)) {
+              origNodeConnect.call(this, tap.bus, output);
+              tapped.add(output);
+            }
           }
         }
+      } catch { /* never break page audio */ }
+      return res;
+    };
+  }
+
+  if (origNodeDisconnect) {
+    AudioNode.prototype.disconnect = function hookedDisconnect(...args) {
+      // Native first: its return value and any exception pass through
+      // unchanged, and the tap is only synced after a successful disconnect.
+      const res = origNodeDisconnect.call(this, ...args);
+      try {
+        const ctx = this.context;
+        const tapped = (ctx && !ctx.__ocxrInternal) ? tappedOutputs.get(this) : null;
+        if (!tapped || tapped.size === 0) return res;
+        const tap = tappedContexts.get(ctx);
+        if (!tap || !tap.bus) return res;
+        const dropTap = (output) => {
+          try { origNodeDisconnect.call(this, tap.bus, output); } catch { /* never break page audio */ }
+          tapped.delete(output);
+        };
+        const dropAllTaps = () => { for (const output of Array.from(tapped)) dropTap(output); };
+        if (args.length === 0 || args[0] === undefined) {
+          dropAllTaps();
+        } else if (typeof args[0] === 'number') {
+          // disconnect(output): native drops that output everywhere, tap included.
+          const output = normalizeOutput(args[0]);
+          if (tapped.has(output)) dropTap(output);
+        } else if (args[0] === ctx.destination) {
+          if (args.length >= 2 && args[1] !== undefined) {
+            const output = normalizeOutput(args[1]);
+            if (tapped.has(output)) dropTap(output);
+          } else {
+            dropAllTaps();
+          }
+        }
+        // disconnect(otherNode[, output]) leaves the tap alone.
+        if (tapped.size === 0) tappedOutputs.delete(this);
       } catch { /* never break page audio */ }
       return res;
     };

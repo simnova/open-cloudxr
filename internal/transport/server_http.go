@@ -351,7 +351,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 // existing tests) any origin is accepted for backward compatibility. An empty
 // Origin is always allowed so non-browser tests/CLI clients keep working.
 func (s *Server) originAllowed(origin string) bool {
-	if !s.tokenSet && !s.cert.CATrusted {
+	if !s.tokenSet && !s.cert.Load().CATrusted {
 		return true
 	}
 	origin = strings.TrimSpace(origin)
@@ -387,13 +387,13 @@ func (s *Server) allowedViewerHost(host string) bool {
 			return true
 		}
 	}
-	if s.cert != nil && s.cert.TLSCert.Leaf != nil {
-		for _, dns := range s.cert.TLSCert.Leaf.DNSNames {
+	if cert := s.cert.Load(); cert != nil && cert.TLSCert.Leaf != nil {
+		for _, dns := range cert.TLSCert.Leaf.DNSNames {
 			if strings.EqualFold(dns, host) {
 				return true
 			}
 		}
-		for _, ip := range s.cert.TLSCert.Leaf.IPAddresses {
+		for _, ip := range cert.TLSCert.Leaf.IPAddresses {
 			if strings.EqualFold(ip.String(), host) {
 				return true
 			}
@@ -422,10 +422,10 @@ func (s *Server) checkOrigin(r *http.Request) bool {
 // whenever token auth or CA TLS is active. HSTS is only meaningful (and only
 // emitted) when the viewer is actually served over CA HTTPS.
 func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
-	if !s.tokenSet && !s.cert.CATrusted {
+	if !s.tokenSet && !s.cert.Load().CATrusted {
 		return next
 	}
-	caHTTPS := s.cert.CATrusted
+	caHTTPS := s.cert.Load().CATrusted
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Cache-Control", "no-store")
@@ -496,9 +496,10 @@ func (s *Server) handleStreamHealth(w http.ResponseWriter, r *http.Request) {
 // never includes tokens, URLs, IPs, or session IDs.
 func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	st := s.Status()
-	// Tier/drop-rate come from the snapshot's own (current-session) summary
-	// so this scrape agrees with /api/status; the _total counters below use
-	// the lifetime atomics, which stay monotonic across sessions.
+	// Tier/drop-rate come from the snapshot's own (recent-window,
+	// current-session) summary so this scrape agrees with /api/status;
+	// the _total counters below use the lifetime atomics, which stay
+	// monotonic across sessions.
 	health := st.HealthSummary
 	ltrRecoveryTotal := s.ltrRecovery.Load()
 	ltrAckTotal := s.ltrAck.Load()
@@ -546,7 +547,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 			"# TYPE opencloudxr_ltr_acks_total counter\nopencloudxr_ltr_acks_total %d\n"+
 			"# HELP opencloudxr_ltr_fallbacks_total Total LTR recovery fallbacks to full IDR.\n"+
 			"# TYPE opencloudxr_ltr_fallbacks_total counter\nopencloudxr_ltr_fallbacks_total %d\n"+
-			"# HELP opencloudxr_frame_drop_rate Frame drop rate dropped/(sent+dropped) across both eyes.\n"+
+			"# HELP opencloudxr_frame_drop_rate Recent (~10s, current session) frame drop rate dropped/(sent+dropped) across both eyes; matches healthSummary.frameDropRate.\n"+
 			"# TYPE opencloudxr_frame_drop_rate gauge\nopencloudxr_frame_drop_rate %.6f\n"+
 			"# HELP opencloudxr_health_tier Aggregated transport health tier (0 healthy, 1 degraded, 2 critical).\n"+
 			"# TYPE opencloudxr_health_tier gauge\nopencloudxr_health_tier %d\n",
@@ -939,10 +940,10 @@ func (s *Server) buildHTTPServer() {
 		Handler:           httpHandler,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	if s.cert.CATrusted {
+	if s.cert.Load().CATrusted {
 		s.httpSrv.TLSConfig = &tls.Config{
-			Certificates: []tls.Certificate{s.cert.TLSCert},
-			NextProtos:   []string{"http/1.1"},
+			GetCertificate: s.getCertificate,
+			NextProtos:     []string{"http/1.1"},
 		}
 	}
 }

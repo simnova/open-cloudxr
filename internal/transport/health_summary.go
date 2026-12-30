@@ -33,8 +33,8 @@ const (
 // Aggregate thresholds. Boundaries are inclusive (>=): a rate landing
 // exactly on a threshold raises the tier.
 const (
-	// HealthFrameDropRateDegraded is the dropped/(sent+dropped) rate at
-	// or above which the stream is degraded.
+	// HealthFrameDropRateDegraded is the (recent-window, when supplied)
+	// dropped/(sent+dropped) rate at or above which the stream is degraded.
 	HealthFrameDropRateDegraded = 0.01 // 1%
 	// HealthFrameDropRateCritical is the drop rate at or above which the
 	// stream is critical.
@@ -87,15 +87,27 @@ type LTRCounters struct {
 }
 
 // HealthSummaryInput is the value input to ComputeHealthSummary. Frame
-// counters are lifetime totals across both eyes (see
-// ComputeHealthSummaryFromStatus for the per-eye adapter).
+// counters are lifetime totals across both eyes, echoed verbatim into the
+// summary; they are not necessarily what the drop rate is derived from
+// (see FrameDropRate).
 type HealthSummaryInput struct {
 	// WiFiHealth is the badge from wifi_health.go: "healthy" or
 	// "congested". Empty is treated as "healthy" (the tracker's default);
 	// any other value is reported as "unknown" and degrades the tier.
-	WiFiHealth    string
+	WiFiHealth string
+	// FramesSent and FramesDropped are the lifetime totals across both
+	// eyes. They are carried into HealthSummary verbatim.
 	FramesSent    uint64
 	FramesDropped uint64
+	// FrameDropRate, when non-nil, is the recent-window drop rate to
+	// grade (drop_window.go: roughly the last 10 s of the current
+	// session, clamped into [0,1]); it takes precedence over the ratio
+	// derived from FramesSent/FramesDropped. Server.Status always
+	// supplies it, so the live tier describes the stream now rather than
+	// the process-lifetime average. Nil falls back to the lifetime ratio
+	// dropped/(sent+dropped), which keeps this pure function usable for
+	// direct callers that only have counters.
+	FrameDropRate *float64
 	LTRRecovery   uint64
 	LTRAck        uint64
 	LTRFallback   uint64
@@ -109,8 +121,13 @@ type HealthSummary struct {
 	// WiFiHealth is the normalized badge: "healthy", "congested", or
 	// "unknown" (arbitrary caller input is never echoed back).
 	WiFiHealth string `json:"wifiHealth"`
-	// FrameDropRate is FramesDropped/(FramesSent+FramesDropped) in
-	// [0,1]; 0 when no frames have been observed.
+	// FrameDropRate is the recent-window drop rate in [0,1] when the
+	// summary comes from Server.Status (roughly the last 10 s of the
+	// current session; see drop_window.go), or the input counters'
+	// dropped/(sent+dropped) ratio for direct ComputeHealthSummary
+	// callers without a windowed rate. 0 when no (or too few) frames
+	// have been observed in the window. FramesSent/FramesDropped below
+	// remain the lifetime totals the input carried.
 	FrameDropRate float64 `json:"frameDropRate"`
 	FramesSent    uint64  `json:"framesSent"`
 	FramesDropped uint64  `json:"framesDropped"`
@@ -161,6 +178,12 @@ func ComputeHealthSummary(in HealthSummaryInput) HealthSummary {
 	}
 
 	dropRate := counterRate(in.FramesDropped, saturatingAdd(in.FramesSent, in.FramesDropped))
+	if in.FrameDropRate != nil {
+		// Recent-window rate supplied by the caller (Server.Status):
+		// grade the stream now, not the lifetime average. The lifetime
+		// counters above are still echoed into the summary verbatim.
+		dropRate = clampRate(*in.FrameDropRate)
+	}
 	switch {
 	case dropRate >= HealthFrameDropRateCritical:
 		raise(healthSeverityCritical, HealthReasonFrameDropCritical)
@@ -207,18 +230,32 @@ func ComputeHealthSummary(in HealthSummaryInput) HealthSummary {
 
 // ComputeHealthSummaryFromStatus adapts a StatusSnapshot (as served by
 // /api/status, see server_http.go) plus the LTR counters, which the
-// snapshot does not carry. Per-eye frame counters are summed with
-// saturating arithmetic. Only the Wi-Fi badge and the frame counters are
+// snapshot does not carry as top-level fields. Per-eye frame counters are
+// summed with saturating arithmetic and echoed as the lifetime totals. The
+// drop rate, however, is taken from the snapshot's embedded HealthSummary
+// (the recent-window rate computed by Status), never recomputed from those
+// lifetime totals -- a hand-built snapshot with only top-level counters
+// therefore grades with rate 0 until it carries an embedded summary. Only
+// the Wi-Fi badge, the frame counters, and the embedded summary's rate are
 // read from the snapshot; nothing else (URLs included) reaches the summary.
 func ComputeHealthSummaryFromStatus(st StatusSnapshot, ltr LTRCounters) HealthSummary {
 	return ComputeHealthSummary(HealthSummaryInput{
 		WiFiHealth:    st.WiFiHealth,
 		FramesSent:    saturatingAdd(st.FramesSent[0], st.FramesSent[1]),
 		FramesDropped: saturatingAdd(st.FramesDropped[0], st.FramesDropped[1]),
+		FrameDropRate: embeddedFrameDropRate(st),
 		LTRRecovery:   ltr.Recovery,
 		LTRAck:        ltr.Ack,
 		LTRFallback:   ltr.Fallback,
 	})
+}
+
+// embeddedFrameDropRate returns a pointer to a copy of the snapshot's
+// embedded (recent-window) frame drop rate, for use as a
+// HealthSummaryInput.FrameDropRate override.
+func embeddedFrameDropRate(st StatusSnapshot) *float64 {
+	rate := clampRate(st.HealthSummary.FrameDropRate)
+	return &rate
 }
 
 // StreamQualityGrade is the deterministic quality grade of one stream,
@@ -472,12 +509,15 @@ func ComputeStreamHealthReport(in StreamHealthReportInput) StreamHealthReport {
 // ActiveSessions is 1 when the snapshot is connected, else 0, and
 // BitrateMbps is the snapshot's per-eye TargetBitrateBps in Mbps. The
 // health summary is recomputed from the snapshot's own Wi-Fi badge, frame
-// totals, and LTR counters (taken from the snapshot's HealthSummary), so
-// a snapshot produced by Status() grades identically to grading its
-// HealthSummary directly, while a hand-built snapshot carrying only the
-// top-level fields still grades from them. Only those numeric/badge
-// fields are read; URLs and other snapshot data never reach the report.
-// Mic stream subscriber/drop counters are copied from the snapshot.
+// totals, and LTR counters (taken from the snapshot's HealthSummary) --
+// with one deliberate exception: the drop rate is the embedded summary's
+// recent-window rate, never recomputed from the lifetime frame totals, so
+// /api/health/stream always agrees with /api/status's healthSummary. A
+// hand-built snapshot carrying only the top-level lifetime counters (no
+// embedded summary) therefore grades with drop rate 0. Only those
+// numeric/badge fields are read; URLs and other snapshot data never reach
+// the report. Mic stream subscriber/drop counters are copied from the
+// snapshot.
 func ComputeStreamHealthReportFromStatus(st StatusSnapshot, rttMs float64, generatedAt time.Time) StreamHealthReport {
 	sessions := 0
 	if st.Connected {
@@ -497,6 +537,7 @@ func ComputeStreamHealthReportFromStatus(st StatusSnapshot, rttMs float64, gener
 		WiFiHealth:    wifi,
 		FramesSent:    sent,
 		FramesDropped: dropped,
+		FrameDropRate: embeddedFrameDropRate(st),
 		LTRRecovery:   st.HealthSummary.LTRRecovery,
 		LTRAck:        st.HealthSummary.LTRAck,
 		LTRFallback:   st.HealthSummary.LTRFallback,

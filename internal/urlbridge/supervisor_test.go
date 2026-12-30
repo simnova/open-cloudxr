@@ -68,7 +68,7 @@ func requireNoBridgeGoroutines(t *testing.T) {
 		stacks := string(buf[:runtime.Stack(buf, true)])
 		leaked := ""
 		for _, g := range strings.Split(stacks, "\n\n")[1:] { // [0] is this goroutine
-			if strings.Contains(g, "/urlbridge/supervisor.go") || strings.Contains(g, "/urlbridge/bridge.go") {
+			if strings.Contains(g, "/urlbridge/supervisor.go") || strings.Contains(g, "/urlbridge/bridge.go") || strings.Contains(g, "/urlbridge/auto_enter.go") {
 				leaked = g
 			}
 		}
@@ -86,6 +86,42 @@ func (s *supervised) requireLogged(t *testing.T, want string, times int) {
 	t.Helper()
 	if n := strings.Count(s.logs.String(), want); n != times {
 		t.Fatalf("logged %q %d times, want %d:\n%s", want, n, times, s.logs.String())
+	}
+}
+
+// requireBrowserLost waits for the lost-browser signal and checks its cause.
+func (s *supervised) requireBrowserLost(t *testing.T, wantCause string) {
+	t.Helper()
+	select {
+	case <-s.BrowserLost():
+	case <-time.After(5 * time.Second):
+		t.Fatalf("browser-lost signal never fired:\n%s", s.logs.String())
+	}
+	err := s.LostError()
+	if err == nil {
+		t.Fatal("BrowserLost fired but LostError is nil")
+	}
+	if wantCause != "" && !strings.Contains(err.Error(), wantCause) {
+		t.Fatalf("LostError %q must contain cause %q", err, wantCause)
+	}
+	if strings.Contains(err.Error(), testBridgeToken) {
+		t.Fatalf("LostError %q leaks the bridge token", err)
+	}
+	if strings.Contains(err.Error(), "https://example.com/start") {
+		t.Fatalf("LostError %q leaks the target URL", err)
+	}
+}
+
+// requireNoBrowserLost fails if a lost-browser signal was recorded.
+func (s *supervised) requireNoBrowserLost(t *testing.T) {
+	t.Helper()
+	if err := s.LostError(); err != nil {
+		t.Fatalf("LostError = %v, want nil (not a lost browser)", err)
+	}
+	select {
+	case <-s.BrowserLost():
+		t.Fatal("BrowserLost fired, want no lost browser")
+	default:
 	}
 }
 
@@ -139,6 +175,8 @@ func TestSupervisorRelaunchesAfterCrash(t *testing.T) {
 	}
 	s.requireLogged(t, "lost host Chromium", 1)
 	s.requireLogged(t, `cause="process exited: exit status 3"`, 1)
+	// A loss that will be relaunched is not a final browser loss.
+	s.requireNoBrowserLost(t)
 
 	_ = s.Close()
 	second.requireGone(t)
@@ -220,6 +258,8 @@ func TestSupervisorGivesUpAtRetryCap(t *testing.T) {
 	}
 	s.logs.waitFor(t, "gave up")
 	<-s.done
+	// Giving up is a final loss: waiters on BrowserLost must wake.
+	s.requireBrowserLost(t, "exit status 1")
 	s.requireNoLaunch(t)
 	s.requireLogged(t, "level=ERROR", 1)
 	s.requireLogged(t, "exit status 7", 2)
@@ -261,6 +301,79 @@ func TestLossWithoutRelaunchIsLoggedOnce(t *testing.T) {
 	s.requireNoLaunch(t)
 	s.requireLogged(t, "lost host Chromium", 1)
 	s.requireLogged(t, "exit status 4", 1)
+}
+
+// TestSupervisorSignalsBrowserLostWithoutRelaunch covers every way the
+// browser can die under prefetch (which never relaunches): process exit, CDP
+// connection loss, and a renderer crash. Each must fire BrowserLost promptly
+// with the cause, end the supervisor, and not relaunch.
+func TestSupervisorSignalsBrowserLostWithoutRelaunch(t *testing.T) {
+	for name, tc := range map[string]struct{ cmd, cause string }{
+		"process exit":   {"exit 3", "process exited: exit status 3"},
+		"cdp loss":       {"dropcdp", "CDP connection lost"},
+		"renderer crash": {`emit {"method":"Inspector.targetCrashed","params":{}}`, "page renderer crashed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, first := startSupervised(t, func(b *Bridge) { b.cfg.Relaunch = false })
+			first.do(tc.cmd)
+			s.requireBrowserLost(t, tc.cause)
+			<-s.done
+			first.requireGone(t)
+			s.requireNoLaunch(t)
+			s.requireLogged(t, "lost host Chromium", 1)
+		})
+	}
+}
+
+func TestSupervisorCloseIsNotBrowserLost(t *testing.T) {
+	s, first := startSupervised(t, func(b *Bridge) { b.cfg.Relaunch = false })
+	_ = s.Close()
+	<-s.done
+	first.requireGone(t)
+	s.requireNoBrowserLost(t)
+	s.requireLogged(t, "lost host Chromium", 0)
+}
+
+func TestSupervisorContextCancelIsNotBrowserLost(t *testing.T) {
+	s, first := startSupervised(t, func(b *Bridge) { b.cfg.Relaunch = false })
+	s.cancel()
+	<-s.done
+	first.requireGone(t)
+	s.requireNoBrowserLost(t)
+	s.requireLogged(t, "lost host Chromium", 0)
+}
+
+func TestBrowserLostErrorRedactsBridgeToken(t *testing.T) {
+	logs := &logBuffer{}
+	b, err := New(Config{
+		TargetURL: "https://example.com/start?secret=query",
+		Logger:    logs.logger(),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	b.cfg.BridgeWSURL = WithBridgeToken("ws://127.0.0.1:1/api/url-bridge", testBridgeToken)
+	b.setBrowserLost(errors.New("CDP connection lost: ws://127.0.0.1:1/api/url-bridge?token=" + testBridgeToken))
+	lost := b.LostError()
+	if lost == nil {
+		t.Fatal("LostError is nil after setBrowserLost")
+	}
+	if strings.Contains(lost.Error(), testBridgeToken) {
+		t.Fatalf("LostError %q leaks the bridge token", lost)
+	}
+	if !strings.Contains(lost.Error(), "REDACTED") || !strings.Contains(lost.Error(), "CDP connection lost") {
+		t.Fatalf("LostError %q must keep the redacted cause", lost)
+	}
+	select {
+	case <-b.BrowserLost():
+	default:
+		t.Fatal("BrowserLost not closed after setBrowserLost")
+	}
+	// A second loss must neither panic (double close) nor overwrite the first.
+	b.setBrowserLost(errors.New("second cause"))
+	if got := b.LostError(); got.Error() != lost.Error() {
+		t.Fatalf("second setBrowserLost overwrote %q with %q", lost, got)
+	}
 }
 
 func TestStartFailureLeavesNothingBehind(t *testing.T) {

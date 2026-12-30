@@ -439,14 +439,17 @@ def aligned_visemes(results: Iterable[Any]) -> list[dict]:
             events = _token_fallback_events(tokens, chunk_start, dur)
         if not events and isinstance(phonemes, str) and phonemes:
             # Last resort: uniform split (still zero extra inference).
+            # Viseme i starts its sound: at chunk_start + i * step, so the
+            # last shape is held for its step instead of landing on the
+            # chunk end. Close with sil at the chunk end (between chunks
+            # it precedes the next chunk's first shape at the same time).
             chars = [c for c in phonemes if c in _KOKORO_VOCAB] or list(phonemes)
             if chars:
                 visemes = _resolve_markers([_phoneme_viseme(c) for c in chars])
                 step = dur / len(chars)
-                events = [(chunk_start, "sil")] + [
-                    (chunk_start + (i + 1) * step, v)
-                    for i, v in enumerate(visemes)
-                ]
+                events = [
+                    (chunk_start + i * step, v) for i, v in enumerate(visemes)
+                ] + [(chunk_start + dur, "sil")]
         chunks.extend(events)
 
     if total <= 0 or not chunks:

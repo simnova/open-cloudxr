@@ -91,6 +91,7 @@ type ReplayVisual struct {
 	Raster        string  `json:"raster"`
 	TargetMbps    int     `json:"target_mbps_per_eye"`
 	PairsEncoded  int     `json:"pairs_encoded"`
+	DroppedPairs  int     `json:"dropped_pairs"`
 	StereoFPS     float64 `json:"stereo_fps"`
 	PacingP50Ms   float64 `json:"pacing_p50_ms"`
 	PacingP95Ms   float64 `json:"pacing_p95_ms"`
@@ -137,8 +138,14 @@ func runReplay(args []string) error {
 	tracePath := fs.Arg(0)
 
 	meta, samples, err := transport.LoadTrace(tracePath)
+	truncated := false
 	if err != nil {
-		return fmt.Errorf("replay: load trace: %w", err)
+		if errors.Is(err, transport.ErrTraceTruncated) {
+			truncated = true
+			fmt.Fprintf(os.Stderr, "warning: replay: trace %s is truncated; recovered %d samples (continuing with incomplete trace)\n", tracePath, len(samples))
+		} else {
+			return fmt.Errorf("replay: load trace: %w", err)
+		}
 	}
 	if len(samples) < 10 {
 		return fmt.Errorf("replay: trace has only %d poses (need >= 10)", len(samples))
@@ -171,6 +178,9 @@ func runReplay(args []string) error {
 	rep := analyzeTraceOpts(tracePath, meta, replaySamples, *latencyMs, *depthM, *recordedRTT, *diagClips)
 	rep.TargetMode = targetMode
 	rep.Normalized = doNormalize
+	if truncated {
+		rep.Notes = append(rep.Notes, fmt.Sprintf("trace truncated: recovered %d samples before unexpected EOF (incomplete trace)", len(samples)))
+	}
 
 	switch {
 	case *targetURL != "":
@@ -187,9 +197,7 @@ func runReplay(args []string) error {
 			return fmt.Errorf("replay url: %w", err)
 		}
 		rep.Visual = vis
-		if !vis.Budget90HzOK {
-			rep.Notes = append(rep.Notes, fmt.Sprintf("External WebXR URL pacing %.1f FPS (p95 %.2f ms) — scene GPU-bound on host", vis.StereoFPS, vis.PacingP95Ms))
-		}
+		applyReplayVideoOutcome(&rep, true)
 	case *scenePath != "" || *demoRoom:
 		raster, err := parseBenchRaster(*rasterOpt)
 		if err != nil {
@@ -200,10 +208,7 @@ func runReplay(args []string) error {
 			return fmt.Errorf("replay gpu: %w", err)
 		}
 		rep.Visual = vis
-		if !vis.Budget90HzOK {
-			rep.OK = false
-			rep.Notes = append(rep.Notes, fmt.Sprintf("GPU+HEVC pacing p95 %.2f ms / %.1f FPS missed 90 Hz budget", vis.PacingP95Ms, vis.StereoFPS))
-		}
+		applyReplayVideoOutcome(&rep, false)
 	}
 
 	if *asJSON {
@@ -668,6 +673,324 @@ func analyzeTraceOpts(path string, meta transport.TraceMeta, samples []transport
 	return rep
 }
 
+// --- Stereo-pair accounting for live video replay ---
+//
+// The encoder reports each eye independently, and a dropped/failed eye still
+// produces a callback (Status != 0 or an empty AU). A pair must therefore
+// settle exactly once: completed when both eyes encode successfully, dropped
+// as soon as either eye fails. Settling is signalled so warmup and final
+// waits always finish, and every wait is bounded by a timeout.
+
+const (
+	replayWarmupPairTimeout = 10 * time.Second
+	replayFinalPairTimeout  = 10 * time.Second
+	replayURLDrainTimeout   = 150 * time.Millisecond
+)
+
+type replayPairState struct {
+	start   time.Time
+	eyes    uint8 // bitmask of successfully encoded eyes (0/1)
+	generic int   // successes with an out-of-range Eye value
+	bytes   uint64
+	maxIDR  int
+	deltaKB []float64
+}
+
+type replayPairStats struct {
+	Completed       int
+	Dropped         int
+	WarmupCompleted int
+	WarmupDropped   int
+	Pending         int
+	TotalBytes      uint64
+	MaxIDRBytes     int
+	DeltaBytes      []float64
+	PairLatMs       []float64
+	PacingMs        []float64
+	LastPairDone    time.Time
+}
+
+type replayPairTracker struct {
+	mu        sync.Mutex
+	notify    chan struct{}
+	pending   map[uint64]*replayPairState
+	settled   map[uint64]struct{}
+	measuring bool
+
+	warmupCompleted int
+	warmupDropped   int
+	completed       int
+	dropped         int
+	totalBytes      uint64
+	maxIDRBytes     int
+	deltaBytes      []float64
+	pairLatMs       []float64
+	pacingMs        []float64
+	lastPairDone    time.Time
+}
+
+func newReplayPairTracker(expected int) *replayPairTracker {
+	if expected < 0 {
+		expected = 0
+	}
+	return &replayPairTracker{
+		notify:  make(chan struct{}, 1),
+		pending: make(map[uint64]*replayPairState, expected),
+		settled: make(map[uint64]struct{}, expected),
+	}
+}
+
+func (t *replayPairTracker) signalLocked() {
+	select {
+	case t.notify <- struct{}{}:
+	default:
+	}
+}
+
+// Begin registers a submitted stereo pair as pending.
+func (t *replayPairTracker) Begin(pairID uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, ok := t.settled[pairID]; ok {
+		return
+	}
+	if _, ok := t.pending[pairID]; ok {
+		return
+	}
+	t.pending[pairID] = &replayPairState{start: time.Now()}
+}
+
+// Abandon settles a pending pair as dropped (e.g. its submit was rejected).
+// It is a no-op for unknown or already-settled pairs.
+func (t *replayPairTracker) Abandon(pairID uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.settleDroppedLocked(pairID)
+}
+
+// ExpirePendingAsDropped settles every still-pending pair as dropped and
+// returns how many were expired.
+func (t *replayPairTracker) ExpirePendingAsDropped() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := len(t.pending)
+	for pairID := range t.pending {
+		t.settled[pairID] = struct{}{}
+		if t.measuring {
+			t.dropped++
+		} else {
+			t.warmupDropped++
+		}
+	}
+	clear(t.pending)
+	if n > 0 {
+		t.signalLocked()
+	}
+	return n
+}
+
+// StartMeasuring discards warmup accounting and starts a fresh measurement
+// phase. Frames for pairs begun before the transition are ignored afterwards
+// because they are no longer pending.
+func (t *replayPairTracker) StartMeasuring() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	clear(t.pending)
+	clear(t.settled)
+	t.measuring = true
+	t.warmupCompleted = 0
+	t.warmupDropped = 0
+	t.completed = 0
+	t.dropped = 0
+	t.totalBytes = 0
+	t.maxIDRBytes = 0
+	t.deltaBytes = nil
+	t.pairLatMs = nil
+	t.pacingMs = nil
+	t.lastPairDone = time.Time{}
+	t.signalLocked()
+}
+
+// OnFrame is an encoder.FrameHandler. A failed or empty eye frame settles
+// its pair as dropped; frames for an already-settled pair are ignored, so a
+// pair settles exactly once even if both eyes fail.
+func (t *replayPairTracker) OnFrame(f encoder.EncodedFrame) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, ok := t.settled[f.PairID]; ok {
+		return
+	}
+	st, ok := t.pending[f.PairID]
+	if !ok {
+		if t.measuring {
+			return // late/unknown frame; only begun pairs are measured
+		}
+		st = &replayPairState{start: time.Now()}
+		t.pending[f.PairID] = st
+	}
+	if f.Status != 0 || len(f.AU) == 0 {
+		t.settleDroppedLocked(f.PairID)
+		return
+	}
+	// Successful eye: ignore a duplicate delivery for the same eye.
+	if f.Eye == 0 || f.Eye == 1 {
+		bit := uint8(1) << uint(f.Eye)
+		if st.eyes&bit != 0 {
+			return
+		}
+		st.eyes |= bit
+	} else {
+		st.generic++
+	}
+	st.bytes += uint64(len(f.AU))
+	if f.IsKey {
+		if len(f.AU) > st.maxIDR {
+			st.maxIDR = len(f.AU)
+		}
+	} else {
+		st.deltaKB = append(st.deltaKB, float64(len(f.AU))/1024.0)
+	}
+	if st.eyes != 0b11 && st.generic < 2 {
+		return
+	}
+	t.settleCompletedLocked(f.PairID, st)
+}
+
+func (t *replayPairTracker) settleCompletedLocked(pairID uint64, st *replayPairState) {
+	delete(t.pending, pairID)
+	t.settled[pairID] = struct{}{}
+	if t.measuring {
+		now := time.Now()
+		t.completed++
+		t.totalBytes += st.bytes
+		t.deltaBytes = append(t.deltaBytes, st.deltaKB...)
+		if st.maxIDR > t.maxIDRBytes {
+			t.maxIDRBytes = st.maxIDR
+		}
+		if !st.start.IsZero() {
+			t.pairLatMs = append(t.pairLatMs, float64(now.Sub(st.start).Microseconds())/1000.0)
+		}
+		if !t.lastPairDone.IsZero() {
+			t.pacingMs = append(t.pacingMs, float64(now.Sub(t.lastPairDone).Microseconds())/1000.0)
+		}
+		t.lastPairDone = now
+	} else {
+		t.warmupCompleted++
+	}
+	t.signalLocked()
+}
+
+func (t *replayPairTracker) settleDroppedLocked(pairID uint64) {
+	if _, ok := t.pending[pairID]; !ok {
+		return
+	}
+	delete(t.pending, pairID)
+	t.settled[pairID] = struct{}{}
+	if t.measuring {
+		t.dropped++
+	} else {
+		t.warmupDropped++
+	}
+	t.signalLocked()
+}
+
+// Wait blocks until no pairs are pending or timeout expires.
+func (t *replayPairTracker) Wait(timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		t.mu.Lock()
+		pending := len(t.pending)
+		t.mu.Unlock()
+		if pending == 0 {
+			return nil
+		}
+		select {
+		case <-t.notify:
+		case <-timer.C:
+			t.mu.Lock()
+			pending = len(t.pending)
+			t.mu.Unlock()
+			if pending == 0 {
+				return nil
+			}
+			return fmt.Errorf("timed out after %s waiting for %d stereo pair(s) to finish encoding", timeout, pending)
+		}
+	}
+}
+
+func (t *replayPairTracker) WarmupCompleted() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.warmupCompleted
+}
+
+func (t *replayPairTracker) Stats() replayPairStats {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return replayPairStats{
+		Completed:       t.completed,
+		Dropped:         t.dropped,
+		WarmupCompleted: t.warmupCompleted,
+		WarmupDropped:   t.warmupDropped,
+		Pending:         len(t.pending),
+		TotalBytes:      t.totalBytes,
+		MaxIDRBytes:     t.maxIDRBytes,
+		DeltaBytes:      append([]float64(nil), t.deltaBytes...),
+		PairLatMs:       append([]float64(nil), t.pairLatMs...),
+		PacingMs:        append([]float64(nil), t.pacingMs...),
+		LastPairDone:    t.lastPairDone,
+	}
+}
+
+// submitReplayWarmupPair submits one warmup pair and waits (bounded) for it
+// to settle. A rejected submit settles the pair as dropped instead of
+// leaving the wait hanging. ErrBusy (the other eye of the previous pair may
+// still be in flight when a failed eye settles its pair) is a dropped pair;
+// any other submit error is returned.
+func submitReplayWarmupPair(tracker *replayPairTracker, pairID uint64, submit func() error, timeout time.Duration) error {
+	tracker.Begin(pairID)
+	if err := submit(); err != nil {
+		tracker.Abandon(pairID)
+		if errors.Is(err, encoder.ErrBusy) {
+			return nil
+		}
+		return fmt.Errorf("replay warmup submit pair %d: %w", pairID, err)
+	}
+	if err := tracker.Wait(timeout); err != nil {
+		return fmt.Errorf("replay warmup pair %d: %w", pairID, err)
+	}
+	return nil
+}
+
+// applyReplayVideoOutcome folds a video result into the report: dropped
+// pairs are noted, zero completed pairs fails the replay in both modes, a
+// missed pacing budget fails GPU replay, and is only a warning for an
+// external URL that did encode real frames.
+func applyReplayVideoOutcome(rep *ReplayReport, urlMode bool) {
+	if rep == nil || rep.Visual == nil {
+		return
+	}
+	vis := rep.Visual
+	if vis.DroppedPairs > 0 {
+		rep.Notes = append(rep.Notes, fmt.Sprintf("dropped %d stereo pair(s) during video replay (failed or incomplete encode)", vis.DroppedPairs))
+	}
+	if vis.PairsEncoded == 0 {
+		rep.OK = false
+		rep.Notes = append(rep.Notes, "no stereo pairs completed encoding during video replay")
+		return
+	}
+	if vis.Budget90HzOK {
+		return
+	}
+	if urlMode {
+		rep.Notes = append(rep.Notes, fmt.Sprintf("External WebXR URL pacing %.1f FPS (p95 %.2f ms) — scene GPU-bound on host", vis.StereoFPS, vis.PacingP95Ms))
+	} else {
+		rep.OK = false
+		rep.Notes = append(rep.Notes, fmt.Sprintf("GPU+HEVC pacing p95 %.2f ms / %.1f FPS missed 90 Hz budget", vis.PacingP95Ms, vis.StereoFPS))
+	}
+}
+
 func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster encoder.Raster, bitrateMbps, maxFrames int) (*ReplayVisual, error) {
 	w, h, err := raster.Dimensions()
 	if err != nil {
@@ -678,16 +1001,7 @@ func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster 
 		count = maxFrames
 	}
 
-	var mu sync.Mutex
-	var deltaBytes []float64
-	var totalBytes uint64
-	var maxIDRBytes int
-	pairStart := make(map[uint64]time.Time, count)
-	pairDoneCount := make(map[uint64]int, count)
-	pairLatMs := make([]float64, 0, count)
-	pacingMs := make([]float64, 0, count)
-	var lastPairDone time.Time
-	var doneWG sync.WaitGroup
+	tracker := newReplayPairTracker(count)
 
 	ecfg := encoder.DefaultConfig()
 	ecfg.Raster = raster
@@ -697,34 +1011,7 @@ func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster 
 		ecfg.FoveatedEncode = true
 	}
 
-	enc, err := encoder.Open(ecfg, func(f encoder.EncodedFrame) {
-		if f.Status != 0 || len(f.AU) == 0 {
-			return
-		}
-		now := time.Now()
-		mu.Lock()
-		totalBytes += uint64(len(f.AU))
-		if f.IsKey {
-			if len(f.AU) > maxIDRBytes {
-				maxIDRBytes = len(f.AU)
-			}
-		} else {
-			deltaBytes = append(deltaBytes, float64(len(f.AU))/1024.0)
-		}
-		pairDoneCount[f.PairID]++
-		if pairDoneCount[f.PairID] == 2 {
-			if st, ok := pairStart[f.PairID]; ok {
-				pairLatMs = append(pairLatMs, float64(now.Sub(st).Microseconds())/1000.0)
-				delete(pairStart, f.PairID)
-			}
-			if !lastPairDone.IsZero() {
-				pacingMs = append(pacingMs, float64(now.Sub(lastPairDone).Microseconds())/1000.0)
-			}
-			lastPairDone = now
-			doneWG.Done()
-		}
-		mu.Unlock()
-	})
+	enc, err := encoder.Open(ecfg, tracker.OnFrame)
 	if err != nil {
 		return nil, err
 	}
@@ -748,28 +1035,21 @@ func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster 
 			pL = defaultSymProj()
 			pR = pL
 		}
-		doneWG.Add(1)
-		mu.Lock()
-		pairStart[uint64(i+1)] = time.Now()
-		mu.Unlock()
 		scene := encoder.DemoSceneParams{TimeSec: float32(i) / 90.0, FovK: 0.40, FovCx: 0.5, FovCy: 0.5}
-		if useScene {
-			_ = enc.SubmitScenePair(uint64(i+1), int64(i)*11111, scene, s.C2WL, pL, s.C2WR, pR)
-		} else {
-			_ = enc.SubmitDemoPair(uint64(i+1), int64(i)*11111, scene, s.C2WL, pL, s.C2WR, pR)
+		pairID := uint64(i + 1)
+		submit := func() error {
+			if useScene {
+				return enc.SubmitScenePair(pairID, int64(i)*11111, scene, s.C2WL, pL, s.C2WR, pR)
+			}
+			return enc.SubmitDemoPair(pairID, int64(i)*11111, scene, s.C2WL, pL, s.C2WR, pR)
 		}
-		doneWG.Wait()
+		if err := submitReplayWarmupPair(tracker, pairID, submit, replayWarmupPairTimeout); err != nil {
+			return nil, err
+		}
 	}
 
 	// Reset stats after warmup and replay the recorded trajectory at fixed 90 Hz cadence.
-	mu.Lock()
-	deltaBytes = deltaBytes[:0]
-	totalBytes = 0
-	maxIDRBytes = 0
-	pairLatMs = pairLatMs[:0]
-	pacingMs = pacingMs[:0]
-	lastPairDone = time.Time{}
-	mu.Unlock()
+	tracker.StartMeasuring()
 
 	enc.RequestKeyframe()
 	var gpuLaw transport.CaptureLaw
@@ -777,7 +1057,6 @@ func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster 
 	t0 := time.Now()
 	const period = time.Second / 90
 	nextTick := t0
-	var submitted int
 	for i := 0; i < count; i++ {
 		if wait := time.Until(nextTick); wait > 2*time.Millisecond {
 			time.Sleep(wait - 1500*time.Microsecond)
@@ -796,10 +1075,7 @@ func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster 
 		gpuLaw.ObservePose(s.C2WL, s.SampleMs, tEpoch.Add(time.Duration(s.TMs*float64(time.Millisecond))))
 		dec := gpuLaw.Apply(s.C2WL, pL, s.C2WR, pR, 0)
 		pid := uint64(1000 + i)
-		doneWG.Add(1)
-		mu.Lock()
-		pairStart[pid] = time.Now()
-		mu.Unlock()
+		tracker.Begin(pid)
 		fovK := s.FovK
 		if fovK <= 0 {
 			fovK = 0.40
@@ -812,21 +1088,17 @@ func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster 
 			subErr = enc.SubmitDemoPair(pid, int64(i)*11111, scene, dec.LeftC2W, dec.LeftProj, dec.RightC2W, dec.RightProj)
 		}
 		if subErr != nil {
-			mu.Lock()
-			delete(pairStart, pid)
-			mu.Unlock()
-			doneWG.Done()
-		} else {
-			submitted++
+			tracker.Abandon(pid)
 		}
 		nextTick = nextTick.Add(period)
 	}
-	doneWG.Wait()
+	if err := tracker.Wait(replayFinalPairTimeout); err != nil {
+		return nil, err
+	}
 	elapsed := time.Since(t0).Seconds()
 
-	mu.Lock()
-	defer mu.Unlock()
-	return finalizeVisualStats(mode, w, h, bitrateMbps, submitted, elapsed, totalBytes, maxIDRBytes, deltaBytes, pacingMs, pairLatMs), nil
+	stats := tracker.Stats()
+	return finalizeVisualStats(mode, w, h, bitrateMbps, stats.Completed, stats.Dropped, elapsed, stats.TotalBytes, stats.MaxIDRBytes, stats.DeltaBytes, stats.PacingMs, stats.PairLatMs), nil
 }
 
 // replayThroughURL replays a normalized 90 Hz 6-DoF trace through ANY external
@@ -838,18 +1110,7 @@ func replayThroughURL(samples []transport.TraceSample, rawURL string, w, h, bitr
 		count = maxFrames
 	}
 
-	var mu sync.Mutex
-	var deltaBytes []float64
-	var totalBytes uint64
-	var maxIDRBytes int
-	pairStart := make(map[uint64]time.Time, count)
-	pairDoneCount := make(map[uint64]int, count)
-	pairLatMs := make([]float64, 0, count)
-	pacingMs := make([]float64, 0, count)
-	var lastPairDone time.Time
-	var warmupPairs int
-	var completedPairs int
-	measuring := false
+	tracker := newReplayPairTracker(count)
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	bridge, err := urlbridge.New(urlbridge.Config{
@@ -859,41 +1120,7 @@ func replayThroughURL(samples []transport.TraceSample, rawURL string, w, h, bitr
 		BitrateMbpsPerEye: bitrateMbps,
 		AutoEnterVR:       true,
 		Logger:            logger,
-		OnFrame: func(f encoder.EncodedFrame) {
-			if f.Status != 0 || len(f.AU) == 0 {
-				return
-			}
-			now := time.Now()
-			mu.Lock()
-			if !measuring {
-				pairDoneCount[f.PairID]++
-				if pairDoneCount[f.PairID] == 2 {
-					warmupPairs++
-				}
-			} else {
-				totalBytes += uint64(len(f.AU))
-				if f.IsKey {
-					if len(f.AU) > maxIDRBytes {
-						maxIDRBytes = len(f.AU)
-					}
-				} else {
-					deltaBytes = append(deltaBytes, float64(len(f.AU))/1024.0)
-				}
-				pairDoneCount[f.PairID]++
-				if pairDoneCount[f.PairID] == 2 {
-					completedPairs++
-					if st, ok := pairStart[f.PairID]; ok {
-						pairLatMs = append(pairLatMs, float64(now.Sub(st).Microseconds())/1000.0)
-						delete(pairStart, f.PairID)
-					}
-					if !lastPairDone.IsZero() {
-						pacingMs = append(pacingMs, float64(now.Sub(lastPairDone).Microseconds())/1000.0)
-					}
-					lastPairDone = now
-				}
-			}
-			mu.Unlock()
-		},
+		OnFrame:           tracker.OnFrame,
 	})
 	if err != nil {
 		return nil, err
@@ -947,10 +1174,7 @@ func replayThroughURL(samples []transport.TraceSample, rawURL string, w, h, bitr
 	// (up to 10s), so measurement reflects steady-state XR fluidity, not page load.
 	warmDeadline := time.Now().Add(10 * time.Second)
 	for i := 0; time.Now().Before(warmDeadline); i++ {
-		mu.Lock()
-		wp := warmupPairs
-		mu.Unlock()
-		if wp >= 20 {
+		if tracker.WarmupCompleted() >= 20 {
 			break
 		}
 		s := samples[i%len(samples)]
@@ -963,10 +1187,7 @@ func replayThroughURL(samples []transport.TraceSample, rawURL string, w, h, bitr
 		time.Sleep(16 * time.Millisecond)
 	}
 
-	mu.Lock()
-	clear(pairDoneCount)
-	measuring = true
-	mu.Unlock()
+	tracker.StartMeasuring()
 	bridge.RequestIDR()
 
 	var urlLaw transport.CaptureLaw
@@ -992,35 +1213,29 @@ func replayThroughURL(samples []transport.TraceSample, rawURL string, w, h, bitr
 		urlLaw.ObservePose(s.C2WL, s.SampleMs, tEpochURL.Add(time.Duration(s.TMs*float64(time.Millisecond))))
 		dec := urlLaw.Apply(s.C2WL, pL, s.C2WR, pR, 0)
 		pid := uint64(2000 + i)
-		mu.Lock()
-		pairStart[pid] = time.Now()
-		mu.Unlock()
-		bridge.PushPose(pid, uint32(2000+i), dec.LeftC2W, dec.LeftProj, dec.RightC2W, dec.RightProj, &zeroHands)
+		tracker.Begin(pid)
+		if !bridge.PushPose(pid, uint32(2000+i), dec.LeftC2W, dec.LeftProj, dec.RightC2W, dec.RightProj, &zeroHands) {
+			tracker.Abandon(pid)
+		}
 		nextTick = nextTick.Add(period)
 	}
-	// Wait up to 150 ms for the final in-flight stereo pair, then compute FPS
+	// Wait up to 150 ms for the final in-flight stereo pairs, then compute FPS
 	// strictly up to lastPairDone (not counting trailing idle drain sleep).
-	drainDeadline := time.Now().Add(150 * time.Millisecond)
-	for time.Now().Before(drainDeadline) {
-		mu.Lock()
-		done := completedPairs >= count
-		mu.Unlock()
-		if done {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
+	// Pairs still pending at the deadline never produced both eyes: count
+	// them dropped. A slow URL with real frames stays a warning, not an error.
+	if err := tracker.Wait(replayURLDrainTimeout); err != nil {
+		tracker.ExpirePendingAsDropped()
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
+	stats := tracker.Stats()
 	elapsed := time.Since(t0).Seconds()
-	if !lastPairDone.IsZero() && lastPairDone.After(t0) {
-		elapsed = lastPairDone.Sub(t0).Seconds()
+	if !stats.LastPairDone.IsZero() && stats.LastPairDone.After(t0) {
+		elapsed = stats.LastPairDone.Sub(t0).Seconds()
 	}
-	return finalizeVisualStats(rawURL, w, h, bitrateMbps, completedPairs, elapsed, totalBytes, maxIDRBytes, deltaBytes, pacingMs, pairLatMs), nil
+	return finalizeVisualStats(rawURL, w, h, bitrateMbps, stats.Completed, stats.Dropped, elapsed, stats.TotalBytes, stats.MaxIDRBytes, stats.DeltaBytes, stats.PacingMs, stats.PairLatMs), nil
 }
 
-func finalizeVisualStats(mode string, w, h, bitrateMbps, completed int, elapsed float64, totalBytes uint64, maxIDRBytes int, deltaBytes, pacingMs, pairLatMs []float64) *ReplayVisual {
+func finalizeVisualStats(mode string, w, h, bitrateMbps, completed, dropped int, elapsed float64, totalBytes uint64, maxIDRBytes int, deltaBytes, pacingMs, pairLatMs []float64) *ReplayVisual {
 	within90 := 0
 	for _, ms := range pacingMs {
 		if ms <= 12.5 {
@@ -1050,6 +1265,7 @@ func finalizeVisualStats(mode string, w, h, bitrateMbps, completed int, elapsed 
 		Raster:        fmt.Sprintf("%dx%d", w, h),
 		TargetMbps:    bitrateMbps,
 		PairsEncoded:  completed,
+		DroppedPairs:  dropped,
 		StereoFPS:     fps,
 		PacingP50Ms:   percentileFloat(pacingMs, 0.50),
 		PacingP95Ms:   paceP95,

@@ -325,4 +325,7 @@ type CapabilityProfile struct {
 		State     int    `json:"state"`
 		StateName string `json:"stateName"`
 	} `json:"thermal"`
+	// RejectedEncoders lists the ffmpeg encoders that were tried before the one
+	// reported here and did not work (Linux/Windows only).
+	RejectedEncoders []RejectedBackend `json:"rejected_encoders,omitempty"`
 }

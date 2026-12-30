@@ -19,14 +19,14 @@ if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 && 
   echo "Select an arm64 Node.js 22 or newer on PATH before setup (current: $(command -v node))." >&2
   exit 1
 fi
-for pair in npm:node uv:uv go:go llama-server:llama.cpp espeak-ng:espeak-ng ffmpeg:ffmpeg ffprobe:ffmpeg; do
+for pair in npm:node pnpm:pnpm uv:uv go:go llama-server:llama.cpp espeak-ng:espeak-ng ffmpeg:ffmpeg ffprobe:ffmpeg; do
   command -v "${pair%%:*}" >/dev/null || install_missing "${pair#*:}"
 done
 command -v adb >/dev/null || install_missing --cask android-platform-tools
 [[ -x '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' ]] || install_missing --cask google-chrome
 make -C ../.. build
-npm ci --no-audit --no-fund --ignore-scripts
-npm run vendor
+pnpm install --frozen-lockfile --ignore-scripts
+node vendor.mjs
 node demo-assets.mjs
 node demo-assets.mjs --check
 for env in mlx tts-mlx; do

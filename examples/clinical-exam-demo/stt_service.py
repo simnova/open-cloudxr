@@ -38,6 +38,13 @@ import numpy as np
 
 TARGET_RATE = 16000
 SILENCE_RMS_THRESHOLD = 0.01
+# Silence gating uses 20 ms windows (320 samples at 16 kHz), matching the
+# bridge VAD frame size, so pauses inside an utterance do not dilute the
+# whole-clip average below the threshold.
+SILENCE_WINDOW_SAMPLES = 320
+# More than one loud window is required (in a clip spanning more than one
+# window) so a single isolated click is still treated as silence.
+SILENCE_MIN_LOUD_WINDOWS = 2
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 
 TRANSCRIPTION_PATH = "/v1/audio/transcriptions"
@@ -321,5 +328,35 @@ def rms_energy(audio):
 
 
 def is_silence(audio, threshold=SILENCE_RMS_THRESHOLD):
-    """True when input is digital silence / dead air (skip the model)."""
-    return rms_energy(audio) < threshold
+    """True when input is digital silence / dead air (skip the model).
+
+    Decided from short-window (20 ms) energy rather than the whole-clip
+    RMS: pauses inside quiet speech would otherwise dilute the clip
+    average below ``threshold`` and discard a valid utterance. A clip is
+    non-silence only when more than one window reaches ``threshold`` (so
+    a single click in an otherwise silent clip stays silence); clips
+    spanning a single window keep the whole-clip decision. Empty input
+    is silence. Never logs or stores the audio.
+    """
+    try:
+        samples = np.asarray(audio, dtype=np.float64).ravel()
+    except Exception:
+        # Mirror rms_energy's fallback: unusable input is not gated here.
+        return False
+    if samples.size == 0:
+        return True
+    window = SILENCE_WINDOW_SAMPLES
+    n_windows = (samples.size + window - 1) // window
+    if n_windows == 1:
+        return rms_energy(samples) < threshold
+    loud_windows = 0
+    n_full = samples.size // window
+    if n_full:
+        full = samples[: n_full * window].reshape(n_full, window)
+        window_rms = np.sqrt(np.mean(full**2, axis=1))
+        loud_windows += int(np.count_nonzero(window_rms >= threshold))
+    remainder = samples[n_full * window :]
+    if remainder.size:
+        if rms_energy(remainder) >= threshold:
+            loud_windows += 1
+    return loud_windows < SILENCE_MIN_LOUD_WINDOWS

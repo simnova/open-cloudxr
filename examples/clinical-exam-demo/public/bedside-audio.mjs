@@ -87,6 +87,12 @@ export class ActorVoice {
     this.source?.stop();
     this.source = null;
   }
+  // Also cancels a play() that is still fetching or decoding.
+  reset() {
+    this.version = 0;
+    this.error = "";
+    this.stop();
+  }
   sample(state, out, heads, forward) {
     if (this.source && heads[this.actor]) {
       // Project each voice onto the listener's right axis as their head turns.

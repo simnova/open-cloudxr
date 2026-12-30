@@ -4,14 +4,22 @@ import (
 	"bufio"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 )
+
+// ErrTraceTruncated is returned (wrapped) by LoadTrace when a trace stream
+// ends early (io.ErrUnexpectedEOF) after at least one valid sample was read,
+// e.g. a .jsonl.gz recording copied before the recorder was Closed because
+// the server was killed. Callers may recover the returned samples.
+var ErrTraceTruncated = errors.New("trace: truncated (unexpected EOF)")
 
 // DefaultTraceRingCapacity retains 3 minutes of 90 Hz 6-DoF headset telemetry
 // in fixed memory (~16,200 poses) so any live session can be saved on demand.
@@ -51,12 +59,13 @@ type TraceSample struct {
 
 // TraceStatus reports live flight-recorder buffer and file-stream status.
 type TraceStatus struct {
-	Samples       int     `json:"samples"`
-	Capacity      int     `json:"capacity"`
-	DurationSec   float64 `json:"durationSec"`
-	RecordingPath string  `json:"recordingPath,omitempty"`
-	Written       uint64  `json:"written"`
-	Dropped       uint64  `json:"dropped"`
+	Samples        int     `json:"samples"`
+	Capacity       int     `json:"capacity"`
+	DurationSec    float64 `json:"durationSec"`
+	RecordingPath  string  `json:"recordingPath,omitempty"`
+	RecordingError string  `json:"recordingError,omitempty"`
+	Written        uint64  `json:"written"`
+	Dropped        uint64  `json:"dropped"`
 }
 
 // TraceRecorder maintains an always-on bounded rolling ring of 90 Hz 6-DoF
@@ -73,11 +82,26 @@ type TraceRecorder struct {
 	written uint64
 	dropped uint64
 	closed  bool
+	// recordingErr is the first file write/flush/close error, guarded by mu.
+	// Once set, Record stops queueing samples to the file (the ring and
+	// SaveSnapshot are unaffected) and no further errors are kept or logged.
+	recordingErr error
+	// Test seams, set only by newTraceRecorder before the writer starts.
+	// Nil openFile means a real owner-only file; nil logger means slog.Default.
+	openFile func(path string) (io.WriteCloser, error)
+	logger   *slog.Logger
 }
 
 // NewTraceRecorder allocates a rolling flight recorder and optionally starts
 // streaming every incoming pose asynchronously to recordPath (.jsonl or .jsonl.gz).
 func NewTraceRecorder(capacity int, meta TraceMeta, recordPath string) (*TraceRecorder, error) {
+	return newTraceRecorder(capacity, meta, recordPath, nil, nil)
+}
+
+// newTraceRecorder is NewTraceRecorder with seams for tests: openFile replaces
+// the underlying recording file (nil for a real file) and logger receives the
+// single recording-failure warning (nil for slog.Default).
+func newTraceRecorder(capacity int, meta TraceMeta, recordPath string, openFile func(path string) (io.WriteCloser, error), logger *slog.Logger) (*TraceRecorder, error) {
 	if capacity <= 0 {
 		capacity = DefaultTraceRingCapacity
 	}
@@ -86,8 +110,10 @@ func NewTraceRecorder(capacity int, meta TraceMeta, recordPath string) (*TraceRe
 		meta.Created = time.Now().UTC().Format(time.RFC3339)
 	}
 	tr := &TraceRecorder{
-		meta: meta,
-		ring: make([]TraceSample, capacity),
+		meta:     meta,
+		ring:     make([]TraceSample, capacity),
+		openFile: openFile,
+		logger:   logger,
 	}
 	if recordPath != "" {
 		if err := tr.startFileLocked(recordPath); err != nil {
@@ -99,13 +125,28 @@ func NewTraceRecorder(capacity int, meta TraceMeta, recordPath string) (*TraceRe
 
 func (tr *TraceRecorder) startFileLocked(path string) error {
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("trace: mkdir %s: %w", dir, err)
 		}
 	}
-	f, err := os.Create(path)
-	if err != nil {
-		return fmt.Errorf("trace: create %s: %w", path, err)
+	var f io.WriteCloser
+	if tr.openFile != nil {
+		var err error
+		f, err = tr.openFile(path)
+		if err != nil {
+			return fmt.Errorf("trace: create %s: %w", path, err)
+		}
+	} else {
+		file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+		if err != nil {
+			return fmt.Errorf("trace: create %s: %w", path, err)
+		}
+		// OpenFile's perm only applies when creating; tighten an existing file.
+		if err := file.Chmod(0o600); err != nil {
+			_ = file.Close()
+			return fmt.Errorf("trace: chmod %s: %w", path, err)
+		}
+		f = file
 	}
 	var gz *gzip.Writer
 	var w io.Writer = f
@@ -122,26 +163,34 @@ func (tr *TraceRecorder) startFileLocked(path string) error {
 		_ = f.Close()
 		return fmt.Errorf("trace: write meta: %w", err)
 	}
-	_ = bw.Flush()
-
 	ch := make(chan TraceSample, 512)
 	done := make(chan struct{})
 	tr.recPath = path
 	tr.ch = ch
 	tr.done = done
+	if err := bw.Flush(); err != nil {
+		tr.setRecordingError(err)
+	}
 
 	go func() {
 		defer close(done)
 		defer func() {
-			_ = bw.Flush()
-			if gz != nil {
-				_ = gz.Close()
+			if err := bw.Flush(); err != nil {
+				tr.setRecordingError(err)
 			}
-			_ = f.Close()
+			if gz != nil {
+				if err := gz.Close(); err != nil {
+					tr.setRecordingError(err)
+				}
+			}
+			if err := f.Close(); err != nil {
+				tr.setRecordingError(err)
+			}
 		}()
 		n := 0
 		for s := range ch {
 			if err := enc.Encode(&s); err != nil {
+				tr.setRecordingError(err)
 				return
 			}
 			n++
@@ -149,11 +198,42 @@ func (tr *TraceRecorder) startFileLocked(path string) error {
 			tr.written++
 			tr.mu.Unlock()
 			if n%90 == 0 {
-				_ = bw.Flush()
+				if err := bw.Flush(); err != nil {
+					tr.setRecordingError(err)
+					return
+				}
+				if gz != nil {
+					if err := gz.Flush(); err != nil {
+						tr.setRecordingError(err)
+						return
+					}
+				}
 			}
 		}
 	}()
 	return nil
+}
+
+// setRecordingError keeps the first recording write/flush/close error and
+// logs exactly one warning for it. It runs on the writer goroutine (and once
+// at startup), never on the Record pose path.
+func (tr *TraceRecorder) setRecordingError(err error) {
+	if err == nil {
+		return
+	}
+	tr.mu.Lock()
+	if tr.recordingErr != nil {
+		tr.mu.Unlock()
+		return
+	}
+	tr.recordingErr = err
+	path := tr.recPath
+	logger := tr.logger
+	tr.mu.Unlock()
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Warn("trace recording failed; file streaming stopped", "path", path, "error", err.Error())
 }
 
 // Record appends one 90 Hz sample to the rolling ring and non-blockingly enqueues
@@ -170,7 +250,9 @@ func (tr *TraceRecorder) Record(s TraceSample) {
 	}
 	// Send while holding mu: the select is non-blocking so this never waits
 	// on file I/O, and Close cannot close ch concurrently (it takes mu too).
-	if tr.ch != nil && !tr.closed {
+	// After a recording failure, stop queueing to the file; the ring above
+	// still advances so Snapshot/SaveSnapshot keep working.
+	if tr.ch != nil && !tr.closed && tr.recordingErr == nil {
 		select {
 		case tr.ch <- s:
 		default:
@@ -207,13 +289,18 @@ func (tr *TraceRecorder) Status() TraceStatus {
 			dur = (last.TMs - first.TMs) / 1000.0
 		}
 	}
+	recordingErr := ""
+	if tr.recordingErr != nil {
+		recordingErr = tr.recordingErr.Error()
+	}
 	return TraceStatus{
-		Samples:       tr.count,
-		Capacity:      len(tr.ring),
-		DurationSec:   dur,
-		RecordingPath: tr.recPath,
-		Written:       tr.written,
-		Dropped:       tr.dropped,
+		Samples:        tr.count,
+		Capacity:       len(tr.ring),
+		DurationSec:    dur,
+		RecordingPath:  tr.recPath,
+		RecordingError: recordingErr,
+		Written:        tr.written,
+		Dropped:        tr.dropped,
 	}
 }
 
@@ -351,6 +438,9 @@ func LoadTrace(path string) (TraceMeta, []TraceSample, error) {
 		samples = append(samples, s)
 	}
 	if err := sc.Err(); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) && len(samples) > 0 {
+			return meta, samples, fmt.Errorf("%w: %w", ErrTraceTruncated, err)
+		}
 		return meta, samples, err
 	}
 	return meta, samples, nil

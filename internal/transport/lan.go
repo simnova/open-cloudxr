@@ -27,16 +27,27 @@ type LANEndpoint struct {
 // virtualInterfacePrefixes are interface-name prefixes that almost never
 // route to a Quest on the clinic LAN: VPN tunnels (utun/wg/tun/tap/
 // tailscale), hypervisor bridges (bridge/vmnet/vboxnet/docker/veth/virbr),
-// and Apple link-local radios (awdl/llw/anpi/ap). Loopback ("lo") is matched
-// separately by isLoopbackInterfaceName so that names such as Windows'
+// Windows hypervisor adapters ("VMware Network Adapter ...",
+// "VirtualBox Host-Only ..."), and Apple link-local radios
+// (awdl/llw/anpi/ap). Loopback ("lo") is matched separately by
+// isLoopbackInterfaceName so that names such as Windows'
 // "Local Area Connection" are not misclassified by the "lo" prefix. Docker
 // user-defined bridges ("br-<12 hex>") are matched separately by
 // isDockerUserDefinedBridge so that a host LAN bridge such as "br0" or
-// "br-lan" is not misclassified.
+// "br-lan" is not misclassified. Container/LXD bridges ("podman<N>",
+// "cni<N>", "lxcbr<N>", "lxdbr<N>") are matched separately by
+// isNumberedVirtualInterface so the digit suffix keeps the match narrow.
 var virtualInterfacePrefixes = []string{
 	"utun", "bridge", "vmnet", "awdl", "llw", "docker", "veth",
 	"tailscale", "wg", "tun", "tap", "anpi", "ap", "vboxnet", "virbr",
+	"vmware network adapter", "virtualbox host-only",
 }
+
+// virtualNumberedPrefixes are interface-name prefixes for container/LXD
+// bridges that are virtual only when followed by digits ("podman0",
+// "cni0", "lxcbr0", "lxdbr0"). Requiring the numeric suffix keeps the
+// match narrow so unrelated names sharing a prefix stay non-virtual.
+var virtualNumberedPrefixes = []string{"podman", "cni", "lxcbr", "lxdbr"}
 
 // preferredInterfaceRank orders the usual physical LAN interfaces ahead of
 // other non-virtual names within the same address category. Lower is better;
@@ -45,6 +56,33 @@ var preferredInterfaceRank = map[string]int{
 	"en0":   0,
 	"wlan0": 1,
 	"eth0":  2,
+}
+
+// isNumberedVirtualInterface reports whether the lowercased name is a
+// container/LXD bridge: a virtualNumberedPrefixes prefix ("podman",
+// "cni", "lxcbr", "lxdbr") followed by one or more digits, e.g.
+// "podman0", "cni0", "lxcbr0", "lxdbr0".
+func isNumberedVirtualInterface(n string) bool {
+	for _, prefix := range virtualNumberedPrefixes {
+		if !strings.HasPrefix(n, prefix) {
+			continue
+		}
+		rest := n[len(prefix):]
+		if rest == "" {
+			continue
+		}
+		numbered := true
+		for _, c := range rest {
+			if c < '0' || c > '9' {
+				numbered = false
+				break
+			}
+		}
+		if numbered {
+			return true
+		}
+	}
+	return false
 }
 
 // isDockerUserDefinedBridge reports whether the lowercased name is a Docker
@@ -89,17 +127,20 @@ func isLoopbackInterfaceName(n string) bool {
 }
 
 // IsLikelyVirtualInterface reports whether name looks like a virtual,
-// tunnel, hypervisor-bridge, or loopback interface rather than a physical
-// LAN NIC. Matching is a case-insensitive prefix check against
-// virtualInterfacePrefixes (e.g. "utun0", "vmnet8", "docker0", "virbr0"),
-// plus Docker user-defined bridges ("br-<12 hex>") and loopback names
-// ("lo0"), which are matched exactly rather than by prefix.
+// tunnel, hypervisor-bridge, container/LXD bridge, or loopback interface
+// rather than a physical LAN NIC. Matching is a case-insensitive prefix
+// check against virtualInterfacePrefixes (e.g. "utun0", "vmnet8",
+// "docker0", "virbr0", "VMware Network Adapter VMnet8",
+// "VirtualBox Host-Only Network"), plus container/LXD bridges
+// ("podman0", "cni0", "lxcbr0", "lxdbr0", matched as a prefix followed
+// by digits), Docker user-defined bridges ("br-<12 hex>"), and loopback
+// names ("lo0"), which are matched exactly rather than by prefix.
 func IsLikelyVirtualInterface(name string) bool {
 	n := strings.ToLower(strings.TrimSpace(name))
 	if n == "" {
 		return false
 	}
-	if isDockerUserDefinedBridge(n) || isLoopbackInterfaceName(n) {
+	if isDockerUserDefinedBridge(n) || isLoopbackInterfaceName(n) || isNumberedVirtualInterface(n) {
 		return true
 	}
 	for _, prefix := range virtualInterfacePrefixes {
