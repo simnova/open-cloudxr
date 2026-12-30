@@ -205,16 +205,17 @@ LOD is off by default, so the numbers above are for full geometry at native reso
 - `--lod-error-px 1` simplifies dense opaque meshes while the estimated vertex movement stays within one render pixel. Meshes under 512 triangles, such as flat textured charts, and alpha-tested meshes are never simplified.
 - MetalFX spatial upscaling was evaluated on a branch and is not offered: it did not clearly reduce GPU cost on M1 Max, and it degrades small text.
 
-Medians of 3 interleaved runs of `bench --scene sponza_chess.cxrscene --raster 1792 --bitrate 18 --fov-k 0.35 --frames 450` on an M1 Max that was also running other jobs:
+GPU time per stereo pair at full GPU clock on an M1 Max: medians of 3 interleaved runs of `TestSceneStageProfile` in `render` mode, which skips the encoder so the clock does not drop between frames.
 
-| Mode | Triangles/pair | GPU Mcycles/pair | GPU wall ms/pair | PSNR vs. native |
+| Mode | Triangles/pair | GPU wall ms/pair | vs. native | PSNR vs. native |
 |---|---:|---:|---:|---:|
-| Native | 9.38M | 5.23 | 6.45 | – |
-| `--lod-error-px 1` | 4.69M | 4.15 | 6.31 | 54.7 dB |
-| `--lod-error-px 2` | 2.61M | 4.16 | 6.11 | 50.6 dB |
-| MetalFX spatial, not offered (0.67×) | 9.38M | 5.06 | 6.52 | 32.2 dB |
+| Native | 9.39M | 3.78 | – | – |
+| `--lod-error-px 1` | 5.37M | 3.48 | -8% | 54.7 dB |
+| `--lod-error-px 2` | 3.44M | 3.28 | -13% | 50.6 dB |
 
-LOD at 1 px saved 21% of GPU cycles in this run and 10% in a repeat under heavier background load. Frame latency barely changes: with less work at a fixed 90 Hz, the GPU spends more time at lower clocks. Cycles come from P-state sampling as in `bench/gpu_cycles.c`, minus an idle-desktop baseline (without subtracting it, the savings are 14% and 10%).
+At a paced 90 Hz these savings do not lower frame latency: with less work, the GPU runs at a lower clock and takes about as long. They leave room for heavier scenes and other GPU work.
+
+MetalFX spatial upscaling at 0.67× scored 32.2 dB. In an earlier comparison at a paced 90 Hz it used 3% fewer GPU cycles than native, against 10-21% for LOD at 1 px.
 
 MetalFX *temporal* upscaling is not offered. Its scaler alone (`bench/metalfx_scaler_bench.m`, 1202→1792) used 7.7 Mcycles/pair (range 6.4–8.1), more than the 5.4 of the entire native frame in the same session.
 

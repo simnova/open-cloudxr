@@ -233,6 +233,8 @@ int cloudxr_scene_copy_last_luma(cloudxr_scene_t sc, int eye,
                                  uint8_t *dst, size_t dst_cap,
                                  int *out_w, int *out_h);
 void cloudxr_scene_destroy(cloudxr_scene_t sc);
+// Renders one stereo pair and submits it to e. e NULL renders without encoding
+// (diagnostics): nothing else then paces the GPU, so its clock stays high.
 int cloudxr_scene_render_submit(cloudxr_scene_t sc, q72e_t e, uint64_t pair_id,
                                 int64_t pts_us,
                                 const cloudxr_demo_scene_params_t *scene,
