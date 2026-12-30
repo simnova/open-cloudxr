@@ -170,6 +170,10 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	s.sessFirstPose = false
 	s.hasPose = false
 	s.hasInput = false
+	// Fresh session: no ghost mic level from the previous headset may
+	// survive into this one. Cleared under s.mu, before any datagram
+	// from the new session is read; the mute latch is kept.
+	s.SetMicRMS(0)
 	s.latestPose = PoseDatagram{}
 	s.latestInput = InputDatagram{}
 	s.captureLaw.Reset()
@@ -225,6 +229,11 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 		if current {
 			s.sess = nil
 			s.sessStartedAt.Store(0)
+			// No link: drop the mic meter so no ghost level survives the
+			// disconnect (the mute latch is kept). Done under s.mu with
+			// the current check so a racing takeover's fresh level,
+			// installed under the same lock, cannot be cleared here.
+			s.SetMicRMS(0)
 		}
 		s.mu.Unlock()
 		if current {
