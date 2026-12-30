@@ -23,7 +23,6 @@ import {
   resolveClinicRaster,
   validateLayerScale,
   expectedCalibratedDims,
-  LAYER_SCALE_DEFAULT,
   LAYER_SCALE_MIN,
   LAYER_SCALE_MAX,
   CLINIC_LAYER_SCALE_BY_RASTER,
@@ -435,7 +434,6 @@ test("(qv20) status fetch carries a timeout and redacts the URL on failure", asy
 });
 
 test("(qv21) raster -> layerScale mapping", () => {
-  assert.equal(LAYER_SCALE_DEFAULT, 1.1);
   assert.deepEqual(CLINIC_LAYER_SCALE_BY_RASTER, { 1680: 1.1, 1792: 1.1, 2048: 1.22, 2176: 1.3 });
   assert.equal(layerScaleForRaster(1680), 1.1);
   assert.equal(layerScaleForRaster(1792), 1.1);
@@ -455,10 +453,10 @@ test("(qv22) clinic raster resolution: explicit > env > default", () => {
   assert.equal(parseArgs(["--url", "https://x.example/vr", "--raster", "2048"]).raster, "2048");
 });
 
-test("(qv23) viewer URL carries ?layerScale= except for the 1.1 default", () => {
+test("(qv23) viewer URL always carries the ?layerScale= it was given", () => {
   const base = { scheme: "http", host: "192.0.2.10", port: 8080, wtUrl: "https://192.0.2.10:4433/q72b", hashHex: HASH, caTrusted: false, aec: "1" };
   const def = new URL(buildViewerUrl({ ...base, layerScale: 1.1 }));
-  assert.equal(def.searchParams.get("layerScale"), null);
+  assert.equal(def.searchParams.get("layerScale"), "1.1");
   assert.equal(new URL(buildViewerUrl(base)).searchParams.get("layerScale"), null);
   for (const [raster, scale] of [[2048, 1.22], [2176, 1.3]]) {
     const u = new URL(buildViewerUrl({ ...base, layerScale: scale }));
@@ -474,7 +472,7 @@ test("(qv24) plan wires raster/layerScale into the Quest URL", async () => {
   const def = await planView({ ...BASE_OPTS }, { fetchFn: stubFetch(liveStatus()), execFn: fn, env: {} });
   assert.equal(def.raster, 1792);
   assert.equal(def.layerScale, 1.1);
-  assert.equal(new URL(def.viewerUrl).searchParams.get("layerScale"), null);
+  assert.equal(new URL(def.viewerUrl).searchParams.get("layerScale"), "1.1");
   const hi = await planView(
     { ...BASE_OPTS },
     { fetchFn: stubFetch(liveStatus()), execFn: fn, env: { CLINIC_RASTER: "2048" } },

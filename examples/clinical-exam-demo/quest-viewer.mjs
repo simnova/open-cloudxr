@@ -36,7 +36,6 @@ export const DEFAULT_STATUS_URL = "http://127.0.0.1:8080/api/status";
 // Projection-layer scale wired from CLINIC_RASTER (see clinic-profile.mjs):
 // 1680/1792 => 1.1 (default, query may be omitted), 2048 => 1.22,
 // 2176 => 1.30. Validated to [1.0, 1.35] by the viewer; default unchanged.
-export const LAYER_SCALE_DEFAULT = 1.1;
 export const LAYER_SCALE_MIN = 1;
 export const LAYER_SCALE_MAX = 1.35;
 export const CLINIC_LAYER_SCALE_BY_RASTER = {
@@ -406,8 +405,7 @@ export function resolveHttpPort({ explicitPort, pairingURLs, statusUrl }) {
   return 8080;
 }
 
-// Clinic raster -> projection-layer scale. 1680/1792 share the 1.10 viewer
-// default (query may be omitted); 2048 => 1.22, 2176 => 1.30. Pure.
+// Clinic raster -> projection-layer scale. 1680/1792 => 1.10, 2048 => 1.22, 2176 => 1.30. Pure.
 export function layerScaleForRaster(raster) {
   const n = Number(String(raster ?? "").trim());
   if (!Number.isInteger(n) || !(n in CLINIC_LAYER_SCALE_BY_RASTER)) {
@@ -454,8 +452,7 @@ export function expectedCalibratedDims(scale) {
 
 // Viewer URL: scheme follows trust (CA -> https, no pin; pin mode -> http +
 // live hash). Query order is fixed for golden tests. No token is ever added.
-// layerScale is appended last; the 1.10 default may be omitted (viewer
-// default is unchanged).
+// layerScale is appended last and always written: the viewer picks its own default.
 export function buildViewerUrl({ scheme, host, port, wtUrl, hashHex, caTrusted, aec = "1", layerScale = null }) {
   if (!isValidHost(host)) throw new Error(`invalid viewer host: ${JSON.stringify(host)}`);
   const p = parsePort(port, "viewer port");
@@ -474,8 +471,7 @@ export function buildViewerUrl({ scheme, host, port, wtUrl, hashHex, caTrusted, 
   q.set("micCodec", REQUIRED_MIC_CODEC);
   q.set("aec", aec);
   if (layerScale !== null && layerScale !== undefined && layerScale !== "") {
-    const n = validateLayerScale(layerScale);
-    if (Math.abs(n - LAYER_SCALE_DEFAULT) > 1e-9) q.set("layerScale", String(n));
+    q.set("layerScale", String(validateLayerScale(layerScale)));
   }
   return `${scheme}://${host}:${p}/?${q.toString()}`;
 }
