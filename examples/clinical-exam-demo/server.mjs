@@ -391,6 +391,90 @@ export function normalizeHistoryTurn(entry) {
   return { actor: normalizeHistoryActor(entry.actor), question, answer };
 }
 
+// Onset specificity, least to most detailed. caseProgress guards later
+// "today" answers within one call, but pushHistory charts one turn at a
+// time, so this rank is what stops a follow-up downgrading the onset.
+const ONSET_SPECIFICITY = { Today: 1, Yesterday: 2, "Yesterday afternoon": 3 };
+
+function parseChest(value) {
+  const text = String(value ?? "");
+  const type = text.match(/\b(Tightness|Pressure)\b/i);
+  const severity = text.match(/\d+\s*\/\s*10/);
+  return {
+    type: type ? type[1][0].toUpperCase() + type[1].slice(1).toLowerCase() : "",
+    severity: severity ? severity[0].replace(/\s+/g, "") : "",
+    exertional: /\bexertional\b/i.test(text),
+  };
+}
+
+const NEGATION_CUES = new Set(["no", "not", "never", "without", "none", "nothing", "deny", "denies", "denied"]);
+
+// True when a negation cue sits just before the phrase in the answer
+// ("didn't start yesterday", "no rash", "not when walking").
+function negatesPhrase(answer, phrase) {
+  const text = String(answer ?? "").toLowerCase();
+  const needle = String(phrase ?? "").toLowerCase().trim();
+  if (!text || !needle) return false;
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  for (const match of text.matchAll(new RegExp(`\\b${escaped}\\b`, "g"))) {
+    const before = text.slice(0, match.index).match(/[a-z0-9’']+/g) ?? [];
+    if (before.slice(-4).some((w) => NEGATION_CUES.has(w) || w.endsWith("n't") || w.endsWith("n’t"))) return true;
+  }
+  return false;
+}
+
+// Wording that makes the held value more detailed than the new one: the
+// held phrase itself plus the words only it carries.
+function priorDetailPhrases(label, prior, next) {
+  const phrases = [prior.toLowerCase()];
+  const nextWords = new Set(next.toLowerCase().split(/[^a-z0-9/]+/).filter(Boolean));
+  for (const word of prior.toLowerCase().split(/[^a-z0-9/]+/).filter(Boolean)) {
+    if (!nextWords.has(word)) phrases.push(word);
+  }
+  if (label === "Chest") {
+    if (/\bexertional\b/.test(prior) && !/\bexertional\b/.test(next)) phrases.push("exertion", "worse when");
+    if (/\d+\/10/.test(prior) && !/\d+\/10/.test(next)) phrases.push("6 of 10", "6 out of 10");
+  }
+  return phrases;
+}
+
+// Merge a newly charted value into the one already held: a finding never
+// loses detail once obtained, whatever order the details were reported in.
+// The one exception is an explicit correction: when the new answer negates
+// the held detail ("didn't start yesterday, it was today"), the corrected
+// value replaces it, as a single caseProgress call would chart it.
+// Pure: (label, prior, next, answer?) -> merged string.
+export function mergeFindingValue(label, prior, next, answer = "") {
+  if (!prior) return next;
+  if (!next || prior === next) return prior;
+  if (label === "Vitals") {
+    return [...new Set([...prior.split(", "), ...next.split(", ")])].join(", ");
+  }
+  if (answer && priorDetailPhrases(label, prior, next).some((p) => negatesPhrase(answer, p))) return next;
+  if (label === "Onset") {
+    const rank = (v) => ONSET_SPECIFICITY[v] ?? 0;
+    return rank(next) > rank(prior) ? next : prior;
+  }
+  if (label === "Chest") {
+    // Keep the union of details (severity, exertional) across turns.
+    // caseProgress calls every non-tightness chest hit "Pressure" (the
+    // default), while "Tightness" appears only when the answer says so, so
+    // an explicit Tightness is never diluted by a default Pressure.
+    const p = parseChest(prior);
+    const n = parseChest(next);
+    const merged = [
+      p.type === "Tightness" || n.type === "Tightness" ? "Tightness" : p.type || n.type,
+      n.severity || p.severity,
+      p.exertional || n.exertional ? "exertional" : "",
+    ].filter(Boolean).join(" ");
+    return merged || (next.length >= prior.length ? next : prior);
+  }
+  // Radiation ("Left jaw" over "Jaw"), Allergy ("Penicillin (rash)" over
+  // "Penicillin") and Breathing ("... walking" over the plain value): the
+  // more detailed wording is the longer one.
+  return next.length > prior.length ? next : prior;
+}
+
 // Append a completed turn; keeps only the last MAX_HISTORY_TURNS entries.
 export function pushHistory(holder, actor, question, answer) {
   const turn = normalizeHistoryTurn({ actor, question, answer });
@@ -401,10 +485,7 @@ export function pushHistory(holder, actor, question, answer) {
   // rolls off the model context. A manual phase change cannot reveal a value.
   const chart = holder.findings ??= new Map();
   for (const { label, value } of caseProgress([turn]).timeline) {
-    if (label === "Vitals") {
-      const prior = chart.get(label)?.split(", ") ?? [];
-      chart.set(label, [...new Set([...prior, ...value.split(", ")])].join(", "));
-    } else chart.set(label, value);
+    chart.set(label, mergeFindingValue(label, chart.get(label), value, turn.answer));
   }
   if (holder.state) {
     const { state } = holder;
