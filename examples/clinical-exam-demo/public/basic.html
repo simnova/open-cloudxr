@@ -96,6 +96,8 @@
 // WebXR. Zero external references; all math uses preallocated typed arrays.
 // ---------------------------------------------------------------------------
 
+import { createGazeSender } from "./gaze-send.mjs";
+
 const canvas = document.getElementById("gl");
 const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, depth: true, xrCompatible: true });
 if (!gl) {
@@ -1195,11 +1197,16 @@ let lastTtsVersion = 0;
 let lastEncounterId;
 let prevActorState = "";
 let speakStartMs = 0;
-// Head-gaze target ('patient' | 'nurse' | '') and the last value sent to
-// the server; sends are throttled to ~5 Hz and only fire on change.
+// Head-gaze target ('patient' | 'nurse' | ''). Reports go through
+// gazeSender: >=200 ms between sends, a change (or immersive flip) goes out
+// promptly, and the current target is re-sent every ~1 s even when unchanged
+// so steady gaze never lapses past the server's 15 s TTL while the page runs.
 let gazeActorCurrent = "";
-let lastSentGaze = null;
-let lastGazeSendMs = 0;
+const gazeSender = createGazeSender((payload) => {
+  if (!room) return false; // not joined yet: updateGazeTarget retries next frame
+  room.send("gaze", payload);
+  return true;
+});
 // Phoneme/viseme track for the current TTS version (fetched alongside
 // the WAV); empty until /tts/visemes.json loads, lipAmps drive the jaw
 // as fallback in the meantime.
@@ -1506,8 +1513,9 @@ function updateMonitor(speakingActor, visemeCode) {
 }
 
 // Per-frame gaze targeting: refresh both actor head positions, pick the
-// gazed-at actor ('patient' | 'nurse' | ''), update the HUD, and report
-// changes to the server throttled to ~5 Hz via the 'gaze' message.
+// gazed-at actor ('patient' | 'nurse' | ''), update the HUD, and report to
+// the server via the 'gaze' message through gazeSender (change promptly,
+// unchanged target re-sent ~1 s, never more often than every 200 ms).
 function updateGazeTarget(nowMs) {
   // Last line of defence for the gaze source buffers: if _headPos or
   // _headFwd ever became non-finite/degenerate (bad pose that slipped
@@ -1529,11 +1537,7 @@ function updateGazeTarget(nowMs) {
     gazeActorCurrent = next;
     hudGazeEl.textContent = next === "patient" ? "Patient" : next === "nurse" ? "Nurse" : "—";
   }
-  if (room && gazeActorCurrent !== lastSentGaze && nowMs - lastGazeSendMs >= 200) {
-    room.send("gaze", { gazeActor: gazeActorCurrent });
-    lastSentGaze = gazeActorCurrent;
-    lastGazeSendMs = nowMs;
-  }
+  gazeSender.update(gazeActorCurrent, Boolean(xrSession), nowMs);
 }
 
 function sendMsg(kind, payload = {}) {
@@ -1595,8 +1599,7 @@ async function connectRoom() {
     room = await client.joinOrCreate("exam");
     roomState = room.state;
     connected = true;
-    lastSentGaze = null; // re-report the current gaze target on (re)join
-    lastGazeSendMs = 0;
+    gazeSender.reset(); // re-report the current gaze target on (re)join
     offlineEl.hidden = true;
     room.onStateChange(() => syncHud());
     room.onLeave(() => {
