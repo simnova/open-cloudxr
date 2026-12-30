@@ -150,14 +150,15 @@ const finishUnlock = () => {
   $('start').disabled = false;
   syncStatus();
 };
+const showUnlock = () => {
+  unlockOverlay.hidden = false;
+  $('start').disabled = true;
+};
 async function checkAuth() {
   let st;
   try { st = await (await fetch('/api/auth/status', { cache: 'no-store' })).json(); }
   catch { return; }
-  if (st.authRequired === true && st.ok !== true) {
-    unlockOverlay.hidden = false;
-    $('start').disabled = true;
-  }
+  if (st.authRequired === true && st.ok !== true) showUnlock();
 }
 $('pairForm').onsubmit = async (e) => {
   e.preventDefault();
@@ -257,6 +258,10 @@ $('start').onclick = () => {
         // explicit Stop click keeps the plain Start VR label.
         $('start').textContent = reason === 'stopped' ? 'Start VR' : 'Resume VR';
         log('viewer stopped (' + reason + ')');
+        if (reason === 'auth') {
+          showUnlock();
+          unlockMsg('This session has ended. Enter a new pairing code.');
+        }
       },
       xrSessionPromise: sessionPromise,
     });
@@ -276,7 +281,7 @@ $('start').onclick = () => {
       }, 500);
       metricsIv = iv;
     }
-    catch (e) { log('start FAILED: ' + e.message); $('start').disabled = false; $('stop').disabled = true; }
+    catch (e) { log('start FAILED: ' + e.message); $('start').disabled = !unlockOverlay.hidden; $('stop').disabled = true; }
   })();
 };
 

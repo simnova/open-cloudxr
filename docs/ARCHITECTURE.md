@@ -120,13 +120,19 @@ exchanged once for an in-memory browser session, and headsets pair with a short 
 | Desktop unlock | `POST /api/auth/unlock` | Session token (JSON body) | Host-only `HttpOnly`, `SameSite=Strict`, `Secure` cookie `ocx_session` |
 | Mint headset code | `POST /api/pair/mint` | `ocx_session` cookie (or session token) | Single-use 8-character Crockford base32 code, 120 s TTL |
 | Headset pair | `POST /api/auth/pair` | Pairing code (JSON body) | Same `ocx_session` cookie in Quest Browser |
-| Stream | WebTransport `/q72b`, `/api/*` | `ocx_session` cookie, `X-OpenCloudXR-Token`, or Bearer | Authorized |
+| API | `/api/*` | `ocx_session` cookie, `X-OpenCloudXR-Token`, or Bearer | Authorized |
+| Stream ticket | `POST /api/auth/stream-ticket` | `ocx_session` cookie (or session token) | Single-use random ticket, 30 s TTL |
+| Stream | WebTransport `/q72b` | `?ticket=` (browsers), `X-OpenCloudXR-Token`, or Bearer | Authorized once per ticket |
 | Handoff | `POST /api/auth/logout` | `ocx_session` cookie | Server-side session deleted, cookie expired |
 
 - **8-hour shift TTL, memory only:** sessions have a fixed 8-hour expiry with no sliding renewal.
   Nothing is persisted; a restart wipes every session and every unused pairing code.
 - **Single-use pairing code:** 8 Crockford base32 characters (40 bits, alphabet omits `I`, `L`,
   `O`, `U`), 120 s TTL, consumed on first success. A replay always returns `401`.
+- **Stream ticket:** browsers send no cookies on WebTransport, so the viewer fetches a new ticket
+  before every connect and reconnect. A ticket works once, only on `/q72b`, and only while the
+  session that minted it is live. The viewer names the stream host when it asks, and the server
+  refuses any host but its own. On `401` the viewer stops reconnecting and asks for a new code.
 - **5-failure 429 limiter:** the pairing endpoint has its own per-IP budget (5 failures / 60 s),
   so a 40-bit code cannot be brute-forced even if a session token leaks.
 - **Cookie, not a URL:** the `Secure` flag is set on TLS requests, the cookie is host-only

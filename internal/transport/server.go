@@ -193,11 +193,12 @@ type Server struct {
 	authLimiter *authFailureLimiter
 
 	// Phase 14: in-memory-only browser sessions (HttpOnly ocx_session
-	// cookie) and single-use 8-char headset pairing codes. A restart wipes
-	// both maps. Touched only on HTTP/handshake auth paths, never the 90 Hz
+	// cookie), single-use 8-char headset pairing codes, and single-use
+	// stream tickets. A restart wipes all three. Touched only on HTTP/handshake auth paths, never the 90 Hz
 	// media hot path.
 	sessions    *sessionStore
 	pairCodes   *pairingCodeStore
+	tickets     *streamTicketStore
 	pairLimiter *authFailureLimiter
 
 	ctrl   *controller.Controller
@@ -436,6 +437,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		authLimiter:    newAuthFailureLimiter(),
 		sessions:       newSessionStore(),
 		pairCodes:      newPairingCodeStore(),
+		tickets:        newStreamTicketStore(),
 		pairLimiter:    newPairingFailureLimiter(),
 		micStreamHub:   newMicStreamHub(),
 		wifiHealth:     newWiFiHealthTracker(),

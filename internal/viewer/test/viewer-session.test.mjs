@@ -263,6 +263,104 @@ test("a dropped connection reconnects, retries a refusal, and decodes again", as
   assert.ok(!logs.join("\n").includes("s3cret"), "the token must never be logged");
 });
 
+// A server that needs auth: the page holds only the HttpOnly cookie.
+// ticketReply(n) answers the nth ticket request.
+function requireTickets(ticketReply = (n) => ({ ok: true, status: 200, json: async () => ({ ticket: `ticket-${n}` }) })) {
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    if (url !== "/api/auth/stream-ticket") return { ok: true, status: 200, json: async () => status };
+    requests.push(init);
+    return ticketReply(requests.length);
+  };
+  return requests;
+}
+const ticketOf = (t) => new URL(t.url).searchParams.get("ticket");
+const unauthorized = { ok: false, status: 401 };
+
+test("a viewer paired by cookie opens every connection with a new ticket", async () => {
+  const requests = requireTickets();
+  const { v, t, logs } = await startViewer({ url: "https://host.test:4433/q72b?pairStream=1" });
+  assert.equal(ticketOf(t), "ticket-1");
+  assert.equal(new URL(t.url).searchParams.get("pairStream"), "1");
+  assert.equal(requests[0].method, "POST");
+  assert.deepEqual(JSON.parse(requests[0].body), { host: "host.test" });
+
+  FakeTransport.failNext = 1;
+  t.serverClose({ closeCode: 0, reason: "network" });
+  await until("two more attempts", () => FakeTransport.all.length === 3 && v.dgWriter);
+  assert.deepEqual(FakeTransport.all.map(ticketOf), ["ticket-1", "ticket-2", "ticket-3"]);
+  assert.ok(!logs.join("\n").includes("ticket-"), "a ticket must never be logged");
+});
+
+test("an ended session stops reconnecting and asks to pair again", async () => {
+  const requests = requireTickets((n) => (n === 1 ? { ok: true, status: 200, json: async () => ({ ticket: "a" }) } : unauthorized));
+  const { v, t, stops, logs } = await startViewer();
+  t.serverClose({ closeCode: 0, reason: "server restart" });
+  await until("the stop", () => stops.length);
+  await new Promise((r) => setTimeout(r, 700)); // longer than two reconnect delays
+  assert.deepEqual(stops, ["auth"]);
+  assert.equal(v.running, false);
+  assert.equal(requests.length, 2);
+  assert.equal(FakeTransport.all.length, 1);
+  assert.ok(logs.some((l) => l.includes("pair this headset again")));
+});
+
+test("starting with an ended session fails, and leaves VR", async () => {
+  requireTickets(() => unauthorized);
+  let ended = 0;
+  const stops = [];
+  await assert.rejects(
+    startViewer({
+      xrSessionPromise: Promise.resolve({ end: async () => { ended++; } }),
+      onStopped: (why) => stops.push(why),
+    }),
+    /pair this headset again/,
+  );
+  assert.deepEqual(stops, ["auth"]);
+  assert.equal(ended, 1);
+  assert.equal(FakeTransport.all.length, 0);
+});
+
+test("a ticket request that fails for another reason is retried", async () => {
+  const requests = requireTickets((n) => {
+    if (n === 2) throw new TypeError("network down");
+    if (n === 3) return { ok: false, status: 503 };
+    return { ok: true, status: 200, json: async () => ({ ticket: `ticket-${n}` }) };
+  });
+  const { v, t, stops } = await startViewer();
+  t.serverClose({ closeCode: 0, reason: "network" });
+  await until("the reconnect", () => FakeTransport.all.length === 2 && v.dgWriter);
+  assert.equal(requests.length, 4);
+  assert.equal(ticketOf(FakeTransport.all[1]), "ticket-4");
+  assert.deepEqual(stops, []);
+});
+
+test("stop during a ticket request opens no connection", async () => {
+  let answer;
+  const requests = requireTickets((n) =>
+    n === 1 ? { ok: true, status: 200, json: async () => ({ ticket: "a" }) } : new Promise((r) => { answer = r; }));
+  const { v, t } = await startViewer();
+  t.serverClose({ closeCode: 0, reason: "network" });
+  await until("the second request", () => requests.length === 2);
+  await v.stop();
+  answer({ ok: true, status: 200, json: async () => ({ ticket: "b" }) });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(FakeTransport.all.length, 1);
+});
+
+test("a page with the token asks for no ticket, and an open server needs none", async () => {
+  const requests = requireTickets(() => ({ ok: true, status: 200, json: async () => ({ ticket: "" }) }));
+  const { t } = await startViewer({ token: "s3cret" });
+  assert.equal(new URL(t.url).searchParams.get("token"), "s3cret");
+  const typed = await startViewer({ url: "https://host.test:4433/q72b?token=typed" });
+  assert.equal(typed.t.url, "https://host.test:4433/q72b?token=typed");
+  assert.equal(requests.length, 0);
+
+  const open = await startViewer();
+  assert.equal(open.t.url, "https://host.test:4433/q72b");
+  assert.equal(requests.length, 1);
+});
+
 test("a frozen stream first asks for a key frame, then reconnects", async () => {
   const { v, t, logs } = await startViewer();
   sendPair(t, 1);
