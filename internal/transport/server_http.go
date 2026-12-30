@@ -367,7 +367,18 @@ func (s *Server) originAllowed(origin string) bool {
 	}
 	port := u.Port()
 	if port == "" {
-		return false
+		// Browsers omit the scheme's default port from Origin, so a viewer
+		// served on 80/443 arrives port-less; fall back to that default and
+		// let the bound-port comparison below decide. With no listener
+		// bound there is nothing to match against, so keep rejecting.
+		if s.httpLn == nil {
+			return false
+		}
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
 	}
 	if s.httpLn != nil && port != strconv.Itoa(portOf(s.httpLn.Addr())) {
 		return false
