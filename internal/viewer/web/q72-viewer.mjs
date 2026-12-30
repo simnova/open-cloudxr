@@ -32,6 +32,7 @@ import {
   encodeRtt,
   FixedRing,
   FixedSubmitRing,
+  submitRow,
   FRAME_HDR_LEN,
   HVCC_CAP,
   RING_CAP,
@@ -1416,6 +1417,7 @@ export class Q72Viewer {
     }
     map.delete(ts);
     frame._poseSeq = h.poseSeq;
+    frame._decodeMs = now;
     frame._epoch = h.epoch;
     frame._recvMs = h._recvMs;
     frame._sampleMs = h.sampleMs;
@@ -1551,6 +1553,7 @@ export class Q72Viewer {
             epoch: pair.epoch,
             sampleMs: pair.L?._sampleMs || 0,
             recvMs: pair.L?._recvMs || 0,
+            decodeMs: Math.max(pair.L?._decodeMs || 0, pair.R?._decodeMs || 0),
             ringIdxL: pair.L?._ringIdx,
             ringIdxR: pair.R?._ringIdx,
             capC2W_L: pair.L?._capC2W ?? null,
@@ -1607,7 +1610,7 @@ export class Q72Viewer {
       // scan fallback otherwise (same row snapshot as the XR path).
       this.ring.markSubmit(pair.poseSeq, 0, now, pair.L._ringIdx);
       this.ring.markSubmit(pair.poseSeq, 1, now, pair.R._ringIdx);
-      this.submitRing.push([pair.poseSeq, pair.epoch, pair.L._sampleMs, pair.L._recvMs, now, now]);
+      this.submitRing.push(submitRow(pair, now, 1));
       this._pairTimes.push(now);
       // 120 s window within 16,384 pairs: time-evict + hard cap.
       while (this._pairTimes.length > 2 && now - this._pairTimes[0] > 120000) this._pairTimes.shift();
@@ -2082,6 +2085,7 @@ export class Q72Viewer {
       L._poseSeq = meta.poseSeq;
       L._epoch = meta.epoch;
       L._recvMs = meta.recvMs || 0;
+      L._decodeMs = meta.decodeMsL || 0;
       L._sampleMs = meta.sampleMs || 0;
       L._capC2W = meta.capC2W_L ?? null;
       L._capProj = meta.capProj_L ?? null;
@@ -2094,6 +2098,7 @@ export class Q72Viewer {
       R._poseSeq = meta.poseSeq;
       R._epoch = meta.epoch;
       R._recvMs = meta.recvMs || 0;
+      R._decodeMs = meta.decodeMsR || 0;
       R._sampleMs = meta.sampleMs || 0;
       R._capC2W = meta.capC2W_R ?? null;
       R._capProj = meta.capProj_R ?? null;
@@ -3170,7 +3175,11 @@ export class Q72Viewer {
         now - this.lastFreshAt < interval &&
         now - this.pairQueue[0].queuedAtMs < 89 &&
         now - cached.sampleMs < 189;
-      if (hold) this.pacedRepeats++;
+      if (hold) {
+        this.pacedRepeats++;
+        this.pairQueue[0].held = true;
+      }
+      const queueLen = this.pairQueue.length;
       while (!pacing && this.pairQueue.length >= 2) {
         const front = this.pairQueue[0];
         const sample = front?.L?._sampleMs ?? front?.sampleMs ?? 0;
@@ -3292,7 +3301,7 @@ export class Q72Viewer {
           this.eyePresentedPoseSeq[1] = fresh.poseSeq;
           this.eyePresentedSampleMs[0] = fresh.sampleMs || 0;
           this.eyePresentedSampleMs[1] = fresh.sampleMs || 0;
-          this.submitRing.push([fresh.poseSeq, fresh.epoch, fresh.sampleMs, fresh.recvMs, now, now]);
+          this.submitRing.push(submitRow(fresh, now, queueLen));
           this.drawTimes.push(now);
           this.cachedPair = {
             poseSeq: fresh.poseSeq,
@@ -3362,7 +3371,7 @@ export class Q72Viewer {
           this.eyePresentedPoseSeq[1] = fresh.poseSeq;
           this.eyePresentedSampleMs[0] = fresh.L._sampleMs || 0;
           this.eyePresentedSampleMs[1] = fresh.R._sampleMs || 0;
-          this.submitRing.push([fresh.poseSeq, fresh.epoch, fresh.L._sampleMs, fresh.L._recvMs, now, now]);
+          this.submitRing.push(submitRow(fresh, now, queueLen));
           this.drawTimes.push(now);
           this.cachedPair = {
             poseSeq: fresh.poseSeq,

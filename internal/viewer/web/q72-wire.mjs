@@ -714,9 +714,28 @@ export class FixedRing {
 }
 
 // ---- Fixed submit ring: one row per paired submit (covers 120 s) ----
-// Width 6: [poseSeq, epoch, sampleMs, recvMs, decodeMs, submitMs].
+// Row: [poseSeq, epoch, sampleMs, recvMs, decodeMs, submitMs, queuedAtMs, queueLen, held].
+// queuedAtMs is when both eyes were uploaded, queueLen counts the pairs waiting
+// when this one was drawn (itself included), and held is 1 when pacing repeated
+// the old picture while this pair was ready.
 // Cap 16384 pairs covers 120 s @90 Hz (10800) within the fixed bound.
-export const SUBMIT_RING_WIDTH = 6;
+export const SUBMIT_RING_WIDTH = 9;
+// A pair drawn from the XR queue carries its own stamps; one drawn straight from the
+// decoder has them on its two frames and never waited.
+export function submitRow(pair, now, queueLen) {
+  const { L, R } = pair;
+  return [
+    pair.poseSeq,
+    pair.epoch,
+    pair.sampleMs ?? L?._sampleMs,
+    pair.recvMs ?? L?._recvMs,
+    pair.decodeMs ?? Math.max(L?._decodeMs || 0, R?._decodeMs || 0),
+    now,
+    pair.queuedAtMs ?? now,
+    queueLen,
+    pair.held ? 1 : 0,
+  ];
+}
 export class FixedSubmitRing {
   constructor(cap = RING_CAP, width = SUBMIT_RING_WIDTH) {
     this.cap = cap;

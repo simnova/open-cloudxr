@@ -247,6 +247,31 @@ Point `opencloudxr serve --url <https://...>` at **any unmodified public WebXR U
 
 *(Zero-copy capture: Chromium encodes straight from the side-by-side stereo WebGL2 canvas via `VideoFrame(..., { visibleRect })` with zero CPU readback; the Q72F header sets `TopDown` flag bit 1 so the Quest 3 WebGL2 reprojection shader flips `UV.y` for free.)*
 
+#### Where the time goes
+
+With `serve --url` running and the headset connected by USB, this opens the viewer on
+the headset, records for a minute and prints the time every step took from head pose
+to drawn picture. It needs no clock sync between the headset and the Mac.
+
+```bash
+node tools/latency/latency.mjs            # over Wi-Fi
+node tools/latency/latency.mjs --usb      # over the cable, see below
+```
+
+#### Weak Wi-Fi: stream over the USB cable
+
+`tools/usblink/usblink.sh` carries the stream over the USB cable that `adb` uses. In
+the viewer link, set `wt=https%3A%2F%2F127.0.0.1%3A4433%2Fq72b` and open it as
+`http://127.0.0.1:8080/...` after `adb reverse tcp:8080 tcp:8080`.
+
+The clinical exam scene at 2176×2176 per eye, M1 Max and an unworn Quest 3 held
+still, 30 December 2026, same build:
+
+| Link | Pictures per second | Pose to draw, median | Gaps over 50 ms |
+|---|---|---|---|
+| Wi-Fi with 5 Mbps of real throughput | 6 to 8 | 188 to 252 ms | 49 to 57 in 26 to 30 s |
+| USB cable | 72 | 64 ms | 0 in 21 s |
+
 ### 3. Endurance & WebXR Stereo Cadence (`1792×1792/eye`, `15 Mbps/eye`, Shared 5 GHz Wi-Fi)
 
 *Unattended physical Quest 3 runs on shared 5 GHz Wi-Fi (`proofKind: headset_unworn`, `transportQualification: PENDING_DEDICATED_LINK` — dedicated 6 GHz / wired AP recommended for zero-stall production links).*

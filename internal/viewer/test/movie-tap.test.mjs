@@ -5,14 +5,9 @@
 // time in captureAndEncodeStereo (shared by both eyes, never the artificial
 // 11111-step encoder timestamp, never the encoder-output arrival time).
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { runShim, shimSrc } from './load-shim.mjs';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const shimPath = path.resolve(here, '../../urlbridge/webxr_shim.js');
-const shimSrc = fs.readFileSync(shimPath, 'utf8');
 const realSetTimeout = globalThis.setTimeout;
 const flush = () => new Promise((r) => realSetTimeout(r, 0));
 
@@ -88,7 +83,7 @@ Object.defineProperty(globalThis, 'WebSocket', { value: FakeWebSocket, configura
 Object.defineProperty(globalThis, 'MessageChannel', { value: FakeMessageChannel, configurable: true, writable: true });
 globalThis.document = { addEventListener() {}, createElement: () => new FakeCanvas() };
 window.__OPENCLOUDXR_BRIDGE_CFG = { wsUrl: 'ws://test.local/api/url-bridge' };
-new Function(shimSrc)();
+runShim();
 
 // ---- Helpers ---------------------------------------------------------------
 let session = null;
@@ -232,4 +227,31 @@ test('renderMs storage is bounded: oldest pair evicted after 128 encodes', async
     globalThis.performance = realPerformance;
     delete window.__ocxrMovieTap;
   }
+});
+
+test('each eye reports how long the page took over its pair', async () => {
+  await ensureSession();
+  const realPerformance = globalThis.performance;
+  let fakeNow = 9000;
+  globalThis.performance = { now: () => fakeNow };
+  try {
+    sock.sent.length = 0;
+    session.requestAnimationFrame(() => { fakeNow += 3; }); // the scene script takes 3 ms
+    FakeVideoEncoder.calls.length = 0;
+    sock.deliver(poseMsg(++pairSeq));
+    fakeNow += 2; // and starts 2 ms after the pose arrived
+    for (let i = 0; i < 50 && FakeVideoEncoder.calls.length < 2; i++) await flush();
+    const [left, right] = FakeVideoEncoder.calls;
+    fakeNow += 20;
+    flushOutputs([left]);
+    fakeNow += 5;
+    flushOutputs([right]);
+  } finally {
+    globalThis.performance = realPerformance;
+  }
+  const reports = sock.sent.filter((b) => new Uint8Array(b)[0] === 9).map((b) => {
+    const dv = new DataView(b);
+    return [dv.getUint8(1), Number(dv.getBigUint64(8, true)), dv.getFloat32(16, true), dv.getFloat32(20, true), dv.getFloat32(24, true)];
+  });
+  assert.deepEqual(reports, [[0, pairSeq, 2, 3, 20], [1, pairSeq, 2, 3, 25]]);
 });

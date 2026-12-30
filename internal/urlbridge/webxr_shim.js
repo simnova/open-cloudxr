@@ -251,6 +251,10 @@
   // Encode-time performance.now() (ms) per stereo pair, keyed by the same
   // artificial encoder timestamp as tsToPair and pruned identically (<=128).
   const tsToRenderMs = new Map();
+  const tsToTiming = new Map(); // encode timestamp -> steps of that pair, see sendPageTiming
+  let poseRxAt = 0; // when the pending pose arrived
+  let stepStartedAt = 0;
+  let stepWaitMs = 0;
   // Optional host-only tap: window.__ocxrMovieTap(buf, renderMs) after ws.send.
   // Absent/throwing taps must never affect streaming (see sendEncodedChunk).
   window.__ocxrMovieKeyframe = () => { pendingKey[0] = true; pendingKey[1] = true; };
@@ -571,6 +575,7 @@
       return;
     }
     ws.send(buf);
+    sendPageTiming(eye, pairIDFromTs, tsToTiming.get(tsKey));
     try {
       const tap = window.__ocxrMovieTap;
       const renderMs = tsToRenderMs.get(tsKey);
@@ -580,6 +585,21 @@
     if (activeSession && pendingPairID !== 0n) {
       schedulePump();
     }
+  }
+
+  // 0x09: this pair's steps in ms, for the latency log.
+  function sendPageTiming(eye, pairID, timing) {
+    if (!timing) return;
+    const buf = new ArrayBuffer(28);
+    const dv = new DataView(buf);
+    dv.setUint8(0, 0x09);
+    dv.setUint8(1, eye);
+    dv.setUint8(2, Math.min(255, timing.queued));
+    dv.setBigUint64(8, pairID, true);
+    dv.setFloat32(16, timing.waitMs, true);
+    dv.setFloat32(20, timing.renderMs, true);
+    dv.setFloat32(24, performance.now() - timing.encodeAt, true);
+    ws.send(buf);
   }
 
   function initEncoders() {
@@ -650,6 +670,14 @@
     const ts = encodeCalls * 11111;
     tsToPair.set(ts, pairID);
     tsToRenderMs.set(ts, renderMs);
+    const encodeAt = performance.now();
+    tsToTiming.set(ts, {
+      waitMs: stepWaitMs,
+      renderMs: encodeAt - stepStartedAt,
+      encodeAt,
+      queued: Math.max(encoders[0].encodeQueueSize, encoders[1].encodeQueueSize),
+    });
+    if (tsToTiming.size > 128) tsToTiming.delete(tsToTiming.keys().next().value);
     if (tsToPair.size > 128) tsToPair.delete(tsToPair.keys().next().value);
     if (tsToRenderMs.size > 128) tsToRenderMs.delete(tsToRenderMs.keys().next().value);
     for (let eye = 0; eye < 2; eye++) {
@@ -1306,6 +1334,8 @@
     const pid = pendingPairID;
     pendingPairID = 0n;
     const t0 = performance.now();
+    stepStartedAt = t0;
+    stepWaitMs = Math.max(0, t0 - poseRxAt);
     notePressureOpportunity(activeSession, false, t0);
     if (HOST_HZ > 0) {
       // Advance the deadline once per rendered frame. If we fell behind by a
@@ -1384,6 +1414,7 @@
     const flags = dv.getUint32(20, true);
     state.pairID = pairID;
     state.poseSeq = poseSeq;
+    poseRxAt = performance.now();
     if (flags & 1) {
       pendingKey[0] = true;
       pendingKey[1] = true;

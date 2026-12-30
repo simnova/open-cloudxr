@@ -900,6 +900,7 @@ func (s *Server) buildHTTPServer() {
 	httpMux.Handle("/api/session/kick", s.requireToken(http.HandlerFunc(s.handleKick)))
 	httpMux.Handle("/api/render-scale", s.requireToken(http.HandlerFunc(s.handleRenderScale)))
 	httpMux.Handle("/api/test-haptic", s.requireToken(http.HandlerFunc(s.handleTestHaptic)))
+	httpMux.Handle("/api/latency", s.requireToken(http.HandlerFunc(s.handleLatency)))
 	httpMux.Handle("/api/trace/status", s.requireToken(http.HandlerFunc(s.handleTraceStatus)))
 	httpMux.Handle("/api/trace/save", s.requireToken(http.HandlerFunc(s.handleTraceSave)))
 	// The dashboard shell is open so it can render its own unlock form; its

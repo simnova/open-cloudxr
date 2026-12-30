@@ -195,6 +195,7 @@ type Server struct {
 	ctrl   *controller.Controller
 	fovPol *controller.FovController
 	trace  *TraceRecorder
+	hops   *hopLog
 	start  time.Time
 
 	mu               sync.RWMutex
@@ -437,6 +438,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		},
 		poseNotify: make(chan struct{}, 1),
 	}
+	srv.hops = newHopLog(srv.start)
 	srv.cert.Store(cert)
 	srv.targetBitrateBps.Store(uint32(cfg.BitrateMbpsPerEye) * 1_000_000)
 	srv.renderScalePct.Store(100)
@@ -952,6 +954,11 @@ func (s *Server) PrepareStereoPair(pairID uint64) (leftC2W, leftProj, rightC2W, 
 		c2w:      [2][16]float32{leftC2W, rightC2W},
 		proj:     [2][16]float32{leftProj, rightProj},
 	}
+	var poseRx time.Time
+	if s.hasPose {
+		poseRx = s.captureLaw.PrevPoseTime()
+	}
+	s.hops.begin(pairID, seq, sampleMs, poseRx, time.Now())
 	s.mu.Unlock()
 	return leftC2W, leftProj, rightC2W, rightProj
 }

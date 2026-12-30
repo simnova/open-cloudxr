@@ -377,6 +377,7 @@ func (s *Server) SendEyeFrame(f encoder.EncodedFrame) {
 	if f.Status != 0 || f.Eye < 0 || f.Eye > 1 || len(f.AU) == 0 {
 		return
 	}
+	s.hops.encoded(f)
 	if f.IsKey {
 		// Always prioritize keyframes ahead of any stale queued deltas.
 		s.drainSendChLocked(f.Eye)
@@ -990,7 +991,8 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 	}
 
 	str := *curStream
-	_ = str.SetWriteDeadline(time.Now().Add(timeout))
+	writeStart := time.Now()
+	_ = str.SetWriteDeadline(writeStart.Add(timeout))
 	if _, err := str.Write(buf); err != nil {
 		str.CancelWrite(1)
 		*curStream = nil
@@ -1002,6 +1004,10 @@ func (s *Server) writePairPersistent(frames []encoder.EncodedFrame, curSess **we
 			}
 		}
 		return
+	}
+
+	for _, a := range admitted {
+		s.hops.sent(a.f, writeStart)
 	}
 
 	// Advance prevSeq ONLY after the Q72F records were committed to the persistent
