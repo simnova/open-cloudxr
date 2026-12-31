@@ -175,6 +175,9 @@ function len(a) { return Math.hypot(a[0], a[1], a[2]); }
 
 // ---- Tests ---------------------------------------------------------------
 
+// WebXR on-input-end and on-squeeze-end dispatch the action before its end event:
+// https://immersive-web.github.io/webxr/#on-input-end
+// https://immersive-web.github.io/webxr/#on-squeeze-end
 test('inputsourceschange fires on first activation, then select*/squeeze* edges', async () => {
   const session = await createSession();
   const events = [];
@@ -197,7 +200,7 @@ test('inputsourceschange fires on first activation, then select*/squeeze* edges'
 
   events.length = 0;
   await step(session, [{ mode: 1 }, { mode: 1 }]);
-  assert.deepEqual(events.map((e) => e.type), ['selectend', 'select', 'squeezeend', 'squeeze']);
+  assert.deepEqual(events.map((e) => e.type), ['select', 'selectend', 'squeeze', 'squeezeend']);
 
   // Right controller disconnects -> removed, and inputSources shrinks.
   events.length = 0;
@@ -264,10 +267,10 @@ test('controller -> hand switch releases before removal, starts after', async ()
   assert.equal(events[0].ev.inputSource, change.removed[0]);
   assert.equal(events[2].ev.inputSource, change.added[0]);
 
-  // A normal release on the new hand still fires selectend + select.
+  // A normal release on the new hand still fires select + selectend.
   events.length = 0;
   await step(session, [{ mode: 2 }, { mode: 0 }]);
-  assert.deepEqual(events.map((e) => e.type), ['selectend', 'select']);
+  assert.deepEqual(events.map((e) => e.type), ['select', 'selectend']);
 });
 
 test('dropping one hand does not release a button held on the other', async () => {
@@ -290,7 +293,7 @@ test('dropping one hand does not release a button held on the other', async () =
   // The right hand is still tracked as held and releases normally.
   events.length = 0;
   await step(session, [{ mode: 0 }, { mode: 1 }]);
-  assert.deepEqual(events.map((e) => e.type), ['selectend', 'select', 'squeezeend', 'squeeze']);
+  assert.deepEqual(events.map((e) => e.type), ['select', 'selectend', 'squeeze', 'squeezeend']);
   assert.equal(events[0].ev.inputSource, rightSource);
 });
 
@@ -301,6 +304,63 @@ test('oninputsourceschange handler property also receives the event', async () =
   await step(session, [{ mode: 1 }, { mode: 0 }]);
   assert.ok(got);
   assert.equal(got.added.length, 1);
+});
+
+test('first forward poses are level for both grip and ray spaces', async () => {
+  const session = await createSession();
+  const frame = await step(session, [0, 1].map(() => ({ mode: 1, aim: [0, 0, -1] })));
+  for (const input of session._inputs) for (const space of [input.gripSpace, input.targetRaySpace]) {
+    const m = frame.getPose(space).transform.matrix;
+    for (let i = 0; i < 12; i++) assert.ok(Math.abs(m[i] - (i === 0 || i === 5 || i === 10 ? 1 : 0)) < 1e-5);
+  }
+});
+
+test('first thirty degree aims have horizontal right and upward up', async () => {
+  for (const aim of [[0, .5, -.8660254], [0, -.5, -.8660254], [.5, 0, -.8660254], [-.5, 0, -.8660254]]) {
+    const session = await createSession();
+    const frame = await step(session, [{ mode: 1, aim }, { mode: 0 }]);
+    const m = frame.getPose(session._inputs[0].targetRaySpace).transform.matrix;
+    assert.ok(Math.abs(m[1]) < 1e-5);
+    assert.ok(m[5] > 0);
+  }
+});
+
+test('three cone sweeps return to level', async () => {
+  const session = await createSession();
+  let frame;
+  for (let sweep = 0; sweep < 3; sweep++) {
+    for (let i = 0; i <= 180; i++) {
+      const a = i * Math.PI / 90;
+      frame = await step(session, [{ mode: 1, aim: [.5 * Math.cos(a), .5 * Math.sin(a), -Math.sqrt(.75)] }, { mode: 0 }]);
+    }
+    frame = await step(session, [{ mode: 1, aim: [0, 0, -1] }, { mode: 0 }]);
+    const m = frame.getPose(session._inputs[0].targetRaySpace).transform.matrix;
+    assert.ok(Math.abs(m[0] - 1) < 1e-5 && Math.abs(m[1]) < 1e-5);
+  }
+});
+
+test('pole crossing recovers within 27 frames without jumps', async () => {
+  const session = await createSession();
+  let previous;
+  let m;
+  const aims = [];
+  for (let i = 0; i <= 360; i++) {
+    const a = i * Math.PI / 360;
+    aims.push([0, Math.sin(a), -Math.cos(a)]);
+  }
+  for (let i = 359; i >= 0; i--) {
+    const a = i * Math.PI / 360;
+    aims.push([0, Math.sin(a), -Math.cos(a)]);
+  }
+  for (let i = 0; i < 27; i++) aims.push([0, 0, -1]);
+  for (const aim of aims) {
+    const frame = await step(session, [{ mode: 1, aim }, { mode: 0 }]);
+    m = frame.getPose(session._inputs[0].targetRaySpace).transform.matrix;
+    const right = col(m, 0);
+    if (previous) assert.ok(dot(previous, right) > .98);
+    previous = right;
+  }
+  assert.ok(Math.abs(m[0] - 1) < 1e-5 && Math.abs(m[1]) < 1e-5);
 });
 
 test('lookMat4 stays orthonormal, right-handed and finite when aiming straight up/down', async () => {
@@ -643,4 +703,18 @@ test('getPose of a reference/offset space returns its own origin; local-floor un
   assertVecApprox(posOf(jointInFloor.transform.matrix), gripPos, 'wrist position in local-floor');
   assertOrthonormalRotation(jointInFloor.transform.matrix, 'wrist rotation in local-floor');
   assert.equal(jointInFloor.radius, 0.008);
+});
+
+test('page activates its pressed target before selectend clears it', async () => {
+  const session = await createSession();
+  const target = { clicks: 0 };
+  let pressed = null;
+  session.addEventListener('selectstart', () => { pressed = target; });
+  session.addEventListener('select', () => { if (pressed) pressed.clicks++; });
+  session.addEventListener('selectend', () => { pressed = null; });
+  await step(session, [{ mode: 1, trigger: 1 }, { mode: 0 }]);
+  assert.equal(pressed, target);
+  await step(session, [{ mode: 1 }, { mode: 0 }]);
+  assert.equal(target.clicks, 1);
+  assert.equal(pressed, null);
 });

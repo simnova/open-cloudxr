@@ -61,7 +61,9 @@ func (s *Server) applyOperatorBitrate(bps uint32) {
 	// direct out-of-range caller cannot publish a value the state rejected.
 	bps = s.bitrateCeilBps
 	s.mu.Unlock()
-	if s.cfg.OnBitrateUpdate != nil {
+	if s.cfg.OnOperatorBitrateUpdate != nil {
+		s.cfg.OnOperatorBitrateUpdate(bps)
+	} else if s.cfg.OnBitrateUpdate != nil {
 		s.cfg.OnBitrateUpdate(bps)
 	}
 }

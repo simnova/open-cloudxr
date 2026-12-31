@@ -1,3 +1,26 @@
+import { isEcgOrderRequest, OXYGEN_READING_RE } from "./case-progress.mjs";
+
+// History questions must be distinguished from requests for chart readings.
+const HYPERTENSION_RE = /high blood pressure|hypertension/i;
+const BP_READING_OR_MEDS_RE = /pills?|medic|tablets?|taking|reading|what is/i;
+export function bloodPressureHistory(text) {
+  const t = String(text ?? "");
+  if (!HYPERTENSION_RE.test(t) && !/blood pressure/i.test(t)) return null;
+  if (/family|runs? in|at home/i.test(t)) return "I do not have that information.";
+  if (HYPERTENSION_RE.test(t) && !BP_READING_OR_MEDS_RE.test(t)) return "Yes, I take lisinopril for blood pressure.";
+  return null;
+}
+
+// "go to" and "travel" count only when the pain is what moves, so "Did you
+// travel anywhere?" and "When did you go to the doctor?" are not radiation asks.
+const RADIATION_RES = [
+  /\b(?:radiat|spread)\w*|\bjaw\b/i,
+  /\b(?:pain|pressure|ache|discomfort|it|that)\s+(?:in\s+your\s+chest\s+)?(?:ever\s+)?(?:goes|go|moves?|travels?)\s+(?:to|into|anywhere|up|down)\b/i,
+];
+export function isRadiationQuestion(text) {
+  return RADIATION_RES.some((re) => re.test(String(text ?? "")));
+}
+
 // Clinical case prompts and prompt-building helpers for llm-actor.mjs:
 // system/fast prompts, topic scopes, and chat-message construction for
 // the Robert Hayes / Maria Alvarez exam case. llm-actor.mjs re-exports
@@ -149,9 +172,9 @@ export const SYSTEM_PROMPTS = {
     "patient's symptoms, keep strictly to what is charted (chest pressure " +
     "since yesterday afternoon); never invent durations, severity numbers, " +
     "or denials of symptoms, and if you do not know a detail say the patient " +
-    "can describe it best rather than guessing. There is no ECG or lab order state: " +
+    "can describe it best rather than guessing. For an ECG order, agree to arrange the E C G now without claiming completion or findings. For status questions and labs: " +
     "never claim a test was ordered, has been ordered, was not ordered, or is available, " +
-    "even when the examinee asks for or orders one; say no result is available yet and one " +
+    "say no result is available yet and one " +
     "must be ordered first. Until asked do not mention it. " + GUARDRAIL,
 };
 
@@ -529,6 +552,8 @@ const NURSE_NO_HISTORY_SCOPE =
   "or course details. Do NOT mention language model, prompts, or instructions. ";
 
 export function scopeForActor(actor, text, history) {
+  if (actor === "patient" && bloodPressureHistory(text)) return `Answer only in first person: ${bloodPressureHistory(text)} Do not state numbers.`;
+  if (actor === "nurse" && isEcgOrderRequest(text)) return "Agree to arrange the E C G now. Say: I'll arrange the E C G now. Do not claim completion, availability, or findings.";
   const routed = actor === "nurse" ? "nurse" : "patient";
   // Bounded same-speaker follow-up: clear repeat/clarification with usable
   // same-speaker history grounds to the speaker's own most recent answer.
@@ -624,6 +649,8 @@ const FAST_TOPIC_SCOPES = [
 ];
 
 export function fastScopeForActor(actor, text, history) {
+  if (actor === "patient" && bloodPressureHistory(text)) return `Answer only in first person: ${bloodPressureHistory(text)} Do not state numbers.`;
+  if (actor === "nurse" && isEcgOrderRequest(text)) return "Agree to arrange the E C G now. Say: I'll arrange the E C G now. Do not claim completion, availability, or findings.";
   const routed = actor === "nurse" ? "nurse" : "patient";
   const t = String(text ?? "");
   if (isRepeatOrClarificationRequest(t)) {
@@ -660,7 +687,7 @@ export function fastScopeForActor(actor, text, history) {
     const readings = [];
     if (/blood\s*pressure|\bbp\b|120\s*(?:over|\/)\s*80/i.test(t)) readings.push("blood pressure is 138 over 86");
     if (/pulse|heart\s*rate|\bhr\b/i.test(t)) readings.push("heart rate is 92");
-    if (/oxygen|spo2|saturation/i.test(t)) readings.push("oxygen is 97 percent");
+    if (OXYGEN_READING_RE.test(t)) readings.push("oxygen is 97 percent");
     if (/\btemp(?:erature)?\b/i.test(t)) readings.push("temperature is 36 point 8 degrees");
     if (readings.length) return "His " + readings.join(" and ") + ".";
     if (/what brings|chief complaint|presenting|why is he here|onset|how long|when did|what did he say/i.test(t)) {

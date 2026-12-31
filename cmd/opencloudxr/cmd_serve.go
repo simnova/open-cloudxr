@@ -175,7 +175,7 @@ func runServe(args []string) error {
 	micOut := fs.String("mic-out", "", "Write the 48 kHz mono Quest 3 microphone uplink to <path> (.wav = RIFF/WAVE, otherwise raw PCM16LE, e.g. a FIFO)")
 	systemAudio := fs.Bool("system-audio", false, "Capture macOS 14.2+ system desktop stereo audio via CoreAudio Process Tap (Q72A)")
 	recordTrace := fs.String("record-trace", "", "Continuously record 90 Hz 6-DoF headset motion telemetry (.jsonl or .jsonl.gz) for offline replay")
-	replayTrace := fs.String("replay-trace", "", "Loop a recorded 90 Hz 6-DoF motion trace live into CaptureLaw & rendering (auto-normalized across scenes)")
+	replayTrace := fs.String("replay-trace", "", "Loop a recorded 6-DoF motion trace at its recorded pace live into CaptureLaw & rendering (auto-normalized across scenes)")
 	certFile := fs.String("cert", "", "CA-signed TLS certificate PEM for HTTPS viewer + WebTransport (requires --key; disables cert pinning)")
 	keyFile := fs.String("key", "", "CA-signed TLS private key PEM for HTTPS viewer + WebTransport (requires --cert)")
 	tokenFlag := fs.String("token", "", "Optional shared-secret auth token for /api/*, /dashboard, and WebTransport (empty = no auth)")
@@ -266,7 +266,7 @@ func runServe(args []string) error {
 	var bridgeHandler http.Handler
 	var srv *transport.Server
 	// Opened after srv.Start, while transport callbacks may already read it.
-	var liveEnc atomic.Pointer[encoder.Session]
+	var liveEnc atomic.Pointer[encoder.Live]
 	var spatialAudio *audio.SpatialEngine
 	var onLTRAck func(int, uint64)
 	var onEyeLTRRecovery func(int) bool
@@ -297,7 +297,11 @@ func runServe(args []string) error {
 	*bitrate = resolveBitrateMbpsPerEye(*targetURL, *bitrate, bitrateSet)
 	lastNativeBps.Store(uint32(*bitrate) * 1_000_000)
 
-	if *enableAudio && *systemAudio {
+	audioChoice := chooseServeAudio(*enableAudio, *targetURL != "", *systemAudio, false)
+	if audioChoice.warning != "" {
+		logger.Warn(audioChoice.warning)
+	}
+	if audioChoice.openTap {
 		tap, tapErr := audio.OpenSystemTapTimeout(2 * time.Second)
 		if tapErr != nil {
 			logger.Warn("system-audio CoreAudio Process Tap unavailable; falling back cleanly", "err", tapErr)
@@ -408,19 +412,8 @@ func runServe(args []string) error {
 		renderScaleFn = bridge.PushRenderControl
 	}
 
-	audioSource := "off"
-	if *enableAudio {
-		switch {
-		case sysAudioTap != nil:
-			audioSource = "system-tap"
-		case *targetURL != "":
-			audioSource = "url-bridge"
-		case *systemAudio:
-			audioSource = "spatial (system-audio fallback)"
-		default:
-			audioSource = "spatial"
-		}
-	}
+	audioChoice = chooseServeAudio(*enableAudio, *targetURL != "", *systemAudio, sysAudioTap != nil)
+	audioSource := audioChoice.source
 
 	sceneLabel := *scenePath
 	if sceneLabel == "" {
@@ -473,27 +466,11 @@ func runServe(args []string) error {
 				bridge.RequestIDR()
 			}
 		},
-		OnEyeIDR: eyeIDRFn,
-		OnBitrateUpdate: func(bpsPerEye uint32) {
-			if bridge != nil {
-				bridge.UpdateBitrate(bpsPerEye)
-				return
-			}
-			// Native hevc.rtvc: only update VideoToolbox on significant (>= 20%) bitrate steps
-			// to avoid unnecessary rate-control stalls during gentle AIMD tracking.
-			if enc := liveEnc.Load(); enc != nil {
-				prev := lastNativeBps.Load()
-				if prev == 0 || int64(bpsPerEye) < int64(prev)*80/100 || int64(bpsPerEye) > int64(prev)*120/100 {
-					lastNativeBps.Store(bpsPerEye)
-					// Exact same 66 ms / 2.5x DRL contract as dualvt_darwin.m create-time init.
-					drlBytes := max(360_000, int(float64(bpsPerEye)*0.066/8.0*2.5))
-					_ = enc.SetBitrateDRL(0, int(bpsPerEye), drlBytes, 0.066)
-					_ = enc.SetBitrateDRL(1, int(bpsPerEye), drlBytes, 0.066)
-				}
-			}
-		},
-		OnLTRAck:         onLTRAck,
-		OnEyeLTRRecovery: onEyeLTRRecovery,
+		OnEyeIDR:                eyeIDRFn,
+		OnBitrateUpdate:         nativeBitrateCallback(bridge != nil, bridge.UpdateBitrate, &liveEnc, &lastNativeBps, false),
+		OnOperatorBitrateUpdate: nativeBitrateCallback(bridge != nil, bridge.UpdateBitrate, &liveEnc, &lastNativeBps, true),
+		OnLTRAck:                onLTRAck,
+		OnEyeLTRRecovery:        onEyeLTRRecovery,
 		OnMicAudio: func(hdr transport.AudioHeader, payload []byte) {
 			// Decode once to mono int16 (zero-CGO): u-law via the transport
 			// tables, PCM16 straight from little-endian bytes. Opus passes
@@ -581,7 +558,7 @@ func runServe(args []string) error {
 		ecfg.FoveatedEncode = foveatedEncode
 		ecfg.BitrateMbpsPerEye = *bitrate
 		ecfg.EnableLTR = *ltrRecoveryFlag
-		enc, openErr := encoder.Open(ecfg, srv.SendEyeFrame)
+		enc, openErr := encoder.OpenLive(ecfg, srv.SendEyeFrame, nil, logger)
 		if openErr != nil {
 			_ = srv.Shutdown(context.Background())
 			return fmt.Errorf("open VideoToolbox encoder: %w", openErr)
@@ -674,13 +651,14 @@ func runServe(args []string) error {
 	default:
 		fmt.Printf("  Motion Trace:      3-min rolling flight recorder active (POST /api/trace/save)\n")
 	}
-	if *enableAudio {
-		if sysAudioTap != nil {
-			fmt.Printf("  System Audio:      48 kHz macOS CoreAudio Process Tap -> Q72A\n")
+	if audioChoice.banner != "" {
+		if strings.HasPrefix(audioChoice.source, "spatial") {
+			fmt.Printf("  %s (loopback=%v)\n", audioChoice.banner, *audioLoopback)
 		} else {
-			fmt.Printf("  Spatial Audio:     48 kHz bidirectional Q72A/Q72M (loopback=%v)\n", *audioLoopback)
+			fmt.Printf("  %s\n", audioChoice.banner)
 		}
 	}
+
 	if micSink != nil {
 		kind := "raw PCM16LE"
 		if micSink.IsWAV() {
@@ -993,17 +971,20 @@ func runSpatialAudioLoop(ctx context.Context, srv *transport.Server, eng *audio.
 // frameLoop is a variable so tests can replace it.
 var frameLoop = runTestPatternLoop
 
-func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder.Session, useScene bool, log *slog.Logger) {
+func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder.Live, useScene bool, log *slog.Logger) {
 	const (
 		targetPeriod    = time.Second / 90
 		minPoseInterval = 8500 * time.Microsecond
 		fallbackPeriod  = 18000 * time.Microsecond
+		failLogEvery    = 5 * time.Second
 	)
 	start := time.Now()
 	var pairID uint64
 	poseCh := srv.PoseNotify()
 	lastSubmit := time.Time{}
 	nextTick := start
+	var lastFailLog time.Time
+	failures := 0
 
 	for {
 		// Pause GPU rendering & HEVC encoding while no headset is connected so the
@@ -1069,7 +1050,19 @@ func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder
 			continue
 		}
 		if err != nil {
-			log.Warn("render/submit failed", "pair", pairID, "err", err)
+			if enc.Faulted() {
+				if enc.Reopen(ctx) != nil {
+					return // shutting down
+				}
+				lastSubmit = time.Time{}
+				nextTick = time.Now()
+				continue
+			}
+			failures++
+			if lastFailLog.IsZero() || now.Sub(lastFailLog) >= failLogEvery {
+				log.Warn("render/submit failed", "pair", pairID, "err", err, "failures", failures)
+				lastFailLog, failures = now, 0
+			}
 		}
 		lastSubmit = now
 		if srv.PosesReceived() > 0 {
@@ -1083,44 +1076,30 @@ func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder
 	}
 }
 
-func runLiveTraceReplayLoop(ctx context.Context, srv *transport.Server, samples []transport.TraceSample) {
-	const period = time.Second / 90
-	var seq uint32
-	idx := 0
-	nextTick := time.Now()
-	for {
-		if wait := time.Until(nextTick); wait > 0 {
-			timer := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-		} else if ctx.Err() != nil {
-			return
-		}
-		s := samples[idx]
-		idx = (idx + 1) % len(samples)
-		seq++
-		if seq == 0 {
-			seq = 1
-		}
-		pL, pR := s.ProjL, s.ProjR
-		if pL[0] == 0 {
-			pL = defaultSymProj()
-			pR = pL
-		}
-		var mats [64]float32
-		copy(mats[0:16], s.C2WL[:])
-		copy(mats[16:32], pL[:])
-		copy(mats[32:48], s.C2WR[:])
-		copy(mats[48:64], pR[:])
-		srv.InjectPose(transport.PoseDatagram{
-			Seq:      seq,
-			SampleMs: 0, // leave unset so viewer ageAtDraw falls back to real measured RTT instead of cross-clock delta
-			Mats:     mats,
-		})
-		nextTick = nextTick.Add(period)
+// serveAudioChoice keeps capture selection and user-visible reporting in agreement.
+type serveAudioChoice struct {
+	source  string
+	banner  string
+	warning string
+	openTap bool
+}
+
+func chooseServeAudio(enabled, urlMode, systemAudio, tapAvailable bool) serveAudioChoice {
+	if !enabled {
+		return serveAudioChoice{source: "off"}
 	}
+	if urlMode {
+		c := serveAudioChoice{source: "url-bridge", banner: "Page Audio:        48 kHz URL bridge -> Q72A"}
+		if systemAudio {
+			c.warning = "--system-audio ignored with --url; using page audio"
+		}
+		return c
+	}
+	if systemAudio {
+		if tapAvailable {
+			return serveAudioChoice{source: "system-tap", banner: "System Audio:      48 kHz macOS CoreAudio Process Tap -> Q72A", openTap: true}
+		}
+		return serveAudioChoice{source: "spatial (system-audio fallback)", banner: "Spatial Audio:     48 kHz bidirectional Q72A/Q72M", openTap: true}
+	}
+	return serveAudioChoice{source: "spatial", banner: "Spatial Audio:     48 kHz bidirectional Q72A/Q72M"}
 }

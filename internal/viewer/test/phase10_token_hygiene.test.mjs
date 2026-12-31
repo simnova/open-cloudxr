@@ -22,6 +22,19 @@ describe('Phase 10 token hygiene', () => {
     assert.equal(resolveAuthToken({}), '');
   });
 
+  it('an explicit empty token ignores a stale page token after cookie unlock', () => {
+    const previous = globalThis.location;
+    globalThis.location = { search: '?token=stale' };
+    try {
+      assert.equal(resolveAuthToken({}), 'stale');
+      assert.equal(resolveAuthToken({ token: '' }), '');
+      assert.equal(resolveAuthToken({ token: 'valid' }), 'valid');
+    } finally {
+      if (previous === undefined) delete globalThis.location;
+      else globalThis.location = previous;
+    }
+  });
+
   it('appendTokenToUrl never duplicates an existing token and is a no-op without one', () => {
     assert.equal(appendTokenToUrl('https://h:4433/q72b', ''), 'https://h:4433/q72b');
     assert.equal(appendTokenToUrl('https://h:4433/q72b?token=old', 'new'), 'https://h:4433/q72b?token=old');

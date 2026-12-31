@@ -1015,6 +1015,7 @@ func replayThroughGPU(samples []transport.TraceSample, scenePath string, raster 
 	if err != nil {
 		return nil, err
 	}
+	logEncoderStartupReport(slog.Default(), enc.StartupReport())
 	defer func() { _ = enc.Close() }()
 
 	mode := "metal-demo-room"

@@ -139,7 +139,8 @@ export function tokenFromLocationSearch(search) {
 }
 
 export function resolveAuthToken(opts = {}) {
-  if (typeof opts.token === "string" && opts.token) return opts.token;
+  // An explicit empty token selects cookie/ticket auth, even on a pairing URL.
+  if (typeof opts.token === "string") return opts.token;
   try {
     return tokenFromLocationSearch(globalThis.location?.search);
   } catch {
@@ -806,7 +807,7 @@ export class Q72Viewer {
     this.layerScale = resolveLayerScale(opts);
     this.sharpen = resolveSharpen(opts);
     this.mode = opts.mode ?? "xr"; // 'xr' | 'noxr'
-    this.turnMode = opts.turnMode ?? "snap";
+    this.turnMode = opts.turnMode === "off" || opts.turnMode === "smooth" ? opts.turnMode : "snap";
     this.enableAudio = opts.enableAudio ?? true;
     this.enableMic = opts.enableMic ?? false;
     // Mic stream may already be acquired inside the click gesture by index.html.
@@ -1024,7 +1025,7 @@ export class Q72Viewer {
     this._lastDropLogAt = 0; // throttle dependency-drop logs (no per-frame log)
   }
   setTurnMode(mode) {
-    this.turnMode = mode === "smooth" ? "smooth" : "snap";
+    this.turnMode = mode === "off" || mode === "smooth" ? mode : "snap";
     if (this.locomotor) this.locomotor.turnMode = this.turnMode;
   }
 

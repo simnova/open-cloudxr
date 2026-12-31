@@ -81,6 +81,11 @@ Contract requirements for every backend:
   `IsKey`, `CodecEpoch`, and `Status`.
 - `Close()` is idempotent and drains in-flight work before releasing native handles.
 
+`serve` drives the backend through `encoder.Live` (`live.go`). When a submit fails and
+`Stats().Bad` is set, `Live` closes the session, opens a new one, and restores the scene and
+the current bitrate. Set `Bad` only when the session cannot recover by itself; `ErrBusy` and
+single dropped frames must leave it false.
+
 ## 3. Build-Tag Recipe
 
 The package compiles to exactly one backend per target. Use **GOOS-suffixed filenames**

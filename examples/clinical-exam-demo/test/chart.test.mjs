@@ -130,3 +130,25 @@ test("The scene distinguishes discussing an ECG from the nurse agreeing to arran
   pushHistory(room,"nurse","Can we get an ECG?","I'll arrange one now.");
   assert.equal(room.state.ecgRequested,true);
 });
+
+for (const offset of [201, 501]) {
+  test(`Chart full turns past character ${offset} while bounding model history`, () => {
+    const prefix = "Thank you. ".repeat(Math.ceil(offset / 11));
+    assert.ok(prefix.length > offset);
+    const room = createExamHolder();
+    pushHistory(room, "nurse", prefix + "Please tell me his blood pressure, heart rate, oxygen and temperature?",
+      prefix + "Blood pressure 138 over 86, heart rate 92, oxygen 97 percent, temperature 36.8.");
+    assert.equal(room.state.chartVitals, "BP 138/86, HR 92, SpO2 97%, T 36.8C");
+    assert.equal(room.state.examPhase, "vitals");
+    pushHistory(room, "patient", prefix + "Do you have any allergies to medicines?",
+      prefix + "Penicillin gives me a rash.");
+    assert.equal(room.findings.get("Allergy"), "Penicillin (rash)");
+    assert.equal(room.state.examPhase, "summary");
+    pushHistory(room, "patient", "Any allergies?", prefix + "No rash, it is penicillin.");
+    assert.equal(room.findings.get("Allergy"), "Penicillin");
+    for (const turn of room.history) {
+      assert.ok(turn.question.length <= 200);
+      assert.ok(turn.answer.length <= 200);
+    }
+  });
+}

@@ -1,3 +1,4 @@
+import { bloodPressureHistory, isRadiationQuestion } from "./clinical-prompts.mjs";
 // Pure scripted patient responder for the clinical exam demo.
 // Maps a clinician utterance (+ current exam phase, + optional bounded
 // conversation history) to the next patient line from
@@ -163,6 +164,8 @@ export function createResponder(script = DEFAULT_SCRIPT) {
     const t = String(args.text ?? "");
     const ph = args.phase;
     const hist = args.history;
+    if (bloodPressureHistory(t)) return { text: bloodPressureHistory(t), anim: "nod" };
+    if (isRadiationQuestion(t) && !UNCOVERED_PLACE_RE.test(t)) return { text: "It goes to my left jaw.", anim: "nod" };
     if (BP_MEDS_RE.test(t)) return pick(script.history.meds);
     if (VITALS_RE.test(t)) return pick(script.vitals);
     // Unknown history / uncovered pain place: defer, never invent a yes/no

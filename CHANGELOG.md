@@ -6,6 +6,36 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- The demo nurse accepts ECG orders and says no result is available until there is one.
+
+- The demo recognizes oxygen questions such as "O2 sat" and "sats" the same way in nurse routing, replies and charting.
+
+- The demo patient answers whether the pain spreads and whether they have high blood pressure from the case.
+
+- Fix clinical demo charting of findings and vitals from long dialogue while keeping model history bounded.
+
+- In `serve --url` pages, trigger and grip releases fire select/squeeze before selectend/squeezeend, preserving clicks on targets cleared by end handlers.
+
+- Three.js pages opened with `serve --url` keep rendering when switching to hands; hand joints expose their names and bulk pose APIs.
+
+- Pages opened with `serve --url` can show an inline WebXR preview before entering VR without streaming the preview or interrupting the immersive session.
+
+- `serve --url` pages now use their requested near and far clipping distances, preserving the headset projection field of view.
+
+- URL pages keep controllers and hands level and recover smoothly after aiming vertically.
+
+- Viewer locomotion can be disabled with the Off setting or `?turn=off` for pages that handle thumbsticks themselves. Snap remains the default.
+
+- Serve with both `--url` and `--system-audio` streams only page audio, warns that the system tap is ignored, and reports the active source.
+
+- Live trace replay follows recorded headset timing, including 72 and 120 Hz sessions, and resumes at normal spacing after a stall.
+
+- Dashboard bitrate overrides now reach both native encoder eyes even for changes within 20%.
+
+- `serve --scene` and `serve --test-pattern` recover when the video encoder fails. The encoder is reopened with the current bitrate and scene, and video resumes in the same headset session. Before, the picture froze until the server was restarted. While reopening fails, it is retried at most every 5 seconds.
+
+- The basic exam scene follows the audio playback clock for lips and skips historical replies when joining or reconnecting.
+
 - The scripted demo patient keeps answering history questions after vitals are charted; unknown questions defer instead of repeating the summary or chart numbers.
 
 - A headset paired with an 8-character code can open the video stream. Browsers send no cookie on WebTransport, so the page unlocked but the stream was refused. The viewer now fetches a single-use 30-second ticket (`POST /api/auth/stream-ticket`) before each connection. When the session has ended, it leaves VR and asks for a new pairing code instead of retrying.

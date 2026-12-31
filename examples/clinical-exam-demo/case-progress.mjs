@@ -31,6 +31,15 @@ export const PHASES = ["intro", "history", "vitals", "summary"];
 // "pressure" (chest pressure), "heart" (heart problem), or "oxygen"
 // (therapy) deliberately do NOT match: they are symptoms, not a vitals
 // request.
+// Oxygen readings. "his oxygen mask" and "the oxygen on him" are therapy.
+const OXYGEN_READING_RES = [
+  /\b(?:his|her|patient[’']s)\s+oxygen\b(?!\s+(?:mask|tank|therapy|flow|on|off)\b)/i,
+  /\bwhat(?:[’']s|\s+is)\s+the\s+(?:patient[’']s\s+)?oxygen\b(?!\s+(?:mask|tank|therapy|flow)\b)/i,
+  /\boxygen\s*(?:sat|saturation|level|reading)\b|\bo2\s*(?:sat|saturation|level)\b|\bsats\b|\bspo2\b/i,
+];
+export const OXYGEN_READING_RE = {
+  test: (text) => OXYGEN_READING_RES.some((re) => re.test(String(text ?? ""))),
+};
 const Q_VITALS_RE =
   /(blood\s*pressure|\bvital signs?\b|\bvitals?\b|\bbp\b|heart\s*rate|\bpulse\b|spo2|oxygen\s*sat(uration)?|temperature|\btemp\b|\bchart\b)/i;
 
@@ -168,8 +177,8 @@ function str(value) {
 
 function normalizeTurn(turn) {
   if (!turn || typeof turn !== "object") return null;
-  const question = str(turn.question).slice(0, 500);
-  const answer = str(turn.answer).slice(0, 500);
+  const question = str(turn.question).slice(0, 2000);
+  const answer = str(turn.answer).slice(0, 2000);
   if (!question && !answer) return null;
   return { actor: turn.actor === "nurse" ? "nurse" : "patient", question, answer };
 }
@@ -311,7 +320,7 @@ function withdrawnClauses(clauses) {
 // an explicit vitals question plus at least one reported vitals number.
 function vitalsPartsFor(turn) {
   if (turn.actor !== "nurse") return [];
-  if (!Q_VITALS_RE.test(turn.question)) return [];
+  if (!Q_VITALS_RE.test(turn.question) && !OXYGEN_READING_RE.test(turn.question)) return [];
   const clauses = clausesOf(turn.answer);
   const withdrawn = withdrawnClauses(clauses);
   const found = new Set();
@@ -327,11 +336,14 @@ function vitalsPartsFor(turn) {
   return VITALS_PARTS.filter((p) => found.has(p.text)).map((p) => p.text);
 }
 
+export function isEcgOrderRequest(text) {
+  return ECG_WORD_RE.test(text) && ECG_ORDER_RE.test(text) &&
+    !ECG_QUESTION_NEG_RE.test(text) && !/\b(did|have|has|was|were|is)\b[^.?!]*\b(order|ordered|ordering)\b/i.test(text);
+}
+
 function ecgOrderedIn(turn) {
   if (turn.actor !== "nurse") return false;
-  if (!ECG_WORD_RE.test(turn.question)) return false;
-  if (!ECG_ORDER_RE.test(turn.question)) return false;
-  if (ECG_QUESTION_NEG_RE.test(turn.question)) return false;
+  if (!isEcgOrderRequest(turn.question)) return false;
   if (!ECG_CONFIRM_RE.test(turn.answer)) return false;
   if (ECG_ANSWER_NEG_RE.test(turn.answer)) return false;
   return true;

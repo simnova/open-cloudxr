@@ -61,6 +61,7 @@
 <label>Locomotion Turn Mode (IWSDK) <select id="turnMode">
   <option value="snap">Snap Turn (30&deg;, comfort default)</option>
   <option value="smooth">Smooth Turn (75&deg;/s)</option>
+  <option value="off">Off (the page handles the thumbsticks)</option>
 </select></label>
 <div style="display:flex; gap:18px; align-items:center; margin:8px 0; font-size:0.9rem; color:#9fb0c7;">
   <label style="display:inline-flex; align-items:center; gap:6px; margin:0; cursor:pointer;">
@@ -93,13 +94,13 @@ const $ = (id) => document.getElementById(id);
 
 // Auto-fill connection parameters from LAN pairing URL (?wt=...&hash=...&mode=...).
 const params = new URLSearchParams(location.search);
-const authToken = params.get('token') || '';
+let authToken = params.get('token') || '';
 let certCaTrusted = false;
 let browserScene = false;
 if (params.get('wt')) $('url').value = params.get('wt');
 if (params.get('hash')) $('hash').value = params.get('hash');
 if (params.get('mode') === 'noxr' || params.get('mode') === 'xr') $('mode').value = params.get('mode');
-if (params.get('turn') === 'smooth' || params.get('turn') === 'snap') $('turnMode').value = params.get('turn');
+if (params.get('turn') === 'off' || params.get('turn') === 'smooth' || params.get('turn') === 'snap') $('turnMode').value = params.get('turn');
 if (params.get('audio') === '0') $('audioSpeaker').checked = false;
 if (params.get('mic') === '1') $('audioMic').checked = true;
 if (params.get('hud') === '1') $('vrHud').checked = true;
@@ -145,6 +146,8 @@ const postJSON = (url, body) => fetch(url, {
 const unlockMsg = (s) => { $('unlockMsg').textContent = s; };
 const unlockOverlay = $('unlockOverlay');
 const finishUnlock = () => {
+  // Successful pairing/unlock establishes cookie auth; discard a stale URL token.
+  authToken = "";
   unlockOverlay.hidden = true;
   unlockMsg('');
   $('start').disabled = false;

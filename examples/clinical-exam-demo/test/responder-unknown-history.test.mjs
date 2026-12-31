@@ -82,7 +82,7 @@ test("unchanged charted questions keep their scripted lines", () => {
   assert.equal(respond("where is the pain?", "history").text, PAIN_LINE);
   assert.equal(respond("does your chest ache?", "history").text, PAIN_LINE);
   assert.equal(respond("any pain in your arms?", "history").text, PAIN_LINE);
-  assert.equal(respond("does it radiate to your jaw?", "history").text, PAIN_LINE);
+  assert.equal(respond("does it radiate to your jaw?", "history").text, "It goes to my left jaw.");
   assert.equal(
     respond("how long has this been going on?", "history").text,
     "It started yesterday afternoon.",

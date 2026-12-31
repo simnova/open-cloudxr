@@ -162,10 +162,7 @@
     ]);
   }
 
-  // Per-space previous basis, so roll is parallel-transported frame to frame.
-  // No globally continuous perpendicular field exists on a sphere (hairy-ball),
-  // so a stateless blend always flips somewhere; carrying the previous right/up
-  // keeps the basis continuous through straight up (0,1,0) and down (0,-1,0).
+  // Per-space basis preserves continuity at the poles.
   const lastPoseBasis = new Map();
 
   // Build a right-handed orthonormal basis from a position and aim direction.
@@ -191,11 +188,30 @@
     if (prev) {
       right = project(prev.r) || project(prev.u);
     }
-    if (!right) {
-      // Seed: +Y is fine except when aim is near vertical; then use +Z.
-      const ref = Math.abs(zy) > 0.9 ? [0, 0, 1] : [0, 1, 0];
-      right = project(ref);
-      if (!right) right = [1, 0, 0]; // mathematically unreachable
+    // Wire input contains position and aim only, so actual wrist roll is unavailable.
+    // Carry within 18 degrees of either pole (|Y| >= .95). Outside that
+    // band, ease toward world-up by at most .12 radians/frame; snap the final
+    // remainder. Thus even a half-turn recovers within 27 frames outside it.
+    const horizontal = Math.hypot(zx, zz);
+    const level = horizontal > 1e-5 ? [zz / horizontal, 0, -zx / horizontal] : null;
+    if (!right) right = level || project([1, 0, 0]) || [0, 0, 1];
+    if (level && Math.abs(zy) < 0.95) {
+      const cross = [
+        right[1] * level[2] - right[2] * level[1],
+        right[2] * level[0] - right[0] * level[2],
+        right[0] * level[1] - right[1] * level[0],
+      ];
+      const angle = Math.atan2(cross[0] * zx + cross[1] * zy + cross[2] * zz,
+        right[0] * level[0] + right[1] * level[1] + right[2] * level[2]);
+      if (Math.abs(angle) <= 0.12) right = level;
+      else {
+        const t = Math.sign(angle) * 0.12, c = Math.cos(t), s = Math.sin(t);
+        right = [
+          right[0] * c + (zy * right[2] - zz * right[1]) * s,
+          right[1] * c + (zz * right[0] - zx * right[2]) * s,
+          right[2] * c + (zx * right[1] - zy * right[0]) * s,
+        ];
+      }
     }
     const [rx, ry, rz] = right;
     // up = z x right guarantees a strictly right-handed basis (det = +1).
@@ -832,7 +848,7 @@
       this.ignoreDepthValues = opts.ignoreDepthValues ?? false;
       this.framebuffer = null;
       this.fixedFoveation = 0;
-      if (gl && gl.canvas) {
+      if (session._mode !== 'inline' && gl && gl.canvas) {
         gl.canvas.width = renderW * 2;
         gl.canvas.height = renderH;
         if (gl.canvas.style) {
@@ -840,11 +856,12 @@
           gl.canvas.style.height = '100vh';
         }
       }
-      activeLayer = this;
+      if (session._mode !== 'inline') activeLayer = this;
     }
-    get framebufferWidth() { return renderW * 2; }
-    get framebufferHeight() { return renderH; }
+    get framebufferWidth() { return this._session._mode === 'inline' ? this._gl.canvas.width : renderW * 2; }
+    get framebufferHeight() { return this._session._mode === 'inline' ? this._gl.canvas.height : renderH; }
     getViewport(view) {
+      if (this._session._mode === 'inline') return { x: 0, y: 0, width: this.framebufferWidth, height: this.framebufferHeight };
       const right = view && view.eye === 'right';
       return { x: right ? renderW : 0, y: 0, width: renderW, height: renderH };
     }
@@ -913,9 +930,19 @@
       vibrationActuator,
     };
     const handMap = new Map();
-    handMap.set('wrist', new VirtualXRSpace(`joint-${idx}-wrist`));
-    for (let f = 0; f < TIP_NAMES.length; f++) {
-      handMap.set(TIP_NAMES[f], new VirtualXRSpace(`joint-${idx}-tip-${f}`));
+    const jointNames = ['wrist'];
+    for (const finger of ['thumb', 'index-finger', 'middle-finger', 'ring-finger', 'pinky-finger']) {
+      jointNames.push(finger + '-metacarpal');
+      if (finger !== 'thumb') jointNames.push(finger + '-phalanx-proximal');
+      jointNames.push(finger + (finger === 'thumb' ? '-phalanx-proximal' : '-phalanx-intermediate'));
+      jointNames.push(finger + '-phalanx-distal', finger + '-tip');
+    }
+    for (const jointName of jointNames) {
+      const tip = TIP_NAMES.indexOf(jointName);
+      const kind = jointName === 'wrist' ? 'wrist' : tip >= 0 ? 'tip-' + tip : 'untracked';
+      const space = new VirtualXRSpace('joint-' + idx + '-' + kind);
+      space.jointName = jointName;
+      handMap.set(jointName, space);
     }
     const syncGamepad = () => {
       const h = state.hands[idx];
@@ -1008,12 +1035,14 @@
       this.onsqueezestart = null;
       this.onsqueezeend = null;
       this.oninputsourceschange = null;
+      if (mode === 'inline') return;
       activeSession = this;
       // Paced mode: first pose after (re)connect renders immediately.
       resetHostPacing();
       connectBridge();
     }
     get inputSources() {
+      if (this._mode === 'inline') return [];
       const out = [];
       for (let i = 0; i < 2; i++) if (state.hands[i].mode !== 0) out.push(this._inputs[i]);
       return out;
@@ -1053,8 +1082,26 @@
     }
     updateTargetFrameRate() { return Promise.resolve(); }
     updateRenderState(next) {
-      this.renderState = Object.assign({}, this.renderState, next || {});
-      if (next?.baseLayer) activeLayer = next.baseLayer;
+      const merged = Object.assign({}, this.renderState, next || {});
+      if (next && ('depthNear' in next || 'depthFar' in next)) {
+        const near = merged.depthNear, far = merged.depthFar;
+        if (Number.isFinite(near) && near >= 0 &&
+            (Number.isFinite(far) || far === Infinity) && far > near) {
+          const a = far === Infinity ? -1 : (far + near) / (near - far);
+          const b = far === Infinity ? -2 * near : 2 * near * (far / (near - far));
+          if (Number.isFinite(Math.fround(a)) && Number.isFinite(Math.fround(b))) {
+            this._depthTerms = [a, b];
+          } else {
+            merged.depthNear = this.renderState.depthNear;
+            merged.depthFar = this.renderState.depthFar;
+          }
+        } else {
+          merged.depthNear = this.renderState.depthNear;
+          merged.depthFar = this.renderState.depthFar;
+        }
+      }
+      this.renderState = merged;
+      if (this._mode !== 'inline' && next?.baseLayer) activeLayer = next.baseLayer;
     }
     requestReferenceSpace(type) {
       return Promise.resolve(new VirtualXRReferenceSpace(type || 'local-floor'));
@@ -1062,7 +1109,33 @@
     requestAnimationFrame(cb) {
       const id = this._rafId++;
       this._rafQueue.set(id, cb);
+      if (this._mode === 'inline') this._scheduleInlineFrame();
       return id;
+    }
+    _scheduleInlineFrame() {
+      if (this._inlineRAF || this._ended || !this._rafQueue.size) return;
+      this._inlineRAF = window.requestAnimationFrame(time => {
+        this._inlineRAF = null;
+        if (this._ended) return;
+        if (!activeSession) {
+          const layer = this.renderState.baseLayer;
+          const aspect = layer ? layer.framebufferWidth / layer.framebufferHeight : 1;
+          const { depthNear: near, depthFar: far, inlineVerticalFieldOfView: fov } = this.renderState;
+          const f = 1 / Math.tan(fov / 2);
+          const [depthScale, depthOffset] = this._depthTerms ?? [(far + near) / (near - far), 2 * far * near / (near - far)];
+          const projectionMatrix = new Float32Array([f / aspect,0,0,0, 0,f,0,0, 0,0,depthScale,-1, 0,0,depthOffset,0]);
+          const transform = new VirtualXRRigidTransform(IDENTITY_MAT4);
+          const frame = { session: this, getViewerPose: () => ({ transform, emulatedPosition: true,
+            views: [{ eye: 'none', projectionMatrix, transform, recommendedViewportScale: 1 }] }),
+            getPose: () => ({ transform, emulatedPosition: true }) };
+          const callbacks = [...this._rafQueue.values()];
+          this._rafQueue.clear();
+          for (const cb of callbacks) {
+            try { cb(time, frame); } catch (e) { console.error(e); }
+          }
+        }
+        this._scheduleInlineFrame();
+      });
     }
     cancelAnimationFrame(id) {
       this._rafQueue.delete(id);
@@ -1073,10 +1146,14 @@
       this._computeBusy = false;
       this._computeInference = false;
       resetPressureState(this);
-      activeSession = null;
-      // Paced mode: drop the deadline timer and any coalesced pose at session end.
-      pendingPairID = 0n;
-      resetHostPacing();
+      this._rafQueue.clear();
+      if (this._inlineRAF) window.cancelAnimationFrame(this._inlineRAF);
+      if (activeSession === this) {
+        activeSession = null;
+        // Paced mode: drop the deadline timer and any coalesced pose at session end.
+        pendingPairID = 0n;
+        resetHostPacing();
+      }
       const ev = new Event('end');
       this.dispatchEvent(ev);
       if (typeof this.onend === 'function') this.onend(ev);
@@ -1126,6 +1203,11 @@
           }
         } catch { restore(); cameraOverrideMs = undefined; }
       }
+      // Apply page clipping after the movie hook has sent its original 0x08 data.
+      if (this._depthTerms) {
+        projL[10] = projR[10] = this._depthTerms[0];
+        projL[14] = projR[14] = this._depthTerms[1];
+      }
       const midC2W = new Float32Array(c2wL);
       midC2W[12] = 0.5 * (c2wL[12] + c2wR[12]);
       midC2W[13] = 0.5 * (c2wL[13] + c2wR[13]);
@@ -1166,6 +1248,7 @@
           const parts = space._kind.split('-');
           const h = state.hands[Number(parts[1])];
           if (!h || h.mode !== 2) return null;
+          if (parts[2] === 'untracked') return null;
           let pos = h.grip;
           if (parts[2] === 'tip') {
             const tip = h.tips[Number(parts[3])];
@@ -1201,6 +1284,28 @@
           const baseWorld = baseSpace ? spaceWorldMatrix(baseSpace) : null;
           if (baseWorld && baseWorld !== IDENTITY_MAT4) m = mulMat4(invertRigidMat4(baseWorld), m);
           return { transform: new VirtualXRRigidTransform(m), emulatedPosition: false };
+        },
+        fillPoses(spaces, baseSpace, transforms) {
+          const list = Array.from(spaces);
+          if (transforms.length < list.length * 16) throw new TypeError('Transform array too small');
+          let complete = true;
+          list.forEach((space, i) => {
+            const pose = this.getPose(space, baseSpace);
+            if (pose) transforms.set(pose.transform.matrix, i * 16);
+            else { transforms.fill(NaN, i * 16, (i + 1) * 16); complete = false; }
+          });
+          return complete;
+        },
+        fillJointRadii(spaces, radii) {
+          const list = Array.from(spaces);
+          if (radii.length < list.length) throw new TypeError('Radius array too small');
+          let complete = true;
+          list.forEach((space, i) => {
+            const pose = this.getJointPose(space);
+            radii[i] = pose ? pose.radius : NaN;
+            if (!pose) complete = false;
+          });
+          return complete;
         },
         getJointPose(jointSpace, baseSpace) {
           if (!jointSpace || typeof jointSpace._kind !== 'string' || !jointSpace._kind.startsWith('joint-')) return null;
@@ -1249,14 +1354,14 @@
         const triggerDown = active && state.hands[i].trigger > 0.5;
         if (triggerDown !== state.prevTrigger[i]) {
           state.prevTrigger[i] = triggerDown;
-          this._fireXR(triggerDown ? 'selectstart' : 'selectend', frame, src);
           if (!triggerDown && active) this._fireXR('select', frame, src);
+          this._fireXR(triggerDown ? 'selectstart' : 'selectend', frame, src);
         }
         const squeezeDown = active && state.hands[i].squeeze > 0.5;
         if (squeezeDown !== state.prevSqueeze[i]) {
           state.prevSqueeze[i] = squeezeDown;
-          this._fireXR(squeezeDown ? 'squeezestart' : 'squeezeend', frame, src);
           if (!squeezeDown && active) this._fireXR('squeeze', frame, src);
+          this._fireXR(squeezeDown ? 'squeezestart' : 'squeezeend', frame, src);
         }
       }
 
