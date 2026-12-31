@@ -22,7 +22,7 @@
 //     status POST, and a settled-then-invalidated speculation may renew
 //     (max 3/utterance) after resumed speech. Default mode is unchanged.
 //   - VAD (vad.mjs) carries ~160 ms of pre-roll so onset plosives are not
-//     clipped, and force-closes utterances at 10 s so buffers stay bounded.
+//     clipped, and force-closes utterances at 30 s so buffers stay bounded.
 //   - At speech ONSET (first loud frame) the bridge snapshots gaze via
 //     GET <exam>/health immediately -- it never waits for STT to finish,
 //     so a gaze change mid-utterance cannot re-route the reply.
@@ -39,7 +39,7 @@
 // Pluggable pieces (all optional, everything degrades gracefully):
 //   STT: $SPEECH_CPP_BIN or $MULTIMODAL_CPP_BIN or `whisper-cli` on PATH,
 //        spawned as [bin, -f, utt.wav] (override args with $STT_ARGS_JSON,
-//        an array template using "{wav}"). 8 s timeout. Or an
+//        an array template using "{wav}"). 8 s timeout for clips up to 10 s, scaled for longer clips. Or an
 //        OpenAI-compatible HTTP STT: $STT_BASE_URL -> POST
 //        <base>/v1/audio/transcriptions. Without either, raw mic audio is
 //        ignored (demo-stdin and the web UI still work).
@@ -738,6 +738,11 @@ export function setTranscribeForTests(fn) {
 //   timeout     -> the attempt bound fired
 //   aborted     -> the caller's signal fired
 //   not-loopback/unconfigured -> no request was issued
+// Preserve short-turn budgets; allow proportional decoding time for longer audio.
+function sttTimeoutMs(baseMs, samples) {
+  return Math.ceil(baseMs * Math.max(1, samples.length / (16000 * 10)));
+}
+
 async function transcribeViaHttpDetailed(samples, { signal } = {}) {
   const startedAt = Date.now();
   const done = (text, outcome) => ({ text, outcome, ms: Date.now() - startedAt });
@@ -749,7 +754,7 @@ async function transcribeViaHttpDetailed(samples, { signal } = {}) {
   form.append("file", new Blob([encodeWavPcm16(samples, 16000)], { type: "audio/wav" }), "utt.wav");
   if (process.env.STT_MODEL) form.append("model", process.env.STT_MODEL);
   const timeout = AbortSignal.timeout(
-    lowLatencyEnabled() ? LOW_LATENCY_HTTP_TIMEOUT_MS : 15000,
+    sttTimeoutMs(lowLatencyEnabled() ? LOW_LATENCY_HTTP_TIMEOUT_MS : 15000, samples),
   );
   let combined = timeout;
   let unlink = null;
@@ -840,7 +845,7 @@ async function transcribeUtterance(samples, opts = {}) {
     writeFileSync(wavPath, encodeWavPcm16(samples, 16000));
     const template = parseArgsTemplate(process.env.STT_ARGS_JSON, ["-f", "{wav}"]);
     const args = fillTemplate(template, { wav: wavPath });
-    const r = await run(bin, args, { timeoutMs: 8000 });
+    const r = await run(bin, args, { timeoutMs: sttTimeoutMs(8000, samples) });
     if (r.code !== 0) return null;
     return parseSttBinaryOutput(r.stdout);
   });

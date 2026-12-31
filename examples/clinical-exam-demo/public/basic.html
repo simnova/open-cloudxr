@@ -56,7 +56,7 @@
       <span>Gaze: <b id="hud-gaze">—</b></span>
       <span id="hud-viseme" hidden>Viseme: <b id="hud-viseme-code">sil</b></span>
       <span id="hud-llm" hidden></span>
-      <span id="vitals" hidden>BP 138/86 · HR 92</span>
+      <span id="vitals" hidden></span>
       <span id="offline">room offline</span>
     </div>
     <div id="subtitle"></div>
@@ -1225,13 +1225,19 @@ function escapeHtml(s) {
 function syncHud() {
   if (!roomState) return;
   const phase = roomState.examPhase || "";
+  const chartVitals = roomState.chartVitals || "";
+  if (chartVitals !== hudCache.chartVitals) {
+    hudCache.chartVitals = chartVitals;
+    vitalsEl.textContent = chartVitals;
+    vitalsEl.hidden = !chartVitals;
+  }
   const actor = roomState.actorState || "";
   const anim = roomState.currentAnim || "";
   const line = roomState.activeLine || "";
   if (phase !== hudCache.phase) {
     hudCache.phase = phase;
     hudPhase.textContent = phase;
-    vitalsEl.hidden = !(phase === "vitals" || phase === "summary");
+
   }
   if (actor !== hudCache.actor) {
     hudCache.actor = actor;
@@ -1432,14 +1438,15 @@ function drawMonitorCanvas(speakingActor, visemeCode) {
   c.fillStyle = gazeActorCurrent === "nurse" ? "#ffffff" : "#7d94a8";
   c.fillText("NURSE", 548, 128);
   c.textAlign = "left";
-  // Live vitals strip: revealed values only in vitals/summary phases.
-  const vitalsRevealed = phase === "vitals" || phase === "summary";
+  // Show only readings reported by the nurse.
+  const chartVitals = roomState?.chartVitals || "";
+  const vitalsRevealed = !!chartVitals;
   c.fillStyle = vitalsRevealed ? "#14532d" : "#3a2f10";
   c.fillRect(24, 168, 976, 52);
   c.font = "700 28px system-ui, sans-serif";
   c.fillStyle = vitalsRevealed ? "#bbf7d0" : "#fde68a";
   c.fillText(
-    vitalsRevealed ? "BP 138/86 · HR 92 · SpO2 97% · Temp 36.8°C" : "Vitals: Ask Nurse",
+    chartVitals || "Vitals: Ask Nurse",
     40, 196,
   );
   // Active speaker + viseme badge.
@@ -1490,7 +1497,9 @@ function drawMonitorCanvas(speakingActor, visemeCode) {
   c.strokeRect(2, 2, 1020, 636);
 }
 
+let monChartVitals;
 function updateMonitor(speakingActor, visemeCode) {
+  const chartVitals = roomState?.chartVitals || "";
   const phase = roomState?.examPhase || "";
   const speaker = roomState?.activeActor || "";
   const line = roomState?.activeLine || "";
@@ -1499,11 +1508,12 @@ function updateMonitor(speakingActor, visemeCode) {
   const trLast = trLen ? (tr[trLen - 1]?.text || "") : "";
   const spk = speakingActor || "";
   const vc = spk ? (visemeCode || "···") : "";
-  if (phase === monPhase && speaker === monSpeaker && line === monLine &&
+  if (chartVitals === monChartVitals && phase === monPhase && speaker === monSpeaker && line === monLine &&
       gazeActorCurrent === monGaze && spk === monSpk && vc === monVisCode &&
       trLen === monTrLen && trLast === monTrLast) {
     return; // idle: no redraw, no texture upload, no allocation
   }
+  monChartVitals = chartVitals;
   monPhase = phase; monSpeaker = speaker; monLine = line;
   monGaze = gazeActorCurrent; monSpk = spk; monVisCode = vc;
   monTrLen = trLen; monTrLast = trLast;

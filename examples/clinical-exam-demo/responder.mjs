@@ -143,10 +143,9 @@ function parseRespondArgs(text, phase, history) {
 }
 
 // respond(text, phase, history?) -> { text, anim }
-// Keyword matches win in this order: blood-pressure meds, vitals, summary
-// phase, unknown-history / uncovered-place deferral, symptom-timing
+// Keyword matches win in this order: blood-pressure meds, vitals, unknown-history / uncovered-place deferral, symptom-timing
 // (onset), pain / severity / radiate, breath, sweat, allergy, meds, broad
-// opener (intro line), intro phase, vitals phase, history-grounded
+// opener (intro line), intro phase, explicit summary / neutral summary turn, history-grounded
 // follow-up echo, then the deferral for anything unrecognised.
 // (Blood-pressure meds precede vitals so "blood pressure pills" is a meds
 // ask; allergy precedes meds so an explicit allergy/reaction ask is not
@@ -166,7 +165,6 @@ export function createResponder(script = DEFAULT_SCRIPT) {
     const hist = args.history;
     if (BP_MEDS_RE.test(t)) return pick(script.history.meds);
     if (VITALS_RE.test(t)) return pick(script.vitals);
-    if (ph === "summary") return pick(script.summary);
     // Unknown history / uncovered pain place: defer, never invent a yes/no
     // or a finding. Checked before pain, meds and onset (and allergy) so
     // e.g. "Do you take aspirin?" and "Do you have a headache?" cannot fall
@@ -204,7 +202,12 @@ export function createResponder(script = DEFAULT_SCRIPT) {
     // Broad openers still get the charted complaint, never the deferral.
     if (BROAD_OPENER_RE.test(t)) return pick(script.intro);
     if (ph === "intro") return pick(script.intro);
-    if (ph === "vitals") return pick(script.vitals);
+    if (/\b(?:summari[sz]e|summary|recap)\b/i.test(t)) return pick(script.summary);
+    // A closing remark ("Thank you, that is all.") is not a question.
+    const remark = t.replace(/\bthat(?:'s| is) (?:all|everything|it)\b/gi, "");
+    if (ph === "summary" && !/[?]|\b(?:who|what|when|where|why|how|do|does|did|is|are|have|has|can|could|any|tell)\b/i.test(remark)) {
+      return pick(script.summary);
+    }
     // Bare follow-ups ("and then?", "how about that?") stay grounded in
     // the most recent same-speaker (patient) answer instead of jumping
     // topics or echoing the nurse's vitals through the patient's mouth.
@@ -218,7 +221,7 @@ export function createResponder(script = DEFAULT_SCRIPT) {
       }
       return pick(script.history.default);
     }
-    // Catch-all: an unrecognised question outside the intro/vitals/summary
+    // Catch-all: an unrecognised question outside the intro / neutral summary
     // phase lines defers — it must never answer with the onset line, which
     // reads as a false yes to a finding the case does not contain.
     return { ...UNKNOWN_DEFERRAL };

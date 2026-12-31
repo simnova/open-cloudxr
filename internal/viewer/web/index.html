@@ -93,7 +93,7 @@ const $ = (id) => document.getElementById(id);
 
 // Auto-fill connection parameters from LAN pairing URL (?wt=...&hash=...&mode=...).
 const params = new URLSearchParams(location.search);
-const authToken = params.get('token') || '';
+let authToken = params.get('token') || '';
 let certCaTrusted = false;
 let browserScene = false;
 if (params.get('wt')) $('url').value = params.get('wt');
@@ -145,6 +145,8 @@ const postJSON = (url, body) => fetch(url, {
 const unlockMsg = (s) => { $('unlockMsg').textContent = s; };
 const unlockOverlay = $('unlockOverlay');
 const finishUnlock = () => {
+  // Successful pairing/unlock establishes cookie auth; discard a stale URL token.
+  authToken = "";
   unlockOverlay.hidden = true;
   unlockMsg('');
   $('start').disabled = false;

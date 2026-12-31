@@ -95,14 +95,14 @@ test("unchanged charted questions keep their scripted lines", () => {
   assert.equal(respond("and then?", "history", hist).text, PAIN_LINE);
 });
 
-test("summary-phase and vitals answers are unchanged", () => {
+test("summary keeps history answers and direct vitals remain unchanged", () => {
   assert.equal(
     respond("Do you smoke?", "summary").text,
-    "One day of exertional chest pressure, a bit winded, known blood pressure.",
+    DEFERRAL.text,
   );
   assert.equal(
     respond("where is the pain?", "summary").text,
-    "One day of exertional chest pressure, a bit winded, known blood pressure.",
+    PAIN_LINE,
   );
   assert.equal(
     respond("what is the blood pressure?", "history").text,
@@ -211,4 +211,33 @@ test("timing questions about medicines, allergy, breath or sweat never get the p
   assert.equal(respond("What started the pain?", "history").text, PAIN_LINE);
   // Naming the pain still asks for its onset, whatever else is mentioned.
   assert.equal(respond("Did the pain start before the sweating?", "history").text, ONSET_LINE);
+});
+
+test("history topics remain available after vitals", () => {
+  const questions = ["Where is the pain?", "Are you winded?", "Have you been sweating?", "Any allergies?", "Do you take medications?", "When did it start?", "Do you smoke?"];
+  for (const phase of ["intro", "vitals", "summary"]) {
+    for (const q of questions) assert.deepEqual(respond(q, phase), respond(q, "history"), `${phase}: ${q}`);
+  }
+  for (const phase of ["vitals", "summary"]) {
+    assert.deepEqual(respond("Do you have a fever?", phase), DEFERRAL);
+    assert.notEqual(respond("Thank you, that is all.", phase).text, "About 138 over 86, pulse around 92.");
+    assert.match(respond("Please summarize", phase).text, /One day/);
+  }
+});
+
+test("allergy charts after pain and nurse vitals", () => {
+  const turns = [{ actor: "patient", question: "Where is the pain?", answer: respond("Where is the pain?", "history").text },
+    { actor: "nurse", question: "Nurse, what are the vitals?", answer: NURSE_VITALS_LINE }];
+  const answer = scriptedReply("Any allergies?", "summary", "patient", turns);
+  assert.equal(answer.text, "Penicillin gives me a rash.");
+  turns.push({ actor: "patient", question: "Any allergies?", answer: answer.text });
+  assert.ok(caseProgress(turns).timeline.some(t => t.label === "Allergy"));
+});
+
+test("a closing remark in summary gets the summary, a question still defers", () => {
+  const summary = respond("Please summarize", "summary").text;
+  for (const remark of ["Thank you, that is all.", "That's all, thanks.", "Okay."]) {
+    assert.equal(respond(remark, "summary").text, summary, remark);
+  }
+  assert.deepEqual(respond("Is that all you drink?", "summary"), DEFERRAL);
 });
