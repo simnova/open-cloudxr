@@ -28,6 +28,8 @@ type fakeLiveSession struct {
 	scene    string
 	opts     SceneOptions
 	bps      [2]int
+
+	onBitrate func()
 }
 
 func (f *fakeLiveSession) StartupReport() string { return "fake" }
@@ -65,6 +67,9 @@ func (f *fakeLiveSession) SetBitrateDRL(eye, bps, _ int, _ float64) error {
 		return errors.New("dead")
 	}
 	f.bps[eye] = bps
+	if f.onBitrate != nil {
+		f.onBitrate()
+	}
 	return nil
 }
 
@@ -425,6 +430,41 @@ func TestLiveReopenCancelDuringStuckOpen(t *testing.T) {
 		}
 		if len(r.sessions) != 2 {
 			t.Errorf("%d sessions, want 2", len(r.sessions))
+		}
+	})
+}
+
+// A replacement that opens just after cancellation must not look like a reason
+// to go on submitting.
+func TestLiveReopenCanceledWhileOpening(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newLiveRig(t)
+		r.last().fault()
+		ctx, cancel := context.WithCancel(t.Context())
+		r.onOpen = func(int, *fakeLiveSession) error {
+			cancel()
+			time.Sleep(reopenCancelGrace / 2)
+			return nil
+		}
+		if err := r.live.Reopen(ctx); !errors.Is(err, context.Canceled) {
+			t.Errorf("Reopen = %v, want canceled", err)
+		}
+		// The same, with the session handed over before the cancellation is seen.
+		r2 := newLiveRig(t)
+		r2.last().fault()
+		ctx2, cancel2 := context.WithCancel(t.Context())
+		_ = r2.live.SetBitrateDRL(0, 9_000_000, 360_000, 0.066)
+		r2.onOpen = func(_ int, s *fakeLiveSession) error { s.onBitrate = cancel2; return nil }
+		if err := r2.live.Reopen(ctx2); !errors.Is(err, context.Canceled) {
+			t.Errorf("Reopen = %v after a late cancel, want canceled", err)
+		}
+		for _, rig := range []*liveRig{r, r2} {
+			_ = rig.live.Close()
+			for i, s := range rig.sessions {
+				if s.closeCount() != 1 {
+					t.Errorf("session %d closed %d times", i, s.closeCount())
+				}
+			}
 		}
 	})
 }

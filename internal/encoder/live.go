@@ -295,7 +295,7 @@ func (l *Live) Reopen(ctx context.Context) error {
 		if err = l.publish(g); err != nil {
 			l.logRetry(time.Now(), fmt.Errorf("restore live bitrate: %w", err))
 		}
-		return nil
+		return ctx.Err() // canceled meanwhile: Close closes g
 	}
 }
 
