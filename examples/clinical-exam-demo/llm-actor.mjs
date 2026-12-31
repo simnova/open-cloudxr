@@ -1,3 +1,4 @@
+import { OXYGEN_READING_RE } from "./clinical-prompts.mjs";
 // OpenAI-compatible local-llama / mlx-lm actor dialogue for the clinical
 // exam demo. Two in-character humanoids (patient + nurse) answer the
 // examinee's spoken question through a streaming
@@ -176,7 +177,6 @@ function explicitAddressee(text) {
 // charting) stay nurse topics.
 const NURSE_RE =
   /(blood\s*pressure|\bbp\b|\bvitals?\b|heart\s*rate|\bpulse|spo2|oxygen\s*saturation|temperature|\becg\b|\bekg\b|\bchart(?:s|ed|ing)?\b|\blabs?\b|test\s*results?|results?\b.*\border|\border.*results?|\borders?\b|\bordered\b)/i;
-const OXYGEN_READING_RE = /\boxygen\s*(?:saturation|level)/i;
 // What the scripted nurse answers with the charted vitals line.
 const VITALS_ASK_RES = [
   /blood\s*pressure|vitals?|\bbp\b|pulse|heart\s*rate/i,

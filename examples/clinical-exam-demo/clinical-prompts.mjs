@@ -1,3 +1,6 @@
+// Explicit oxygen readings; bare oxygen can describe therapy or home use.
+export const OXYGEN_READING_RE = /\b(?:(?:his|her|the|patient[’']s)\s+oxygen|oxygen\s+(?:level|saturation|reading)|o2\s*(?:sat(?:uration)?|level)|sats|spo2)\b/i;
+
 // Clinical case prompts and prompt-building helpers for llm-actor.mjs:
 // system/fast prompts, topic scopes, and chat-message construction for
 // the Robert Hayes / Maria Alvarez exam case. llm-actor.mjs re-exports
@@ -660,7 +663,7 @@ export function fastScopeForActor(actor, text, history) {
     const readings = [];
     if (/blood\s*pressure|\bbp\b|120\s*(?:over|\/)\s*80/i.test(t)) readings.push("blood pressure is 138 over 86");
     if (/pulse|heart\s*rate|\bhr\b/i.test(t)) readings.push("heart rate is 92");
-    if (/oxygen|spo2|saturation/i.test(t)) readings.push("oxygen is 97 percent");
+    if (OXYGEN_READING_RE.test(t)) readings.push("oxygen is 97 percent");
     if (/\btemp(?:erature)?\b/i.test(t)) readings.push("temperature is 36 point 8 degrees");
     if (readings.length) return "His " + readings.join(" and ") + ".";
     if (/what brings|chief complaint|presenting|why is he here|onset|how long|when did|what did he say/i.test(t)) {

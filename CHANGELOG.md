@@ -155,3 +155,5 @@ All notable changes to `opencloudxr` are documented here. The format follows
 ### License
 
 - MIT license, Simnova.
+
+- Recognize oxygen reading questions consistently in nurse routing, scripted replies, fast scope, and charting, including O2 sat and sats.

@@ -1,3 +1,4 @@
+import { OXYGEN_READING_RE } from "./clinical-prompts.mjs";
 // Reproducible clinical-scenario progress/dossier helper for the
 // clinical-exam demo. Pure function over the bounded exam-holder history
 // ([{ actor: 'patient'|'nurse', question, answer }]) used by the server/room
@@ -311,7 +312,7 @@ function withdrawnClauses(clauses) {
 // an explicit vitals question plus at least one reported vitals number.
 function vitalsPartsFor(turn) {
   if (turn.actor !== "nurse") return [];
-  if (!Q_VITALS_RE.test(turn.question)) return [];
+  if (!Q_VITALS_RE.test(turn.question) && !OXYGEN_READING_RE.test(turn.question)) return [];
   const clauses = clausesOf(turn.answer);
   const withdrawn = withdrawnClauses(clauses);
   const found = new Set();
