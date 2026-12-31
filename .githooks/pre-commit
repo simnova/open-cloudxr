@@ -54,6 +54,8 @@ run_step() {
   fi
 }
 
+run_step "SonarQube" scripts/sonar-staged.sh
+
 GO_FILES='\.(go|c|m|h)$|^go\.(mod|sum)$'
 
 if has_staged "$GO_FILES"; then
