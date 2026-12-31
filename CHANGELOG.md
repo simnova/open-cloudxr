@@ -1,5 +1,7 @@
 # Changelog
 
+- Prevent ECG history questions from ordering tests and chart jaw radiation for shared radiation question wording.
+
 All notable changes to `opencloudxr` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).

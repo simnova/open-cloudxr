@@ -1,3 +1,4 @@
+import { isRadiationQuestion } from "./clinical-prompts.mjs";
 import { asksAggravatingFactor } from "./clinical-prompts.mjs";
 // Reproducible clinical-scenario progress/dossier helper for the
 // clinical-exam demo. Pure function over the bounded exam-holder history
@@ -339,6 +340,7 @@ function vitalsPartsFor(turn) {
 
 export function isEcgOrderRequest(text) {
   return ECG_WORD_RE.test(text) && ECG_ORDER_RE.test(text) &&
+    !/\b(?:have|has)\s+you\s+(?:ever\s+)?had\b|\bdid\s+you\s+have\b/i.test(text) &&
     !ECG_QUESTION_NEG_RE.test(text) && !/\b(did|have|has|was|were|is)\b[^.?!]*\b(order|ordered|ordering)\b/i.test(text);
 }
 
@@ -419,7 +421,7 @@ export function caseProgress(turns) {
     // Radiation: jaw/radiation asked AND stated in a non-negated clause;
     // "without radiation" and "doesn't go to my jaw" excluded.
     const radiationClauses = positiveClauses(answer, A_RADIATE_RE);
-    if (Q_RADIATE_RE.test(question) && radiationClauses.length) {
+    if ((Q_RADIATE_RE.test(question) || isRadiationQuestion(question)) && radiationClauses.length) {
       radiation = /left/i.test(radiationClauses.join(" ")) ? "Left jaw" : "Jaw";
     }
 
