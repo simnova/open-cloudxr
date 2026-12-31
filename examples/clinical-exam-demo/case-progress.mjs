@@ -168,8 +168,8 @@ function str(value) {
 
 function normalizeTurn(turn) {
   if (!turn || typeof turn !== "object") return null;
-  const question = str(turn.question).slice(0, 500);
-  const answer = str(turn.answer).slice(0, 500);
+  const question = str(turn.question).slice(0, 2000);
+  const answer = str(turn.answer).slice(0, 2000);
   if (!question && !answer) return null;
   return { actor: turn.actor === "nurse" ? "nurse" : "patient", question, answer };
 }

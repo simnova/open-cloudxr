@@ -484,8 +484,8 @@ export function pushHistory(holder, actor, question, answer) {
   // Keep only the case's bounded set of disclosed findings after old dialogue
   // rolls off the model context. A manual phase change cannot reveal a value.
   const chart = holder.findings ??= new Map();
-  for (const { label, value } of caseProgress([turn]).timeline) {
-    chart.set(label, mergeFindingValue(label, chart.get(label), value, turn.answer));
+  for (const { label, value } of caseProgress([{ actor: turn.actor, question, answer }]).timeline) {
+    chart.set(label, mergeFindingValue(label, chart.get(label), value, answer));
   }
   if (holder.state) {
     const { state } = holder;
