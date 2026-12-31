@@ -913,9 +913,19 @@
       vibrationActuator,
     };
     const handMap = new Map();
-    handMap.set('wrist', new VirtualXRSpace(`joint-${idx}-wrist`));
-    for (let f = 0; f < TIP_NAMES.length; f++) {
-      handMap.set(TIP_NAMES[f], new VirtualXRSpace(`joint-${idx}-tip-${f}`));
+    const jointNames = ['wrist'];
+    for (const finger of ['thumb', 'index-finger', 'middle-finger', 'ring-finger', 'pinky-finger']) {
+      jointNames.push(finger + '-metacarpal');
+      if (finger !== 'thumb') jointNames.push(finger + '-phalanx-proximal');
+      jointNames.push(finger + (finger === 'thumb' ? '-phalanx-proximal' : '-phalanx-intermediate'));
+      jointNames.push(finger + '-phalanx-distal', finger + '-tip');
+    }
+    for (const jointName of jointNames) {
+      const tip = TIP_NAMES.indexOf(jointName);
+      const kind = jointName === 'wrist' ? 'wrist' : tip >= 0 ? 'tip-' + tip : 'untracked';
+      const space = new VirtualXRSpace('joint-' + idx + '-' + kind);
+      space.jointName = jointName;
+      handMap.set(jointName, space);
     }
     const syncGamepad = () => {
       const h = state.hands[idx];
@@ -1166,6 +1176,7 @@
           const parts = space._kind.split('-');
           const h = state.hands[Number(parts[1])];
           if (!h || h.mode !== 2) return null;
+          if (parts[2] === 'untracked') return null;
           let pos = h.grip;
           if (parts[2] === 'tip') {
             const tip = h.tips[Number(parts[3])];
@@ -1201,6 +1212,28 @@
           const baseWorld = baseSpace ? spaceWorldMatrix(baseSpace) : null;
           if (baseWorld && baseWorld !== IDENTITY_MAT4) m = mulMat4(invertRigidMat4(baseWorld), m);
           return { transform: new VirtualXRRigidTransform(m), emulatedPosition: false };
+        },
+        fillPoses(spaces, baseSpace, transforms) {
+          const list = Array.from(spaces);
+          if (transforms.length < list.length * 16) throw new TypeError('Transform array too small');
+          let complete = true;
+          list.forEach((space, i) => {
+            const pose = this.getPose(space, baseSpace);
+            if (pose) transforms.set(pose.transform.matrix, i * 16);
+            else { transforms.fill(NaN, i * 16, (i + 1) * 16); complete = false; }
+          });
+          return complete;
+        },
+        fillJointRadii(spaces, radii) {
+          const list = Array.from(spaces);
+          if (radii.length < list.length) throw new TypeError('Radius array too small');
+          let complete = true;
+          list.forEach((space, i) => {
+            const pose = this.getJointPose(space);
+            radii[i] = pose ? pose.radius : NaN;
+            if (!pose) complete = false;
+          });
+          return complete;
         },
         getJointPose(jointSpace, baseSpace) {
           if (!jointSpace || typeof jointSpace._kind !== 'string' || !jointSpace._kind.startsWith('joint-')) return null;
