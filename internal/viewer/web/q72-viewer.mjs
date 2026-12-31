@@ -139,7 +139,8 @@ export function tokenFromLocationSearch(search) {
 }
 
 export function resolveAuthToken(opts = {}) {
-  if (typeof opts.token === "string" && opts.token) return opts.token;
+  // An explicit empty token selects cookie/ticket auth, even on a pairing URL.
+  if (typeof opts.token === "string") return opts.token;
   try {
     return tokenFromLocationSearch(globalThis.location?.search);
   } catch {
