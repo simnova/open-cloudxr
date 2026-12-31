@@ -3,28 +3,19 @@
  * does on the pull request: (covered lines + covered branches) / all of them,
  * at least 80%, and no verdict below 20 lines to cover.
  *
- * Usage: node scripts/new-coverage.mjs files        list the source files to measure
- *        node scripts/new-coverage.mjs check REPORT...   judge lcov files or Go cover profiles
+ * Reads `git diff -U0` of the branch on stdin, from the repository root:
+ *   node scripts/new-coverage.mjs files              list the source files to measure
+ *   node scripts/new-coverage.mjs check REPORT...    judge lcov files or Go cover profiles
  *
  * Write an lcov report as DIR=FILE when its paths start from DIR.
- * Compares the staged files with the point where the branch left origin/main,
- * or with COVERAGE_BASE.
  */
 
-import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const MIN_PERCENT = 80;
 const MIN_LINES = 20;
-
-const git = (...args) =>
-  execFileSync('git', args, {
-    encoding: 'utf8',
-    maxBuffer: 1 << 28,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
 
 /** Added line numbers per file, from `git diff -U0`. */
 export function addedLines(diff) {
@@ -88,33 +79,32 @@ export function readGoProfile(text, modulePath, report = new Map()) {
 
 const isCode = (text) => !/^\s*(\/\/.*|\/?\*.*|[{}()[\];,]*)$/.test(text);
 
+/** Every added line and branch that needs a test, with whether one ran it. */
+function* unitsToCover(lines, data) {
+  for (const [line, text] of lines) {
+    if (!isCode(text)) continue;
+    // A line the report leaves out needs no test. A file it leaves out needs all.
+    const hits = data ? data.lines.get(line) : 0;
+    if (hits !== undefined) yield { line, covered: hits > 0, isLine: true };
+  }
+  for (const { line, hits } of data?.branches ?? []) {
+    if (lines.has(line)) yield { line, covered: hits > 0, isLine: false };
+  }
+}
+
 /** Totals for the added lines. A file no report mentions counts as untested. */
 export function judge(added, report) {
-  let total = 0;
-  let covered = 0;
-  let lineCount = 0;
+  const units = [];
   const gaps = [];
   for (const [file, lines] of added) {
-    const data = report.get(file);
-    const missed = new Set();
-    for (const [line, text] of lines) {
-      if (!isCode(text)) continue;
-      const hits = data ? data.lines.get(line) : 0;
-      if (hits === undefined) continue;
-      total += 1;
-      lineCount += 1;
-      if (hits > 0) covered += 1;
-      else missed.add(line);
-    }
-    for (const branch of data?.branches ?? []) {
-      if (!lines.has(branch.line)) continue;
-      total += 1;
-      if (branch.hits > 0) covered += 1;
-      else missed.add(branch.line);
-    }
+    const own = [...unitsToCover(lines, report.get(file))];
+    units.push(...own);
+    const missed = new Set(own.filter((unit) => !unit.covered).map((unit) => unit.line));
     if (missed.size > 0) gaps.push({ file, lines: [...missed].sort((a, b) => a - b) });
   }
-  const percent = total === 0 ? 100 : (100 * covered) / total;
+  const covered = units.filter((unit) => unit.covered).length;
+  const lineCount = units.filter((unit) => unit.isLine).length;
+  const percent = units.length === 0 ? 100 : (100 * covered) / units.length;
   return { percent, lineCount, gaps, failed: lineCount >= MIN_LINES && percent < MIN_PERCENT };
 }
 
@@ -130,7 +120,7 @@ export function ranges(lines) {
 
 function globToRegExp(glob) {
   const source = glob
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/[.+^${}()|[\]\\]/g, String.raw`\$&`)
     .replace(
       /\*\*\/|\*\*|\*|\?/g,
       (m) => ({ '**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]' })[m],
@@ -141,7 +131,7 @@ function globToRegExp(glob) {
 /** Which files SonarQube measures, read from its own settings file. */
 export function measuredBy(properties) {
   const list = (key) =>
-    (properties.match(new RegExp(`^${key.replaceAll('.', '\\.')}=(.*)$`, 'm'))?.[1] ?? '')
+    (properties.match(new RegExp(`^${key.replaceAll('.', String.raw`\.`)}=(.*)$`, 'm'))?.[1] ?? '')
       .split(',')
       .map((item) => item.trim())
       .filter(Boolean);
@@ -159,34 +149,12 @@ export function measuredBy(properties) {
 }
 
 function main([command, ...reports]) {
-  const root = realpathSync(git('rev-parse', '--show-toplevel').trim());
-  if (existsSync(path.resolve(root, git('rev-parse', '--git-path', 'MERGE_HEAD').trim()))) {
-    console.error('SKIPPED: coverage is not checked on a merge commit');
-    return 0;
-  }
-  let base;
-  try {
-    base = git('merge-base', process.env.COVERAGE_BASE || 'origin/main', 'HEAD').trim();
-  } catch {
-    console.error('SKIPPED: no origin/main here, so coverage of the new lines was not checked');
-    return 0;
-  }
+  const root = process.cwd();
   const measured = measuredBy(readFileSync(path.join(root, 'sonar-project.properties'), 'utf8'));
-  const diff = git(
-    '-c',
-    'core.quotePath=false',
-    'diff',
-    '--cached',
-    '-U0',
-    '--no-color',
-    '--no-ext-diff',
-    '--diff-filter=d',
-    '--src-prefix=a/',
-    '--dst-prefix=b/',
-    base,
-  );
   const added = new Map(
-    [...addedLines(diff)].filter(([file, lines]) => measured(file) && lines.size > 0),
+    [...addedLines(readFileSync(0, 'utf8'))].filter(
+      ([file, lines]) => measured(file) && lines.size > 0,
+    ),
   );
   if (command === 'files') {
     for (const file of added.keys()) console.log(file);
