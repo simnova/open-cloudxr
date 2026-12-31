@@ -118,6 +118,7 @@ func TestLogEncoderStartupReport(t *testing.T) {
 	var buf bytes.Buffer
 	for _, report := range []string{
 		fallback,
+		"encoder fell back to synthetic",
 		"ffmpeg hevc: backend=libx265 [ffmpeg=/usr/bin/ffmpeg; rejected hevc_nvenc: no GPU]",
 	} {
 		buf.Reset()
