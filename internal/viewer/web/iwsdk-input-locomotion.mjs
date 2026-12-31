@@ -158,7 +158,7 @@ export class IWSDKInputLocomotor {
     slideSpeed = 2.2,
     snapTurnDeg = 30,
     deadzone = 0.16,
-    turnMode = 'snap', // 'snap' | 'smooth'
+    turnMode = 'snap', // 'snap' | 'smooth' | 'off'
     smoothTurnDps = 75,
   } = {}) {
     this.slideSpeed = slideSpeed;
@@ -186,6 +186,11 @@ export class IWSDKInputLocomotor {
   // Optional headLocalXZ pivots snap/smooth turns in-place around the user's standing head
   // rather than swinging them sideways around the Guardian floor origin.
   stepLocomotion({ dtSec, headForwardXZ, headLocalXZ = null, leftStickX = 0, leftStickY = 0, rightStickX = 0, rightStickY = 0, rightStickSampled, aimOrigin, aimDir, ...extraInputs }) {
+    if (this.turnMode === 'off') {
+      this.teleAiming = false;
+      this.snapArmed = true;
+      return;
+    }
     const dt = Math.min(Math.max(dtSec || 0, 0), 0.1);
     // Distinguishes a real release (right gamepad sampled this frame, stick
     // centred) from a controller dropout (no gamepad this frame, stick unset

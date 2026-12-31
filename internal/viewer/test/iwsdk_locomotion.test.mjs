@@ -855,3 +855,22 @@ describe('IWSDKInputLocomotor & Q72I wire encoding', () => {
     assert.equal(loc.floorLocked, true);
   });
 });
+
+
+describe('locomotion off', () => {
+  it('preserves the rig and cancels aim until snap is restored', () => {
+    const l = new IWSDKInputLocomotor();
+    const step = (axes = {}) => l.stepLocomotion({ dtSec: 0.1, headForwardXZ: [0, -1], aimOrigin: [0, 1.6, 0], aimDir: [0, -0.5, -1], ...axes });
+    step({ rightStickY: -1 });
+    assert.equal(l.teleAiming, true);
+    const rig = [l.rigX, l.rigZ, l.rigYaw];
+    l.turnMode = 'off';
+    for (let i = 0; i < 10; i++) step({ leftStickY: -1, rightStickY: -1, rightStickX: 1 });
+    step();
+    assert.deepEqual([l.rigX, l.rigZ, l.rigYaw], rig);
+    assert.equal(l.teleAiming, false);
+    l.turnMode = 'snap';
+    step({ rightStickX: 1 });
+    assert.notEqual(l.rigYaw, rig[2]);
+  });
+});
