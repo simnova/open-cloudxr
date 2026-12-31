@@ -1,4 +1,4 @@
-import { bloodPressureHistory, isRadiationQuestion, asksAggravatingFactor, isPainWithMovementQuestion } from "./clinical-prompts.mjs";
+import { isRecreationalDrugQuestion, bloodPressureHistory, isRadiationQuestion, asksAggravatingFactor, isPainWithMovementQuestion } from "./clinical-prompts.mjs";
 // Pure scripted patient responder for the clinical exam demo.
 // Maps a clinician utterance (+ current exam phase, + optional bounded
 // conversation history) to the next patient line from
@@ -166,6 +166,7 @@ export function createResponder(script = DEFAULT_SCRIPT) {
     const hist = args.history;
     if (isPainWithMovementQuestion(t) || /what makes it better/i.test(t)) return { ...UNKNOWN_DEFERRAL };
     if (asksAggravatingFactor(t)) return pick(script.history.pain);
+    if (isRecreationalDrugQuestion(t)) return { ...UNKNOWN_DEFERRAL };
     if (bloodPressureHistory(t)) return { text: bloodPressureHistory(t), anim: "nod" };
     if (isRadiationQuestion(t) && !UNCOVERED_PLACE_RE.test(t)) return { text: "It goes to my left jaw.", anim: "nod" };
     if (BP_MEDS_RE.test(t)) return pick(script.history.meds);
