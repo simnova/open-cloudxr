@@ -286,3 +286,23 @@ test("tailFrames keeps the quiet end of an utterance and never repeats it", () =
   assert.deepEqual(frameTags(done[0]), [...range(1000, SPEECH_FRAMES), ...range(100, 5)]);
   assert.equal(vad.preRoll.length, Math.min(HANG_FRAMES - 5, vad.preRollFrames));
 });
+
+
+test("14 seconds of continuous speech stays whole until silence", () => {
+  const vad = new VadSegmenter();
+  const tags = range(1000, 14000 / FRAME_MS);
+  assert.deepEqual(driveLoud(vad, tags), []);
+  const done = driveSilence(vad, Array(HANG_FRAMES).fill(0));
+  assert.equal(done.length, 1);
+  assert.deepEqual(frameTags(done[0]), tags);
+});
+
+test("continuous sound force-closes at the 30 second bound", () => {
+  const vad = new VadSegmenter();
+  const tags = range(1000, 30000 / FRAME_MS);
+  assert.deepEqual(driveLoud(vad, tags.slice(0, -1)), []);
+  const done = driveLoud(vad, tags.slice(-1));
+  assert.equal(done.length, 1);
+  assert.deepEqual(frameTags(done[0]), tags);
+  assert.deepEqual(driveLoud(vad, range(3000, 50)), []);
+});
