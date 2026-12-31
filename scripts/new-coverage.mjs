@@ -1,7 +1,8 @@
 /**
  * Checks test coverage of the lines a branch adds, the way the SonarQube gate
  * does on the pull request: (covered lines + covered branches) / all of them,
- * at least 80%, and no verdict below 20 lines to cover.
+ * at least 80%, and no verdict when the branch adds fewer than 20 lines of code,
+ * tests included.
  *
  * Reads `git diff -U0` of the branch on stdin, from the repository root:
  *   node scripts/new-coverage.mjs files              list the source files to measure
@@ -16,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 
 const MIN_PERCENT = 80;
 const MIN_LINES = 20;
+const CODE_FILE = /\.(go|[cm]?[jt]sx?)$/;
 
 /** Added line numbers per file, from `git diff -U0`. */
 export function addedLines(diff) {
@@ -92,8 +94,11 @@ function* unitsToCover(lines, data) {
   }
 }
 
-/** Totals for the added lines. A file no report mentions counts as untested. */
-export function judge(added, report) {
+/**
+ * Totals for the added lines. A file no report mentions counts as untested.
+ * `newLines` is all the code the branch adds, tests included.
+ */
+export function judge(added, report, newLines) {
   const units = [];
   const gaps = [];
   for (const [file, lines] of added) {
@@ -105,7 +110,7 @@ export function judge(added, report) {
   const covered = units.filter((unit) => unit.covered).length;
   const lineCount = units.filter((unit) => unit.isLine).length;
   const percent = units.length === 0 ? 100 : (100 * covered) / units.length;
-  return { percent, lineCount, gaps, failed: lineCount >= MIN_LINES && percent < MIN_PERCENT };
+  return { percent, lineCount, gaps, failed: newLines >= MIN_LINES && percent < MIN_PERCENT };
 }
 
 export function ranges(lines) {
@@ -142,7 +147,7 @@ export function measuredBy(properties) {
     ...list('sonar.test.inclusions'),
   ].map(globToRegExp);
   return (file) =>
-    /\.(go|[cm]?[jt]sx?)$/.test(file) &&
+    CODE_FILE.test(file) &&
     !file.endsWith('.d.ts') &&
     sources.some((dir) => dir === '.' || file.startsWith(`${dir}/`)) &&
     !skipped.some((pattern) => pattern.test(file));
@@ -151,11 +156,9 @@ export function measuredBy(properties) {
 function main([command, ...reports]) {
   const root = process.cwd();
   const measured = measuredBy(readFileSync(path.join(root, 'sonar-project.properties'), 'utf8'));
-  const added = new Map(
-    [...addedLines(readFileSync(0, 'utf8'))].filter(
-      ([file, lines]) => measured(file) && lines.size > 0,
-    ),
-  );
+  const all = [...addedLines(readFileSync(0, 'utf8'))].filter(([file]) => CODE_FILE.test(file));
+  const newLines = all.reduce((sum, [, lines]) => sum + lines.size, 0);
+  const added = new Map(all.filter(([file, lines]) => measured(file) && lines.size > 0));
   if (command === 'files') {
     for (const file of added.keys()) console.log(file);
     return 0;
@@ -176,7 +179,7 @@ function main([command, ...reports]) {
   const elsewhere = [...added.keys()].filter((file) => file.endsWith('.go') && !report.has(file));
   for (const file of elsewhere) added.delete(file);
 
-  const result = judge(added, report);
+  const result = judge(added, report, newLines);
   console.log(
     `New code: ${result.percent.toFixed(1)}% covered (${result.lineCount} lines to cover, ${MIN_PERCENT}% needed)`,
   );

@@ -38,9 +38,10 @@ test("counts lines and branches together, as SonarQube does", () => {
   assert.deepEqual(result.gaps, [{ file: "pkg/src/a.ts", lines: [1, 2] }]);
 });
 
-test("fails below 80% only from 20 lines to cover", () => {
-  assert.equal(judge(new Map([["a.ts", numbered(1, 19)]]), new Map()).failed, false);
-  assert.equal(judge(new Map([["a.ts", numbered(1, 20)]]), new Map()).failed, true);
+test("fails below 80% once the branch adds 20 lines, tests included", () => {
+  const added = new Map([["a.ts", numbered(1, 3)]]);
+  assert.equal(judge(added, new Map(), 19).failed, false);
+  assert.equal(judge(added, new Map(), 20).failed, true);
 });
 
 test("a file no test loads counts as untested, without its comments and brackets", () => {

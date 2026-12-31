@@ -2,12 +2,16 @@
 # Check the coverage of the lines this branch adds, before SonarQube does on the
 # pull request. Runs the tests of the changed packages, as CI does.
 
-# A merge commit's staged files include other people's changes.
-if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
-  echo "SKIPPED: coverage is not checked on a merge commit"
+if git merge-base --is-ancestor MERGE_HEAD origin/main 2>/dev/null; then
+  # Merging main into the branch: what differs from main is the branch's own.
+  BASE=MERGE_HEAD
+elif git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+  echo "SKIPPED: coverage is not checked when merging another branch"
   exit 0
+else
+  BASE=$(git merge-base origin/main HEAD 2>/dev/null)
 fi
-BASE=$(git merge-base origin/main HEAD 2>/dev/null) || {
+[ -n "$BASE" ] || {
   echo "SKIPPED: no origin/main here, so coverage of the new lines was not checked"
   exit 0
 }
