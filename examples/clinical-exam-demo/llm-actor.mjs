@@ -1,3 +1,4 @@
+import { bloodPressureHistory, RADIATION_QUESTION } from "./clinical-prompts.mjs";
 // OpenAI-compatible local-llama / mlx-lm actor dialogue for the clinical
 // exam demo. Two in-character humanoids (patient + nurse) answer the
 // examinee's spoken question through a streaming
@@ -210,6 +211,7 @@ export function routeActor(text = "", phase = "history", opts = {}) {
   const t = String(text ?? "");
   const addressed = explicitAddressee(t);
   if (addressed) return addressed;
+  if (bloodPressureHistory(t) || RADIATION_QUESTION.test(t)) return "patient";
   const gazeActor = opts?.gazeActor;
   const gazeValid = gazeActor === "patient" || gazeActor === "nurse";
   if (opts?.preferGaze === true && gazeValid) return gazeActor;

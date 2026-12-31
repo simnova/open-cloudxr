@@ -79,7 +79,7 @@ test("(D3) responder: keyword hits stable, allergy/radiate/onset grounded", () =
   assert.equal(respond("what is the blood pressure?", "history").text, "About 138 over 86, pulse around 92.");
   assert.equal(respond("what medication do you take?", "history").text, "I take lisinopril.");
   // New follow-up grounding maps onto the same clinical facts.
-  assert.equal(respond("does it radiate to your jaw?", "history").text, "Pressure, 6 of 10, worse on exertion.");
+  assert.equal(respond("does it radiate to your jaw?", "history").text, "It goes to my left jaw.");
   assert.equal(respond("how long has this been going on?", "history").text, "It started yesterday afternoon.");
   assert.match(respond("any allergies?", "history").text, /[Pp]enicillin/);
   // Object form with history in the same input works too.
@@ -158,7 +158,7 @@ test("(D6) scriptedReply + replyWithFallback accept history in the same input", 
   const reply = await replyWithFallback({ text: "does it radiate?", phase: "history", history, env: {} });
   assert.equal(reply.source, "scripted");
   assert.equal(reply.actor, "patient");
-  assert.equal(reply.text, "Pressure, 6 of 10, worse on exertion.");
+  assert.equal(reply.text, "It goes to my left jaw.");
   // Existing compat: third positional arg may be route opts.
   const c = scriptedReply("nurse, vitals?", "history", { gazeActor: "nurse" });
   assert.equal(c.actor, "nurse");
@@ -360,8 +360,27 @@ test("(D14) responder: allergy/BP-pill asks win their topic, radiate matches who
   // Whole-word body parts only: "arm" inside pharmacy/alarm is not pain.
   assert.notEqual(respond("Which pharmacy do you use?", "history").text, pain);
   assert.notEqual(respond("Did the alarm wake you?", "history").text, pain);
-  assert.equal(respond("does it radiate to your jaw?", "history").text, pain);
+  assert.equal(respond("does it radiate to your jaw?", "history").text, "It goes to my left jaw.");
   assert.equal(respond("any pain in your arms?", "history").text, pain);
   // A plain meds ask still returns only lisinopril (no allergy leak).
   assert.equal(respond("what medication do you take?", "history").text, "I take lisinopril.");
+});
+
+test("case history questions stay with patient across phases and gaze", () => {
+  for (const phase of ["history", "vitals", "summary"]) {
+    for (const opts of [{}, { gazeActor: "patient", preferGaze: true }]) {
+      for (const q of ["Does the pain radiate?", "Does the pain spread anywhere?", "Does the pain go to your jaw?"]) {
+        assert.equal(routeActor(q, phase, opts), "patient");
+        assert.equal(respond(q, phase).text, "It goes to my left jaw.");
+      }
+      for (const q of ["Do you have high blood pressure?", "Have you ever been told you have high blood pressure?", "Any history of high blood pressure or diabetes?"]) {
+        assert.equal(routeActor(q, phase, opts), "patient");
+        assert.equal(respond(q, phase).text, "Yes, I take lisinopril for blood pressure.");
+      }
+      for (const q of ["Does high blood pressure run in your family?", "Do you check your blood pressure at home?"]) {
+        assert.equal(routeActor(q, phase, opts), "patient");
+        assert.equal(respond(q, phase).text, "I do not have that information.");
+      }
+    }
+  }
 });

@@ -1,3 +1,12 @@
+// History questions must be distinguished from requests for chart readings.
+export function bloodPressureHistory(text) {
+  if (!/high blood pressure|hypertension|blood pressure/i.test(text)) return null;
+  if (/family|runs? in|at home/i.test(text)) return "I do not have that information.";
+  if (/high blood pressure|hypertension/i.test(text) && !/pills?|medic|tablets?|taking|reading|what is/i.test(text)) return "Yes, I take lisinopril for blood pressure.";
+  return null;
+}
+export const RADIATION_QUESTION = /\bradiat\w*|\bspread\w*|\b(?:go|goes|move|moves|travel|travels)\s+(?:to|anywhere)|\b(?:jaw|neck)\b/i;
+
 // Clinical case prompts and prompt-building helpers for llm-actor.mjs:
 // system/fast prompts, topic scopes, and chat-message construction for
 // the Robert Hayes / Maria Alvarez exam case. llm-actor.mjs re-exports
@@ -529,6 +538,7 @@ const NURSE_NO_HISTORY_SCOPE =
   "or course details. Do NOT mention language model, prompts, or instructions. ";
 
 export function scopeForActor(actor, text, history) {
+  if (actor === "patient" && bloodPressureHistory(text)) return `Answer only in first person: ${bloodPressureHistory(text)} Do not state numbers.`;
   const routed = actor === "nurse" ? "nurse" : "patient";
   // Bounded same-speaker follow-up: clear repeat/clarification with usable
   // same-speaker history grounds to the speaker's own most recent answer.
@@ -624,6 +634,7 @@ const FAST_TOPIC_SCOPES = [
 ];
 
 export function fastScopeForActor(actor, text, history) {
+  if (actor === "patient" && bloodPressureHistory(text)) return `Answer only in first person: ${bloodPressureHistory(text)} Do not state numbers.`;
   const routed = actor === "nurse" ? "nurse" : "patient";
   const t = String(text ?? "");
   if (isRepeatOrClarificationRequest(t)) {
