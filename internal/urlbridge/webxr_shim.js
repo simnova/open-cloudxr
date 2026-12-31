@@ -832,7 +832,7 @@
       this.ignoreDepthValues = opts.ignoreDepthValues ?? false;
       this.framebuffer = null;
       this.fixedFoveation = 0;
-      if (gl && gl.canvas) {
+      if (session._mode !== 'inline' && gl && gl.canvas) {
         gl.canvas.width = renderW * 2;
         gl.canvas.height = renderH;
         if (gl.canvas.style) {
@@ -840,11 +840,12 @@
           gl.canvas.style.height = '100vh';
         }
       }
-      activeLayer = this;
+      if (session._mode !== 'inline') activeLayer = this;
     }
-    get framebufferWidth() { return renderW * 2; }
-    get framebufferHeight() { return renderH; }
+    get framebufferWidth() { return this._session._mode === 'inline' ? this._gl.canvas.width : renderW * 2; }
+    get framebufferHeight() { return this._session._mode === 'inline' ? this._gl.canvas.height : renderH; }
     getViewport(view) {
+      if (this._session._mode === 'inline') return { x: 0, y: 0, width: this.framebufferWidth, height: this.framebufferHeight };
       const right = view && view.eye === 'right';
       return { x: right ? renderW : 0, y: 0, width: renderW, height: renderH };
     }
@@ -1018,12 +1019,14 @@
       this.onsqueezestart = null;
       this.onsqueezeend = null;
       this.oninputsourceschange = null;
+      if (mode === 'inline') return;
       activeSession = this;
       // Paced mode: first pose after (re)connect renders immediately.
       resetHostPacing();
       connectBridge();
     }
     get inputSources() {
+      if (this._mode === 'inline') return [];
       const out = [];
       for (let i = 0; i < 2; i++) if (state.hands[i].mode !== 0) out.push(this._inputs[i]);
       return out;
@@ -1064,7 +1067,7 @@
     updateTargetFrameRate() { return Promise.resolve(); }
     updateRenderState(next) {
       this.renderState = Object.assign({}, this.renderState, next || {});
-      if (next?.baseLayer) activeLayer = next.baseLayer;
+      if (this._mode !== 'inline' && next?.baseLayer) activeLayer = next.baseLayer;
     }
     requestReferenceSpace(type) {
       return Promise.resolve(new VirtualXRReferenceSpace(type || 'local-floor'));
@@ -1072,7 +1075,32 @@
     requestAnimationFrame(cb) {
       const id = this._rafId++;
       this._rafQueue.set(id, cb);
+      if (this._mode === 'inline') this._scheduleInlineFrame();
       return id;
+    }
+    _scheduleInlineFrame() {
+      if (this._inlineRAF || this._ended || !this._rafQueue.size) return;
+      this._inlineRAF = window.requestAnimationFrame(time => {
+        this._inlineRAF = null;
+        if (this._ended) return;
+        if (!activeSession) {
+          const layer = this.renderState.baseLayer;
+          const aspect = layer ? layer.framebufferWidth / layer.framebufferHeight : 1;
+          const { depthNear: near, depthFar: far, inlineVerticalFieldOfView: fov } = this.renderState;
+          const f = 1 / Math.tan(fov / 2);
+          const projectionMatrix = new Float32Array([f / aspect,0,0,0, 0,f,0,0, 0,0,(far+near)/(near-far),-1, 0,0,2*far*near/(near-far),0]);
+          const transform = new VirtualXRRigidTransform(IDENTITY_MAT4);
+          const frame = { session: this, getViewerPose: () => ({ transform, emulatedPosition: true,
+            views: [{ eye: 'none', projectionMatrix, transform, recommendedViewportScale: 1 }] }),
+            getPose: () => ({ transform, emulatedPosition: true }) };
+          const callbacks = [...this._rafQueue.values()];
+          this._rafQueue.clear();
+          for (const cb of callbacks) {
+            try { cb(time, frame); } catch (e) { console.error(e); }
+          }
+        }
+        this._scheduleInlineFrame();
+      });
     }
     cancelAnimationFrame(id) {
       this._rafQueue.delete(id);
@@ -1083,10 +1111,14 @@
       this._computeBusy = false;
       this._computeInference = false;
       resetPressureState(this);
-      activeSession = null;
-      // Paced mode: drop the deadline timer and any coalesced pose at session end.
-      pendingPairID = 0n;
-      resetHostPacing();
+      this._rafQueue.clear();
+      if (this._inlineRAF) window.cancelAnimationFrame(this._inlineRAF);
+      if (activeSession === this) {
+        activeSession = null;
+        // Paced mode: drop the deadline timer and any coalesced pose at session end.
+        pendingPairID = 0n;
+        resetHostPacing();
+      }
       const ev = new Event('end');
       this.dispatchEvent(ev);
       if (typeof this.onend === 'function') this.onend(ev);
