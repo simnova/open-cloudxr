@@ -362,7 +362,7 @@ test("(9) multi-humanoid ExamRoom: activeActor, per-actor state/anim, lastLlmSta
     assert.equal(resp.status, 200);
     const utter = await resp.json();
     assert.equal(utter.reply.actor, "patient");
-    assert.equal(utter.reply.text, EXPECTED_PAIN);
+    assert.equal(utter.reply.text, "It goes to my left jaw.");
     await waitFor(async () => {
       const h = await (await fetch(`${base}/health`)).json();
       return h.activeActor === "patient" && h.patientState === "speaking" ? h : null;
@@ -371,7 +371,7 @@ test("(9) multi-humanoid ExamRoom: activeActor, per-actor state/anim, lastLlmSta
     assert.equal(health.activeActor, "patient");
     assert.equal(health.patientAnim, "nod");
     assert.equal(health.currentAnim, "nod");
-    assert.equal(health.activeLine, EXPECTED_PAIN);
+    assert.equal(health.activeLine, "It goes to my left jaw.");
 
     // Browser-originated utterance queued a pending-TTS job for the bridge.
     resp = await fetch(`${base}/hook/pending-tts`);
