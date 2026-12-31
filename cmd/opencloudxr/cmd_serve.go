@@ -175,7 +175,7 @@ func runServe(args []string) error {
 	micOut := fs.String("mic-out", "", "Write the 48 kHz mono Quest 3 microphone uplink to <path> (.wav = RIFF/WAVE, otherwise raw PCM16LE, e.g. a FIFO)")
 	systemAudio := fs.Bool("system-audio", false, "Capture macOS 14.2+ system desktop stereo audio via CoreAudio Process Tap (Q72A)")
 	recordTrace := fs.String("record-trace", "", "Continuously record 90 Hz 6-DoF headset motion telemetry (.jsonl or .jsonl.gz) for offline replay")
-	replayTrace := fs.String("replay-trace", "", "Loop a recorded 90 Hz 6-DoF motion trace live into CaptureLaw & rendering (auto-normalized across scenes)")
+	replayTrace := fs.String("replay-trace", "", "Loop a recorded 6-DoF motion trace at its recorded pace live into CaptureLaw & rendering (auto-normalized across scenes)")
 	certFile := fs.String("cert", "", "CA-signed TLS certificate PEM for HTTPS viewer + WebTransport (requires --key; disables cert pinning)")
 	keyFile := fs.String("key", "", "CA-signed TLS private key PEM for HTTPS viewer + WebTransport (requires --cert)")
 	tokenFlag := fs.String("token", "", "Optional shared-secret auth token for /api/*, /dashboard, and WebTransport (empty = no auth)")
@@ -1074,48 +1074,6 @@ func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder
 				nextTick = now.Add(targetPeriod)
 			}
 		}
-	}
-}
-
-func runLiveTraceReplayLoop(ctx context.Context, srv *transport.Server, samples []transport.TraceSample) {
-	const period = time.Second / 90
-	var seq uint32
-	idx := 0
-	nextTick := time.Now()
-	for {
-		if wait := time.Until(nextTick); wait > 0 {
-			timer := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-		} else if ctx.Err() != nil {
-			return
-		}
-		s := samples[idx]
-		idx = (idx + 1) % len(samples)
-		seq++
-		if seq == 0 {
-			seq = 1
-		}
-		pL, pR := s.ProjL, s.ProjR
-		if pL[0] == 0 {
-			pL = defaultSymProj()
-			pR = pL
-		}
-		var mats [64]float32
-		copy(mats[0:16], s.C2WL[:])
-		copy(mats[16:32], pL[:])
-		copy(mats[32:48], s.C2WR[:])
-		copy(mats[48:64], pR[:])
-		srv.InjectPose(transport.PoseDatagram{
-			Seq:      seq,
-			SampleMs: 0, // leave unset so viewer ageAtDraw falls back to real measured RTT instead of cross-clock delta
-			Mats:     mats,
-		})
-		nextTick = nextTick.Add(period)
 	}
 }
 
