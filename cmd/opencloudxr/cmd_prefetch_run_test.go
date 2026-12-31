@@ -44,11 +44,7 @@ func runPrefetchBrowser(mode, asset string) {
 		if err != nil {
 			os.Exit(91)
 		}
-		emit := func(method string, params map[string]any) {
-			raw, _ := json.Marshal(map[string]any{"method": method, "params": params})
-			_ = ws.WriteText(raw)
-		}
-		finished := func() { emit("Network.loadingFinished", map[string]any{"requestId": "net-1"}) }
+		page := prefetchPage{mode: mode, asset: asset, ws: ws}
 		for {
 			_, msg, err := ws.ReadMessage()
 			if err != nil {
@@ -58,29 +54,53 @@ func runPrefetchBrowser(mode, asset string) {
 				Method string `json:"method"`
 			}
 			_ = json.Unmarshal(msg, &cmd)
-			switch {
-			case cmd.Method == "Page.navigate" && mode == "crash":
-				os.Exit(3)
-			case cmd.Method == "Page.navigate":
-				emit("Network.requestWillBeSent", map[string]any{
-					"requestId": "net-1", "request": map[string]any{"url": asset},
-				})
-				switch mode {
-				case "asset":
-					emit("Fetch.requestPaused", map[string]any{
-						"requestId": "fetch-1", "networkId": "net-1", "resourceType": "Fetch",
-						"request": map[string]any{"url": asset, "method": "GET", "headers": map[string]any{}},
-					})
-				case "empty":
-					finished()
-				}
-			case strings.HasPrefix(cmd.Method, "Fetch.") && cmd.Method != "Fetch.enable":
-				finished()
-			}
+			page.handle(cmd.Method)
 		}
 	})
 	_ = http.ListenAndServe("127.0.0.1:"+port, mux) //nolint:gosec // loopback test fake
 	os.Exit(92)
+}
+
+// prefetchPage plays one page load over CDP.
+type prefetchPage struct {
+	mode, asset string
+	ws          *urlbridge.WSConn
+}
+
+func (p prefetchPage) emit(method string, params map[string]any) {
+	raw, _ := json.Marshal(map[string]any{"method": method, "params": params})
+	_ = p.ws.WriteText(raw)
+}
+
+func (p prefetchPage) finished() {
+	p.emit("Network.loadingFinished", map[string]any{"requestId": "net-1"})
+}
+
+func (p prefetchPage) handle(method string) {
+	switch method {
+	case "Page.navigate":
+		p.navigate()
+	case "Fetch.fulfillRequest", "Fetch.continueRequest", "Fetch.failRequest":
+		p.finished()
+	}
+}
+
+func (p prefetchPage) navigate() {
+	if p.mode == "crash" {
+		os.Exit(3)
+	}
+	p.emit("Network.requestWillBeSent", map[string]any{
+		"requestId": "net-1", "request": map[string]any{"url": p.asset},
+	})
+	switch p.mode {
+	case "asset":
+		p.emit("Fetch.requestPaused", map[string]any{
+			"requestId": "fetch-1", "networkId": "net-1", "resourceType": "Fetch",
+			"request": map[string]any{"url": p.asset, "method": "GET", "headers": map[string]any{}},
+		})
+	case "empty":
+		p.finished()
+	}
 }
 
 func TestRunPrefetch(t *testing.T) {
@@ -122,12 +142,7 @@ func TestRunPrefetch(t *testing.T) {
 				"--url", origin.URL + "/", "--chrome-bin", self, "--asset-cache-dir", dir,
 				"--idle", idle, "--min-observe", "0s", "--timeout", tc.timeout, "--no-auto-enter-vr",
 			})
-			if tc.wantErr == "" && err != nil {
-				t.Fatalf("runPrefetch: %v", err)
-			}
-			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
-				t.Fatalf("runPrefetch error = %v, want %q", err, tc.wantErr)
-			}
+			requireErrorContains(t, err, tc.wantErr)
 			cache, err := assetcache.Open(dir, origin.URL+"/", assetcache.Options{})
 			if err != nil {
 				t.Fatal(err)
@@ -135,12 +150,24 @@ func TestRunPrefetch(t *testing.T) {
 			if got := cache.Len(); got != tc.wantCached {
 				t.Fatalf("cached assets = %d, want %d", got, tc.wantCached)
 			}
-			if tc.wantCached == 1 {
-				if _, got, ok := cache.Get(origin.URL + "/models/actor.glb"); !ok || string(got) != body {
-					t.Fatalf("cached body = %q (hit %t), want %q", got, ok, body)
-				}
+			if _, got, _ := cache.Get(origin.URL + "/models/actor.glb"); string(got) != strings.Repeat(body, tc.wantCached) {
+				t.Fatalf("cached body = %q", got)
 			}
 		})
+	}
+}
+
+// requireErrorContains checks for success when want is empty.
+func requireErrorContains(t *testing.T, err error, want string) {
+	t.Helper()
+	if want == "" {
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		return
+	}
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("error = %v, want %q", err, want)
 	}
 }
 
