@@ -1053,7 +1053,25 @@
     }
     updateTargetFrameRate() { return Promise.resolve(); }
     updateRenderState(next) {
-      this.renderState = Object.assign({}, this.renderState, next || {});
+      const merged = Object.assign({}, this.renderState, next || {});
+      if (next && ('depthNear' in next || 'depthFar' in next)) {
+        const near = merged.depthNear, far = merged.depthFar;
+        if (Number.isFinite(near) && near >= 0 &&
+            (Number.isFinite(far) || far === Infinity) && far > near) {
+          const a = far === Infinity ? -1 : (far + near) / (near - far);
+          const b = far === Infinity ? -2 * near : 2 * near * (far / (near - far));
+          if (Number.isFinite(Math.fround(a)) && Number.isFinite(Math.fround(b))) {
+            this._depthTerms = [a, b];
+          } else {
+            merged.depthNear = this.renderState.depthNear;
+            merged.depthFar = this.renderState.depthFar;
+          }
+        } else {
+          merged.depthNear = this.renderState.depthNear;
+          merged.depthFar = this.renderState.depthFar;
+        }
+      }
+      this.renderState = merged;
       if (next?.baseLayer) activeLayer = next.baseLayer;
     }
     requestReferenceSpace(type) {
@@ -1125,6 +1143,11 @@
             restore();
           }
         } catch { restore(); cameraOverrideMs = undefined; }
+      }
+      // Apply page clipping after the movie hook has sent its original 0x08 data.
+      if (this._depthTerms) {
+        projL[10] = projR[10] = this._depthTerms[0];
+        projL[14] = projR[14] = this._depthTerms[1];
       }
       const midC2W = new Float32Array(c2wL);
       midC2W[12] = 0.5 * (c2wL[12] + c2wR[12]);
