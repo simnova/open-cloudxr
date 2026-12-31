@@ -22,7 +22,7 @@ func applyNativeBitrate(last *atomic.Uint32, bps uint32, operator bool, set func
 	}
 }
 
-func nativeBitrateCallback(browser bool, forward func(uint32) bool, live *atomic.Pointer[encoder.Session], last *atomic.Uint32, operator bool) func(uint32) {
+func nativeBitrateCallback(browser bool, forward func(uint32) bool, live *atomic.Pointer[encoder.Live], last *atomic.Uint32, operator bool) func(uint32) {
 	return func(bps uint32) {
 		if browser {
 			forward(bps)

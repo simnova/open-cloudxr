@@ -79,7 +79,7 @@ func TestNativeBitrateOverrides(t *testing.T) {
 }
 
 func TestBitrateCallbackRouting(t *testing.T) {
-	var live atomic.Pointer[encoder.Session]
+	var live atomic.Pointer[encoder.Live]
 	var last atomic.Uint32
 	var got uint32
 	for _, operator := range []bool{false, true} {

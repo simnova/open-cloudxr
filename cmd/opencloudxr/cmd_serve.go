@@ -266,7 +266,7 @@ func runServe(args []string) error {
 	var bridgeHandler http.Handler
 	var srv *transport.Server
 	// Opened after srv.Start, while transport callbacks may already read it.
-	var liveEnc atomic.Pointer[encoder.Session]
+	var liveEnc atomic.Pointer[encoder.Live]
 	var spatialAudio *audio.SpatialEngine
 	var onLTRAck func(int, uint64)
 	var onEyeLTRRecovery func(int) bool
@@ -558,7 +558,7 @@ func runServe(args []string) error {
 		ecfg.FoveatedEncode = foveatedEncode
 		ecfg.BitrateMbpsPerEye = *bitrate
 		ecfg.EnableLTR = *ltrRecoveryFlag
-		enc, openErr := encoder.Open(ecfg, srv.SendEyeFrame)
+		enc, openErr := encoder.OpenLive(ecfg, srv.SendEyeFrame, nil, logger)
 		if openErr != nil {
 			_ = srv.Shutdown(context.Background())
 			return fmt.Errorf("open VideoToolbox encoder: %w", openErr)
@@ -971,17 +971,20 @@ func runSpatialAudioLoop(ctx context.Context, srv *transport.Server, eng *audio.
 // frameLoop is a variable so tests can replace it.
 var frameLoop = runTestPatternLoop
 
-func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder.Session, useScene bool, log *slog.Logger) {
+func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder.Live, useScene bool, log *slog.Logger) {
 	const (
 		targetPeriod    = time.Second / 90
 		minPoseInterval = 8500 * time.Microsecond
 		fallbackPeriod  = 18000 * time.Microsecond
+		failLogEvery    = 5 * time.Second
 	)
 	start := time.Now()
 	var pairID uint64
 	poseCh := srv.PoseNotify()
 	lastSubmit := time.Time{}
 	nextTick := start
+	var lastFailLog time.Time
+	failures := 0
 
 	for {
 		// Pause GPU rendering & HEVC encoding while no headset is connected so the
@@ -1047,7 +1050,19 @@ func runTestPatternLoop(ctx context.Context, srv *transport.Server, enc *encoder
 			continue
 		}
 		if err != nil {
-			log.Warn("render/submit failed", "pair", pairID, "err", err)
+			if enc.Faulted() {
+				if enc.Reopen(ctx) != nil {
+					return // shutting down
+				}
+				lastSubmit = time.Time{}
+				nextTick = time.Now()
+				continue
+			}
+			failures++
+			if lastFailLog.IsZero() || now.Sub(lastFailLog) >= failLogEvery {
+				log.Warn("render/submit failed", "pair", pairID, "err", err, "failures", failures)
+				lastFailLog, failures = now, 0
+			}
 		}
 		lastSubmit = now
 		if srv.PosesReceived() > 0 {
