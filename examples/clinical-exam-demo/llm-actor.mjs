@@ -1,4 +1,5 @@
 import { bloodPressureHistory, RADIATION_QUESTION } from "./clinical-prompts.mjs";
+import { isEcgOrderRequest } from "./case-progress.mjs";
 // OpenAI-compatible local-llama / mlx-lm actor dialogue for the clinical
 // exam demo. Two in-character humanoids (patient + nurse) answer the
 // examinee's spoken question through a streaming
@@ -1165,6 +1166,7 @@ export function scriptedReply(text, phase = "history", actor, routeOpts = {}) {
         anim: nurse?.vitals?.anim || "point_chest",
       };
     }
+    if (isEcgOrderRequest(t)) return { actor: "nurse", text: "I'll arrange the E C G now.", anim: "nod" };
     // ECG / lab status questions: report honestly that neither result is available yet.
     if (/\becg\b|\bekg\b|electrocardiogram|tracing|\blabs?\b|lab results?|troponin|blood work|blood test/i.test(t)) {
       return {

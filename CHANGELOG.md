@@ -179,3 +179,5 @@ All notable changes to `opencloudxr` are documented here. The format follows
 ### License
 
 - MIT license, Simnova.
+
+- Nurse accepts ECG orders while keeping results unavailable.

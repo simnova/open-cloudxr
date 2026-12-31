@@ -327,11 +327,14 @@ function vitalsPartsFor(turn) {
   return VITALS_PARTS.filter((p) => found.has(p.text)).map((p) => p.text);
 }
 
+export function isEcgOrderRequest(text) {
+  return ECG_WORD_RE.test(text) && ECG_ORDER_RE.test(text) &&
+    !ECG_QUESTION_NEG_RE.test(text) && !/\b(did|have|has|was|were|is)\b[^.?!]*\b(order|ordered|ordering)\b/i.test(text);
+}
+
 function ecgOrderedIn(turn) {
   if (turn.actor !== "nurse") return false;
-  if (!ECG_WORD_RE.test(turn.question)) return false;
-  if (!ECG_ORDER_RE.test(turn.question)) return false;
-  if (ECG_QUESTION_NEG_RE.test(turn.question)) return false;
+  if (!isEcgOrderRequest(turn.question)) return false;
   if (!ECG_CONFIRM_RE.test(turn.answer)) return false;
   if (ECG_ANSWER_NEG_RE.test(turn.answer)) return false;
   return true;

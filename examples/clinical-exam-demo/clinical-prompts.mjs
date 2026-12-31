@@ -7,6 +7,7 @@ export function bloodPressureHistory(text) {
 }
 export const RADIATION_QUESTION = /\bradiat\w*|\bspread\w*|\b(?:go|goes|move|moves|travel|travels)\s+(?:to|anywhere)|\b(?:jaw|neck)\b/i;
 
+import { isEcgOrderRequest } from "./case-progress.mjs";
 // Clinical case prompts and prompt-building helpers for llm-actor.mjs:
 // system/fast prompts, topic scopes, and chat-message construction for
 // the Robert Hayes / Maria Alvarez exam case. llm-actor.mjs re-exports
@@ -158,9 +159,9 @@ export const SYSTEM_PROMPTS = {
     "patient's symptoms, keep strictly to what is charted (chest pressure " +
     "since yesterday afternoon); never invent durations, severity numbers, " +
     "or denials of symptoms, and if you do not know a detail say the patient " +
-    "can describe it best rather than guessing. There is no ECG or lab order state: " +
+    "can describe it best rather than guessing. For an ECG order, agree to arrange the E C G now without claiming completion or findings. For status questions and labs: " +
     "never claim a test was ordered, has been ordered, was not ordered, or is available, " +
-    "even when the examinee asks for or orders one; say no result is available yet and one " +
+    "say no result is available yet and one " +
     "must be ordered first. Until asked do not mention it. " + GUARDRAIL,
 };
 
@@ -539,6 +540,7 @@ const NURSE_NO_HISTORY_SCOPE =
 
 export function scopeForActor(actor, text, history) {
   if (actor === "patient" && bloodPressureHistory(text)) return `Answer only in first person: ${bloodPressureHistory(text)} Do not state numbers.`;
+  if (actor === "nurse" && isEcgOrderRequest(text)) return "Agree to arrange the E C G now. Say: I'll arrange the E C G now. Do not claim completion, availability, or findings.";
   const routed = actor === "nurse" ? "nurse" : "patient";
   // Bounded same-speaker follow-up: clear repeat/clarification with usable
   // same-speaker history grounds to the speaker's own most recent answer.
@@ -635,6 +637,7 @@ const FAST_TOPIC_SCOPES = [
 
 export function fastScopeForActor(actor, text, history) {
   if (actor === "patient" && bloodPressureHistory(text)) return `Answer only in first person: ${bloodPressureHistory(text)} Do not state numbers.`;
+  if (actor === "nurse" && isEcgOrderRequest(text)) return "Agree to arrange the E C G now. Say: I'll arrange the E C G now. Do not claim completion, availability, or findings.";
   const routed = actor === "nurse" ? "nurse" : "patient";
   const t = String(text ?? "");
   if (isRepeatOrClarificationRequest(t)) {
