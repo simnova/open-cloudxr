@@ -1,0 +1,198 @@
+/**
+ * Checks test coverage of the lines a branch adds, the way the SonarQube gate
+ * does on the pull request: (covered lines + covered branches) / all of them,
+ * at least 80%, and no verdict below 20 lines to cover.
+ *
+ * Reads `git diff -U0` of the branch on stdin, from the repository root:
+ *   node scripts/new-coverage.mjs files              list the source files to measure
+ *   node scripts/new-coverage.mjs check REPORT...    judge lcov files or Go cover profiles
+ *
+ * Write an lcov report as DIR=FILE when its paths start from DIR.
+ */
+
+import { readFileSync, realpathSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const MIN_PERCENT = 80;
+const MIN_LINES = 20;
+
+/** Added line numbers per file, from `git diff -U0`. */
+export function addedLines(diff) {
+  const files = new Map();
+  let lines = null;
+  let left = 0;
+  let next = 0;
+  for (const row of diff.split('\n')) {
+    const hunk = left === 0 && row.match(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/);
+    if (hunk) {
+      next = Number(hunk[1]);
+      left = Number(hunk[2] ?? 1);
+    } else if (left > 0) {
+      if (row.startsWith('+')) {
+        lines?.set(next, row.slice(1));
+        next += 1;
+        left -= 1;
+      }
+    } else if (row.startsWith('+++ ')) {
+      lines = new Map();
+      if (row.startsWith('+++ b/')) files.set(row.slice(6).replace(/\t$/, ''), lines);
+    }
+  }
+  return files;
+}
+
+const entry = (report, file) => {
+  if (!report.has(file)) report.set(file, { lines: new Map(), branches: [] });
+  return report.get(file);
+};
+
+/** Reads lcov. `base` is the directory its relative paths start from. */
+export function readLcov(text, base, root, report = new Map()) {
+  let current = null;
+  for (const row of text.split('\n')) {
+    if (row.startsWith('SF:')) {
+      current = entry(report, path.relative(root, path.resolve(base, row.slice(3))));
+    } else if (row.startsWith('DA:')) {
+      const [line, hits] = row.slice(3).split(',').map(Number);
+      current.lines.set(line, (current.lines.get(line) ?? 0) + hits);
+    } else if (row.startsWith('BRDA:')) {
+      const [line, , , hits] = row.slice(5).split(',');
+      current.branches.push({ line: Number(line), hits: Number(hits) || 0 });
+    }
+  }
+  return report;
+}
+
+/** Reads a Go cover profile. A line counts as covered when any block on it ran. */
+export function readGoProfile(text, modulePath, report = new Map()) {
+  for (const row of text.split('\n')) {
+    const block = row.match(/^(.+):(\d+)\.\d+,(\d+)\.\d+ \d+ (\d+)$/);
+    if (!block?.[1].startsWith(`${modulePath}/`)) continue;
+    const { lines } = entry(report, block[1].slice(modulePath.length + 1));
+    for (let line = Number(block[2]); line <= Number(block[3]); line += 1) {
+      lines.set(line, (lines.get(line) ?? 0) + Number(block[4]));
+    }
+  }
+  return report;
+}
+
+const isCode = (text) => !/^\s*(\/\/.*|\/?\*.*|[{}()[\];,]*)$/.test(text);
+
+/** Every added line and branch that needs a test, with whether one ran it. */
+function* unitsToCover(lines, data) {
+  for (const [line, text] of lines) {
+    if (!isCode(text)) continue;
+    // A line the report leaves out needs no test. A file it leaves out needs all.
+    const hits = data ? data.lines.get(line) : 0;
+    if (hits !== undefined) yield { line, covered: hits > 0, isLine: true };
+  }
+  for (const { line, hits } of data?.branches ?? []) {
+    if (lines.has(line)) yield { line, covered: hits > 0, isLine: false };
+  }
+}
+
+/** Totals for the added lines. A file no report mentions counts as untested. */
+export function judge(added, report) {
+  const units = [];
+  const gaps = [];
+  for (const [file, lines] of added) {
+    const own = [...unitsToCover(lines, report.get(file))];
+    units.push(...own);
+    const missed = new Set(own.filter((unit) => !unit.covered).map((unit) => unit.line));
+    if (missed.size > 0) gaps.push({ file, lines: [...missed].sort((a, b) => a - b) });
+  }
+  const covered = units.filter((unit) => unit.covered).length;
+  const lineCount = units.filter((unit) => unit.isLine).length;
+  const percent = units.length === 0 ? 100 : (100 * covered) / units.length;
+  return { percent, lineCount, gaps, failed: lineCount >= MIN_LINES && percent < MIN_PERCENT };
+}
+
+export function ranges(lines) {
+  const out = [];
+  for (const line of lines) {
+    const last = out.at(-1);
+    if (last && line <= last[1] + 1) last[1] = line;
+    else out.push([line, line]);
+  }
+  return out.map(([from, to]) => (from === to ? `${from}` : `${from}-${to}`)).join(', ');
+}
+
+function globToRegExp(glob) {
+  const source = glob
+    .replace(/[.+^${}()|[\]\\]/g, String.raw`\$&`)
+    .replace(
+      /\*\*\/|\*\*|\*|\?/g,
+      (m) => ({ '**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]' })[m],
+    );
+  return new RegExp(`^${source}$`);
+}
+
+/** Which files SonarQube measures, read from its own settings file. */
+export function measuredBy(properties) {
+  const list = (key) =>
+    (properties.match(new RegExp(`^${key.replaceAll('.', String.raw`\.`)}=(.*)$`, 'm'))?.[1] ?? '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
+  const sources = list('sonar.sources');
+  const skipped = [
+    ...list('sonar.exclusions'),
+    ...list('sonar.coverage.exclusions'),
+    ...list('sonar.test.inclusions'),
+  ].map(globToRegExp);
+  return (file) =>
+    /\.(go|[cm]?[jt]sx?)$/.test(file) &&
+    !file.endsWith('.d.ts') &&
+    sources.some((dir) => dir === '.' || file.startsWith(`${dir}/`)) &&
+    !skipped.some((pattern) => pattern.test(file));
+}
+
+function main([command, ...reports]) {
+  const root = process.cwd();
+  const measured = measuredBy(readFileSync(path.join(root, 'sonar-project.properties'), 'utf8'));
+  const added = new Map(
+    [...addedLines(readFileSync(0, 'utf8'))].filter(
+      ([file, lines]) => measured(file) && lines.size > 0,
+    ),
+  );
+  if (command === 'files') {
+    for (const file of added.keys()) console.log(file);
+    return 0;
+  }
+
+  const report = new Map();
+  for (const item of reports) {
+    const [, dir = '.', name] = item.match(/^(?:([^=]*)=)?(.+)$/);
+    const text = readFileSync(name, 'utf8');
+    if (text.startsWith('mode:')) {
+      const goMod = readFileSync(path.join(root, 'go.mod'), 'utf8');
+      readGoProfile(text, goMod.match(/^module\s+(\S+)/m)[1], report);
+    } else {
+      readLcov(text, path.join(root, dir), root, report);
+    }
+  }
+  // Go files built only for another system have no numbers on this machine.
+  const elsewhere = [...added.keys()].filter((file) => file.endsWith('.go') && !report.has(file));
+  for (const file of elsewhere) added.delete(file);
+
+  const result = judge(added, report);
+  console.log(
+    `New code: ${result.percent.toFixed(1)}% covered (${result.lineCount} lines to cover, ${MIN_PERCENT}% needed)`,
+  );
+  if (result.failed || process.stdout.isTTY) {
+    for (const gap of result.gaps) console.log(`  not covered: ${gap.file}:${ranges(gap.lines)}`);
+  }
+  if (!result.failed) return 0;
+  console.log(
+    'Test the behaviour these lines add, or delete lines nothing needs. Do not write tests only to raise the number.',
+  );
+  return 1;
+}
+
+if (
+  process.argv[1] &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+) {
+  process.exit(main(process.argv.slice(2)));
+}
