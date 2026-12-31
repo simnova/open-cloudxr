@@ -99,6 +99,10 @@ if has_staged '^internal/viewer/(web|test)/|^internal/urlbridge/webxr_shim\.js$|
   run_step "viewer tests" make -s test-js
 fi
 
+if has_staged '\.(go|js|mjs)$'; then
+  run_step "coverage of new code" scripts/coverage-staged.sh
+fi
+
 DEMO='^examples/clinical-exam-demo/'
 if printf '%s\n' "$STAGED" | grep -v '\.md$' | grep -q "$DEMO"; then
   if have pnpm --version; then
