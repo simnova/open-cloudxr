@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -206,6 +207,7 @@ func runEncodeCheck(args []string) error {
 	if err != nil {
 		return err
 	}
+	logEncoderStartupReport(slog.Default(), sess.StartupReport())
 	defer func() { _ = sess.Close() }()
 
 	start := time.Now()

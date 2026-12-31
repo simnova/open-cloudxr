@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -1043,6 +1044,7 @@ func runVideoBench(opts benchOptions) BenchVideo {
 		}
 		return out
 	}
+	logEncoderStartupReport(slog.Default(), sess.StartupReport())
 	defer func() { _ = sess.Close() }()
 	if useScene {
 		if loadErr := sess.LoadSceneWithOptions(opts.ScenePath, opts.SceneOpts); loadErr != nil {
