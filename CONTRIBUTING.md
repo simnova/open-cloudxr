@@ -27,7 +27,7 @@ make lint         # gofmt + go vet + Metal shader compile check (+ golangci-lint
 make bench-go     # 90 Hz wire/controller zero-allocation benchmarks
 ```
 
-`make hooks` installs a pre-commit hook that runs the checks your staged files can affect: lint, module tidiness, Linux and Windows builds, and race tests for the changed Go packages and those that depend on them. Tests of the `bench` command run in the hook only when that command changes. CI still runs everything.
+`make hooks` installs a pre-commit hook that runs the checks your staged files can affect: lint, module tidiness, Linux and Windows builds, and race tests for the changed Go packages and those that depend on them. Tests of the `bench` command run in the hook only when that command changes. The secrets step scans the staged files on your machine with the SonarQube CLI, signed in once per machine (`brew install sonarqube-cli`, then `sonar auth login`). Without it the step prints SKIPPED and the commit goes on. It leaves out secrets in files the CLI recognizes as tests. Bugs and vulnerabilities are checked by SonarQube on the pull request. CI still runs everything.
 
 Optional local hygiene tools (all run automatically in GitHub Actions CI with zero `node_modules`):
 
