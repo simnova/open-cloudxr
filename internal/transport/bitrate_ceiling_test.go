@@ -784,3 +784,20 @@ func TestApplyOperatorBitrateLockedSanitizesCeiling(t *testing.T) {
 		})
 	}
 }
+
+func TestOperatorBitrateHook(t *testing.T) {
+	automatic, operator := 0, 0
+	s := &Server{cfg: ServerConfig{
+		OnBitrateUpdate:         func(uint32) { automatic++ },
+		OnOperatorBitrateUpdate: func(uint32) { operator++ },
+	}}
+	s.applyOperatorBitrate(13_000_000)
+	if operator != 1 || automatic != 0 {
+		t.Fatalf("operator=%d automatic=%d", operator, automatic)
+	}
+	s.cfg.OnOperatorBitrateUpdate = nil
+	s.applyOperatorBitrate(17_000_000)
+	if automatic != 1 {
+		t.Fatal("fallback callback missing")
+	}
+}

@@ -473,27 +473,11 @@ func runServe(args []string) error {
 				bridge.RequestIDR()
 			}
 		},
-		OnEyeIDR: eyeIDRFn,
-		OnBitrateUpdate: func(bpsPerEye uint32) {
-			if bridge != nil {
-				bridge.UpdateBitrate(bpsPerEye)
-				return
-			}
-			// Native hevc.rtvc: only update VideoToolbox on significant (>= 20%) bitrate steps
-			// to avoid unnecessary rate-control stalls during gentle AIMD tracking.
-			if enc := liveEnc.Load(); enc != nil {
-				prev := lastNativeBps.Load()
-				if prev == 0 || int64(bpsPerEye) < int64(prev)*80/100 || int64(bpsPerEye) > int64(prev)*120/100 {
-					lastNativeBps.Store(bpsPerEye)
-					// Exact same 66 ms / 2.5x DRL contract as dualvt_darwin.m create-time init.
-					drlBytes := max(360_000, int(float64(bpsPerEye)*0.066/8.0*2.5))
-					_ = enc.SetBitrateDRL(0, int(bpsPerEye), drlBytes, 0.066)
-					_ = enc.SetBitrateDRL(1, int(bpsPerEye), drlBytes, 0.066)
-				}
-			}
-		},
-		OnLTRAck:         onLTRAck,
-		OnEyeLTRRecovery: onEyeLTRRecovery,
+		OnEyeIDR:                eyeIDRFn,
+		OnBitrateUpdate:         nativeBitrateCallback(bridge != nil, bridge.UpdateBitrate, &liveEnc, &lastNativeBps, false),
+		OnOperatorBitrateUpdate: nativeBitrateCallback(bridge != nil, bridge.UpdateBitrate, &liveEnc, &lastNativeBps, true),
+		OnLTRAck:                onLTRAck,
+		OnEyeLTRRecovery:        onEyeLTRRecovery,
 		OnMicAudio: func(hdr transport.AudioHeader, payload []byte) {
 			// Decode once to mono int16 (zero-CGO): u-law via the transport
 			// tables, PCM16 straight from little-endian bytes. Opus passes
