@@ -1249,14 +1249,14 @@
         const triggerDown = active && state.hands[i].trigger > 0.5;
         if (triggerDown !== state.prevTrigger[i]) {
           state.prevTrigger[i] = triggerDown;
-          this._fireXR(triggerDown ? 'selectstart' : 'selectend', frame, src);
           if (!triggerDown && active) this._fireXR('select', frame, src);
+          this._fireXR(triggerDown ? 'selectstart' : 'selectend', frame, src);
         }
         const squeezeDown = active && state.hands[i].squeeze > 0.5;
         if (squeezeDown !== state.prevSqueeze[i]) {
           state.prevSqueeze[i] = squeezeDown;
-          this._fireXR(squeezeDown ? 'squeezestart' : 'squeezeend', frame, src);
           if (!squeezeDown && active) this._fireXR('squeeze', frame, src);
+          this._fireXR(squeezeDown ? 'squeezestart' : 'squeezeend', frame, src);
         }
       }
 
