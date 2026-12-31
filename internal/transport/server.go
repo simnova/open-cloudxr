@@ -50,14 +50,15 @@ type ServerConfig struct {
 	// AuthSource is the redacted origin of the session credential:
 	// "none" | "token-file" | "env" | "flag". It is surfaced read-only as
 	// /api/status authMode; the credential itself is never exposed.
-	AuthSource      string
-	DisableTrace    bool // clinical privacy: no flight-recorder ring, no /api/trace/save, no pose logging
-	Logger          *slog.Logger
-	OnIDRRequest    func()                              // invoked when a viewer requests an immediate paired keyframe
-	OnEyeIDR        func(eye int)                       // optional single-eye IDR recovery hook (falls back to OnIDRRequest)
-	OnBitrateUpdate func(bpsPerEye uint32)              // optional 10 Hz AIMD bitrate update hook
-	OnMicAudio      func(AudioHeader, []byte)           // invoked on incoming Q72M Quest microphone datagrams
-	OnSwitchURL     func(rawURL string) (string, error) // optional live --url hot-switch hook for /api/switch-url
+	AuthSource              string
+	DisableTrace            bool // clinical privacy: no flight-recorder ring, no /api/trace/save, no pose logging
+	Logger                  *slog.Logger
+	OnIDRRequest            func()                              // invoked when a viewer requests an immediate paired keyframe
+	OnEyeIDR                func(eye int)                       // optional single-eye IDR recovery hook (falls back to OnIDRRequest)
+	OnOperatorBitrateUpdate func(bpsPerEye uint32)              // optional operator override hook; falls back to OnBitrateUpdate
+	OnBitrateUpdate         func(bpsPerEye uint32)              // optional 10 Hz AIMD bitrate update hook
+	OnMicAudio              func(AudioHeader, []byte)           // invoked on incoming Q72M Quest microphone datagrams
+	OnSwitchURL             func(rawURL string) (string, error) // optional live --url hot-switch hook for /api/switch-url
 	// OnRenderScale pushes a --url DRS command. setScale applies scalePct
 	// (50..125). autoMode < 0 leaves Auto-DRS unchanged; 0=off, 1=on,
 	// 2=paused (manual latch). Nil unless --url mode is active.
