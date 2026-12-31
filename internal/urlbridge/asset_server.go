@@ -251,7 +251,7 @@ func startAssetLoopbackServer(cache *assetcache.Cache, log *slog.Logger) (*asset
 	if _, err := rand.Read(tok[:]); err != nil {
 		return nil, fmt.Errorf("urlbridge: asset server token: %w", err)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, baseURL, err := listenLoopbackHTTP()
 	if err != nil {
 		return nil, fmt.Errorf("urlbridge: asset server listen: %w", err)
 	}
@@ -259,7 +259,7 @@ func startAssetLoopbackServer(cache *assetcache.Cache, log *slog.Logger) (*asset
 		cache:           cache,
 		log:             log,
 		token:           hex.EncodeToString(tok[:]),
-		baseURL:         "http://" + ln.Addr().String(),
+		baseURL:         baseURL,
 		freshnessWindow: assetFreshnessWindow,
 		entries:         map[string]assetcache.Entry{},
 		byURL:           map[string]assetcache.Entry{},
@@ -825,7 +825,7 @@ func (s *assetLoopbackServer) ensureIndexedFresh(w http.ResponseWriter, r *http.
 	res, err := s.cache.RevalidateEntry(ctx, reconstructed, current)
 	cancel()
 	if err != nil {
-		s.log.Warn("urlbridge asset server: indexed-hit revalidation failed, redirecting to origin", "err", err, "url", reconstructed)
+		s.log.Warn("urlbridge asset server: indexed-hit revalidation failed, redirecting to origin", "err", err, "url", withoutQuery(reconstructed))
 		s.redirectToOrigin(w, r, reconstructed)
 		return assetcache.Entry{}, freshRedirect
 	}
@@ -871,7 +871,7 @@ func (s *assetLoopbackServer) downloadFollowUp(w http.ResponseWriter, r *http.Re
 	entry, stored, err := s.cache.DownloadOnceEntry(ctx, reconstructed)
 	cancel()
 	if err != nil {
-		s.log.Warn("urlbridge asset server: follow-up download failed, redirecting to origin", "err", err, "url", reconstructed)
+		s.log.Warn("urlbridge asset server: follow-up download failed, redirecting to origin", "err", err, "url", withoutQuery(reconstructed))
 		s.redirectToOrigin(w, r, reconstructed)
 		return assetcache.Entry{}, false
 	}

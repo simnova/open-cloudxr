@@ -576,6 +576,25 @@ func TestAssetServerRefusesUnissuedOrigin(t *testing.T) {
 	}
 }
 
+func TestFailedDownloadLogsNoQuery(t *testing.T) {
+	origin := httptest.NewServer(http.NotFoundHandler())
+	origin.Close() // refuses connections
+	cache := openCacheFor(t, origin.URL)
+	b := newBridgeWithCache(t, origin.URL+"/", cache)
+	logs := &logBuffer{}
+	b.log = logs.logger()
+	srv := startTestAssetServer(t, b)
+	target := loopbackAssetURLFor(srv, origin.URL, "/models/a.glb?sig=secret-value")
+	rec := httptest.NewRecorder()
+	srv.serveHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302", rec.Code)
+	}
+	if got := logs.String(); !strings.Contains(got, "follow-up download failed") || !strings.Contains(got, "url="+origin.URL+"/models/a.glb\n") {
+		t.Fatalf("log must name the asset without its query:\n%s", got)
+	}
+}
+
 func TestHandlePausedLoopbackURLContinues(t *testing.T) {
 	// Even with a cacheable-looking extension, a request aimed at our
 	// own loopback server must never be intercepted again (no redirect

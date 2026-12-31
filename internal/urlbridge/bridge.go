@@ -907,7 +907,7 @@ func (b *Bridge) dispatchCDPMessage(s *chromeSession, msg []byte) {
 		s.spawn(func() {
 			defer func() {
 				if r := recover(); r != nil {
-					b.log.Warn("urlbridge asset cache: paused-request handler panic", "panic", r, "url", pr.URL)
+					b.log.Warn("urlbridge asset cache: paused-request handler panic", "panic", r, "url", withoutQuery(pr.URL))
 				}
 			}()
 			b.handlePausedRequest(s.ctx, pr, s.call)
