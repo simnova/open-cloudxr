@@ -52,7 +52,9 @@ export function buildArgs(tool, args, agent) {
   if (!agent) return out;
   switch (tool) {
     case "biome":
-      if (!hasFlag(out, "--reporter")) out.push("--reporter=summary");
+      // One line per problem with its place and message; warnings do not fail the run.
+      if (!hasFlag(out, "--reporter")) out.push("--reporter=concise");
+      if (!hasFlag(out, "--diagnostic-level")) out.push("--diagnostic-level=error");
       break;
     case "knip":
       if (!hasFlag(out, "--no-progress")) out.push("--no-progress");
