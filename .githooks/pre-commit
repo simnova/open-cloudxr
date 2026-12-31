@@ -55,6 +55,7 @@ run_step() {
 }
 
 run_step "secrets (SonarQube)" scripts/sonar-staged.sh
+run_step "Snyk" scripts/snyk-staged.sh
 
 GO_FILES='\.(go|c|m|h)$|^go\.(mod|sum)$'
 
