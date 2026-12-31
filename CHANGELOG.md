@@ -6,6 +6,8 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- The scripted demo patient keeps answering history questions after vitals are charted; unknown questions defer instead of repeating the summary or chart numbers.
+
 - A headset paired with an 8-character code can open the video stream. Browsers send no cookie on WebTransport, so the page unlocked but the stream was refused. The viewer now fetches a single-use 30-second ticket (`POST /api/auth/stream-ticket`) before each connection. When the session has ended, it leaves VR and asks for a new pairing code instead of retrying.
 - `--scene` pictures no longer show a brightness line across walls and curtains 2.5 m above the floor, or a dot pattern where sunbeams are partly in shadow.
 - Asked about medicines and allergies in one question, the demo's patient answers both. The nurse answers ECG and lab questions directly; she used to say she did not have the information, or the reply was rejected and retried. The monitor shows "ECG", not "E C G".
