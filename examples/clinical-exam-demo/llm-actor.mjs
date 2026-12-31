@@ -1,5 +1,4 @@
-import { bloodPressureHistory, RADIATION_QUESTION } from "./clinical-prompts.mjs";
-import { isEcgOrderRequest } from "./case-progress.mjs";
+import { isEcgOrderRequest, OXYGEN_READING_RE } from "./case-progress.mjs";
 // OpenAI-compatible local-llama / mlx-lm actor dialogue for the clinical
 // exam demo. Two in-character humanoids (patient + nurse) answer the
 // examinee's spoken question through a streaming
@@ -53,6 +52,8 @@ import {
   isRepeatOrClarificationRequest,
   lastSameSpeakerAnswer,
   normalizeHistory,
+  bloodPressureHistory,
+  isRadiationQuestion,
 } from "./clinical-prompts.mjs";
 
 export {
@@ -178,7 +179,6 @@ function explicitAddressee(text) {
 // charting) stay nurse topics.
 const NURSE_RE =
   /(blood\s*pressure|\bbp\b|\bvitals?\b|heart\s*rate|\bpulse|spo2|oxygen\s*saturation|temperature|\becg\b|\bekg\b|\bchart(?:s|ed|ing)?\b|\blabs?\b|test\s*results?|results?\b.*\border|\border.*results?|\borders?\b|\bordered\b)/i;
-const OXYGEN_READING_RE = /\boxygen\s*(?:saturation|level)/i;
 // What the scripted nurse answers with the charted vitals line.
 const VITALS_ASK_RES = [
   /blood\s*pressure|vitals?|\bbp\b|pulse|heart\s*rate/i,
@@ -212,7 +212,7 @@ export function routeActor(text = "", phase = "history", opts = {}) {
   const t = String(text ?? "");
   const addressed = explicitAddressee(t);
   if (addressed) return addressed;
-  if (bloodPressureHistory(t) || RADIATION_QUESTION.test(t)) return "patient";
+  if (bloodPressureHistory(t) || isRadiationQuestion(t)) return "patient";
   const gazeActor = opts?.gazeActor;
   const gazeValid = gazeActor === "patient" || gazeActor === "nurse";
   if (opts?.preferGaze === true && gazeValid) return gazeActor;

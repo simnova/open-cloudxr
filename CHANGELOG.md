@@ -6,6 +6,12 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- The demo nurse accepts ECG orders and says no result is available until there is one.
+
+- The demo recognizes oxygen questions such as "O2 sat" and "sats" the same way in nurse routing, replies and charting.
+
+- The demo patient answers whether the pain spreads and whether they have high blood pressure from the case.
+
 - Fix clinical demo charting of findings and vitals from long dialogue while keeping model history bounded.
 
 - In `serve --url` pages, trigger and grip releases fire select/squeeze before selectend/squeezeend, preserving clicks on targets cleared by end handlers.
@@ -179,5 +185,3 @@ All notable changes to `opencloudxr` are documented here. The format follows
 ### License
 
 - MIT license, Simnova.
-
-- Nurse accepts ECG orders while keeping results unavailable.

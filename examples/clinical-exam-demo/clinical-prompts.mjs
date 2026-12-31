@@ -1,13 +1,26 @@
+import { isEcgOrderRequest, OXYGEN_READING_RE } from "./case-progress.mjs";
+
 // History questions must be distinguished from requests for chart readings.
+const HYPERTENSION_RE = /high blood pressure|hypertension/i;
+const BP_READING_OR_MEDS_RE = /pills?|medic|tablets?|taking|reading|what is/i;
 export function bloodPressureHistory(text) {
-  if (!/high blood pressure|hypertension|blood pressure/i.test(text)) return null;
-  if (/family|runs? in|at home/i.test(text)) return "I do not have that information.";
-  if (/high blood pressure|hypertension/i.test(text) && !/pills?|medic|tablets?|taking|reading|what is/i.test(text)) return "Yes, I take lisinopril for blood pressure.";
+  const t = String(text ?? "");
+  if (!HYPERTENSION_RE.test(t) && !/blood pressure/i.test(t)) return null;
+  if (/family|runs? in|at home/i.test(t)) return "I do not have that information.";
+  if (HYPERTENSION_RE.test(t) && !BP_READING_OR_MEDS_RE.test(t)) return "Yes, I take lisinopril for blood pressure.";
   return null;
 }
-export const RADIATION_QUESTION = /\bradiat\w*|\bspread\w*|\b(?:go|goes|move|moves|travel|travels)\s+(?:to|anywhere)|\b(?:jaw|neck)\b/i;
 
-import { isEcgOrderRequest } from "./case-progress.mjs";
+// "go to" and "travel" count only when the pain is what moves, so "Did you
+// travel anywhere?" and "When did you go to the doctor?" are not radiation asks.
+const RADIATION_RES = [
+  /\b(?:radiat|spread)\w*|\bjaw\b/i,
+  /\b(?:pain|pressure|ache|discomfort|it|that)\s+(?:in\s+your\s+chest\s+)?(?:ever\s+)?(?:goes|go|moves?|travels?)\s+(?:to|into|anywhere|up|down)\b/i,
+];
+export function isRadiationQuestion(text) {
+  return RADIATION_RES.some((re) => re.test(String(text ?? "")));
+}
+
 // Clinical case prompts and prompt-building helpers for llm-actor.mjs:
 // system/fast prompts, topic scopes, and chat-message construction for
 // the Robert Hayes / Maria Alvarez exam case. llm-actor.mjs re-exports
@@ -674,7 +687,7 @@ export function fastScopeForActor(actor, text, history) {
     const readings = [];
     if (/blood\s*pressure|\bbp\b|120\s*(?:over|\/)\s*80/i.test(t)) readings.push("blood pressure is 138 over 86");
     if (/pulse|heart\s*rate|\bhr\b/i.test(t)) readings.push("heart rate is 92");
-    if (/oxygen|spo2|saturation/i.test(t)) readings.push("oxygen is 97 percent");
+    if (OXYGEN_READING_RE.test(t)) readings.push("oxygen is 97 percent");
     if (/\btemp(?:erature)?\b/i.test(t)) readings.push("temperature is 36 point 8 degrees");
     if (readings.length) return "His " + readings.join(" and ") + ".";
     if (/what brings|chief complaint|presenting|why is he here|onset|how long|when did|what did he say/i.test(t)) {

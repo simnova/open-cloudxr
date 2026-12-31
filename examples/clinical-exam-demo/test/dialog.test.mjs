@@ -384,3 +384,13 @@ test("case history questions stay with patient across phases and gaze", () => {
     }
   }
 });
+
+test("travel, visits and neck questions are not answered as spreading pain", () => {
+  for (const q of ["Did you travel anywhere recently?", "When did you go to the doctor?", "Is your neck stiff?", "What time do you go to bed?", "Can you move to the chair?"]) {
+    assert.notEqual(respond(q, "history").text, "It goes to my left jaw.", q);
+  }
+  for (const q of ["Does the pain go anywhere?", "Does it move to your arm?", "Does the pain in your chest travel to your neck?"]) {
+    assert.equal(respond(q, "history").text, "It goes to my left jaw.", q);
+  }
+  assert.equal(routeActor("Can you move to the chair?", "history", { gazeActor: "nurse", preferGaze: true }), "nurse");
+});

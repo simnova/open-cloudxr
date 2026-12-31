@@ -31,6 +31,15 @@ export const PHASES = ["intro", "history", "vitals", "summary"];
 // "pressure" (chest pressure), "heart" (heart problem), or "oxygen"
 // (therapy) deliberately do NOT match: they are symptoms, not a vitals
 // request.
+// Oxygen readings. "his oxygen mask" and "the oxygen on him" are therapy.
+const OXYGEN_READING_RES = [
+  /\b(?:his|her|patient[’']s)\s+oxygen\b(?!\s+(?:mask|tank|therapy|flow|on|off)\b)/i,
+  /\bwhat(?:[’']s|\s+is)\s+the\s+(?:patient[’']s\s+)?oxygen\b(?!\s+(?:mask|tank|therapy|flow)\b)/i,
+  /\boxygen\s*(?:sat|saturation|level|reading)\b|\bo2\s*(?:sat|saturation|level)\b|\bsats\b|\bspo2\b/i,
+];
+export const OXYGEN_READING_RE = {
+  test: (text) => OXYGEN_READING_RES.some((re) => re.test(String(text ?? ""))),
+};
 const Q_VITALS_RE =
   /(blood\s*pressure|\bvital signs?\b|\bvitals?\b|\bbp\b|heart\s*rate|\bpulse\b|spo2|oxygen\s*sat(uration)?|temperature|\btemp\b|\bchart\b)/i;
 
@@ -311,7 +320,7 @@ function withdrawnClauses(clauses) {
 // an explicit vitals question plus at least one reported vitals number.
 function vitalsPartsFor(turn) {
   if (turn.actor !== "nurse") return [];
-  if (!Q_VITALS_RE.test(turn.question)) return [];
+  if (!Q_VITALS_RE.test(turn.question) && !OXYGEN_READING_RE.test(turn.question)) return [];
   const clauses = clausesOf(turn.answer);
   const withdrawn = withdrawnClauses(clauses);
   const found = new Set();
