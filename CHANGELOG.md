@@ -20,6 +20,8 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 - Viewer locomotion can be disabled with the Off setting or `?turn=off` for pages that handle thumbsticks themselves. Snap remains the default.
 
+- Serve with both `--url` and `--system-audio` streams only page audio, warns that the system tap is ignored, and reports the active source.
+
 - The scripted demo patient keeps answering history questions after vitals are charted; unknown questions defer instead of repeating the summary or chart numbers.
 
 - A headset paired with an 8-character code can open the video stream. Browsers send no cookie on WebTransport, so the page unlocked but the stream was refused. The viewer now fetches a single-use 30-second ticket (`POST /api/auth/stream-ticket`) before each connection. When the session has ended, it leaves VR and asks for a new pairing code instead of retrying.

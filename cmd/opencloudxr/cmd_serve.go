@@ -297,7 +297,11 @@ func runServe(args []string) error {
 	*bitrate = resolveBitrateMbpsPerEye(*targetURL, *bitrate, bitrateSet)
 	lastNativeBps.Store(uint32(*bitrate) * 1_000_000)
 
-	if *enableAudio && *systemAudio {
+	audioChoice := chooseServeAudio(*enableAudio, *targetURL != "", *systemAudio, false)
+	if audioChoice.warning != "" {
+		logger.Warn(audioChoice.warning)
+	}
+	if audioChoice.openTap {
 		tap, tapErr := audio.OpenSystemTapTimeout(2 * time.Second)
 		if tapErr != nil {
 			logger.Warn("system-audio CoreAudio Process Tap unavailable; falling back cleanly", "err", tapErr)
@@ -408,19 +412,8 @@ func runServe(args []string) error {
 		renderScaleFn = bridge.PushRenderControl
 	}
 
-	audioSource := "off"
-	if *enableAudio {
-		switch {
-		case sysAudioTap != nil:
-			audioSource = "system-tap"
-		case *targetURL != "":
-			audioSource = "url-bridge"
-		case *systemAudio:
-			audioSource = "spatial (system-audio fallback)"
-		default:
-			audioSource = "spatial"
-		}
-	}
+	audioChoice = chooseServeAudio(*enableAudio, *targetURL != "", *systemAudio, sysAudioTap != nil)
+	audioSource := audioChoice.source
 
 	sceneLabel := *scenePath
 	if sceneLabel == "" {
@@ -674,13 +667,14 @@ func runServe(args []string) error {
 	default:
 		fmt.Printf("  Motion Trace:      3-min rolling flight recorder active (POST /api/trace/save)\n")
 	}
-	if *enableAudio {
-		if sysAudioTap != nil {
-			fmt.Printf("  System Audio:      48 kHz macOS CoreAudio Process Tap -> Q72A\n")
+	if audioChoice.banner != "" {
+		if strings.HasPrefix(audioChoice.source, "spatial") {
+			fmt.Printf("  %s (loopback=%v)\n", audioChoice.banner, *audioLoopback)
 		} else {
-			fmt.Printf("  Spatial Audio:     48 kHz bidirectional Q72A/Q72M (loopback=%v)\n", *audioLoopback)
+			fmt.Printf("  %s\n", audioChoice.banner)
 		}
 	}
+
 	if micSink != nil {
 		kind := "raw PCM16LE"
 		if micSink.IsWAV() {
@@ -1123,4 +1117,32 @@ func runLiveTraceReplayLoop(ctx context.Context, srv *transport.Server, samples 
 		})
 		nextTick = nextTick.Add(period)
 	}
+}
+
+// serveAudioChoice keeps capture selection and user-visible reporting in agreement.
+type serveAudioChoice struct {
+	source  string
+	banner  string
+	warning string
+	openTap bool
+}
+
+func chooseServeAudio(enabled, urlMode, systemAudio, tapAvailable bool) serveAudioChoice {
+	if !enabled {
+		return serveAudioChoice{source: "off"}
+	}
+	if urlMode {
+		c := serveAudioChoice{source: "url-bridge", banner: "Page Audio:        48 kHz URL bridge -> Q72A"}
+		if systemAudio {
+			c.warning = "--system-audio ignored with --url; using page audio"
+		}
+		return c
+	}
+	if systemAudio {
+		if tapAvailable {
+			return serveAudioChoice{source: "system-tap", banner: "System Audio:      48 kHz macOS CoreAudio Process Tap -> Q72A", openTap: true}
+		}
+		return serveAudioChoice{source: "spatial (system-audio fallback)", banner: "Spatial Audio:     48 kHz bidirectional Q72A/Q72M", openTap: true}
+	}
+	return serveAudioChoice{source: "spatial", banner: "Spatial Audio:     48 kHz bidirectional Q72A/Q72M"}
 }
