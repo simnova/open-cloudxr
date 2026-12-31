@@ -123,6 +123,12 @@ test('inline preview stays independent and resumes after immersion', async () =>
     assert.deepEqual(layer.getViewport(views[0]), { x: 0, y: 0, width: 640, height: 320 });
   });
   tick(); assert.equal(calls, 1);
+  inline.updateRenderState({ depthFar: Infinity });
+  let clipped;
+  inline.requestAnimationFrame((_, frame) => { clipped = frame.getViewerPose().views[0].projectionMatrix; });
+  tick();
+  assert.equal(clipped[10], -1);
+  assert.ok(Number.isFinite(clipped[14]));
   const immersive = await navigator.xr.requestSession('immersive-vr');
   inline.requestAnimationFrame(() => calls++);
   tick(); assert.equal(calls, 1);
