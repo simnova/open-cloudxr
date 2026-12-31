@@ -15,8 +15,8 @@ export const MIN_UTTERANCE_MS = 300;
 // continuous noise can never build an unbounded utterance buffer.
 export const PRE_ROLL_MS = 160;
 export const PRE_ROLL_FRAMES = Math.round(PRE_ROLL_MS / FRAME_MS); // 8
-export const MAX_UTTERANCE_MS = 10000;
-export const MAX_UTTERANCE_FRAMES = Math.round(MAX_UTTERANCE_MS / FRAME_MS); // 500
+export const MAX_UTTERANCE_MS = 30000;
+export const MAX_UTTERANCE_FRAMES = Math.round(MAX_UTTERANCE_MS / FRAME_MS); // 1500
 
 // RMS of one frame of int16 samples, normalized to 0..1 full scale.
 export function frameRms(samples) {
