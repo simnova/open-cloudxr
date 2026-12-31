@@ -162,10 +162,7 @@
     ]);
   }
 
-  // Per-space previous basis, so roll is parallel-transported frame to frame.
-  // No globally continuous perpendicular field exists on a sphere (hairy-ball),
-  // so a stateless blend always flips somewhere; carrying the previous right/up
-  // keeps the basis continuous through straight up (0,1,0) and down (0,-1,0).
+  // Per-space basis preserves continuity at the poles.
   const lastPoseBasis = new Map();
 
   // Build a right-handed orthonormal basis from a position and aim direction.
@@ -191,11 +188,30 @@
     if (prev) {
       right = project(prev.r) || project(prev.u);
     }
-    if (!right) {
-      // Seed: +Y is fine except when aim is near vertical; then use +Z.
-      const ref = Math.abs(zy) > 0.9 ? [0, 0, 1] : [0, 1, 0];
-      right = project(ref);
-      if (!right) right = [1, 0, 0]; // mathematically unreachable
+    // Wire input contains position and aim only, so actual wrist roll is unavailable.
+    // Carry within 18 degrees of either pole (|Y| >= .95). Outside that
+    // band, ease toward world-up by at most .12 radians/frame; snap the final
+    // remainder. Thus even a half-turn recovers within 27 frames outside it.
+    const horizontal = Math.hypot(zx, zz);
+    const level = horizontal > 1e-5 ? [zz / horizontal, 0, -zx / horizontal] : null;
+    if (!right) right = level || project([1, 0, 0]) || [0, 0, 1];
+    if (level && Math.abs(zy) < 0.95) {
+      const cross = [
+        right[1] * level[2] - right[2] * level[1],
+        right[2] * level[0] - right[0] * level[2],
+        right[0] * level[1] - right[1] * level[0],
+      ];
+      const angle = Math.atan2(cross[0] * zx + cross[1] * zy + cross[2] * zz,
+        right[0] * level[0] + right[1] * level[1] + right[2] * level[2]);
+      if (Math.abs(angle) <= 0.12) right = level;
+      else {
+        const t = Math.sign(angle) * 0.12, c = Math.cos(t), s = Math.sin(t);
+        right = [
+          right[0] * c + (zy * right[2] - zz * right[1]) * s,
+          right[1] * c + (zz * right[0] - zx * right[2]) * s,
+          right[2] * c + (zx * right[1] - zy * right[0]) * s,
+        ];
+      }
     }
     const [rx, ry, rz] = right;
     // up = z x right guarantees a strictly right-handed basis (det = +1).
