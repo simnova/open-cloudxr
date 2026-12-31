@@ -96,6 +96,7 @@
 // WebXR. Zero external references; all math uses preallocated typed arrays.
 // ---------------------------------------------------------------------------
 
+import { createPlaybackClock } from "./basic-audio.mjs";
 import { createGazeSender } from "./gaze-send.mjs";
 
 const canvas = document.getElementById("gl");
@@ -1193,7 +1194,7 @@ audioEl.preload = "auto";
 let room = null;
 let roomState = null;
 let connected = false;
-let lastTtsVersion = 0;
+const playback = createPlaybackClock(audioEl);
 let lastEncounterId;
 let prevActorState = "";
 let speakStartMs = 0;
@@ -1288,25 +1289,14 @@ function syncHud() {
       transcriptEl.innerHTML = html || '<div class="role-clinician">No dialogue yet.</div>';
     }
   }
-  if (lastEncounterId !== undefined && roomState.encounterId !== lastEncounterId) {
-    // The operator started a new encounter: silence the previous one.
-    audioEl.pause();
-    audioEl.removeAttribute("src");
+  lastEncounterId = roomState.encounterId;
+  const version = playback.sync(roomState);
+  if (version !== null) {
     visemeTrack = [];
     visemeTrackVersion = 0;
+    fetchVisemeTrack(version);
   }
-  lastEncounterId = roomState.encounterId;
-  const v = roomState.ttsVersion || 0;
-  if (v !== lastTtsVersion && v > 0) {
-    lastTtsVersion = v;
-    try {
-      audioEl.pause();
-      audioEl.currentTime = 0;
-      audioEl.src = `/tts/current.wav?v=${v}`;
-      audioEl.play().catch(() => { /* autoplay gated until user gesture */ });
-      fetchVisemeTrack(v);
-    } catch { /* audio is best-effort */ }
-  }
+
 }
 
 function isAnyoneSpeaking() {
@@ -1318,12 +1308,14 @@ function isAnyoneSpeaking() {
 
 function currentLipAmp(nowMs) {
   if (!roomState || !isAnyoneSpeaking()) return 0;
+  const t = playback.time(roomState);
+  if (t === null) return 0;
   const amps = roomState.lipAmps;
   if (!amps || amps.length === 0) {
     // No envelope (scripted line without audio): gentle syllable bob.
     return 0.35 + 0.3 * Math.sin((nowMs - speakStartMs) / 90);
   }
-  const idx = Math.min(amps.length - 1, Math.max(0, Math.floor(((nowMs - speakStartMs) / 1000) * 30)));
+  const idx = Math.min(amps.length - 1, Math.max(0, Math.floor(t * 30)));
   return amps[idx] || 0;
 }
 
@@ -1334,7 +1326,7 @@ function fetchVisemeTrack(version) {
   fetch(`/tts/visemes.json?v=${version}`)
     .then((resp) => (resp.ok ? resp.json() : null))
     .then((json) => {
-      if (!json || json.ttsVersion !== version || encounterId !== lastEncounterId) return;
+      if (!json || json.ttsVersion !== version || encounterId !== lastEncounterId || !playback.isCurrent(version)) return;
       visemeTrack = Array.isArray(json.visemes) ? json.visemes : [];
       visemeTrackVersion = version;
     })
@@ -1345,7 +1337,8 @@ function fetchVisemeTrack(version) {
 // found by binary search over the loaded track without allocating.
 function currentViseme(nowMs) {
   if (!visemeTrack.length) return null;
-  const t = (nowMs - speakStartMs) / 1000;
+  const t = playback.time(roomState);
+  if (t === null || !playback.isCurrent(visemeTrackVersion)) return null;
   let lo = 0;
   let hi = visemeTrack.length - 1;
   let ans = 0;
@@ -1613,6 +1606,7 @@ async function connectRoom() {
     offlineEl.hidden = true;
     room.onStateChange(() => syncHud());
     room.onLeave(() => {
+      playback.leave();
       connected = false;
       room = null;
       roomState = null;
