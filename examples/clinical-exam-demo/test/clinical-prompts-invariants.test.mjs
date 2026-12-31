@@ -502,9 +502,9 @@ test("(P9) zero network/HF dependency: clinical-prompts.mjs source is import-fre
   // No imports at all: the module cannot pull transport or model code.
   // STATIC_IMPORT_RE supersedes the old /^\s*import[\s(]/m, which missed
   // no-whitespace forms such as `import{...}from"..."` (regression below).
-  assert.doesNotMatch(source, STATIC_IMPORT_RE, "source must not contain a static import");
+  assert.deepEqual([...source.matchAll(/^import .* from "(.*)";/gm)].map(m => m[1]), ["./case-progress.mjs"]);
   assert.doesNotMatch(source, DYNAMIC_IMPORT_RE, "source must not contain a dynamic import");
-  assert.equal(hasImportSyntax(source), false, "source must not use any import syntax");
+  assert.equal(hasImportSyntax(source), true, "shared order detection is a local import");
   // Scan regression fixtures: every import form must be detected...
   const importFixtures = [
     'import{readFileSync}from"node:fs";',

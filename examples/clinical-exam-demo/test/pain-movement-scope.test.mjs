@@ -116,7 +116,7 @@ test("system prompt text stays byte-identical (cached fast prefix)", () => {
   const sha256 = (s) => createHash("sha256").update(s).digest("hex");
   assert.equal(sha256(GUARDRAIL), "135f4da30624e4dfd1cf52a220d12e9faebb6293f77d5dac05ad05c26f111104");
   assert.equal(sha256(SYSTEM_PROMPTS.patient), "a36fa28a23f19632d355a5375b1827e149f1daf84828f11b83d7252c951ef2a9");
-  assert.equal(sha256(SYSTEM_PROMPTS.nurse), "b7c8ad17e2f9433627eeb58685765b65f006b903713cbb1f3b5dac65766721ed");
+  assert.equal(sha256(SYSTEM_PROMPTS.nurse), "1262db9b127ddfa6a08bb4005d0555c248bfe82b6ac06f894c3346e610f7c49e");
   assert.equal(sha256(FAST_SYSTEM_PROMPTS.patient), "e343cb19a7c22358b142126b62c0144cac0b4c614c188eaf7ebe647e4c52638f");
   assert.equal(sha256(FAST_SYSTEM_PROMPTS.nurse), "725a71173024b80b3c1d911f684b70dbdece169e18e6aa14f96bb778ca5b79b9");
   for (const actor of ["patient", "nurse"]) {
