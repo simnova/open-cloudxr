@@ -487,7 +487,8 @@ chmod 600 ./opencloudxr.token
             Capturing desktop stereo audio via CoreAudio Process Tap requires macOS 14.2+ and
             <strong>System Settings &rarr; Privacy &amp; Security &rarr; Screen &amp; System Audio Recording</strong>
             permission. If unavailable or unattended, <code>opencloudxr</code> fails open cleanly to native
-            spatial audio within 2 seconds without blocking startup.
+            spatial audio within 2 seconds without blocking startup. With <code>--url</code>,
+            <code>--system-audio</code> is ignored and only page audio is streamed.
           </p>
         </div>
         <div class="card">
