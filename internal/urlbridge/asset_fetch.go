@@ -236,7 +236,7 @@ func (b *Bridge) handlePausedRequest(ctx context.Context, pr pausedRequest, send
 		}
 		params := buildRedirectFulfillParams(pr, entry, location)
 		if ferr := send("Fetch.fulfillRequest", params); ferr != nil {
-			b.log.Warn("urlbridge asset cache: fulfillRequest (302) failed, falling back to network", "err", ferr, "url", pr.URL)
+			b.log.Warn("urlbridge asset cache: fulfillRequest (302) failed, falling back to network", "err", ferr, "url", withoutQuery(pr.URL))
 			continueRequest()
 		}
 	}
@@ -258,7 +258,7 @@ func (b *Bridge) handlePausedRequest(ctx context.Context, pr pausedRequest, send
 			if bodyEntry, body, ok := cache.Get(entry.URL); ok && int64(len(body)) <= jsonBodyFulfillMaxBytes {
 				params := buildBodyFulfillParams(pr, bodyEntry, body)
 				if ferr := send("Fetch.fulfillRequest", params); ferr != nil {
-					b.log.Warn("urlbridge asset cache: fulfillRequest (JSON body) failed, falling back to network", "err", ferr, "url", pr.URL)
+					b.log.Warn("urlbridge asset cache: fulfillRequest (JSON body) failed, falling back to network", "err", ferr, "url", withoutQuery(pr.URL))
 					continueRequest()
 				}
 				return
@@ -280,7 +280,7 @@ func (b *Bridge) handlePausedRequest(ctx context.Context, pr pausedRequest, send
 		missEntry, stored, err := cache.DownloadOnceEntry(missCtx, pr.URL)
 		cancel()
 		if err != nil {
-			b.log.Warn("urlbridge asset cache: miss download failed, falling back to network", "err", err, "url", pr.URL)
+			b.log.Warn("urlbridge asset cache: miss download failed, falling back to network", "err", err, "url", withoutQuery(pr.URL))
 			continueRequest()
 			return
 		}
@@ -296,7 +296,7 @@ func (b *Bridge) handlePausedRequest(ctx context.Context, pr pausedRequest, send
 	res, err := cache.RevalidateEntry(rvCtx, pr.URL, entry)
 	cancel()
 	if err != nil {
-		b.log.Warn("urlbridge asset cache: revalidate error, falling back to network", "err", err, "url", pr.URL)
+		b.log.Warn("urlbridge asset cache: revalidate error, falling back to network", "err", err, "url", withoutQuery(pr.URL))
 		continueRequest()
 		return
 	}
@@ -513,4 +513,13 @@ func (b *Bridge) NetworkSnapshot() (pending, total int, lastEvent time.Time) {
 	b.netMu.Lock()
 	defer b.netMu.Unlock()
 	return len(b.netPending), b.netTotal, b.netLastEvent
+}
+
+// withoutQuery drops a URL's query and fragment for logging: a CDN may put a
+// signed access token there.
+func withoutQuery(rawURL string) string {
+	if i := strings.IndexAny(rawURL, "?#"); i >= 0 {
+		return rawURL[:i]
+	}
+	return rawURL
 }

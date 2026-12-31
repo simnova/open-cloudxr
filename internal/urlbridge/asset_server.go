@@ -98,14 +98,13 @@ import (
 //     origin. The redirect target is only ever the token-decoded,
 //     validated http/https origin plus the validated path — never a
 //     host outside the decoded origin segment.
-//   - Origin policy: any decoded http/https origin with a host is
-//     accepted, not just origins with an entry already cached. The
-//     server is loopback-only and token-gated (256-bit per-run
-//     secret), only indexed or freshly cacheable asset URLs are
-//     served/downloaded, and the page holding the token could fetch
-//     those origins directly anyway — restricting to cached origins
-//     would add a lookup (and break cross-origin CDN siblings whose
-//     origin has no entry yet) for no privilege gain.
+//   - Origin policy: only origins this server has issued a URL for are
+//     accepted; any other decoded origin is a 404. A legitimate
+//     follow-up is relative to an issued URL, so it carries the same
+//     origin segment. A cross-origin CDN sibling goes through the
+//     paused handler, which issues a URL for its origin first. So a
+//     leaked token cannot turn the server into an open redirect or
+//     make it download from an arbitrary host.
 //   - Revalidation + integrity on indexed hits: relative follow-ups
 //     resolved against the redirected response.url reach this server
 //     directly and bypass the CDP Fetch handler, so an indexed hit here
@@ -237,6 +236,7 @@ type assetLoopbackServer struct {
 	mu      sync.Mutex
 	entries map[string]assetcache.Entry // sha256 -> entry snapshot issued via URLForEntry (legacy form)
 	byURL   map[string]assetcache.Entry // reconstructed original URL -> entry snapshot
+	origins map[string]string           // origins URLForEntry has issued URLs for (key == value)
 }
 
 // startAssetLoopbackServer binds 127.0.0.1:0 and serves in the background.
@@ -251,7 +251,7 @@ func startAssetLoopbackServer(cache *assetcache.Cache, log *slog.Logger) (*asset
 	if _, err := rand.Read(tok[:]); err != nil {
 		return nil, fmt.Errorf("urlbridge: asset server token: %w", err)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, baseURL, err := listenLoopbackHTTP()
 	if err != nil {
 		return nil, fmt.Errorf("urlbridge: asset server listen: %w", err)
 	}
@@ -259,10 +259,11 @@ func startAssetLoopbackServer(cache *assetcache.Cache, log *slog.Logger) (*asset
 		cache:           cache,
 		log:             log,
 		token:           hex.EncodeToString(tok[:]),
-		baseURL:         "http://" + ln.Addr().String(),
+		baseURL:         baseURL,
 		freshnessWindow: assetFreshnessWindow,
 		entries:         map[string]assetcache.Entry{},
 		byURL:           map[string]assetcache.Entry{},
+		origins:         map[string]string{},
 	}
 	s.srv = &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
@@ -340,12 +341,29 @@ func (s *assetLoopbackServer) URLForEntry(entry assetcache.Entry) (string, bool)
 		// lookup by either string hits.
 		s.registerEntry(entry.URL, e)
 	}
+	s.issueOrigin(parts.origin)
 	location := s.baseURL + assetServerPathPrefix + s.token + "/" +
 		base64.RawURLEncoding.EncodeToString([]byte(parts.origin)) + parts.escapedPath
 	if parts.rawQuery != "" {
 		location += "?" + parts.rawQuery
 	}
 	return location, true
+}
+
+// issueOrigin records origin as one this server hands out URLs for.
+func (s *assetLoopbackServer) issueOrigin(origin string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.origins[origin] = origin
+}
+
+// issuedOrigin returns the server's own copy of a requested origin, or
+// false if no URL was ever issued for it.
+func (s *assetLoopbackServer) issuedOrigin(requested string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	origin, ok := s.origins[requested]
+	return origin, ok
 }
 
 // registerEntry snapshots entry under reconstructedURL (and under its
@@ -807,7 +825,7 @@ func (s *assetLoopbackServer) ensureIndexedFresh(w http.ResponseWriter, r *http.
 	res, err := s.cache.RevalidateEntry(ctx, reconstructed, current)
 	cancel()
 	if err != nil {
-		s.log.Warn("urlbridge asset server: indexed-hit revalidation failed, redirecting to origin", "err", err, "url", reconstructed)
+		s.log.Warn("urlbridge asset server: indexed-hit revalidation failed, redirecting to origin", "err", err, "url", withoutQuery(reconstructed))
 		s.redirectToOrigin(w, r, reconstructed)
 		return assetcache.Entry{}, freshRedirect
 	}
@@ -853,7 +871,7 @@ func (s *assetLoopbackServer) downloadFollowUp(w http.ResponseWriter, r *http.Re
 	entry, stored, err := s.cache.DownloadOnceEntry(ctx, reconstructed)
 	cancel()
 	if err != nil {
-		s.log.Warn("urlbridge asset server: follow-up download failed, redirecting to origin", "err", err, "url", reconstructed)
+		s.log.Warn("urlbridge asset server: follow-up download failed, redirecting to origin", "err", err, "url", withoutQuery(reconstructed))
 		s.redirectToOrigin(w, r, reconstructed)
 		return assetcache.Entry{}, false
 	}
@@ -872,8 +890,8 @@ func (s *assetLoopbackServer) downloadFollowUp(w http.ResponseWriter, r *http.Re
 
 // redirectToOrigin answers a follow-up GET/HEAD with a 302 to the
 // reconstructed origin URL so the browser loads it normally. The
-// target was minted only from the token-decoded, validated origin and
-// the validated path, so it can never point outside that origin. The
+// target is an origin this server issued a URL for plus the validated
+// path, so it can never point outside those origins. The
 // CORS grant mirrors the blob responses (echoed request Origin, never
 // "*" with credentials) so CORS-mode fetches accept the redirect, and
 // no-store keeps the browser from caching the loopback->origin hop.
@@ -1225,7 +1243,11 @@ func (s *assetLoopbackServer) parseAssetPath(escapedPath, rawQuery string) (pars
 	if !found {
 		return parsedAssetRequest{}, false
 	}
-	origin, ok := decodeOriginSegment(originSeg)
+	requested, ok := decodeOriginSegment(originSeg)
+	if !ok {
+		return parsedAssetRequest{}, false
+	}
+	origin, ok := s.issuedOrigin(requested)
 	if !ok {
 		return parsedAssetRequest{}, false
 	}
