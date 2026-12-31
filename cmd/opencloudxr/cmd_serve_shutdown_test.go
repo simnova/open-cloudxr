@@ -39,11 +39,12 @@ func TestServeStopsFrameLoopBeforeClosingEncoder(t *testing.T) {
 			submitted := make(chan error, 1)
 			orig := frameLoop
 			t.Cleanup(func() { frameLoop = orig })
-			frameLoop = func(ctx context.Context, _ *transport.Server, enc *encoder.Session, _ bool, _ *slog.Logger) {
+			frameLoop = func(ctx context.Context, _ *transport.Server, enc *encoder.Live, _ bool, _ *slog.Logger) {
 				close(started)
 				<-ctx.Done()
 				time.Sleep(300 * time.Millisecond)
-				submitted <- enc.SubmitSyntheticPair(1, 11111)
+				eye := [16]float32{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}
+				submitted <- enc.SubmitDemoPair(1, 11111, encoder.DemoSceneParams{}, eye, eye, eye, eye)
 			}
 
 			served := make(chan error, 1)

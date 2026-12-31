@@ -1636,6 +1636,17 @@ void q72e_request_keyframe(q72e_t e) {
   }
 }
 
+void q72e_test_lose_session(q72e_t e, int eye) {
+  if (!e || eye < 0 || eye > 1) return;
+  pthread_mutex_lock(&e->lock);
+  VTCompressionSessionRef sess = e->sess[eye];
+  if (sess) CFRetain(sess);
+  pthread_mutex_unlock(&e->lock);
+  if (!sess) return;
+  VTCompressionSessionInvalidate(sess); // not under e->lock: callbacks take it
+  CFRelease(sess);
+}
+
 uint32_t q72e_epoch(q72e_t e) {
   if (!e) return 0;
   pthread_mutex_lock(&e->lock);

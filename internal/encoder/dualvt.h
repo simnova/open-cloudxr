@@ -135,6 +135,10 @@ int q72e_ack_ltr_token(q72e_t e, int eye, int64_t token);   // 0 success, -1 inv
 int q72e_request_ltr_recovery(q72e_t e, int eye);           // 1 scheduled, 0 disabled/no acked token (caller falls back to IDR)
 int q72e_frame_ltr_meta(q72e_t e, int eye, uint64_t pair_id, int *out_has_token, int64_t *out_token, int *out_is_refresh);
 
+// Tests only: invalidates one eye's VTCompressionSession, as when the encoder
+// service dies. The fault is then detected by the normal submit path.
+void q72e_test_lose_session(q72e_t e, int eye);
+
 // Raster geometry helpers (no session required).
 int q72e_raster_dims(int raster, int *w, int *h);
 
