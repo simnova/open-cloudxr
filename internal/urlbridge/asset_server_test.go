@@ -32,8 +32,10 @@ func b64OriginSegment(origin string) string {
 }
 
 // loopbackAssetURLFor builds a path-preserving blob URL by hand (as a
-// browser resolution against a minted blob URL would produce one).
+// browser resolution against a minted blob URL would produce one), so
+// origin counts as issued.
 func loopbackAssetURLFor(srv *assetLoopbackServer, origin, origPath string) string {
+	srv.issueOrigin(origin)
 	return srv.BaseURL() + "/ocx-asset/" + srv.token + "/" + b64OriginSegment(origin) + origPath
 }
 
@@ -546,6 +548,31 @@ func TestHandlePausedServerShutdownContinues(t *testing.T) {
 	}, sender.send)
 	if got := sender.methods(); len(got) != 1 || got[0] != "Fetch.continueRequest" {
 		t.Fatalf("calls = %v, want [Fetch.continueRequest] with server down", got)
+	}
+}
+
+// The token alone must not make the server an open redirect or a
+// download proxy: an origin it never issued a URL for is a 404.
+func TestAssetServerRefusesUnissuedOrigin(t *testing.T) {
+	var hits atomic.Int64
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	defer other.Close()
+	cache := openCacheFor(t, "https://example.com")
+	srv := startTestAssetServer(t, newBridgeWithCache(t, "https://example.com/", cache))
+	srv.issueOrigin("https://example.com")
+
+	for _, origPath := range []string{"/tiers/approach.glb", "/api/private"} {
+		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
+			target := srv.BaseURL() + "/ocx-asset/" + srv.token + "/" + b64OriginSegment(other.URL) + origPath
+			rec := httptest.NewRecorder()
+			srv.serveHTTP(rec, httptest.NewRequest(method, target, nil))
+			if rec.Code != http.StatusNotFound || rec.Header().Get("Location") != "" {
+				t.Fatalf("%s %s: status %d, Location %q; want 404 and no redirect", method, origPath, rec.Code, rec.Header().Get("Location"))
+			}
+		}
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("unissued origin was contacted %d times", n)
 	}
 }
 
