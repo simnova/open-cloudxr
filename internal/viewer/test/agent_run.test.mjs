@@ -17,7 +17,7 @@ test("detectAgent respects explicit override and agent env vars", () => {
 
 test("buildArgs injects compact flags only in agent mode", () => {
   assert.deepEqual(buildArgs("biome", ["biome", "lint", "."], false), ["biome", "lint", "."]);
-  assert.deepEqual(buildArgs("biome", ["biome", "lint", "."], true), ["biome", "lint", ".", "--reporter=summary"]);
+  assert.deepEqual(buildArgs("biome", ["biome", "lint", "."], true), ["biome", "lint", ".", "--reporter=concise", "--diagnostic-level=error"]);
   assert.deepEqual(buildArgs("knip", ["knip"], true), ["knip", "--no-progress", "--reporter", "compact"]);
   assert.deepEqual(buildArgs("node-test", ["node", "--test", "a.test.mjs"], true), [
     "node",
