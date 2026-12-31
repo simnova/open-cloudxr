@@ -213,7 +213,7 @@ test("timing questions about medicines, allergy, breath or sweat never get the p
   assert.equal(respond("Did the pain start before the sweating?", "history").text, ONSET_LINE);
 });
 
- test("history topics remain available after vitals", () => {
+test("history topics remain available after vitals", () => {
   const questions = ["Where is the pain?", "Are you winded?", "Have you been sweating?", "Any allergies?", "Do you take medications?", "When did it start?", "Do you smoke?"];
   for (const phase of ["intro", "vitals", "summary"]) {
     for (const q of questions) assert.deepEqual(respond(q, phase), respond(q, "history"), `${phase}: ${q}`);
@@ -223,12 +223,21 @@ test("timing questions about medicines, allergy, breath or sweat never get the p
     assert.notEqual(respond("Thank you, that is all.", phase).text, "About 138 over 86, pulse around 92.");
     assert.match(respond("Please summarize", phase).text, /One day/);
   }
- });
- test("allergy charts after pain and nurse vitals", () => {
+});
+
+test("allergy charts after pain and nurse vitals", () => {
   const turns = [{ actor: "patient", question: "Where is the pain?", answer: respond("Where is the pain?", "history").text },
     { actor: "nurse", question: "Nurse, what are the vitals?", answer: NURSE_VITALS_LINE }];
   const answer = scriptedReply("Any allergies?", "summary", "patient", turns);
   assert.equal(answer.text, "Penicillin gives me a rash.");
   turns.push({ actor: "patient", question: "Any allergies?", answer: answer.text });
   assert.ok(caseProgress(turns).timeline.some(t => t.label === "Allergy"));
- });
+});
+
+test("a closing remark in summary gets the summary, a question still defers", () => {
+  const summary = respond("Please summarize", "summary").text;
+  for (const remark of ["Thank you, that is all.", "That's all, thanks.", "Okay."]) {
+    assert.equal(respond(remark, "summary").text, summary, remark);
+  }
+  assert.deepEqual(respond("Is that all you drink?", "summary"), DEFERRAL);
+});

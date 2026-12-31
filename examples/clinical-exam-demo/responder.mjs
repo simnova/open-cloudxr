@@ -203,7 +203,9 @@ export function createResponder(script = DEFAULT_SCRIPT) {
     if (BROAD_OPENER_RE.test(t)) return pick(script.intro);
     if (ph === "intro") return pick(script.intro);
     if (/\b(?:summari[sz]e|summary|recap)\b/i.test(t)) return pick(script.summary);
-    if (ph === "summary" && !/[?]|\b(?:who|what|when|where|why|how|do|does|did|is|are|have|has|can|could|any|tell)\b/i.test(t)) {
+    // A closing remark ("Thank you, that is all.") is not a question.
+    const remark = t.replace(/\bthat(?:'s| is) (?:all|everything|it)\b/gi, "");
+    if (ph === "summary" && !/[?]|\b(?:who|what|when|where|why|how|do|does|did|is|are|have|has|can|could|any|tell)\b/i.test(remark)) {
       return pick(script.summary);
     }
     // Bare follow-ups ("and then?", "how about that?") stay grounded in
