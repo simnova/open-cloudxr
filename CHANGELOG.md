@@ -6,6 +6,8 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- Fix clinical demo charting of findings and vitals from long dialogue while keeping model history bounded.
+
 - The scripted demo patient keeps answering history questions after vitals are charted; unknown questions defer instead of repeating the summary or chart numbers.
 
 - A headset paired with an 8-character code can open the video stream. Browsers send no cookie on WebTransport, so the page unlocked but the stream was refused. The viewer now fetches a single-use 30-second ticket (`POST /api/auth/stream-ticket`) before each connection. When the session has ended, it leaves VR and asks for a new pairing code instead of retrying.
