@@ -1232,8 +1232,25 @@ async function serveStatic(req, res, pathname) {
   }
 }
 
+// Browser callers must use the loopback authority they loaded the demo from.
+function isLocalRequest({ headers }) {
+  const host = headers.host;
+  if (typeof host !== "string" || !/^(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?$/i.test(host)) return false;
+  try {
+    const target = new URL(`http://${host}`);
+    if (headers.origin === undefined) return true;
+    if (typeof headers.origin !== "string") return false;
+    const origin = new URL(headers.origin);
+    return origin.protocol === "http:" && origin.origin === target.origin &&
+      headers.origin === origin.origin;
+  } catch {
+    return false;
+  }
+}
+
 export function createRequestHandler(holder) {
   return async (req, res) => {
+    if (!isLocalRequest(req)) return sendJson(res, 403, { error: "Forbidden" });
     try {
       const url = new URL(req.url || "/", "http://localhost");
       const pathname = decodeURIComponent(url.pathname);
@@ -1432,7 +1449,10 @@ export function createRequestHandler(holder) {
 export function createExamServer({ holder = createExamHolder(), greet = false } = {}) {
   const appHandler = createRequestHandler(holder);
   const httpServer = createServer();
-  const transport = new WebSocketTransport({ server: httpServer });
+  const transport = new WebSocketTransport({
+    server: httpServer,
+    verifyClient: ({ req }, done) => done(isLocalRequest(req), 403, "Forbidden"),
+  });
   const server = new Server({ transport, greet, gracefullyShutdown: false });
   server.define("exam", createExamRoomClass(holder));
 
@@ -1451,6 +1471,7 @@ export function createExamServer({ holder = createExamHolder(), greet = false } 
     }
   };
   function router(req, res) {
+    if (!isLocalRequest(req)) return sendJson(res, 403, { error: "Forbidden" });
     const u = req.url || "";
     if (u.startsWith("/matchmake") && colyseusListeners.length > 0) {
       for (const fn of colyseusListeners) fn.call(httpServer, req, res);
