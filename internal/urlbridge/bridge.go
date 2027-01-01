@@ -1,6 +1,7 @@
 package urlbridge
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"encoding/binary"
@@ -883,6 +884,23 @@ func (b *Bridge) preparePage(s *chromeSession, cdpPort int) error {
 func (b *Bridge) dispatchCDPMessage(s *chromeSession, msg []byte) {
 	if b.handleCDPResponse(s, msg) {
 		return
+	}
+	// Main-frame document changes replace the shim and its XR session. Handle
+	// these even when asset interception is disabled; never wait in the pump.
+	if b.cfg.AutoEnterVR && bytes.Contains(msg, []byte(`Page.frameNavigated`)) {
+		var ev struct {
+			Method string `json:"method"`
+			Params struct {
+				Frame struct {
+					ParentID string `json:"parentId"`
+					URL      string `json:"url"`
+				} `json:"frame"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(msg, &ev) == nil && ev.Method == "Page.frameNavigated" &&
+			ev.Params.Frame.ParentID == "" && ev.Params.Frame.URL != "" && ev.Params.Frame.URL != "about:blank" {
+			b.startAutoEnterLoop(s)
+		}
 	}
 	// Log console messages from our shim for live visibility
 	if strings.Contains(string(msg), "[opencloudxr-urlbridge]") {
