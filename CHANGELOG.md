@@ -6,6 +6,8 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- Cancel hand input when tracking loses all poses, preventing unintended clicks and floor-origin aim beams.
+
 - The demo nurse accepts ECG orders and says no result is available until there is one.
 
 - The demo recognizes oxygen questions such as "O2 sat" and "sats" the same way in nurse routing, replies and charting.
