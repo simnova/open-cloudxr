@@ -2268,14 +2268,19 @@
   function scheduleMicPCM(f32) {
     if (!micCtx || !micDst || !f32 || f32.length === 0) return;
     if (micCtx.state === 'suspended') micCtx.resume().catch(() => {});
+    const now = micCtx.currentTime;
+    const duration = f32.length / 48000;
+    if (micSchedTime < now + 0.005) micSchedTime = now + 0.02;
+    // Keep 200 ms bursts intact; drop excess instead of rewinding over queued
+    // speech. Skip quiet blocks while delayed so latency drains between words.
+    if (micSchedTime + duration > now + 0.22 + 1e-9) return;
+    if (micSchedTime > now + 0.03 && f32.every((v) => Math.abs(v) < 0.001)) return;
     const ab = micCtx.createBuffer(1, f32.length, 48000);
     ab.copyToChannel(f32, 0);
     const src = micCtx.createBufferSource();
     src.buffer = ab;
     src.connect(micDst);
     src.onended = () => { try { src.disconnect(); } catch { /* noop */ } };
-    const now = micCtx.currentTime;
-    if (micSchedTime < now + 0.005 || micSchedTime > now + 0.12) micSchedTime = now + 0.02;
     src.start(micSchedTime);
     micSchedTime += f32.length / 48000;
   }

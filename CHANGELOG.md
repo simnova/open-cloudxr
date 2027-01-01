@@ -6,6 +6,8 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- Prevent overlapping headset microphone audio in URL pages and drain burst latency during silence.
+
 - The demo nurse accepts ECG orders and says no result is available until there is one.
 
 - The demo recognizes oxygen questions such as "O2 sat" and "sats" the same way in nurse routing, replies and charting.
