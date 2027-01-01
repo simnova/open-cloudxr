@@ -133,7 +133,7 @@ const VOCATIVE_NURSE_RE =
 const VOCATIVE_PATIENT_RE =
   /^\s*(hey\s+|ok\s+|okay\s+|so\s+|now\s+|excuse me\s+)?patient\s*[,:-]/i;
 const DIRECTIVE_RE =
-  /\b(ask|tell|question for|directed to|address)\b[^.?!]{0,40}\b(the\s+)?(nurse|patient)\b/i;
+  /\b(ask|tell(?!\s+(?:me|us)\b)|question for|directed to|address)\b[^.?!]{0,40}\b(the\s+)?(nurse|patient)\b/gi;
 // A question about a past exchange ("Did you tell the nurse ...?") only
 // MENTIONS the other role; it is not a directive to that role. The aux +
 // pronoun ... ask/tell ... role sequence must not win over the gaze lock,
@@ -162,8 +162,7 @@ function explicitAddressee(text) {
   // so mid-sentence discussion never hijacks routing.
   if (/^\s*(hey\s+|ok\s+|okay\s+|so\s+|now\s+|excuse me\s+)?nurse\b/i.test(t)) return "nurse";
   if (/^\s*(hey\s+|ok\s+|okay\s+|so\s+|now\s+|excuse me\s+)?patient\b/i.test(t)) return "patient";
-  const m = t.match(DIRECTIVE_RE);
-  if (m) {
+  for (const m of t.matchAll(DIRECTIVE_RE)) {
     const role = m[3].toLowerCase() === "nurse" ? "nurse" : "patient";
     const past = t.match(PAST_EXCHANGE_RE);
     if (!past || past[1].toLowerCase() !== role) return role;
