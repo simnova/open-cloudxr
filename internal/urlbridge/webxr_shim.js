@@ -1773,7 +1773,6 @@
   let audioUseOpus = false;
   let audioEncInit = false;
   const tappedContexts = new WeakMap();
-  const tappedMediaEls = new WeakSet();
   // Every tapped context feeds one shared 48 kHz stream. A single leader
   // context paces emission: on each leader block we mix in one queued block
   // from each other context (if any) and encode once, so N contexts produce
@@ -2191,26 +2190,73 @@
     };
   }
 
-  // Shared 48 kHz context for tapping <audio> / <video> elements on play
+  // captureStream does not claim the element's sole Web Audio source slot.
+  // Chromium captures pre-volume samples, so apply element controls explicitly.
   let mediaElCtx = null;
+  const mediaElementTaps = new WeakMap();
+  const pageMediaElements = new WeakSet();
+  function pageOwnsMediaElement(el) {
+    pageMediaElements.add(el);
+    const tap = mediaElementTaps.get(el);
+    if (tap) {
+      tap.source?.disconnect();
+      tap.gain?.disconnect();
+      tap.stream.getTracks().forEach(track => track.stop());
+      tap.cleanup();
+      mediaElementTaps.delete(el);
+    }
+  }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (AC?.prototype.createMediaElementSource) {
+    const original = AC.prototype.createMediaElementSource;
+    AC.prototype.createMediaElementSource = function(el) {
+      const source = original.call(this, el);
+      pageOwnsMediaElement(el);
+      return source;
+    };
+  }
+  if (typeof window.MediaElementAudioSourceNode === 'function') {
+    const Original = window.MediaElementAudioSourceNode;
+    window.MediaElementAudioSourceNode = new Proxy(Original, {
+      construct(target, args, newTarget) {
+        const source = Reflect.construct(target, args, newTarget);
+        pageOwnsMediaElement(args[1].mediaElement);
+        return source;
+      },
+    });
+  }
   function tapMediaElement(el) {
-    if (!(el instanceof HTMLMediaElement) || tappedMediaEls.has(el)) return;
-    tappedMediaEls.add(el);
+    if (!(el instanceof HTMLMediaElement) || pageMediaElements.has(el) || mediaElementTaps.has(el)) return;
     try {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return;
+      if (!AC || typeof el.captureStream !== 'function') return;
       if (!mediaElCtx) mediaElCtx = new AC({ sampleRate: 48000 });
       pinRunning(mediaElCtx);
-      let src = null;
-      try {
-        src = mediaElCtx.createMediaElementSource(el);
-      } catch {
-        if (typeof el.captureStream === 'function') {
-          src = mediaElCtx.createMediaStreamSource(el.captureStream());
-        }
-      }
-      if (src) src.connect(mediaElCtx.destination); // hookedConnect forks into tap bus
-    } catch { /* CORS / already attached */ }
+      const stream = el.captureStream();
+      const tap = { stream, source: null, gain: null, cleanup: null };
+      const volume = () => { if (tap.gain) tap.gain.gain.value = el.muted ? 0 : el.volume; };
+      const attach = () => {
+        if (tap.source || pageMediaElements.has(el) || !stream.getAudioTracks().length) return;
+        try {
+          tap.source = mediaElCtx.createMediaStreamSource(stream);
+          tap.gain = mediaElCtx.createGain();
+          volume();
+          tap.source.connect(tap.gain);
+          // Only feed the capture bus: the element already plays locally.
+          const entry = ensureContextTap(mediaElCtx);
+          tap.gain.connect(entry.bus);
+        } catch { /* retry when media becomes available */ }
+      };
+      tap.cleanup = () => {
+        stream.removeEventListener('addtrack', attach);
+        el.removeEventListener('loadeddata', attach);
+        el.removeEventListener('volumechange', volume);
+      };
+      mediaElementTaps.set(el, tap);
+      stream.addEventListener('addtrack', attach);
+      el.addEventListener('loadeddata', attach);
+      el.addEventListener('volumechange', volume);
+      attach();
+    } catch { /* unsupported capture / CORS */ }
   }
   document.addEventListener('play', (ev) => tapMediaElement(ev.target), true);
   if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype?.play) {
