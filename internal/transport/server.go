@@ -171,6 +171,8 @@ type Server struct {
 	certExpiryNearWarned    bool
 	certExpiryExpiredWarned bool
 	httpSrv                 *http.Server
+	bridgeSrv               *http.Server
+	bridgeLn                net.Listener
 	httpLn                  net.Listener
 	wtSrv                   *webtransport.Server
 	udpConn                 *net.UDPConn
@@ -679,6 +681,26 @@ func (s *Server) Start(parent context.Context) error {
 		return fmt.Errorf("transport: listen udp %s: %w", s.cfg.WTAddr, err)
 	}
 
+	if s.cert.Load().CATrusted && s.cfg.URLBridgeHandler != nil {
+		bridgeLn, listenErr := net.Listen("tcp", "127.0.0.1:0")
+		if listenErr != nil {
+			_ = httpLn.Close()
+			_ = udpConn.Close()
+			return fmt.Errorf("transport: listen loopback bridge: %w", listenErr)
+		}
+		s.bridgeLn = bridgeLn
+		mux := http.NewServeMux()
+		mux.Handle("/api/url-bridge", s.requireBridgeToken(s.cfg.URLBridgeHandler))
+		s.bridgeSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			if err := s.bridgeSrv.Serve(bridgeLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				s.log.Error("loopback bridge server error", "err", err)
+			}
+		}()
+	}
+
 	s.httpLn = httpLn
 	s.udpConn = udpConn
 	s.ctx, s.cancel = context.WithCancel(parent)
@@ -739,6 +761,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.mu.Unlock()
 
+	if s.bridgeSrv != nil {
+		_ = s.bridgeSrv.Close()
+	}
 	if s.httpSrv != nil {
 		_ = s.httpSrv.Shutdown(ctx)
 	}
@@ -1092,4 +1117,12 @@ func portOf(addr net.Addr) int {
 	default:
 		return 0
 	}
+}
+
+// BridgeAddr returns the private plain-HTTP bridge address, or empty when unused.
+func (s *Server) BridgeAddr() string {
+	if s.bridgeLn == nil {
+		return ""
+	}
+	return s.bridgeLn.Addr().String()
 }
