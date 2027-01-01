@@ -211,7 +211,19 @@ test("dialogue shows two readable word-wrapped lines", () => {
   assert.equal(fns.lastLine({ transcript: [{ role: "user", text: "raw prompt hello" }] }), "");
   assert.equal(fns.lastLine({ transcript: [{ role: "system", text: "transcribing..." }] }), "");
   assert.ok(fns.lastLine({ transcript: [{ role: "nurse", text: vitalsText }] }).startsWith("Nurse: "), "nurse vitals must be shown");
-  assert.ok(!fns.lastLine({ activeLine: "transcribing interim result" }), "activeLine engine status must be hidden");
+  for (const text of ["I'm listening, doctor.", "Sorry, I'm having trouble hearing you.", "He is awake and responding normally.", "I am processing what happened."]) {
+    assert.equal(fns.lastLine({ activeLine: text, transcript: [{ role: "patient", text: "Previous reply" }] }), text);
+    for (const role of ["patient", "nurse"]) {
+      const label = role === "patient" ? "Patient" : "Nurse";
+      assert.equal(fns.lastLine({ activeLine: `${label}: ${text}` }), `${label}: ${text}`);
+      assert.equal(fns.lastLine({ transcript: [{ role, text }] }), `${label}: ${text}`);
+    }
+  }
+  for (const role of ["examinee", "clinician"]) {
+    assert.equal(fns.lastLine({ transcript: [{ role: "patient", text: "Previous reply" }, { role, text: "Raw learner prompt" }] }), "Patient: Previous reply");
+    assert.equal(fns.lastLine({ transcript: [{ role, text: "Raw learner prompt" }] }), "");
+  }
+  assert.equal(fns.lastLine({ activeLine: "[speaking] I'm listening, doctor. [done]" }), "I'm listening, doctor.");
   assert.equal(fns.lastLine({ activeLine: "No E C G result is available yet." }), "No ECG result is available yet.");
   assert.ok(fns.lastLine({ activeLine: `Nurse: ${vitalsText}` }).startsWith("Nurse: "), "activeLine nurse vitals must be shown");
 });
