@@ -125,3 +125,28 @@ test("MI matches only as an uppercase standalone term (Miami/mild untouched)", a
     assert.equal(calls, 1, `must need only one model call for: ${reply}`);
   }
 });
+
+const consentQuestions = [
+  'Is it okay if I put the cuff on your arm?',
+  'Can I examine your neck?',
+  'Can I put a hand on your shoulder?',
+  'Is it okay if I put the blood pressure cuff on your arm?',
+];
+for (const q of consentQuestions) {
+  test(`exam consent does not disclose radiation: ${q}`, async () => {
+    const { questionScopeFor, fastScopeForActor } = await import('../clinical-prompts.mjs');
+    assert.equal(validateActorOutput('patient', 'Sure, go ahead.', q).ok, true);
+    for (const scope of [questionScopeFor(q), fastScopeForActor('patient', q, [])]) {
+      assert.doesNotMatch(scope, /jaw/i);
+      assert.match(scope, /briefly/i);
+    }
+    const { result, calls } = await ask('Sure, go ahead.', q);
+    assert.equal(result.text, 'Sure, go ahead.');
+    assert.equal(calls, 1);
+  });
+}
+for (const q of ['Does it spread to your arm?', 'Does the pain go anywhere?', 'Any pain in your shoulder?']) {
+  test(`radiation still requires jaw: ${q}`, () => {
+    assert.equal(validateActorOutput('patient', 'Sure, go ahead.', q).reason, 'patient-radiation-omission');
+  });
+}
