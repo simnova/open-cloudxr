@@ -533,15 +533,7 @@ func runServe(args []string) error {
 	}
 
 	if bridge != nil {
-		_, port, splitErr := net.SplitHostPort(srv.HTTPAddr())
-		if splitErr != nil {
-			port = "8080"
-		}
-		wsScheme := "ws"
-		if *certFile != "" {
-			wsScheme = "wss"
-		}
-		bridgeWSURL := fmt.Sprintf("%s://127.0.0.1:%s/api/url-bridge", wsScheme, port)
+		bridgeWSURL := hostBridgeURL(srv.HTTPAddr(), srv.BridgeAddr())
 		// The host Chromium shim gets the loopback-only BridgeToken, never the
 		// session Token: an untrusted --url page must not be able to reach
 		// /q72b, /api/switch-url, or /api/trace/save with it.
@@ -1102,4 +1094,15 @@ func chooseServeAudio(enabled, urlMode, systemAudio, tapAvailable bool) serveAud
 		return serveAudioChoice{source: "spatial (system-audio fallback)", banner: "Spatial Audio:     48 kHz bidirectional Q72A/Q72M", openTap: true}
 	}
 	return serveAudioChoice{source: "spatial", banner: "Spatial Audio:     48 kHz bidirectional Q72A/Q72M"}
+}
+
+func hostBridgeURL(httpAddr, bridgeAddr string) string {
+	if bridgeAddr != "" {
+		return "ws://" + bridgeAddr + "/api/url-bridge"
+	}
+	_, port, err := net.SplitHostPort(httpAddr)
+	if err != nil {
+		port = "8080"
+	}
+	return fmt.Sprintf("ws://127.0.0.1:%s/api/url-bridge", port)
 }
