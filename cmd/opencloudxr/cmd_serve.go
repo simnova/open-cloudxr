@@ -468,7 +468,7 @@ func runServe(args []string) error {
 		},
 		OnEyeIDR:                eyeIDRFn,
 		OnBitrateUpdate:         nativeBitrateCallback(bridge != nil, bridge.UpdateBitrate, &liveEnc, &lastNativeBps, false),
-		OnOperatorBitrateUpdate: nativeBitrateCallback(bridge != nil, bridge.UpdateBitrate, &liveEnc, &lastNativeBps, true),
+		OnOperatorBitrateUpdate: nativeBitrateCallback(bridge != nil, bridge.UpdateOperatorBitrate, &liveEnc, &lastNativeBps, true),
 		OnLTRAck:                onLTRAck,
 		OnEyeLTRRecovery:        onEyeLTRRecovery,
 		OnMicAudio: func(hdr transport.AudioHeader, payload []byte) {

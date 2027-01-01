@@ -128,8 +128,9 @@ type Bridge struct {
 
 	// ctrlMu orders 0x05 packets with the state replayed to a new page, so a
 	// replay cannot overwrite a newer command.
-	ctrlMu         sync.Mutex
-	lastBitrateBps uint32
+	ctrlMu              sync.Mutex
+	lastBitrateBps      uint32
+	lastBitrateOperator bool
 
 	mu         sync.Mutex
 	session    *chromeSession // nil while no browser is running
@@ -346,12 +347,19 @@ func (b *Bridge) UpdateBitrate(bpsPerEye uint32) bool {
 	return b.sendControl(0, ctrlFlagBitrate, bpsPerEye, 0)
 }
 
-// 0x05 flags (byte 3). Bit 2 gates byte 14 so a legacy packet (byte 14 left 0)
-// cannot disable Auto-DRS.
+// UpdateOperatorBitrate sends an explicit staff choice without AIMD filtering.
+func (b *Bridge) UpdateOperatorBitrate(bpsPerEye uint32) bool {
+	if b == nil || bpsPerEye < 4_000_000 || bpsPerEye > 100_000_000 {
+		return false
+	}
+	return b.sendControl(0, ctrlFlagBitrate|ctrlFlagOperator, bpsPerEye, 0)
+}
+
 const (
-	ctrlFlagBitrate = 1 << 0
-	ctrlFlagScale   = 1 << 1
-	ctrlFlagAuto    = 1 << 2
+	ctrlFlagOperator = 1 << 3
+	ctrlFlagBitrate  = 1 << 0
+	ctrlFlagScale    = 1 << 1
+	ctrlFlagAuto     = 1 << 2
 
 	// Byte 14 Auto-DRS mode.
 	AutoDRSOff    uint8 = 0
@@ -409,6 +417,7 @@ func (b *Bridge) sendControlMode(eyeMask, flags uint8, bpsPerEye uint32, scalePc
 	defer b.ctrlMu.Unlock()
 	if flags&ctrlFlagBitrate != 0 {
 		b.lastBitrateBps = bpsPerEye
+		b.lastBitrateOperator = flags&ctrlFlagOperator != 0
 	}
 	b.mu.Lock()
 	ws := b.bridgeWS
@@ -466,6 +475,9 @@ func (b *Bridge) replayRenderControl() {
 	var flags uint8
 	if bps != 0 {
 		flags |= ctrlFlagBitrate
+		if b.lastBitrateOperator {
+			flags |= ctrlFlagOperator
+		}
 	}
 	var scale uint16
 	var mode uint8

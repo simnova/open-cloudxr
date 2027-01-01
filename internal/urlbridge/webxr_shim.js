@@ -323,6 +323,7 @@
 
   let currentBitrateBps = BITRATE_BPS;
   let pendingBitrateBps = 0;
+  let pendingBitrateOperator = false;
   // Once configureForcesKey is known, a reconfigure forces an IDR, so only
   // apply increases that are >=20% over current and >=5 s after the last
   // applied change; deferred targets are remembered (latest wins) instead.
@@ -1569,11 +1570,14 @@
     // and never in the same tick as encode()).
     if (pendingBitrateBps > 0 && encoders[0] && encoders[1]) {
       const nextBps = pendingBitrateBps;
+      const operator = pendingBitrateOperator;
+      pendingBitrateOperator = false;
+      if (operator) clearDeferredBitrate();
       pendingBitrateBps = 0;
       const ratio = nextBps / Math.max(1, currentBitrateBps);
       const now = performance.now();
-      let shouldApply = !configureForcesKey || ratio <= 0.85;
-      if (!shouldApply && ratio >= BITRATE_UP_MIN_RATIO) {
+      let shouldApply = operator ? nextBps !== currentBitrateBps : !configureForcesKey || ratio <= 0.85;
+      if (!operator && !shouldApply && ratio >= BITRATE_UP_MIN_RATIO) {
         if (lastBitrateAppliedAt === null || now - lastBitrateAppliedAt >= BITRATE_UP_MIN_INTERVAL_MS) {
           shouldApply = true;
         } else {
@@ -1582,7 +1586,7 @@
           deferredBitrateBps = nextBps;
           scheduleDeferredBitrate();
         }
-      } else if (!shouldApply && deferredBitrateBps > 0) {
+      } else if (!operator && !shouldApply && deferredBitrateBps > 0) {
         // A newer sub-threshold target supersedes a deferred increase; it
         // is revalidated at wakeup and may stay unapplied if still <20% up.
         deferredBitrateBps = nextBps;
@@ -1668,6 +1672,7 @@
     if (eyeMask & 2) pendingKey[1] = true;
     if ((flags & 1) && bps >= 4_000_000 && bps <= 100_000_000) {
       pendingBitrateBps = bps;
+      pendingBitrateOperator ||= (flags & 8) !== 0;
     }
     // flags bit2 (value 4): byte 14 is a valid Auto-DRS mode. Absent bit leaves
     // mode unchanged so legacy scale/bitrate packets cannot disable the loop.
