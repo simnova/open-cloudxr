@@ -98,6 +98,7 @@ files instead of silently weakening auth. Then pass your own `--cert` / `--key` 
 Expected banner: the viewer URL is printed **without** any credential. With `--token-file` (and
 `--no-trace`) the token is never printed, and the `--mic-out` path is shown as
 `(redacted by --no-trace)`.
+Existing nonempty `--mic-out` recordings are kept beside the requested file with a unique timestamped name on restart.
 
 > **Stop the server at the end of the shift (Ctrl-C).** A restart is the fastest full reset:
 > in-memory sessions and pairing codes are wiped.

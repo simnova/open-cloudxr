@@ -384,3 +384,24 @@ func TestTraceReplayStarts(t *testing.T) {
 		})
 	}
 }
+
+func TestKeptMicPathRedacted(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "private-mic.pcm")
+	if err := os.WriteFile(path, []byte("previous"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := startedSession(t, "--no-trace", "--mic-out", path)
+	stdout, stderr, err := captureStdoutStderr(t, func() error { return s.openMicOut() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout, "Earlier recording kept") {
+		t.Fatal(stdout)
+	}
+	for _, secret := range []string{path, s.micSink.KeptPath, "private-mic"} {
+		if strings.Contains(stdout+stderr, secret) {
+			t.Fatal("recording path leaked")
+		}
+	}
+	s.cleanup.run()
+}
