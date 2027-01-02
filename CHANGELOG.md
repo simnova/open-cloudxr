@@ -16,6 +16,7 @@ All notable changes to `opencloudxr` are documented here. The format follows
 - URL media playback preserves the page’s Web Audio source ownership and transfers capture to its graph.
 - Prevent exam consent mentioning the arm, neck or shoulder from revealing patient jaw pain.
 - Keep demo “tell me/us” questions with the gazed-at actor when they mention another role, while honoring later explicit directives.
+- The scripted demo patient defers chart vitals questions to the nurse.
 
 - The demo nurse accepts ECG orders and says no result is available until there is one.
 

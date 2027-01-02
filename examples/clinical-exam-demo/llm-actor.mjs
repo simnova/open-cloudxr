@@ -1195,6 +1195,9 @@ export function scriptedReply(text, phase = "history", actor, routeOpts = {}) {
     };
   }
   const reply = respond(text, phase, history);
+  if (PATIENT_VITALS_LEAK_RE.test(reply.text)) {
+    return { actor: "patient", text: "I don't know the numbers; the nurse has those.", anim: "nod" };
+  }
   return { actor: "patient", text: reply.text, anim: reply.anim };
 }
 
