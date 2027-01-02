@@ -187,3 +187,5 @@ All notable changes to `opencloudxr` are documented here. The format follows
 ### License
 
 - MIT license, Simnova.
+
+- Clinical demo: distinguish blood-pressure medication history and unknown recreational-drug history from readings and medications.

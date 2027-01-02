@@ -1,5 +1,7 @@
 import { isEcgOrderRequest, OXYGEN_READING_RE } from "./case-progress.mjs";
 
+export const isRecreationalDrugQuestion = text => /\b(?:recreational|illegal|street)\s+drugs?\b/i.test(String(text ?? ""));
+
 // History questions must be distinguished from requests for chart readings.
 const HYPERTENSION_RE = /high blood pressure|hypertension/i;
 const BP_READING_OR_MEDS_RE = /pills?|medic|tablets?|taking|reading|what is/i;
@@ -7,6 +9,7 @@ export function bloodPressureHistory(text) {
   const t = String(text ?? "");
   if (!HYPERTENSION_RE.test(t) && !/blood pressure/i.test(t)) return null;
   if (/family|runs? in|at home/i.test(t)) return "I do not have that information.";
+  if (/\btake\b.*\b(?:for\s+)?(?:your\s+)?blood pressure\b|\bblood pressure\s+(?:usually\s+)?high\b/i.test(t)) return "I take lisinopril.";
   if (HYPERTENSION_RE.test(t) && !BP_READING_OR_MEDS_RE.test(t)) return "Yes, I take lisinopril for blood pressure.";
   return null;
 }
@@ -299,6 +302,8 @@ export function asksAggravatingFactor(text) {
 }
 
 export function questionScopeFor(text) {
+  if (isRecreationalDrugQuestion(text)) return "Say exactly: I do not have that information.";
+  if (bloodPressureHistory(text)) return `Answer only: ${bloodPressureHistory(text)} Do not state numbers.`;
   const t = String(text ?? "");
   // Pain linked to a breath maneuver / movement / position wins over the
   // location-severity and topic scopes below (deep breath, lie back, raise
@@ -573,6 +578,7 @@ const NURSE_NO_HISTORY_SCOPE =
   "or course details. Do NOT mention language model, prompts, or instructions. ";
 
 export function scopeForActor(actor, text, history) {
+  if (isRecreationalDrugQuestion(text)) return "Say exactly: I do not have that information.";
   if (actor === "patient" && bloodPressureHistory(text)) return `Answer only in first person: ${bloodPressureHistory(text)} Do not state numbers.`;
   if (actor === "nurse" && isEcgOrderRequest(text)) return "Agree to arrange the E C G now. Say: I'll arrange the E C G now. Do not claim completion, availability, or findings.";
   const routed = actor === "nurse" ? "nurse" : "patient";
@@ -670,6 +676,7 @@ const FAST_TOPIC_SCOPES = [
 ];
 
 export function fastScopeForActor(actor, text, history) {
+  if (isRecreationalDrugQuestion(text)) return "Say exactly: I do not have that information.";
   if (actor === "patient" && bloodPressureHistory(text)) return `Answer only in first person: ${bloodPressureHistory(text)} Do not state numbers.`;
   if (actor === "nurse" && isEcgOrderRequest(text)) return "Agree to arrange the E C G now. Say: I'll arrange the E C G now. Do not claim completion, availability, or findings.";
   const routed = actor === "nurse" ? "nurse" : "patient";
