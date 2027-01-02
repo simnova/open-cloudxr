@@ -621,6 +621,39 @@ describe('IWSDKInputLocomotor & Q72I wire encoding', () => {
     assert.equal(loc.hands[1].tips[4][3], 1);
   });
 
+  for (const [handedness, idx] of [['left', 0], ['right', 1]]) {
+    it(`cancels ${handedness} hand tracking loss and recovers with joint or ray poses`, () => {
+      const loc = new IWSDKInputLocomotor();
+      let tracked = true;
+      let rayOnly = false;
+      const hand = new Map(['wrist', 'thumb-tip', 'index-finger-tip'].map(name => [name, { name }]));
+      const frame = {
+        session: { inputSources: [{ handedness, hand, targetRaySpace: {} }] },
+        getPose: () => rayOnly ? { transform: { matrix: Object.assign(id4(), { 12: 0.3, 13: 1.1, 14: -0.4 }), position: { x: 0.3, y: 1.1, z: -0.4 } } } : null,
+        getJointPose: () => tracked ? { transform: { position: { x: 0.3, y: 1.1, z: -0.4 } } } : null,
+      };
+      loc.updateFromXRFrame(frame, {}, id4(), 100);
+      assert.equal(loc.hands[idx].mode, 2);
+      assert.equal(loc.hands[idx].trigger, 1);
+      tracked = false;
+      const packet = loc.updateFromXRFrame(frame, {}, id4(), 116);
+      assert.equal(packet.length, INPUT_LEN);
+      assert.equal(loc.hands[idx].mode, 0);
+      assert.equal(loc.hands[idx].trigger, 0);
+      assert.ok(loc.hands[idx].tips.every(tip => tip[3] === 0));
+      rayOnly = true;
+      loc.updateFromXRFrame(frame, {}, id4(), 132);
+      assert.equal(loc.hands[idx].mode, 2);
+      assert.ok(loc.hands[idx].grip.every((v, i) => Math.abs(v - [0.3, 1.1, -0.4][i]) < 1e-6));
+      tracked = true;
+      rayOnly = false;
+      loc.updateFromXRFrame(frame, {}, id4(), 148);
+      assert.equal(loc.hands[idx].mode, 2);
+      assert.equal(loc.hands[idx].trigger, 1);
+      assert.ok(loc.hands[idx].grip.every((v, i) => Math.abs(v - [0.3, 1.1, -0.4][i]) < 1e-6));
+    });
+  }
+
   it('packs Touch v3 thumbstick + buttons inside 252B Q72I pads and decodes 20B Q72H haptics', () => {
     const dg = encodeInputDatagram({
       seq: 5,

@@ -200,8 +200,8 @@ async function setup() {
       advance(stepMs);
     }
   }
-  function sendBitrate(mbps) {
-    sock.deliver(ctrlMsg({ flags: 1, seq: ++seq, bps: Math.round(mbps * 1e6) }));
+  function sendBitrate(mbps, operator = false) {
+    sock.deliver(ctrlMsg({ flags: operator ? 9 : 1, seq: ++seq, bps: Math.round(mbps * 1e6) }));
     advance(0);
     return now;
   }
@@ -293,4 +293,33 @@ test('drop during the wait applies immediately and replaces the deferred increas
   } finally {
     restoreRealClock();
   }
+});
+
+for (const [initial, target] of [[25, 22], [25, 28], [30, 35]]) {
+  test(`operator ${initial} -> ${target} applies immediately`, async () => {
+    const h = await setup();
+    try {
+      h.drive(3);
+      h.sendBitrate(initial, true);
+      h.drive(3);
+      h.sendBitrate(target);
+      assert.equal(stats().currentBitrateMbps, initial);
+      h.sendBitrate(target, true);
+      assert.equal(stats().currentBitrateMbps, target);
+      h.drive(600);
+      assert.equal(stats().currentBitrateMbps, target);
+    } finally { restoreRealClock(); }
+  });
+}
+
+test('operator replaces a deferred automatic increase', async () => {
+  const h = await setup();
+  try {
+    h.dropTo10();
+    h.sendBitrate(35);
+    h.sendBitrate(11, true);
+    assert.equal(stats().currentBitrateMbps, 11);
+    h.drive(600);
+    assert.equal(stats().currentBitrateMbps, 11);
+  } finally { restoreRealClock(); }
 });

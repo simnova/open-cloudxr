@@ -121,7 +121,6 @@ test("everyday wording still reaches the charted lines", () => {
     "Any soreness?",
     "How painful is it?",
     "Did the pain come back?",
-    "When you lie back does it hurt?",
   ]) {
     assert.equal(respond(q, "history").text, PAIN_LINE, q);
   }
@@ -241,3 +240,5 @@ test("a closing remark in summary gets the summary, a question still defers", ()
   }
   assert.deepEqual(respond("Is that all you drink?", "summary"), DEFERRAL);
 });
+
+test("positional pain defers", () => { assert.match(respond("When you lie back does it hurt?").text, /do not have that information/); });

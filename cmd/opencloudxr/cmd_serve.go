@@ -606,7 +606,7 @@ func runServe(args []string) error {
 		OnIDRRequest:            requestIDR(&liveEnc, bridge),
 		OnEyeIDR:                eyeIDRFn,
 		OnBitrateUpdate:         nativeBitrateCallback(bridge != nil, bridge.UpdateBitrate, &liveEnc, &lastNativeBps, false),
-		OnOperatorBitrateUpdate: nativeBitrateCallback(bridge != nil, bridge.UpdateBitrate, &liveEnc, &lastNativeBps, true),
+		OnOperatorBitrateUpdate: nativeBitrateCallback(bridge != nil, bridge.UpdateOperatorBitrate, &liveEnc, &lastNativeBps, true),
 		OnLTRAck:                onLTRAck,
 		OnEyeLTRRecovery:        onEyeLTRRecovery,
 		OnMicAudio:              s.onMicAudio,
@@ -701,15 +701,7 @@ func decodeMicMono(mono []int16, codec uint8, payload []byte) int {
 func (s *serveSession) startRenderer(ctx context.Context, liveEnc *atomic.Pointer[encoder.Live], certFile *string) error {
 	srv, bridge := s.srv, s.bridge
 	if bridge != nil {
-		_, port, splitErr := net.SplitHostPort(srv.HTTPAddr())
-		if splitErr != nil {
-			port = "8080"
-		}
-		wsScheme := "ws"
-		if *certFile != "" {
-			wsScheme = "wss"
-		}
-		bridgeWSURL := fmt.Sprintf("%s://127.0.0.1:%s/api/url-bridge", wsScheme, port)
+		bridgeWSURL := hostBridgeURL(srv.HTTPAddr(), srv.BridgeAddr())
 		// The host Chromium shim gets the loopback-only BridgeToken, never the
 		// session Token: an untrusted --url page must not be able to reach
 		// /q72b, /api/switch-url, or /api/trace/save with it.

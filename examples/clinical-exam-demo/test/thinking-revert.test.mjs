@@ -6,6 +6,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  applyAdvance,
+  resetEncounter,
   createExamHolder,
   createExamServer,
   applySpeak,
@@ -227,3 +229,54 @@ test("(t4) server close() leaves no revert timer running", async () => {
   assert.equal(app.holder.timer, null);
   assert.equal(app.holder.timerActor, null);
 });
+
+
+for (const actor of ["patient", "nurse"]) {
+  test(`advance gesture returns ${actor} to idle and preserves busy turns`, (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const holder = createExamHolder();
+    const { state } = holder;
+    state.activeActor = actor;
+    const phase = state.examPhase;
+    applyAdvance(holder);
+    assert.notEqual(state.examPhase, phase);
+    assert.notEqual(state.currentAnim, IDLE_ANIM[actor]);
+    t.mock.timers.tick(1999);
+    assert.notEqual(state[actor + "Anim"], IDLE_ANIM[actor]);
+    t.mock.timers.tick(1);
+    assert.equal(state[actor + "Anim"], IDLE_ANIM[actor]);
+    assert.equal(state.currentAnim, IDLE_ANIM[actor]);
+
+    applySpeak(holder, { actor, anim: "nod", wavBase64: makeTestWavBase64(4) });
+    const timer = holder.timer;
+    applyAdvance(holder);
+    assert.equal(holder.timer, timer);
+    assert.equal(state.currentAnim, "nod");
+    t.mock.timers.tick(2100);
+    assert.equal(state[actor + "State"], "speaking");
+    state[actor + "State"] = "thinking";
+    applyAdvance(holder);
+    assert.equal(holder.timer, timer);
+    assert.equal(state.currentAnim, "nod");
+    resetEncounter(holder);
+  });
+
+  test(`new speech and reset cancel ${actor} phase gesture revert`, (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const holder = createExamHolder();
+    holder.state.activeActor = actor;
+    applyAdvance(holder);
+    applySpeak(holder, { actor, anim: "nod", wavBase64: makeTestWavBase64(4) });
+    t.mock.timers.tick(2100);
+    assert.equal(holder.state[actor + "State"], "speaking");
+    assert.equal(holder.state.currentAnim, "nod");
+    resetEncounter(holder);
+    holder.state.activeActor = actor;
+    applyAdvance(holder);
+    resetEncounter(holder);
+    assert.equal(holder.timer, null);
+    const anim = holder.state.currentAnim;
+    t.mock.timers.tick(2100);
+    assert.equal(holder.state.currentAnim, anim);
+  });
+}

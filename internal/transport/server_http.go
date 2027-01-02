@@ -414,6 +414,11 @@ func (s *Server) originAllowed(origin string) bool {
 	if !s.tokenSet && !s.cert.Load().CATrusted {
 		return true
 	}
+	return s.apiOriginAllowed(origin)
+}
+
+// apiOriginAllowed enforces the host and port allowlist even without authentication.
+func (s *Server) apiOriginAllowed(origin string) bool {
 	origin = strings.TrimSpace(origin)
 	if origin == "" {
 		return true
@@ -481,12 +486,12 @@ func (s *Server) checkViewerOrigin(r *http.Request) bool {
 	if strings.TrimSpace(origin) == "" {
 		return true
 	}
-	return s.originAllowed(origin)
+	return s.apiOriginAllowed(origin)
 }
 
 // checkOrigin adapts originAllowed to webtransport.Server.CheckOrigin.
 func (s *Server) checkOrigin(r *http.Request) bool {
-	return s.checkViewerOrigin(r)
+	return s.originAllowed(r.Header.Get("Origin"))
 }
 
 // withSecurityHeaders adds hardening headers to API/dashboard/HTML responses
@@ -632,6 +637,11 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSwitchURL(w http.ResponseWriter, r *http.Request) {
+	if !s.checkViewerOrigin(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -657,6 +667,11 @@ func (s *Server) handleSwitchURL(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBitrate(w http.ResponseWriter, r *http.Request) {
+	if !s.checkViewerOrigin(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -682,6 +697,11 @@ func (s *Server) handleBitrate(w http.ResponseWriter, r *http.Request) {
 // /api/mic {"muted":bool}. It only flips atomics: the Q72M receive path reads
 // them lock-free and the 90 Hz video hot path never touches them.
 func (s *Server) handleMic(w http.ResponseWriter, r *http.Request) {
+	if !s.checkViewerOrigin(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -725,6 +745,11 @@ func (s *Server) handleKick(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTestHaptic(w http.ResponseWriter, r *http.Request) {
+	if !s.checkViewerOrigin(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -852,6 +877,11 @@ func (s *Server) handleTraceSave(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRenderScale(w http.ResponseWriter, r *http.Request) {
+	if !s.checkViewerOrigin(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return

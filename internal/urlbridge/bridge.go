@@ -1,6 +1,7 @@
 package urlbridge
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"encoding/binary"
@@ -128,8 +129,9 @@ type Bridge struct {
 
 	// ctrlMu orders 0x05 packets with the state replayed to a new page, so a
 	// replay cannot overwrite a newer command.
-	ctrlMu         sync.Mutex
-	lastBitrateBps uint32
+	ctrlMu              sync.Mutex
+	lastBitrateBps      uint32
+	lastBitrateOperator bool
 
 	mu         sync.Mutex
 	session    *chromeSession // nil while no browser is running
@@ -346,12 +348,21 @@ func (b *Bridge) UpdateBitrate(bpsPerEye uint32) bool {
 	return b.sendControl(0, ctrlFlagBitrate, bpsPerEye, 0)
 }
 
+// UpdateOperatorBitrate sends an explicit staff choice without AIMD filtering.
+func (b *Bridge) UpdateOperatorBitrate(bpsPerEye uint32) bool {
+	if b == nil || bpsPerEye < 4_000_000 || bpsPerEye > 100_000_000 {
+		return false
+	}
+	return b.sendControl(0, ctrlFlagBitrate|ctrlFlagOperator, bpsPerEye, 0)
+}
+
 // 0x05 flags (byte 3). Bit 2 gates byte 14 so a legacy packet (byte 14 left 0)
-// cannot disable Auto-DRS.
+// cannot disable Auto-DRS. Bit 3 marks the bitrate as an operator's choice.
 const (
-	ctrlFlagBitrate = 1 << 0
-	ctrlFlagScale   = 1 << 1
-	ctrlFlagAuto    = 1 << 2
+	ctrlFlagBitrate  = 1 << 0
+	ctrlFlagScale    = 1 << 1
+	ctrlFlagAuto     = 1 << 2
+	ctrlFlagOperator = 1 << 3
 
 	// Byte 14 Auto-DRS mode.
 	AutoDRSOff    uint8 = 0
@@ -409,6 +420,7 @@ func (b *Bridge) sendControlMode(eyeMask, flags uint8, bpsPerEye uint32, scalePc
 	defer b.ctrlMu.Unlock()
 	if flags&ctrlFlagBitrate != 0 {
 		b.lastBitrateBps = bpsPerEye
+		b.lastBitrateOperator = flags&ctrlFlagOperator != 0
 	}
 	b.mu.Lock()
 	ws := b.bridgeWS
@@ -466,6 +478,9 @@ func (b *Bridge) replayRenderControl() {
 	var flags uint8
 	if bps != 0 {
 		flags |= ctrlFlagBitrate
+		if b.lastBitrateOperator {
+			flags |= ctrlFlagOperator
+		}
 	}
 	var scale uint16
 	var mode uint8
@@ -883,6 +898,23 @@ func (b *Bridge) preparePage(s *chromeSession, cdpPort int) error {
 func (b *Bridge) dispatchCDPMessage(s *chromeSession, msg []byte) {
 	if b.handleCDPResponse(s, msg) {
 		return
+	}
+	// Main-frame document changes replace the shim and its XR session. Handle
+	// these even when asset interception is disabled; never wait in the pump.
+	if b.cfg.AutoEnterVR && bytes.Contains(msg, []byte(`Page.frameNavigated`)) {
+		var ev struct {
+			Method string `json:"method"`
+			Params struct {
+				Frame struct {
+					ParentID string `json:"parentId"`
+					URL      string `json:"url"`
+				} `json:"frame"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(msg, &ev) == nil && ev.Method == "Page.frameNavigated" &&
+			ev.Params.Frame.ParentID == "" && ev.Params.Frame.URL != "" && ev.Params.Frame.URL != "about:blank" {
+			b.startAutoEnterLoop(s)
+		}
 	}
 	// Log console messages from our shim for live visibility
 	if strings.Contains(string(msg), "[opencloudxr-urlbridge]") {

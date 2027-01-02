@@ -1,10 +1,25 @@
 # Changelog
 
+- Prevent ECG history questions from ordering tests and chart jaw radiation for shared radiation question wording.
+
 All notable changes to `opencloudxr` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+- Prevent overlapping headset microphone audio in URL pages and drain burst latency during silence.
+- Restrict clinical demo HTTP and WebSocket access to loopback hosts and same-origin browser pages.
+- Re-enter VR after a `serve --url` page reloads or navigates to another document.
+- Fix dashboard bitrate overrides in `serve --url` being discarded by AIMD filtering for small changes; preserve operator intent on reconnect.
+- Connect the host URL bridge through a private loopback listener when the viewer uses a CA certificate, including during certificate renewal.
+- URL media playback preserves the page’s Web Audio source ownership and transfers capture to its graph.
+- Prevent exam consent mentioning the arm, neck or shoulder from revealing patient jaw pain.
+- Keep demo “tell me/us” questions with the gazed-at actor when they mention another role, while honoring later explicit directives.
+- The scripted demo patient defers chart vitals questions to the nurse.
+- Cancel hand input when tracking loses all poses, preventing unintended clicks and floor-origin aim beams.
+- Preserve bedside monitor actor dialogue containing words such as listening, hearing and responding.
+- Phase gestures return to idle after two seconds without interrupting thinking or speech.
 
 - The demo nurse accepts ECG orders and says no result is available until there is one.
 
@@ -185,3 +200,8 @@ All notable changes to `opencloudxr` are documented here. The format follows
 ### License
 
 - MIT license, Simnova.
+
+- Clinical demo: distinguish blood-pressure medication history and unknown recreational-drug history from readings and medications.
+### Security
+
+- Reject foreign and null browser origins on state-changing viewer APIs even when no token is configured. CLI requests without Origin remain supported. Browser API access through arbitrary DNS hostnames now requires a certificate SAN allowlist entry; localhost, discovered LAN IPs and certificate IP SANs remain supported on the server port. WebTransport open-mode origin behavior is unchanged.

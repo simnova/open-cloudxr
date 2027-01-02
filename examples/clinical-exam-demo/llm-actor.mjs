@@ -54,6 +54,7 @@ import {
   normalizeHistory,
   bloodPressureHistory,
   isRadiationQuestion,
+  isRadiationSymptomQuestion,
 } from "./clinical-prompts.mjs";
 import { trimEndChars } from "./trim-chars.mjs";
 
@@ -134,7 +135,7 @@ const VOCATIVE_NURSE_RE =
 const VOCATIVE_PATIENT_RE =
   /^\s*(hey\s+|ok\s+|okay\s+|so\s+|now\s+|excuse me\s+)?patient\s*[,:-]/i;
 const DIRECTIVE_RE =
-  /\b(ask|tell|question for|directed to|address)\b[^.?!]{0,40}\b(the\s+)?(nurse|patient)\b/i;
+  /\b(ask|tell(?!\s+(?:me|us)\b)|question for|directed to|address)\b[^.?!]{0,40}\b(the\s+)?(nurse|patient)\b/gi;
 // A question about a past exchange ("Did you tell the nurse ...?") only
 // MENTIONS the other role; it is not a directive to that role. The aux +
 // pronoun ... ask/tell ... role sequence must not win over the gaze lock,
@@ -163,8 +164,7 @@ function explicitAddressee(text) {
   // so mid-sentence discussion never hijacks routing.
   if (/^\s*(hey\s+|ok\s+|okay\s+|so\s+|now\s+|excuse me\s+)?nurse\b/i.test(t)) return "nurse";
   if (/^\s*(hey\s+|ok\s+|okay\s+|so\s+|now\s+|excuse me\s+)?patient\b/i.test(t)) return "patient";
-  const m = t.match(DIRECTIVE_RE);
-  if (m) {
+  for (const m of t.matchAll(DIRECTIVE_RE)) {
     const role = m[3].toLowerCase() === "nurse" ? "nurse" : "patient";
     const past = t.match(PAST_EXCHANGE_RE);
     if (!past || past[1].toLowerCase() !== role) return role;
@@ -762,7 +762,7 @@ export function validateActorOutput(routed, text, questionText = "", history = [
     // Radiation/spread ask must name the left jaw: a chief-complaint-only
     // repeat ("still pressure since yesterday") omits the asked fact.
     // Bare "spread anywhere" counts as radiation (fixed TOPIC regex).
-    if (/(radiat\w*|spread\w*|jaw|neck|\barm\b|shoulder)/i.test(q) && !/\b(?:raise|lift|shrug|wave)\b/i.test(q)) {
+    if (isRadiationSymptomQuestion(q) && !/\b(?:raise|lift|shrug|wave)\b/i.test(q)) {
       if (!/\bjaw\b/i.test(t)) return { ok: false, reason: "patient-radiation-omission" };
     }
     // Allergy ask must state the charted penicillin rash: "no allergies"
@@ -1195,6 +1195,9 @@ export function scriptedReply(text, phase = "history", actor, routeOpts = {}) {
     };
   }
   const reply = respond(text, phase, history);
+  if (PATIENT_VITALS_LEAK_RE.test(reply.text)) {
+    return { actor: "patient", text: "I don't know the numbers; the nurse has those.", anim: "nod" };
+  }
   return { actor: "patient", text: reply.text, anim: reply.anim };
 }
 

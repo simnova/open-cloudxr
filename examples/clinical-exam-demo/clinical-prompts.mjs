@@ -1,5 +1,7 @@
 import { isEcgOrderRequest, OXYGEN_READING_RE } from "./case-progress.mjs";
 
+export const isRecreationalDrugQuestion = text => /\b(?:recreational|illegal|street)\s+drugs?\b/i.test(String(text ?? ""));
+
 // History questions must be distinguished from requests for chart readings.
 const HYPERTENSION_RE = /high blood pressure|hypertension/i;
 const BP_READING_OR_MEDS_RE = /pills?|medic|tablets?|taking|reading|what is/i;
@@ -7,6 +9,8 @@ export function bloodPressureHistory(text) {
   const t = String(text ?? "");
   if (!HYPERTENSION_RE.test(t) && !/blood pressure/i.test(t)) return null;
   if (/family|runs? in|at home/i.test(t)) return "I do not have that information.";
+  // "Can I take your blood pressure?" asks for a reading, so "for" is required.
+  if (/\btake\b[^.?!]{0,40}\bfor\s+(?:your\s+|high\s+)?blood pressure\b|\bblood pressure\s+usually\s+high\b/i.test(t)) return "I take lisinopril.";
   if (HYPERTENSION_RE.test(t) && !BP_READING_OR_MEDS_RE.test(t)) return "Yes, I take lisinopril for blood pressure.";
   return null;
 }
@@ -20,6 +24,22 @@ const RADIATION_RES = [
 export function isRadiationQuestion(text) {
   return RADIATION_RES.some((re) => re.test(String(text ?? "")));
 }
+
+// Ignore the equipment name when looking for symptoms near a limb.
+export function isRadiationSymptomQuestion(text) {
+  const t = String(text ?? "").replace(/blood\s+pressure/gi, "blood-pressure");
+  const symptom = "(?:pain\\w*|ach\\w*|hurt\\w*|numb\\w*|tingl\\w*|weak\\w*|feel\\w*|pressure)";
+  const part = "(?:arm|neck|shoulder)s?";
+  const near = new RegExp(`\\b${symptom}\\b[^?.;!]{0,40}\\b${part}\\b|\\b${part}\\b[^?.;!]{0,40}\\b${symptom}\\b`, "i");
+  return isRadiationQuestion(text) || (!isExamConsentQuestion(text) && near.test(t.replace(/blood-pressure/gi, "BP")));
+}
+const RADIATION_TOPIC_RE = { test: isRadiationSymptomQuestion };
+// Asking whether an examined place hurts is a symptom question, not consent.
+export function isExamConsentQuestion(text) {
+  const t = String(text ?? "");
+  return /\b(?:cuff|examine|put a hand|touch|palpate)\b/i.test(t) && !/\b(?:hurt\w*|pain\w*|tender\w*|sore\w*)\b/i.test(t);
+}
+const EXAM_CONSENT_RE = { test: isExamConsentQuestion };
 
 // Clinical case prompts and prompt-building helpers for llm-actor.mjs:
 // system/fast prompts, topic scopes, and chat-message construction for
@@ -244,7 +264,8 @@ const TOPIC_SCOPES = [
   { re: /(smok\w*|tobacco|cigarette|vape|nausea|vomit\w*|dizz\w*|faint\w*|syncope|diabete\w*|family history|surger\w*|procedure|aspirin|nitro\w*|ibuprofen|tylenol|alcohol|caffeine)/i, scope: "The examinee asks about history you do not have. Do NOT invent yes or no and do NOT repeat the symptom as your own claim. Use the exact deferral: patient says I do not have that information; nurse says I do not have that information, he can describe it best. Do not add other facts." },
   { re: /(how long|since when|when did|started|onset|yesterday|duration|how old|\bage\b)/i, scope: "The examinee is asking about onset/timing (and possibly age). State only when it started (yesterday afternoon) and the patient's age/sex (58-year-old male) if asked. If the question also suggests improvement or a wrong start time, start with No and say it is still here, unchanged. Never use better, worse, gone, improved, or all day. Do not volunteer radiation, sweating, severity numbers, triggers, breathing, medications, allergies, vitals, or test results." },
   { re: /\b(?:raise|lift|shrug|lean\s+forward|turn\s+your\s+head|wave)\b/i, scope: "The examinee is asking you to perform a brief physical exam movement. Comply politely in one short first-person sentence (for example, Okay, I'll lift it up now.). Do not volunteer symptoms, radiation, vitals, or test results." },
-  { re: /(radiat\w*|spread\w*|jaw|neck|\barm\b|shoulder)/i, scope: "The examinee is asking about radiation/spread of the discomfort. Answer only about where it goes (left jaw) if directly asked. Do not volunteer sweating, severity numbers, medications, allergies, vitals, or test results." },
+  { re: EXAM_CONSENT_RE, scope: "Agree briefly to the examination in first person. Volunteer no symptoms or other findings." },
+  { re: RADIATION_TOPIC_RE, scope: "The examinee is asking about radiation/spread of the discomfort. Answer only about where it goes (left jaw) if directly asked. Do not volunteer sweating, severity numbers, medications, allergies, vitals, or test results." },
   { re: /(sweat\w*|diaphoresis|clammy|perspir\w*)/i, scope: "The examinee is asking about sweating. Confirm it briefly in lay words. Do not volunteer other symptoms, medications, allergies, vitals, or test results." },
   { re: /(how (bad|much|severe)|scale|out of (ten|10)|severity|rate .* pain|6\s*(of|out of|\/)\s*10)/i, scope: "The examinee is asking about severity. State only the severity (6 out of 10). Do not volunteer other symptoms, medications, allergies, vitals, or test results." },
   { re: /(exert\w*|exercise|worse when|trigger|effort|walk\w*|stairs|activity)/i, scope: "The examinee is asking about triggers. State only that it is worse on exertion. Do not volunteer other symptoms, medications, allergies, vitals, or test results." },
@@ -292,7 +313,17 @@ export function isLocationSeverityQuestion(text) {
   return /how\s+that\s+is\b.{0,12}\b(the\s+)?(pressure|pain|hurts?|ache|sore|tightness|discomfort|chest)\b/i.test(symptom);
 }
 
+// What makes the pain worse. "Is it getting worse?" asks about its course, and
+// breathing and allergies have their own answers.
+export function asksAggravatingFactor(text) {
+  const t = String(text ?? "");
+  return !isPainWithMovementQuestion(t) && !/breath|allerg/i.test(t) &&
+    /\bma(?:k|d)\w*\b[^.?!]{0,30}\bworse\b|\bworse\s+(?:when|with|on|if)\b|\b(?:aggravat|trigger)\w*|\b(?:bring\w*|brought) (?:it|the pain|the pressure) on\b/i.test(t);
+}
+
 export function questionScopeFor(text) {
+  if (isRecreationalDrugQuestion(text)) return "Say exactly: I do not have that information.";
+  if (bloodPressureHistory(text)) return `Answer only: ${bloodPressureHistory(text)} Do not state numbers.`;
   const t = String(text ?? "");
   // Pain linked to a breath maneuver / movement / position wins over the
   // location-severity and topic scopes below (deep breath, lie back, raise
@@ -302,6 +333,7 @@ export function questionScopeFor(text) {
   if (isPainWithMovementQuestion(t)) {
     return PAIN_WITH_MOVEMENT_SCOPE;
   }
+  if (asksAggravatingFactor(t)) return "Trigger only: walking makes it worse on exertion. Mention nothing else.";
   if (isLocationSeverityQuestion(t)) {
     return "The examinee is asking both where it hurts and how bad it is. Give BOTH facts in one short first-person sentence in natural words, for example I feel heavy pressure in my chest, about six out of ten. Do not add other details.";
   }
@@ -566,6 +598,7 @@ const NURSE_NO_HISTORY_SCOPE =
   "or course details. Do NOT mention language model, prompts, or instructions. ";
 
 export function scopeForActor(actor, text, history) {
+  if (isRecreationalDrugQuestion(text)) return "Say exactly: I do not have that information.";
   if (actor === "patient" && bloodPressureHistory(text)) return `Answer only in first person: ${bloodPressureHistory(text)} Do not state numbers.`;
   if (actor === "nurse" && isEcgOrderRequest(text)) return "Agree to arrange the E C G now. Say: I'll arrange the E C G now. Do not claim completion, availability, or findings.";
   const routed = actor === "nurse" ? "nurse" : "patient";
@@ -650,7 +683,8 @@ const FAST_TOPIC_SCOPES = [
   { re: /(meds|medications?|medicine|pills?|tablets?|prescription|drugs?|take any|taking|lisinopril)/i, scope: "Meds only in first person: I take lisinopril for blood pressure. Mention nothing else." },
   { re: /(how long|since when|when did|started|onset|yesterday|duration)/i, scope: "Onset only in first person: I've had this pressure since yesterday afternoon. Mention nothing else." },
   { re: /\b(?:raise|lift|shrug|lean\s+forward|turn\s+your\s+head|wave)\b/i, scope: "Comply briefly in first person: Sure, I'll raise it up now. Mention no symptoms, radiation, timing, or triggers." },
-  { re: /(radiat\w*|spread\w*|jaw|neck|\barm\b|shoulder)/i, scope: "Radiation only in first person: it goes to my left jaw. Mention nothing else." },
+  { re: EXAM_CONSENT_RE, scope: "Agree briefly to the examination in first person. Volunteer no symptoms or other findings." },
+  { re: RADIATION_TOPIC_RE, scope: "Radiation only in first person: it goes to my left jaw. Mention nothing else." },
   { re: /(sweat\w*|diaphoresis|clammy|perspir\w*)/i, scope: "Confirm sweating in first person: I've been sweating with it. Mention nothing else." },
   { re: /(how (bad|much|severe)|scale|out of (ten|10)|severity|rate .* pain|6\s*(of|out of|\/)\s*10)/i, scope: "Severity only in first person: I'd say it's about six out of ten. Mention nothing else." },
   { re: /(exert\w*|exercise|worse when|trigger|effort|walk\w*|stairs|activity)/i, scope: "Trigger only in first person: walking makes it worse. Mention nothing else." },
@@ -663,6 +697,7 @@ const FAST_TOPIC_SCOPES = [
 ];
 
 export function fastScopeForActor(actor, text, history) {
+  if (isRecreationalDrugQuestion(text)) return "Say exactly: I do not have that information.";
   if (actor === "patient" && bloodPressureHistory(text)) return `Answer only in first person: ${bloodPressureHistory(text)} Do not state numbers.`;
   if (actor === "nurse" && isEcgOrderRequest(text)) return "Agree to arrange the E C G now. Say: I'll arrange the E C G now. Do not claim completion, availability, or findings.";
   const routed = actor === "nurse" ? "nurse" : "patient";
@@ -716,6 +751,7 @@ export function fastScopeForActor(actor, text, history) {
     // with compliance, exertion, or walking breathlessness. Plain
     // instructions carry no pain word and still reach those branches.
     if (isPainWithMovementQuestion(t)) return FAST_PAIN_WITH_MOVEMENT_SCOPE;
+    if (asksAggravatingFactor(t)) return "Trigger only in first person: walking makes it worse on exertion. Mention nothing else.";
     if (asksOnsetAndActivity(t)) return "In first person, one sentence: I've had this pressure since yesterday afternoon and walking makes it worse.";
     if (/sweat|clammy|perspir|damp|diaphor/i.test(t) && /jaw|radiat|spread|travel|go anywhere|move anywhere/i.test(t)) {
       return "Answer both in first person: I've been sweating and it goes to my left jaw. Mention nothing else.";

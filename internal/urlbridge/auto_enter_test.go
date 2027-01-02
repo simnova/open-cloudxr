@@ -227,3 +227,31 @@ func TestNavigateCancelsPreviousAutoEnterLoop(t *testing.T) {
 	}
 	collector.waitFor(t, before+3)
 }
+
+func TestAutoEnterRestartsOnDocumentNavigation(t *testing.T) {
+	s, first := startAutoEnter(t, fastAutoEnter(time.Hour), "evalafter 0")
+	collector := &evalCollector{c: first}
+	collector.waitFor(t, 1)
+	collector.drainFor(50 * time.Millisecond)
+	for _, event := range []string{
+		`{"method":"Page.frameNavigated","params":{"frame":{"parentId":"main","url":"https://example.com/frame"}}}`,
+		`{"method":"Page.navigatedWithinDocument","params":{"frameId":"main","url":"https://example.com/#hash"}}`,
+		`{"method":"Page.frameNavigated","params":{"frame":{"url":"about:blank"}}}`,
+	} {
+		s.dispatchCDPMessage(s.session, []byte(event))
+		if n := collector.drainFor(30 * time.Millisecond); n != 0 {
+			t.Fatalf("ignored navigation caused %d evaluates", n)
+		}
+	}
+	before := collector.total
+	s.dispatchCDPMessage(s.session, []byte(`{"method":"Page.frameNavigated","params":{"frame":{"url":"https://example.com/reloaded"}}}`))
+	collector.waitFor(t, before+1)
+	if n := collector.drainFor(50 * time.Millisecond); n != 0 {
+		t.Fatalf("new document did not stop at ACTIVE: %d", n)
+	}
+	s.cfg.AutoEnterVR = false
+	s.dispatchCDPMessage(s.session, []byte(`{"method":"Page.frameNavigated","params":{"frame":{"url":"https://example.com/off"}}}`))
+	if n := collector.drainFor(30 * time.Millisecond); n != 0 {
+		t.Fatalf("disabled auto-enter caused %d evaluates", n)
+	}
+}

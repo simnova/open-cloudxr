@@ -1343,9 +1343,6 @@ export function createRoom(scene) {
     const t = (untagged.join("") + last).replace(/\s+/g, " ")
       .replace(/\bE C G\b/g, "ECG").trim(); // spelled out for the voice only
     if (!t) return "";
-    const low = t.toLowerCase();
-    const looksEngine = /(transcrib|hearing you|prep voice|responding|processing|listening|captur|synthes|voice engine|reply source|raw prompt|\bstt\b|\btts\b)/.test(low);
-    if (looksEngine && !/^(nurse|patient)\s*:/i.test(t)) return "";
     return t;
   }
 

@@ -435,9 +435,10 @@ export class IWSDKInputLocomotor {
         if (src.hand && typeof frame.getJointPose === 'function') {
           // Articulated WebXR Hand Tracking mode (no thumbstick gamepad)
           if (idx === 1) rightStickSampled = false;
-          out.mode = 2;
           const wrist = src.hand.get('middle-finger-metacarpal') || src.hand.get('wrist');
           const wp = wrist ? frame.getJointPose(wrist, refSpace) : null;
+          if (!wp && !aimOriginLocal) continue;
+          out.mode = 2;
           if (wp) {
             const p = wp.transform.position;
             out.grip = [p.x, p.y, p.z];
