@@ -153,3 +153,19 @@ func TestEncodeControlPacketBitrateAutoOffMixed(t *testing.T) {
 		}
 	})
 }
+
+func TestOperatorBitrateState(t *testing.T) {
+	b := &Bridge{}
+	b.UpdateOperatorBitrate(22_000_000)
+	if b.lastBitrateBps != 22_000_000 || !b.lastBitrateOperator {
+		t.Fatal("operator intent lost")
+	}
+	pkt := encodeControlPacket(1, 0, ctrlFlagBitrate|ctrlFlagOperator, b.lastBitrateBps, 0, 0)
+	if len(pkt) != 24 || pkt[3] != 9 {
+		t.Fatal("operator packet")
+	}
+	b.UpdateBitrate(25_000_000)
+	if b.lastBitrateOperator {
+		t.Fatal("automatic update retained operator intent")
+	}
+}

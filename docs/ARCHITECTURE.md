@@ -102,7 +102,7 @@ All real-time audio, input, and haptic packets ride over the existing HTTP/3 Web
   - `0x02` (Chrome → Go): hardware WebCodecs HEVC eye AU + optional `hvcC`.
   - `0x03` (Chrome → Go): tapped page speaker audio (Opus/μ-law) → `Q72A`.
   - `0x04` (Go → Chrome): Quest 3 mic audio (`Q72M`) → `getUserMedia` injection.
-  - `0x05` (Go → Chrome, `24 B`): per-eye independent IDR (`eyeMask`), 10 Hz AIMD bitrate updates (`flags bit 0`, with one-shot `configureForcesKey` VideoToolbox probe), zero-IDR live DRS scalePct `50..125` (`flags bit 1`, u16le @ offset 12), and Closed-Loop Auto-DRS mode (`flags bit 2`, u8 @ offset 14: `0=off`, `1=on`, `2=paused`).
+  - `0x05` (Go → Chrome, `24 B`): per-eye independent IDR (`eyeMask`), operator bitrate override (`flags bit 3`, together with bit 0), 10 Hz AIMD bitrate updates (`flags bit 0`, with one-shot `configureForcesKey` VideoToolbox probe), zero-IDR live DRS scalePct `50..125` (`flags bit 1`, u16le @ offset 12), and Closed-Loop Auto-DRS mode (`flags bit 2`, u8 @ offset 14: `0=off`, `1=on`, `2=paused`).
   - `0x06` (Chrome → Go, `12 B`): page `hapticActuators`/`vibrationActuator` pulses → `Q72H`.
   - `0x07` (Chrome → Go, `12 B`): live DRS telemetry echo (`scalePct`, `autoDRS`, sliding 1 s `hostFPS`, GPU submit p50/p90) back to `/api/status`, `/api/metrics` (Prometheus text), and `/dashboard`.
   - Runtime companion dashboard at `/dashboard` provides scannable ISO/IEC 18004 QR pairing (`?hud=1` toggle), live world hot-switching (`POST /api/switch-url`), live bitrate (`POST /api/bitrate`), manual + Closed-Loop Auto-DRS (`POST /api/render-scale`), Prometheus `/api/metrics`, and 1-click JSON diagnostics export.
