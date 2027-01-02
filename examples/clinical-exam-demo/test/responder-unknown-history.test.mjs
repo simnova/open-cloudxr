@@ -49,6 +49,8 @@ test("unknown-history topics defer (before meds/onset) and chart nothing", () =>
     "Any nausea or vomiting?",
     "Do you get dizzy or faint?",
     "Any family history of heart disease?",
+    "Any family history of jaw pain?",
+    "Any family history of radiating chest pain?",
     "Have you had any procedures?",
     "Do you take nitro?",
     "Do you take ibuprofen?",
@@ -242,3 +244,10 @@ test("a closing remark in summary gets the summary, a question still defers", ()
 });
 
 test("positional pain defers", () => { assert.match(respond("When you lie back does it hurt?").text, /do not have that information/); });
+
+test("family history is not a radiation question in the LLM path", async () => {
+  const { isRadiationQuestion } = await import("../clinical-prompts.mjs");
+  assert.equal(isRadiationQuestion("Any family history of jaw pain?"), false);
+  assert.equal(isRadiationQuestion("Any family history of radiating chest pain?"), false);
+  assert.equal(isRadiationQuestion("Does your pain radiate to your jaw?"), true);
+});

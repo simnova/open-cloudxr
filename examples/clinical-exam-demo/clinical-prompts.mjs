@@ -22,7 +22,9 @@ const RADIATION_RES = [
   /\b(?:pain|pressure|ache|discomfort|it|that)\s+(?:in\s+your\s+chest\s+)?(?:ever\s+)?(?:goes|go|moves?|travels?)\s+(?:to|into|anywhere|up|down)\b/i,
 ];
 export function isRadiationQuestion(text) {
-  return RADIATION_RES.some((re) => re.test(String(text ?? "")));
+  const t = String(text ?? "");
+  if (/\bfamily\s+history\b/i.test(t)) return false;
+  return RADIATION_RES.some((re) => re.test(t));
 }
 
 // Ignore the equipment name when looking for symptoms near a limb.
