@@ -38,5 +38,57 @@
       "text": "I'm charting his vitals at the bedside.",
       "anim": "nod"
     }
+  },
+  "affect": {
+    "patient": {
+      "baseline": { "cue": "concern", "intensity": 0.3 },
+      "cues": [
+        {
+          "cue": "pain",
+          "intensity": 0.6,
+          "says": ["6 of 10", "6 out of 10", "6/10", "six of ten", "six out of ten"]
+        },
+        {
+          "cue": "pain",
+          "intensity": 0.5,
+          "says": ["exertional chest pressure", "left jaw", "to my jaw", "into my jaw", "in my jaw"]
+        },
+        {
+          "cue": "pain",
+          "intensity": 0.35,
+          "says": [
+            "chest pressure", "chest pain", "chest tightness", "chest hurts", "chest feels tight",
+            "pressure in my chest", "tightness in my chest", "pain in my chest",
+            "feel pressure", "this pressure", "the pressure", "the pain", "it hurts",
+            "worse on exertion", "worse with exertion", "worse when", "worse if", "gets worse"
+          ]
+        },
+        {
+          "cue": "breathlessness",
+          "intensity": 0.4,
+          "says": ["short of breath", "shortness of breath", "out of breath", "winded", "breathless"]
+        },
+        {
+          "cue": "concern",
+          "intensity": 0.5,
+          "says": ["sweaty", "sweating", "worried"]
+        }
+      ]
+    },
+    "nurse": {
+      "baseline": { "cue": "warmth", "intensity": 0.2 },
+      "cues": [
+        {
+          "cue": "concern",
+          "intensity": 0.5,
+          "says": ["chest pressure"]
+        },
+        {
+          "cue": "warmth",
+          "intensity": 0.4,
+          "says": ["I'm well", "I'm Maria", "I am Maria", "his nurse"]
+        }
+      ]
+    }
   }
 }

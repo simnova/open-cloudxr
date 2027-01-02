@@ -155,6 +155,11 @@ headset that reconnects continues where it was.
   mic input is inhibited (plus a tail, `BRIDGE_ECHO_TAIL_MS`), so the bridge
   never transcribes its own voice. The viewer taps only the page
   `AudioContext` — do not add a second system tap.
+- **Expression:** each actor rests on the `affect` baseline in
+  `clips/clinical-script.json`. While a line plays, the strongest cue whose
+  phrases that actor affirms in it takes over; questions and denials never
+  count. `case-affect.mjs` picks the cue and `public/actor-affect.mjs` maps it
+  to face morphs. The expressions have had no clinical review.
 - **Fallback:** if the LLM is unset/unreachable, scripted lines from
   `clips/clinical-script.json` answer instead. `replySource`
   (`llm`|`scripted`, in state and `/health`) always says which answered.
@@ -221,7 +226,8 @@ The normal setup path needs none of this — see `ACTORS.md`.
 
 `server.mjs` room + HTTP hooks + static host · `llm-actor.mjs` local-LLM
 dialogue (thinking strictly off, hidden-truth guardrail, scripted fallback)
-· `responder.mjs` + `clips/clinical-script.json` · `vad.mjs` · `gaze.mjs` ·
+· `responder.mjs` + `clips/clinical-script.json` · `case-affect.mjs` +
+`public/actor-affect.mjs` facial expression · `vad.mjs` · `gaze.mjs` ·
 `visemes.mjs` · `voice-bridge.mjs` · `start-clinic.mjs` supervisor ·
 `clinic-profile.mjs` · `demo-doctor.mjs` · `demo-launch.mjs` foreground
 launcher · `quest-viewer.mjs` · `public/bedside.mjs` default scene ·
