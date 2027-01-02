@@ -152,386 +152,554 @@ func resolveSceneOptions(lodErrorPx float64, scenePath string) (encoder.SceneOpt
 	return opts, nil
 }
 
-func runServe(args []string) error {
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	httpAddr := fs.String("http", ":8080", "TCP address for embedded WebXR viewer and /api/status")
-	wtAddr := fs.String("wt", ":4433", "UDP address for HTTP/3 WebTransport /q72b endpoint")
-	advertiseIPFlag := fs.String("advertise-ip", os.Getenv(envAdvertiseIP), "IP advertised in the pairing WebTransport URL/QR (IPv4 or IPv6; default: "+envAdvertiseIP+" env or auto-discovered LAN IP)")
-	bitrate := fs.Int("bitrate", 15, "Target HEVC bitrate in Mbps per eye (8..60)")
-	rasterFlag := fs.Int("raster", 2048, "Per-eye encode raster size: 1680, 1792, 2048, or 2176")
-	foveation := fs.String("foveation", "auto", "Foveation policy: auto, fixed, eye, off")
-	testPattern := fs.Bool("test-pattern", false, "Encode and stream live 6-DoF 3D Metal stereo frames via VideoToolbox")
-	scenePath := fs.String("scene", "", "Path to a baked .cxrscene PBR world (e.g. Sponza + ABeautifulGame) rendered on Metal 4x MSAA HDR")
-	lodErrorPx := fs.Float64("lod-error-px", 0, "Geometry LOD for --scene: simplify dense meshes while vertices move at most this many render pixels, 0..8 (0 = full geometry)")
-	targetURL := fs.String("url", "", "External WebXR URL rendered on host GPU via Chromium and reprojected to Quest 3")
-	chromeBin := fs.String("chrome-bin", "", "Optional explicit path to Chrome/Chromium binary for --url mode")
-	visibleChrome := fs.Bool("visible", false, "Show host Chromium window in --url mode (default: headless)")
-	autoEnterVR := fs.Bool("auto-enter-vr", true, "Automatically click the external page's Enter VR button in --url mode")
-	assetCacheEnabled := fs.Bool("asset-cache", false, "Serve --url assets from the persistent Mac disk cache (IS-82; default off, warm it with `opencloudxr prefetch --url ...`)")
-	assetCacheDir := fs.String("asset-cache-dir", "", "Persistent asset cache root for --url mode (implies --asset-cache; default: OPENCLOUDXR_ASSET_CACHE_DIR env or user cache dir)")
-	assetCacheMaxMB := fs.Int("asset-cache-max-mb", 0, "Asset cache size cap in MiB (0 = default 4096); only used when the asset cache is enabled")
-	enableAudio := fs.Bool("audio", true, "Enable 48 kHz bidirectional WebXR audio (Q72A speaker + Q72M mic)")
-	audioLoopback := fs.Bool("audio-loopback", false, "Mix incoming Quest 3 microphone audio into spatial speaker output for roundtrip testing")
-	micOut := fs.String("mic-out", "", "Write the 48 kHz mono Quest 3 microphone uplink to <path> (.wav = RIFF/WAVE, otherwise raw PCM16LE, e.g. a FIFO)")
-	systemAudio := fs.Bool("system-audio", false, "Capture macOS 14.2+ system desktop stereo audio via CoreAudio Process Tap (Q72A)")
-	recordTrace := fs.String("record-trace", "", "Continuously record 90 Hz 6-DoF headset motion telemetry (.jsonl or .jsonl.gz) for offline replay")
-	replayTrace := fs.String("replay-trace", "", "Loop a recorded 6-DoF motion trace at its recorded pace live into CaptureLaw & rendering (auto-normalized across scenes)")
-	certFile := fs.String("cert", "", "CA-signed TLS certificate PEM for HTTPS viewer + WebTransport (requires --key; disables cert pinning)")
-	keyFile := fs.String("key", "", "CA-signed TLS private key PEM for HTTPS viewer + WebTransport (requires --cert)")
-	tokenFlag := fs.String("token", "", "Optional shared-secret auth token for /api/*, /dashboard, and WebTransport (empty = no auth)")
-	tokenFile := fs.String("token-file", "", "Read the session auth token from <path> (must be chmod 600; overrides --token and OPENCLOUDXR_TOKEN)")
-	metricsTokenFlag := fs.String("metrics-token", "", "Optional read-only token that alone authorizes /api/metrics (overrides OPENCLOUDXR_METRICS_TOKEN)")
-	noTrace := fs.Bool("no-trace", false, "Clinical privacy: disable the 3-min flight recorder ring and /api/trace/save")
-	ltrRecoveryFlag := fs.Bool("ltr-recovery", os.Getenv("Q72E_LTR_RECOVERY") == "1", "Enable opt-in VideoToolbox HEVC LTR recovery (smaller loss-recovery frames than IDR)")
-	if err := fs.Parse(args); err != nil {
-		return err
+// serveFlags holds the parsed serve flags.
+type serveFlags struct {
+	httpAddr          *string
+	wtAddr            *string
+	advertiseIPFlag   *string
+	bitrate           *int
+	rasterFlag        *int
+	foveation         *string
+	testPattern       *bool
+	scenePath         *string
+	lodErrorPx        *float64
+	targetURL         *string
+	chromeBin         *string
+	visibleChrome     *bool
+	autoEnterVR       *bool
+	assetCacheEnabled *bool
+	assetCacheDir     *string
+	assetCacheMaxMB   *int
+	enableAudio       *bool
+	audioLoopback     *bool
+	micOut            *string
+	systemAudio       *bool
+	recordTrace       *string
+	replayTrace       *string
+	certFile          *string
+	keyFile           *string
+	tokenFlag         *string
+	tokenFile         *string
+	metricsTokenFlag  *string
+	noTrace           *bool
+	ltrRecoveryFlag   *bool
+	// bitrateSet reports an explicit --bitrate, even one equal to the default.
+	bitrateSet bool
+}
+
+// cleanupStack collects cleanup from the startup helpers, so that it runs when
+// runServe returns and not when the helper does.
+type cleanupStack []func()
+
+func (c *cleanupStack) add(fn func()) { *c = append(*c, fn) }
+
+// run calls the functions last-in first-out, as plain defers in runServe would.
+func (c *cleanupStack) run() {
+	for _, fn := range *c {
+		defer fn()
 	}
-	if *assetCacheMaxMB < 0 {
+}
+
+// serveSession is the state the startup steps of runServe share.
+type serveSession struct {
+	*serveFlags
+	cleanup cleanupStack
+	logger  *slog.Logger
+
+	sceneOpts          encoder.SceneOptions
+	sceneLabel         string
+	advertiseIP        net.IP
+	sessionToken       string
+	sessionOrigin      tokenOrigin
+	authSource         string
+	redactPairingToken bool
+	metricsToken       string
+
+	encRaster        encoder.Raster
+	renderW, renderH int
+	encW, encH       int
+	fovMode          string
+	foveatedEncode   bool
+	urlFovK          float64
+
+	bridge        *urlbridge.Bridge
+	bridgeHandler http.Handler
+	assetCache    *assetcache.Cache
+	srv           *transport.Server
+
+	micSink           *audio.MicSink
+	micTimeline       *audio.MicTimeline
+	spatialAudio      *audio.SpatialEngine
+	sysAudioTap       *audio.SystemTap
+	audioChoice       serveAudioChoice
+	urlAudioSeq       atomic.Uint32
+	preferredMicCodec string
+}
+
+func parseServeFlags(args []string) (*serveFlags, error) {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	f := &serveFlags{
+		httpAddr:          fs.String("http", ":8080", "TCP address for embedded WebXR viewer and /api/status"),
+		wtAddr:            fs.String("wt", ":4433", "UDP address for HTTP/3 WebTransport /q72b endpoint"),
+		advertiseIPFlag:   fs.String("advertise-ip", os.Getenv(envAdvertiseIP), "IP advertised in the pairing WebTransport URL/QR (IPv4 or IPv6; default: "+envAdvertiseIP+" env or auto-discovered LAN IP)"),
+		bitrate:           fs.Int("bitrate", 15, "Target HEVC bitrate in Mbps per eye (8..60)"),
+		rasterFlag:        fs.Int("raster", 2048, "Per-eye encode raster size: 1680, 1792, 2048, or 2176"),
+		foveation:         fs.String("foveation", "auto", "Foveation policy: auto, fixed, eye, off"),
+		testPattern:       fs.Bool("test-pattern", false, "Encode and stream live 6-DoF 3D Metal stereo frames via VideoToolbox"),
+		scenePath:         fs.String("scene", "", "Path to a baked .cxrscene PBR world (e.g. Sponza + ABeautifulGame) rendered on Metal 4x MSAA HDR"),
+		lodErrorPx:        fs.Float64("lod-error-px", 0, "Geometry LOD for --scene: simplify dense meshes while vertices move at most this many render pixels, 0..8 (0 = full geometry)"),
+		targetURL:         fs.String("url", "", "External WebXR URL rendered on host GPU via Chromium and reprojected to Quest 3"),
+		chromeBin:         fs.String("chrome-bin", "", "Optional explicit path to Chrome/Chromium binary for --url mode"),
+		visibleChrome:     fs.Bool("visible", false, "Show host Chromium window in --url mode (default: headless)"),
+		autoEnterVR:       fs.Bool("auto-enter-vr", true, "Automatically click the external page's Enter VR button in --url mode"),
+		assetCacheEnabled: fs.Bool("asset-cache", false, "Serve --url assets from the persistent Mac disk cache (IS-82; default off, warm it with `opencloudxr prefetch --url ...`)"),
+		assetCacheDir:     fs.String("asset-cache-dir", "", "Persistent asset cache root for --url mode (implies --asset-cache; default: OPENCLOUDXR_ASSET_CACHE_DIR env or user cache dir)"),
+		assetCacheMaxMB:   fs.Int("asset-cache-max-mb", 0, "Asset cache size cap in MiB (0 = default 4096); only used when the asset cache is enabled"),
+		enableAudio:       fs.Bool("audio", true, "Enable 48 kHz bidirectional WebXR audio (Q72A speaker + Q72M mic)"),
+		audioLoopback:     fs.Bool("audio-loopback", false, "Mix incoming Quest 3 microphone audio into spatial speaker output for roundtrip testing"),
+		micOut:            fs.String("mic-out", "", "Write the 48 kHz mono Quest 3 microphone uplink to <path> (.wav = RIFF/WAVE, otherwise raw PCM16LE, e.g. a FIFO)"),
+		systemAudio:       fs.Bool("system-audio", false, "Capture macOS 14.2+ system desktop stereo audio via CoreAudio Process Tap (Q72A)"),
+		recordTrace:       fs.String("record-trace", "", "Continuously record 90 Hz 6-DoF headset motion telemetry (.jsonl or .jsonl.gz) for offline replay"),
+		replayTrace:       fs.String("replay-trace", "", "Loop a recorded 6-DoF motion trace at its recorded pace live into CaptureLaw & rendering (auto-normalized across scenes)"),
+		certFile:          fs.String("cert", "", "CA-signed TLS certificate PEM for HTTPS viewer + WebTransport (requires --key; disables cert pinning)"),
+		keyFile:           fs.String("key", "", "CA-signed TLS private key PEM for HTTPS viewer + WebTransport (requires --cert)"),
+		tokenFlag:         fs.String("token", "", "Optional shared-secret auth token for /api/*, /dashboard, and WebTransport (empty = no auth)"),
+		tokenFile:         fs.String("token-file", "", "Read the session auth token from <path> (must be chmod 600; overrides --token and OPENCLOUDXR_TOKEN)"),
+		metricsTokenFlag:  fs.String("metrics-token", "", "Optional read-only token that alone authorizes /api/metrics (overrides OPENCLOUDXR_METRICS_TOKEN)"),
+		noTrace:           fs.Bool("no-trace", false, "Clinical privacy: disable the 3-min flight recorder ring and /api/trace/save"),
+		ltrRecoveryFlag:   fs.Bool("ltr-recovery", os.Getenv("Q72E_LTR_RECOVERY") == "1", "Enable opt-in VideoToolbox HEVC LTR recovery (smaller loss-recovery frames than IDR)"),
+	}
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	fs.Visit(func(fl *flag.Flag) {
+		if fl.Name == "bitrate" {
+			f.bitrateSet = true
+		}
+	})
+	return f, nil
+}
+
+// resolveInputs validates the flags and credentials before anything binds or renders.
+func (s *serveSession) resolveInputs() error {
+	if *s.assetCacheMaxMB < 0 {
 		return fmt.Errorf("--asset-cache-max-mb must be >= 0")
 	}
-	sceneOpts, err := resolveSceneOptions(*lodErrorPx, *scenePath)
+	var err error
+	s.sceneOpts, err = resolveSceneOptions(*s.lodErrorPx, *s.scenePath)
 	if err != nil {
 		return err
 	}
-	if (*certFile != "") != (*keyFile != "") {
+	if (*s.certFile != "") != (*s.keyFile != "") {
 		return fmt.Errorf("--cert and --key must be set together")
 	}
 	// Validate the pinned advertise IP before anything binds or renders,
 	// and export it so transport discovery (pairing URLs, QR primary,
 	// advertised WebTransportURL, cert SANs) prioritizes it.
-	advertiseIP, err := resolveAdvertiseIP(*advertiseIPFlag)
+	s.advertiseIP, err = resolveAdvertiseIP(*s.advertiseIPFlag)
 	if err != nil {
 		return err
 	}
-	restoreAdvertiseIPEnv := setAdvertiseIPEnv(advertiseIP)
-	defer restoreAdvertiseIPEnv()
+	s.cleanup.add(setAdvertiseIPEnv(s.advertiseIP))
 	// Secret input precedence: --token-file > --token > OPENCLOUDXR_TOKEN.
 	// The resolved value is only ever handed to the transport server; it is
 	// never echoed. authSource records where it came from so the pairing
 	// banner can decide whether ?token= may be printed at all.
-	sessionToken, sessionOrigin, err := resolveSessionToken(*tokenFlag, *tokenFile)
+	s.sessionToken, s.sessionOrigin, err = resolveSessionToken(*s.tokenFlag, *s.tokenFile)
 	if err != nil {
 		return err
 	}
-	authSource := authSourceLabel(sessionOrigin)
-	if sessionOrigin == tokenOriginFlag {
+	s.authSource = authSourceLabel(s.sessionOrigin)
+	if s.sessionOrigin == tokenOriginFlag {
 		// One-time warning: argv is world-readable via ps/proc and shell history.
 		fmt.Fprintln(os.Stderr, "warning: --token is visible in process listings (ps) and shell history; prefer --token-file <0600 path> or OPENCLOUDXR_TOKEN")
 	}
 	// Credentials from a file/env (or any --no-trace run) never reach stdout.
-	redactPairingToken := pairingTokenRedacted(sessionOrigin, *noTrace)
-	metricsToken := resolveMetricsToken(*metricsTokenFlag)
-	if *noTrace && *recordTrace != "" {
+	s.redactPairingToken = pairingTokenRedacted(s.sessionOrigin, *s.noTrace)
+	s.metricsToken = resolveMetricsToken(*s.metricsTokenFlag)
+	if *s.noTrace && *s.recordTrace != "" {
 		return fmt.Errorf("--no-trace cannot be combined with --record-trace")
 	}
-
-	var encRaster encoder.Raster
-	switch *rasterFlag {
-	case 1680:
-		encRaster = encoder.Raster1680x1760
-	case 1792:
-		encRaster = encoder.Raster1792x1792
-	case 2048:
-		encRaster = encoder.Raster2048x2048
-	case 2176:
-		encRaster = encoder.Raster2176x2176
-	default:
-		return fmt.Errorf("unsupported --raster %d (use 1680, 1792, 2048, or 2176)", *rasterFlag)
-	}
-	renderW, renderH, err := encRaster.Dimensions()
+	s.encRaster, err = parseServeRaster(*s.rasterFlag)
 	if err != nil {
 		return err
 	}
-	encW, encH := renderW, renderH
-
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-
-	// --mic-out: 48 kHz mono PCM16LE sink. Independent of speaker/spatial/URL
-	// routing, so the microphone can be captured even with --audio=false.
-	var micSink *audio.MicSink
-	var micTimeline *audio.MicTimeline
-	if *micOut != "" {
-		sink, sinkErr := audio.OpenMicSink(*micOut)
-		if sinkErr != nil {
-			return fmt.Errorf("open --mic-out: %w", sinkErr)
-		}
-		micSink = sink
-		micTimeline = audio.NewMicTimeline(sink)
-		defer func() { _ = micSink.Close() }()
+	s.renderW, s.renderH, err = s.encRaster.Dimensions()
+	if err != nil {
+		return err
 	}
+	s.encW, s.encH = s.renderW, s.renderH
+	return nil
+}
 
-	fovMode := *foveation
-	var bridge *urlbridge.Bridge
-	var assetCache *assetcache.Cache
-	var bridgeHandler http.Handler
-	var srv *transport.Server
-	// Opened after srv.Start, while transport callbacks may already read it.
-	var liveEnc atomic.Pointer[encoder.Live]
-	var spatialAudio *audio.SpatialEngine
-	var onLTRAck func(int, uint64)
-	var onEyeLTRRecovery func(int) bool
-	if *ltrRecoveryFlag {
-		onLTRAck = func(eye int, token uint64) {
-			if enc := liveEnc.Load(); enc != nil {
-				enc.AckLTRToken(eye, int64(token))
-			}
-		}
-		onEyeLTRRecovery = func(eye int) bool {
-			enc := liveEnc.Load()
-			if enc == nil {
-				return false
-			}
-			return enc.RequestLTRRecovery(eye)
+func parseServeRaster(size int) (encoder.Raster, error) {
+	switch size {
+	case 1680:
+		return encoder.Raster1680x1760, nil
+	case 1792:
+		return encoder.Raster1792x1792, nil
+	case 2048:
+		return encoder.Raster2048x2048, nil
+	case 2176:
+		return encoder.Raster2176x2176, nil
+	default:
+		var none encoder.Raster
+		return none, fmt.Errorf("unsupported --raster %d (use 1680, 1792, 2048, or 2176)", size)
+	}
+}
+
+// --mic-out: 48 kHz mono PCM16LE sink. Independent of speaker/spatial/URL
+// routing, so the microphone can be captured even with --audio=false.
+func (s *serveSession) openMicOut() error {
+	if *s.micOut == "" {
+		return nil
+	}
+	sink, err := audio.OpenMicSink(*s.micOut)
+	if err != nil {
+		return fmt.Errorf("open --mic-out: %w", err)
+	}
+	s.micSink = sink
+	s.micTimeline = audio.NewMicTimeline(sink)
+	s.cleanup.add(func() { _ = sink.Close() })
+	return nil
+}
+
+// ltrCallbacks returns the --ltr-recovery hooks, both nil when it is off.
+func ltrCallbacks(enabled bool, liveEnc *atomic.Pointer[encoder.Live]) (onLTRAck func(int, uint64), onEyeLTRRecovery func(int) bool) {
+	if !enabled {
+		return nil, nil
+	}
+	onLTRAck = func(eye int, token uint64) {
+		if enc := liveEnc.Load(); enc != nil {
+			enc.AckLTRToken(eye, int64(token))
 		}
 	}
-	var sysAudioTap *audio.SystemTap
-	var urlAudioSeq atomic.Uint32
-	var lastNativeBps atomic.Uint32
-	// URL mode defaults to 35 Mbps/eye, but an explicit --bitrate (including 15) is respected.
-	bitrateSet := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "bitrate" {
-			bitrateSet = true
+	onEyeLTRRecovery = func(eye int) bool {
+		enc := liveEnc.Load()
+		if enc == nil {
+			return false
 		}
-	})
-	*bitrate = resolveBitrateMbpsPerEye(*targetURL, *bitrate, bitrateSet)
-	lastNativeBps.Store(uint32(*bitrate) * 1_000_000)
-
-	audioChoice := chooseServeAudio(*enableAudio, *targetURL != "", *systemAudio, false)
-	if audioChoice.warning != "" {
-		logger.Warn(audioChoice.warning)
+		return enc.RequestLTRRecovery(eye)
 	}
-	if audioChoice.openTap {
+	return onLTRAck, onEyeLTRRecovery
+}
+
+func (s *serveSession) openAudio() {
+	s.audioChoice = chooseServeAudio(*s.enableAudio, *s.targetURL != "", *s.systemAudio, false)
+	if s.audioChoice.warning != "" {
+		s.logger.Warn(s.audioChoice.warning)
+	}
+	if s.audioChoice.openTap {
 		tap, tapErr := audio.OpenSystemTapTimeout(2 * time.Second)
 		if tapErr != nil {
-			logger.Warn("system-audio CoreAudio Process Tap unavailable; falling back cleanly", "err", tapErr)
+			s.logger.Warn("system-audio CoreAudio Process Tap unavailable; falling back cleanly", "err", tapErr)
 		} else {
-			sysAudioTap = tap
-			defer sysAudioTap.Close()
+			s.sysAudioTap = tap
+			s.cleanup.add(tap.Close)
 		}
 	}
-	if *enableAudio && sysAudioTap == nil && *targetURL == "" {
-		spatialAudio = audio.NewSpatialEngine(*audioLoopback)
+	if *s.enableAudio && s.sysAudioTap == nil && *s.targetURL == "" {
+		s.spatialAudio = audio.NewSpatialEngine(*s.audioLoopback)
 	}
+}
 
+func (s *serveSession) resolveEncodeSize() {
 	// Ratchet #22: foveated 1792 raster still shades 1792x1792 4x MSAA HDR.
 	// NV12/HEVC and the Q72S header shrink to 1536x1536.
-	foveatedEncode := *targetURL == "" && *scenePath != "" && fovMode != "off" && encRaster == encoder.Raster1792x1792
-	if foveatedEncode {
-		encW, encH = encoder.FoveatedEncodeWH, encoder.FoveatedEncodeWH
+	s.foveatedEncode = *s.targetURL == "" && *s.scenePath != "" && s.fovMode != "off" && s.encRaster == encoder.Raster1792x1792
+	if s.foveatedEncode {
+		s.encW, s.encH = encoder.FoveatedEncodeWH, encoder.FoveatedEncodeWH
 	}
-	var urlFovK float64
-	if *targetURL != "" && fovMode != "off" {
-		urlFovK = transport.FovK
-		encW, encH = urlbridge.FoveatedEncodeSize(renderW), urlbridge.FoveatedEncodeSize(renderH)
+	if *s.targetURL != "" && s.fovMode != "off" {
+		s.urlFovK = transport.FovK
+		s.encW, s.encH = urlbridge.FoveatedEncodeSize(s.renderW), urlbridge.FoveatedEncodeSize(s.renderH)
 	}
-	if *targetURL != "" {
-		// IS-82: optional persistent asset cache (--asset-cache* flags or
-		// OPENCLOUDXR_ASSET_CACHE_DIR). Open failure degrades to plain
-		// network loading; it never prevents the bridge from starting.
-		assetCache = serveAssetCache(*assetCacheEnabled, *assetCacheDir, *assetCacheMaxMB, *targetURL, logger)
-		bridge, err = urlbridge.New(urlbridge.Config{
-			TargetURL:         *targetURL,
-			ChromeBin:         *chromeBin,
-			EyeWidth:          renderW,
-			EyeHeight:         renderH,
-			EncodeWidth:       encW,
-			EncodeHeight:      encH,
-			FovK:              urlFovK,
-			BitrateMbpsPerEye: *bitrate,
-			Visible:           *visibleChrome,
-			AutoEnterVR:       *autoEnterVR,
-			Relaunch:          true,
-			AssetCache:        assetCache,
-			Logger:            logger,
-			OnFrame: func(f encoder.EncodedFrame) {
-				if srv != nil {
-					srv.SendEyeFrame(f)
-				}
-			},
-			OnAudioDown: func(rtpTs uint32, codec, flags uint8, samplesPerCh uint16, payload []byte) {
-				if !*enableAudio || srv == nil {
-					return
-				}
-				seq := urlAudioSeq.Add(1)
-				srv.SendAudioDownlink(transport.AudioHeader{
-					Seq:          seq,
-					RTPTs:        rtpTs,
-					Codec:        codec,
-					Flags:        flags,
-					SamplesPerCh: samplesPerCh,
-				}, payload)
-			},
-			OnCaptureViews: func(pairID uint64, views [64]float32) {
-				if srv != nil {
-					srv.SetCaptureViews(pairID, views)
-				}
-			},
-			OnPageTiming: func(pairID uint64, eye, queued int, waitMs, renderMs, encodeMs float32) {
-				if srv != nil {
-					srv.NotePageTiming(pairID, eye, queued, waitMs, renderMs, encodeMs)
-				}
-			},
-			OnHostDRS: func(scalePct, autoMode uint8, fpsX10, p50X10, p90X10 uint16) {
-				if srv != nil {
-					srv.NoteHostDRS(scalePct, autoMode, fpsX10, p50X10, p90X10)
-				}
-			},
-			OnHaptic: func(hand, intensity, flags uint8, durationMs, seq uint32) {
-				if srv != nil {
-					srv.SendHaptic(transport.HapticDatagram{
-						Hand:       hand,
-						Intensity:  intensity,
-						Flags:      flags,
-						DurationMs: durationMs,
-						Seq:        seq,
-					})
-				}
-			},
-		})
-		if err != nil {
+}
+
+func (s *serveSession) openURLBridge() error {
+	// IS-82: optional persistent asset cache (--asset-cache* flags or
+	// OPENCLOUDXR_ASSET_CACHE_DIR). Open failure degrades to plain
+	// network loading; it never prevents the bridge from starting.
+	s.assetCache = serveAssetCache(*s.assetCacheEnabled, *s.assetCacheDir, *s.assetCacheMaxMB, *s.targetURL, s.logger)
+	bridge, err := urlbridge.New(urlbridge.Config{
+		TargetURL:         *s.targetURL,
+		ChromeBin:         *s.chromeBin,
+		EyeWidth:          s.renderW,
+		EyeHeight:         s.renderH,
+		EncodeWidth:       s.encW,
+		EncodeHeight:      s.encH,
+		FovK:              s.urlFovK,
+		BitrateMbpsPerEye: *s.bitrate,
+		Visible:           *s.visibleChrome,
+		AutoEnterVR:       *s.autoEnterVR,
+		Relaunch:          true,
+		AssetCache:        s.assetCache,
+		Logger:            s.logger,
+		OnFrame: func(f encoder.EncodedFrame) {
+			if s.srv != nil {
+				s.srv.SendEyeFrame(f)
+			}
+		},
+		OnAudioDown: func(rtpTs uint32, codec, flags uint8, samplesPerCh uint16, payload []byte) {
+			if !*s.enableAudio || s.srv == nil {
+				return
+			}
+			seq := s.urlAudioSeq.Add(1)
+			s.srv.SendAudioDownlink(transport.AudioHeader{
+				Seq:          seq,
+				RTPTs:        rtpTs,
+				Codec:        codec,
+				Flags:        flags,
+				SamplesPerCh: samplesPerCh,
+			}, payload)
+		},
+		OnCaptureViews: func(pairID uint64, views [64]float32) {
+			if s.srv != nil {
+				s.srv.SetCaptureViews(pairID, views)
+			}
+		},
+		OnPageTiming: func(pairID uint64, eye, queued int, waitMs, renderMs, encodeMs float32) {
+			if s.srv != nil {
+				s.srv.NotePageTiming(pairID, eye, queued, waitMs, renderMs, encodeMs)
+			}
+		},
+		OnHostDRS: func(scalePct, autoMode uint8, fpsX10, p50X10, p90X10 uint16) {
+			if s.srv != nil {
+				s.srv.NoteHostDRS(scalePct, autoMode, fpsX10, p50X10, p90X10)
+			}
+		},
+		OnHaptic: func(hand, intensity, flags uint8, durationMs, seq uint32) {
+			if s.srv != nil {
+				s.srv.SendHaptic(transport.HapticDatagram{
+					Hand:       hand,
+					Intensity:  intensity,
+					Flags:      flags,
+					DurationMs: durationMs,
+					Seq:        seq,
+				})
+			}
+		},
+	})
+	if err != nil {
+		return err
+	}
+	s.bridge = bridge
+	s.bridgeHandler = bridge.Handler()
+	return nil
+}
+
+// bridgeCallbacks returns the server hooks that only --url mode has.
+func bridgeCallbacks(ctx context.Context, bridge *urlbridge.Bridge) (
+	switchURLFn func(string) (string, error),
+	activeURLFn func() string,
+	renderScaleFn func(uint16, bool, int) bool,
+	eyeIDRFn func(int),
+) {
+	if bridge == nil {
+		return nil, nil, nil, nil
+	}
+	switchURLFn = func(rawURL string) (string, error) {
+		return bridge.Navigate(ctx, rawURL)
+	}
+	activeURLFn = bridge.CurrentURL
+	renderScaleFn = bridge.PushRenderControl
+	eyeIDRFn = func(eye int) {
+		bridge.RequestEyeIDR(eye)
+	}
+	return switchURLFn, activeURLFn, renderScaleFn, eyeIDRFn
+}
+
+// requestIDR asks whichever frame source is running for a key frame.
+func requestIDR(liveEnc *atomic.Pointer[encoder.Live], bridge *urlbridge.Bridge) func() {
+	return func() {
+		if enc := liveEnc.Load(); enc != nil {
+			enc.RequestKeyframe()
+		}
+		if bridge != nil {
+			bridge.RequestIDR()
+		}
+	}
+}
+
+func (s *serveSession) resolveSceneLabel() {
+	s.sceneLabel = *s.scenePath
+	if s.sceneLabel == "" {
+		s.sceneLabel = *s.targetURL
+	}
+	if s.sceneLabel == "" && *s.testPattern {
+		s.sceneLabel = "demo-room"
+	}
+}
+
+func runServe(args []string) error {
+	flags, err := parseServeFlags(args)
+	if err != nil {
+		return err
+	}
+	s := &serveSession{serveFlags: flags}
+	defer s.cleanup.run()
+	if err = s.resolveInputs(); err != nil {
+		return err
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	s.logger = logger
+	if err = s.openMicOut(); err != nil {
+		return err
+	}
+
+	s.fovMode = *s.foveation
+	// Opened after srv.Start, while transport callbacks may already read it.
+	var liveEnc atomic.Pointer[encoder.Live]
+	onLTRAck, onEyeLTRRecovery := ltrCallbacks(*s.ltrRecoveryFlag, &liveEnc)
+	var lastNativeBps atomic.Uint32
+	// URL mode defaults to 35 Mbps/eye, but an explicit --bitrate (including 15) is respected.
+	*s.bitrate = resolveBitrateMbpsPerEye(*s.targetURL, *s.bitrate, s.bitrateSet)
+	lastNativeBps.Store(uint32(*s.bitrate) * 1_000_000)
+
+	s.openAudio()
+	s.resolveEncodeSize()
+	if *s.targetURL != "" {
+		if err = s.openURLBridge(); err != nil {
 			return err
 		}
-		bridgeHandler = bridge.Handler()
 	}
-	if *targetURL == "" && assetCacheFlagRequested(*assetCacheEnabled, *assetCacheDir) {
-		logger.Warn("--asset-cache* flags only apply in --url mode; ignoring")
+	if *s.targetURL == "" && assetCacheFlagRequested(*s.assetCacheEnabled, *s.assetCacheDir) {
+		s.logger.Warn("--asset-cache* flags only apply in --url mode; ignoring")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	s.cleanup.add(stop)
+	bridge := s.bridge
+	switchURLFn, activeURLFn, renderScaleFn, eyeIDRFn := bridgeCallbacks(ctx, bridge)
 
-	var switchURLFn func(string) (string, error)
-	var activeURLFn func() string
-	var renderScaleFn func(uint16, bool, int) bool
-	if bridge != nil {
-		switchURLFn = func(rawURL string) (string, error) {
-			return bridge.Navigate(ctx, rawURL)
-		}
-		activeURLFn = bridge.CurrentURL
-		renderScaleFn = bridge.PushRenderControl
-	}
-
-	audioChoice = chooseServeAudio(*enableAudio, *targetURL != "", *systemAudio, sysAudioTap != nil)
-	audioSource := audioChoice.source
-
-	sceneLabel := *scenePath
-	if sceneLabel == "" {
-		sceneLabel = *targetURL
-	}
-	if sceneLabel == "" && *testPattern {
-		sceneLabel = "demo-room"
-	}
-
-	var eyeIDRFn func(int)
-	if bridge != nil {
-		eyeIDRFn = func(eye int) {
-			bridge.RequestEyeIDR(eye)
-		}
-	}
+	s.audioChoice = chooseServeAudio(*s.enableAudio, *s.targetURL != "", *s.systemAudio, s.sysAudioTap != nil)
+	s.resolveSceneLabel()
 
 	// Both modes advertise 'mulaw' now: the native Go host decodes u-law
 	// with zero CGO, and --url mode no longer advertises 'opus'.
-	preferredMicCodec := resolvePreferredMicCodec(bridge != nil)
+	s.preferredMicCodec = resolvePreferredMicCodec(bridge != nil)
 
-	srv, err = transport.NewServer(transport.ServerConfig{
-		HTTPAddr:            *httpAddr,
-		WTAddr:              *wtAddr,
-		Width:               uint16(encW),
-		Height:              uint16(encH),
-		BitrateMbpsPerEye:   *bitrate,
-		FoveationMode:       fovMode,
-		BrowserScene:        bridge != nil,
-		AudioSource:         audioSource,
-		PreferredMicCodec:   preferredMicCodec,
-		SceneLabel:          sceneLabel,
-		RecordTracePath:     *recordTrace,
-		CertFile:            *certFile,
-		KeyFile:             *keyFile,
-		Token:               sessionToken,
-		RedactTokenInBanner: redactPairingToken,
-		MetricsToken:        metricsToken,
-		AuthSource:          authSource,
-		DisableTrace:        *noTrace,
-		Logger:              logger,
-		URLBridgeHandler:    bridgeHandler,
-		OnSwitchURL:         switchURLFn,
-		OnRenderScale:       renderScaleFn,
-		ActiveURL:           activeURLFn,
-		OnIDRRequest: func() {
-			if enc := liveEnc.Load(); enc != nil {
-				enc.RequestKeyframe()
-			}
-			if bridge != nil {
-				bridge.RequestIDR()
-			}
-		},
+	srv, err := transport.NewServer(transport.ServerConfig{
+		HTTPAddr:                *s.httpAddr,
+		WTAddr:                  *s.wtAddr,
+		Width:                   uint16(s.encW),
+		Height:                  uint16(s.encH),
+		BitrateMbpsPerEye:       *s.bitrate,
+		FoveationMode:           s.fovMode,
+		BrowserScene:            bridge != nil,
+		AudioSource:             s.audioChoice.source,
+		PreferredMicCodec:       s.preferredMicCodec,
+		SceneLabel:              s.sceneLabel,
+		RecordTracePath:         *s.recordTrace,
+		CertFile:                *s.certFile,
+		KeyFile:                 *s.keyFile,
+		Token:                   s.sessionToken,
+		RedactTokenInBanner:     s.redactPairingToken,
+		MetricsToken:            s.metricsToken,
+		AuthSource:              s.authSource,
+		DisableTrace:            *s.noTrace,
+		Logger:                  logger,
+		URLBridgeHandler:        s.bridgeHandler,
+		OnSwitchURL:             switchURLFn,
+		OnRenderScale:           renderScaleFn,
+		ActiveURL:               activeURLFn,
+		OnIDRRequest:            requestIDR(&liveEnc, bridge),
 		OnEyeIDR:                eyeIDRFn,
 		OnBitrateUpdate:         nativeBitrateCallback(bridge != nil, bridge.UpdateBitrate, &liveEnc, &lastNativeBps, false),
 		OnOperatorBitrateUpdate: nativeBitrateCallback(bridge != nil, bridge.UpdateBitrate, &liveEnc, &lastNativeBps, true),
 		OnLTRAck:                onLTRAck,
 		OnEyeLTRRecovery:        onEyeLTRRecovery,
-		OnMicAudio: func(hdr transport.AudioHeader, payload []byte) {
-			// Decode once to mono int16 (zero-CGO): u-law via the transport
-			// tables, PCM16 straight from little-endian bytes. Opus passes
-			// through undecoded (only the --url bridge can consume it).
-			var mono [960]int16
-			n := 0
-			switch hdr.Codec {
-			case transport.AudioCodecMuLaw:
-				n = transport.DecodeMuLawStereo(mono[:], payload)
-			case transport.AudioCodecPCM16:
-				n = len(payload) / 2
-				if n > len(mono) {
-					n = len(mono)
-				}
-				for i := 0; i < n; i++ {
-					mono[i] = int16(binary.LittleEndian.Uint16(payload[i*2 : i*2+2]))
-				}
-			}
-			// Clinician mute gate: drop the samples BEFORE the --mic-out
-			// sink write and BEFORE bridge/spatial injection, and zero the
-			// live meter. Two atomic ops, off the 90 Hz video path.
-			if srv.MicMuted() {
-				srv.SetMicRMS(0)
-				return
-			}
-			// Live RMS level (0..1) for the dashboard meter: one pass over the
-			// decoded mono PCM16 block, no allocation.
-			if n > 0 {
-				srv.SetMicRMS(transport.PCM16RMS(mono[:n]))
-			}
-			// --mic-out sink is written BEFORE any --url/spatial/audio early
-			// return so host-side capture never depends on speaker routing.
-			// The timeline fills RTP gaps (lost packets and the muted
-			// periods dropped above) with silence in regular files, so
-			// the recording stays in real time; muted samples never
-			// reach it because the mute gate returns first.
-			if micTimeline != nil && n > 0 {
-				if _, werr := micTimeline.Write(hdr.Seq, hdr.RTPTs, mono[:n]); werr != nil {
-					logger.Warn("mic-out write failed", "err", werr)
-				}
-			}
-			if !*enableAudio {
-				return
-			}
-			if bridge != nil {
-				bridge.PushMicAudio(hdr.RTPTs, hdr.Codec, hdr.Flags, hdr.SamplesPerCh, payload)
-				return
-			}
-			if spatialAudio != nil && n > 0 {
-				spatialAudio.PushMicSamples(mono[:n])
-			}
-		},
+		OnMicAudio:              s.onMicAudio,
 	})
 	if err != nil {
 		return err
 	}
+	s.srv = srv
 
 	if err = srv.Start(ctx); err != nil {
 		return err
 	}
 
+	if err = s.startRenderer(ctx, &liveEnc, s.certFile); err != nil {
+		return err
+	}
+	if s.sysAudioTap != nil {
+		go runSystemAudioLoop(ctx, srv, s.sysAudioTap)
+	}
+	if err = s.startTraceReplay(ctx); err != nil {
+		return err
+	}
+	s.printBanner()
+
+	<-ctx.Done()
+	fmt.Fprintln(os.Stderr, "\nshutting down...")
+	shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return srv.Shutdown(shutCtx)
+}
+
+// onMicAudio handles one Quest 3 microphone packet.
+func (s *serveSession) onMicAudio(hdr transport.AudioHeader, payload []byte) {
+	var mono [960]int16
+	n := decodeMicMono(mono[:], hdr.Codec, payload)
+	// Clinician mute gate: drop the samples BEFORE the --mic-out
+	// sink write and BEFORE bridge/spatial injection, and zero the
+	// live meter. Two atomic ops, off the 90 Hz video path.
+	if s.srv.MicMuted() {
+		s.srv.SetMicRMS(0)
+		return
+	}
+	// Live RMS level (0..1) for the dashboard meter: one pass over the
+	// decoded mono PCM16 block, no allocation.
+	if n > 0 {
+		s.srv.SetMicRMS(transport.PCM16RMS(mono[:n]))
+	}
+	// --mic-out sink is written BEFORE any --url/spatial/audio early
+	// return so host-side capture never depends on speaker routing.
+	// The timeline fills RTP gaps (lost packets and the muted
+	// periods dropped above) with silence in regular files, so
+	// the recording stays in real time; muted samples never
+	// reach it because the mute gate returns first.
+	if s.micTimeline != nil && n > 0 {
+		if _, werr := s.micTimeline.Write(hdr.Seq, hdr.RTPTs, mono[:n]); werr != nil {
+			s.logger.Warn("mic-out write failed", "err", werr)
+		}
+	}
+	if !*s.enableAudio {
+		return
+	}
+	if s.bridge != nil {
+		s.bridge.PushMicAudio(hdr.RTPTs, hdr.Codec, hdr.Flags, hdr.SamplesPerCh, payload)
+		return
+	}
+	if s.spatialAudio != nil && n > 0 {
+		s.spatialAudio.PushMicSamples(mono[:n])
+	}
+}
+
+// Decode once to mono int16 (zero-CGO): u-law via the transport
+// tables, PCM16 straight from little-endian bytes. Opus passes
+// through undecoded (only the --url bridge can consume it).
+func decodeMicMono(mono []int16, codec uint8, payload []byte) int {
+	n := 0
+	switch codec {
+	case transport.AudioCodecMuLaw:
+		n = transport.DecodeMuLawStereo(mono, payload)
+	case transport.AudioCodecPCM16:
+		n = len(payload) / 2
+		if n > len(mono) {
+			n = len(mono)
+		}
+		for i := 0; i < n; i++ {
+			mono[i] = int16(binary.LittleEndian.Uint16(payload[i*2 : i*2+2]))
+		}
+	}
+	return n
+}
+
+// startRenderer starts the source of video frames: the URL bridge or the native encoder.
+func (s *serveSession) startRenderer(ctx context.Context, liveEnc *atomic.Pointer[encoder.Live], certFile *string) error {
+	srv, bridge := s.srv, s.bridge
 	if bridge != nil {
 		_, port, splitErr := net.SplitHostPort(srv.HTTPAddr())
 		if splitErr != nil {
@@ -550,159 +718,187 @@ func runServe(args []string) error {
 			_ = srv.Shutdown(context.Background())
 			return fmt.Errorf("start URL bridge: %w", startErr)
 		}
-		defer func() { _ = bridge.Close() }()
-		go runURLBridgeLoop(ctx, srv, bridge, logger)
-	} else if *testPattern || *scenePath != "" {
-		ecfg := encoder.DefaultConfig()
-		ecfg.Raster = encRaster
-		ecfg.FoveatedEncode = foveatedEncode
-		ecfg.BitrateMbpsPerEye = *bitrate
-		ecfg.EnableLTR = *ltrRecoveryFlag
-		enc, openErr := encoder.OpenLive(ecfg, srv.SendEyeFrame, nil, logger)
-		if openErr != nil {
-			_ = srv.Shutdown(context.Background())
-			return fmt.Errorf("open VideoToolbox encoder: %w", openErr)
-		}
-		liveEnc.Store(enc)
-		defer func() { _ = enc.Close() }()
-		logEncoderStartupReport(logger, enc.StartupReport())
-
-		useScene := false
-		if *scenePath != "" {
-			if loadErr := enc.LoadSceneWithOptions(*scenePath, sceneOpts); loadErr != nil {
-				_ = srv.Shutdown(context.Background())
-				return fmt.Errorf("load Metal PBR scene: %w", loadErr)
-			}
-			useScene = true
-		}
-
-		loopCtx, stopLoop := context.WithCancel(ctx)
-		loopDone := make(chan struct{})
-		go func() {
-			defer close(loopDone)
-			frameLoop(loopCtx, srv, enc, useScene, logger)
-		}()
-		// Runs before the deferred enc.Close, on every return path.
-		defer func() {
-			stopLoop()
-			<-loopDone
-		}()
-		if spatialAudio != nil {
-			go runSpatialAudioLoop(ctx, srv, spatialAudio)
-		}
+		s.cleanup.add(func() { _ = bridge.Close() })
+		go runURLBridgeLoop(ctx, srv, bridge, s.logger)
+	} else if *s.testPattern || *s.scenePath != "" {
+		return s.startNativeRenderer(ctx, liveEnc)
 	}
-	if sysAudioTap != nil {
-		go runSystemAudioLoop(ctx, srv, sysAudioTap)
+	return nil
+}
+
+func (s *serveSession) startNativeRenderer(ctx context.Context, liveEnc *atomic.Pointer[encoder.Live]) error {
+	ecfg := encoder.DefaultConfig()
+	ecfg.Raster = s.encRaster
+	ecfg.FoveatedEncode = s.foveatedEncode
+	ecfg.BitrateMbpsPerEye = *s.bitrate
+	ecfg.EnableLTR = *s.ltrRecoveryFlag
+	enc, openErr := encoder.OpenLive(ecfg, s.srv.SendEyeFrame, nil, s.logger)
+	if openErr != nil {
+		_ = s.srv.Shutdown(context.Background())
+		return fmt.Errorf("open VideoToolbox encoder: %w", openErr)
 	}
-	if *replayTrace != "" {
-		meta, samples, loadErr := transport.LoadTrace(*replayTrace)
-		if loadErr != nil && errors.Is(loadErr, transport.ErrTraceTruncated) {
-			fmt.Fprintf(os.Stderr, "warning: --replay-trace %s is truncated; recovered %d samples (continuing with incomplete trace)\n", *replayTrace, len(samples))
-		} else if loadErr != nil {
-			_ = srv.Shutdown(context.Background())
-			return fmt.Errorf("load --replay-trace: %w", loadErr)
+	liveEnc.Store(enc)
+	s.cleanup.add(func() { _ = enc.Close() })
+	logEncoderStartupReport(s.logger, enc.StartupReport())
+
+	useScene := false
+	if *s.scenePath != "" {
+		if loadErr := enc.LoadSceneWithOptions(*s.scenePath, s.sceneOpts); loadErr != nil {
+			_ = s.srv.Shutdown(context.Background())
+			return fmt.Errorf("load Metal PBR scene: %w", loadErr)
 		}
-		if len(samples) < 2 {
-			_ = srv.Shutdown(context.Background())
-			return fmt.Errorf("--replay-trace has only %d poses", len(samples))
-		}
-		crossScene := meta.Scene != "" && sceneLabel != "" && filepath.Base(meta.Scene) != filepath.Base(sceneLabel)
-		if crossScene {
-			samples = normalizeTraceForScene(samples, [3]float64{0, 1.6, 0}, 0, 2.4)
-		}
-		go runLiveTraceReplayLoop(ctx, srv, samples)
-		fmt.Printf("  Live Replay Trace: %s (%d poses, crossSceneNormalized=%v)\n", *replayTrace, len(samples), crossScene)
+		useScene = true
 	}
 
+	loopCtx, stopLoop := context.WithCancel(ctx)
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		frameLoop(loopCtx, s.srv, enc, useScene, s.logger)
+	}()
+	// Runs before the deferred enc.Close, on every return path.
+	s.cleanup.add(func() {
+		stopLoop()
+		<-loopDone
+	})
+	if s.spatialAudio != nil {
+		go runSpatialAudioLoop(ctx, s.srv, s.spatialAudio)
+	}
+	return nil
+}
+
+func (s *serveSession) startTraceReplay(ctx context.Context) error {
+	if *s.replayTrace == "" {
+		return nil
+	}
+	meta, samples, loadErr := transport.LoadTrace(*s.replayTrace)
+	if loadErr != nil && errors.Is(loadErr, transport.ErrTraceTruncated) {
+		fmt.Fprintf(os.Stderr, "warning: --replay-trace %s is truncated; recovered %d samples (continuing with incomplete trace)\n", *s.replayTrace, len(samples))
+	} else if loadErr != nil {
+		_ = s.srv.Shutdown(context.Background())
+		return fmt.Errorf("load --replay-trace: %w", loadErr)
+	}
+	if len(samples) < 2 {
+		_ = s.srv.Shutdown(context.Background())
+		return fmt.Errorf("--replay-trace has only %d poses", len(samples))
+	}
+	crossScene := meta.Scene != "" && s.sceneLabel != "" && filepath.Base(meta.Scene) != filepath.Base(s.sceneLabel)
+	if crossScene {
+		samples = normalizeTraceForScene(samples, [3]float64{0, 1.6, 0}, 0, 2.4)
+	}
+	go runLiveTraceReplayLoop(ctx, s.srv, samples)
+	fmt.Printf("  Live Replay Trace: %s (%d poses, crossSceneNormalized=%v)\n", *s.replayTrace, len(samples), crossScene)
+	return nil
+}
+
+func (s *serveSession) printBanner() {
+	s.printEndpoints()
+	s.printAuth()
+	s.printTraceMode()
+	s.printAudio()
+	s.printVideoSource()
+	s.printPairing()
+}
+
+func (s *serveSession) printEndpoints() {
 	viewerScheme := "http"
-	if *certFile != "" {
+	if *s.certFile != "" {
 		viewerScheme = "https"
 	}
 	fmt.Printf("opencloudxr %s listening\n", version)
-	fmt.Printf("  Viewer HTTP:       %s://%s\n", viewerScheme, srv.HTTPAddr())
-	fmt.Printf("  Companion UI:      %s://%s/dashboard\n", viewerScheme, srv.HTTPAddr())
-	fmt.Printf("  WebTransport UDP:  https://%s/q72b\n", srv.WTAddr())
-	if advertiseIP != nil {
-		fmt.Printf("  Advertised IP:     %s (--advertise-ip)\n", advertiseIP.String())
-		fmt.Printf("  Advertised WT:     %s\n", advertisedWebTransportURL(advertiseIP, srv.WTAddr()))
+	fmt.Printf("  Viewer HTTP:       %s://%s\n", viewerScheme, s.srv.HTTPAddr())
+	fmt.Printf("  Companion UI:      %s://%s/dashboard\n", viewerScheme, s.srv.HTTPAddr())
+	fmt.Printf("  WebTransport UDP:  https://%s/q72b\n", s.srv.WTAddr())
+	if s.advertiseIP != nil {
+		fmt.Printf("  Advertised IP:     %s (--advertise-ip)\n", s.advertiseIP.String())
+		fmt.Printf("  Advertised WT:     %s\n", advertisedWebTransportURL(s.advertiseIP, s.srv.WTAddr()))
 	}
-	if *certFile != "" {
+	if *s.certFile != "" {
 		fmt.Printf("  TLS:               CA-signed certificate (--cert/--key, HTTPS + WebTransport, no pinning)\n")
 	} else {
-		fmt.Printf("  Cert SHA-256 pin:  %s\n", srv.CertFingerprint())
+		fmt.Printf("  Cert SHA-256 pin:  %s\n", s.srv.CertFingerprint())
 	}
-	if sessionToken != "" {
+}
+
+func (s *serveSession) printAuth() {
+	if s.sessionToken != "" {
 		// Never print the raw token; authSource is only a label.
 		carriers := "X-OpenCloudXR-Token header / Bearer"
-		if !redactPairingToken {
+		if !s.redactPairingToken {
 			carriers += " / ?token="
 		}
-		fmt.Printf("  Auth:              token required (source: %s; %s)\n", authSource, carriers)
+		fmt.Printf("  Auth:              token required (source: %s; %s)\n", s.authSource, carriers)
 	}
-	if metricsToken != "" {
+	if s.metricsToken != "" {
 		fmt.Printf("  Metrics Auth:      separate read-only token required for /api/metrics\n")
 	}
-	fmt.Printf("  Foveation mode:    %s\n", fovMode)
+}
+
+func (s *serveSession) printTraceMode() {
+	fmt.Printf("  Foveation mode:    %s\n", s.fovMode)
 	switch {
-	case *noTrace:
+	case *s.noTrace:
 		fmt.Printf("  Motion Trace:      disabled (--no-trace; no flight recorder, no pose logging)\n")
-	case *recordTrace != "":
-		fmt.Printf("  Motion Trace:      recording 90 Hz 6-DoF poses -> %s\n", *recordTrace)
+	case *s.recordTrace != "":
+		fmt.Printf("  Motion Trace:      recording 90 Hz 6-DoF poses -> %s\n", *s.recordTrace)
 	default:
 		fmt.Printf("  Motion Trace:      3-min rolling flight recorder active (POST /api/trace/save)\n")
 	}
-	if audioChoice.banner != "" {
-		if strings.HasPrefix(audioChoice.source, "spatial") {
-			fmt.Printf("  %s (loopback=%v)\n", audioChoice.banner, *audioLoopback)
+}
+
+func (s *serveSession) printAudio() {
+	if s.audioChoice.banner != "" {
+		if strings.HasPrefix(s.audioChoice.source, "spatial") {
+			fmt.Printf("  %s (loopback=%v)\n", s.audioChoice.banner, *s.audioLoopback)
 		} else {
-			fmt.Printf("  %s\n", audioChoice.banner)
+			fmt.Printf("  %s\n", s.audioChoice.banner)
 		}
 	}
 
-	if micSink != nil {
+	if s.micSink != nil {
 		kind := "raw PCM16LE"
-		if micSink.IsWAV() {
+		if s.micSink.IsWAV() {
 			kind = "RIFF/WAVE"
 		}
-		dest := *micOut
-		if *noTrace {
+		dest := *s.micOut
+		if *s.noTrace {
 			// --no-trace: never print the capture path (may embed a site,
 			// patient id, or mount name) to stdout.
 			dest = "(redacted by --no-trace)"
 		}
 		fmt.Printf("  Mic Output:        48 kHz mono %s -> %s\n", kind, dest)
 	}
-	if *enableAudio || micSink != nil {
-		fmt.Printf("  Preferred Mic:     %s (Q72M uplink)\n", preferredMicCodec)
+	if *s.enableAudio || s.micSink != nil {
+		fmt.Printf("  Preferred Mic:     %s (Q72M uplink)\n", s.preferredMicCodec)
 	}
+}
+
+func (s *serveSession) printVideoSource() {
 	switch {
-	case bridge != nil:
-		fmt.Printf("  External WebXR:    %s (render %dx%d encode %dx%d/eye @ 90 Hz, %d Mbps/eye via host GPU)\n", *targetURL, renderW, renderH, encW, encH, *bitrate)
-		if assetCache != nil {
-			fmt.Printf("  Asset cache:       %s (%d MiB cap, %d assets cached)\n", assetCache.Dir(), assetCache.MaxBytes()>>20, assetCache.Len())
+	case s.bridge != nil:
+		fmt.Printf("  External WebXR:    %s (render %dx%d encode %dx%d/eye @ 90 Hz, %d Mbps/eye via host GPU)\n", *s.targetURL, s.renderW, s.renderH, s.encW, s.encH, *s.bitrate)
+		if s.assetCache != nil {
+			fmt.Printf("  Asset cache:       %s (%d MiB cap, %d assets cached)\n", s.assetCache.Dir(), s.assetCache.MaxBytes()>>20, s.assetCache.Len())
 		}
-	case *scenePath != "":
-		fmt.Printf("  VideoToolbox:      Metal 4x MSAA HDR PBR scene (%s) render %dx%d encode %dx%d @ 90 Hz (%d Mbps/eye)\n", *scenePath, renderW, renderH, encW, encH, *bitrate)
-		if sceneOpts.LODErrorPx > 0 {
-			fmt.Printf("  Geometry LOD:      up to %g px error\n", sceneOpts.LODErrorPx)
+	case *s.scenePath != "":
+		fmt.Printf("  VideoToolbox:      Metal 4x MSAA HDR PBR scene (%s) render %dx%d encode %dx%d @ 90 Hz (%d Mbps/eye)\n", *s.scenePath, s.renderW, s.renderH, s.encW, s.encH, *s.bitrate)
+		if s.sceneOpts.LODErrorPx > 0 {
+			fmt.Printf("  Geometry LOD:      up to %g px error\n", s.sceneOpts.LODErrorPx)
 		}
-	case *testPattern:
-		fmt.Printf("  VideoToolbox:      live 6-DoF 3D Metal stereo demo %dx%d @ 90 Hz (%d Mbps/eye)\n", encW, encH, *bitrate)
+	case *s.testPattern:
+		fmt.Printf("  VideoToolbox:      live 6-DoF 3D Metal stereo demo %dx%d @ 90 Hz (%d Mbps/eye)\n", s.encW, s.encH, *s.bitrate)
 	}
+}
+
+func (s *serveSession) printPairing() {
 	fmt.Println("\nOpen on Meta Quest Browser (no ADB required):")
-	for _, u := range prioritizedPairingURLs(srv.PairingURLs(), advertiseIP) {
+	for _, u := range prioritizedPairingURLs(s.srv.PairingURLs(), s.advertiseIP) {
 		fmt.Printf("  %s\n", u)
 	}
-	if note := pairingAuthNote(sessionOrigin, *noTrace); note != "" && sessionToken != "" {
+	if note := pairingAuthNote(s.sessionOrigin, *s.noTrace); note != "" && s.sessionToken != "" {
 		fmt.Printf("  %s\n", note)
 	}
 	fmt.Println("\nPress Ctrl-C to stop.")
-
-	<-ctx.Done()
-	fmt.Fprintln(os.Stderr, "\nshutting down...")
-	shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	return srv.Shutdown(shutCtx)
 }
 
 // rendererLink logs when the --url page stops or resumes taking poses. It says
