@@ -19,6 +19,7 @@ All notable changes to `opencloudxr` are documented here. The format follows
 - The scripted demo patient defers chart vitals questions to the nurse.
 - Cancel hand input when tracking loses all poses, preventing unintended clicks and floor-origin aim beams.
 - Preserve bedside monitor actor dialogue containing words such as listening, hearing and responding.
+- Phase gestures return to idle after two seconds without interrupting thinking or speech.
 
 - The demo nurse accepts ECG orders and says no result is available until there is one.
 

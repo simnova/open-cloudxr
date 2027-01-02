@@ -986,9 +986,12 @@ export function applyAdvance(holder) {
   const idx = PHASES.indexOf(state.examPhase);
   const next = PHASES[(idx + 1 + PHASES.length) % PHASES.length];
   state.examPhase = next;
+  const actor = state.activeActor === "nurse" ? "nurse" : "patient";
+  if (state[actor + "State"] !== "idle") return next;
   state.currentAnim = PHASE_ANIMS[next];
   if (state.activeActor === "nurse") state.nurseAnim = PHASE_ANIMS[next];
   else state.patientAnim = PHASE_ANIMS[next];
+  scheduleRevert(holder, 2000, actor);
   return next;
 }
 
