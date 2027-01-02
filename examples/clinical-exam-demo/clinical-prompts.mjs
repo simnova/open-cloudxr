@@ -24,6 +24,17 @@ export function isRadiationQuestion(text) {
   return RADIATION_RES.some((re) => re.test(String(text ?? "")));
 }
 
+// Ignore the equipment name when looking for symptoms near a limb.
+export function isRadiationSymptomQuestion(text) {
+  const t = String(text ?? "").replace(/blood\s+pressure/gi, "blood-pressure");
+  const symptom = "(?:pain|ache\\w*|hurt\\w*|numb\\w*|tingl\\w*|pressure)";
+  const part = "(?:arm|neck|shoulder)";
+  const near = new RegExp(`\\b${symptom}\\b[^?.;!]{0,40}\\b${part}\\b|\\b${part}\\b[^?.;!]{0,40}\\b${symptom}\\b`, "i");
+  return isRadiationQuestion(text) || near.test(t.replace(/blood-pressure/gi, "BP"));
+}
+const RADIATION_TOPIC_RE = { test: isRadiationSymptomQuestion };
+const EXAM_CONSENT_RE = /\b(?:cuff|examine|put a hand|touch|palpate)\b/i;
+
 // Clinical case prompts and prompt-building helpers for llm-actor.mjs:
 // system/fast prompts, topic scopes, and chat-message construction for
 // the Robert Hayes / Maria Alvarez exam case. llm-actor.mjs re-exports
@@ -247,7 +258,8 @@ const TOPIC_SCOPES = [
   { re: /(smok\w*|tobacco|cigarette|vape|nausea|vomit\w*|dizz\w*|faint\w*|syncope|diabete\w*|family history|surger\w*|procedure|aspirin|nitro\w*|ibuprofen|tylenol|alcohol|caffeine)/i, scope: "The examinee asks about history you do not have. Do NOT invent yes or no and do NOT repeat the symptom as your own claim. Use the exact deferral: patient says I do not have that information; nurse says I do not have that information, he can describe it best. Do not add other facts." },
   { re: /(how long|since when|when did|started|onset|yesterday|duration|how old|\bage\b)/i, scope: "The examinee is asking about onset/timing (and possibly age). State only when it started (yesterday afternoon) and the patient's age/sex (58-year-old male) if asked. If the question also suggests improvement or a wrong start time, start with No and say it is still here, unchanged. Never use better, worse, gone, improved, or all day. Do not volunteer radiation, sweating, severity numbers, triggers, breathing, medications, allergies, vitals, or test results." },
   { re: /\b(?:raise|lift|shrug|lean\s+forward|turn\s+your\s+head|wave)\b/i, scope: "The examinee is asking you to perform a brief physical exam movement. Comply politely in one short first-person sentence (for example, Okay, I'll lift it up now.). Do not volunteer symptoms, radiation, vitals, or test results." },
-  { re: /(radiat\w*|spread\w*|jaw|neck|\barm\b|shoulder)/i, scope: "The examinee is asking about radiation/spread of the discomfort. Answer only about where it goes (left jaw) if directly asked. Do not volunteer sweating, severity numbers, medications, allergies, vitals, or test results." },
+  { re: EXAM_CONSENT_RE, scope: "Agree briefly to the examination in first person. Volunteer no symptoms or other findings." },
+  { re: RADIATION_TOPIC_RE, scope: "The examinee is asking about radiation/spread of the discomfort. Answer only about where it goes (left jaw) if directly asked. Do not volunteer sweating, severity numbers, medications, allergies, vitals, or test results." },
   { re: /(sweat\w*|diaphoresis|clammy|perspir\w*)/i, scope: "The examinee is asking about sweating. Confirm it briefly in lay words. Do not volunteer other symptoms, medications, allergies, vitals, or test results." },
   { re: /(how (bad|much|severe)|scale|out of (ten|10)|severity|rate .* pain|6\s*(of|out of|\/)\s*10)/i, scope: "The examinee is asking about severity. State only the severity (6 out of 10). Do not volunteer other symptoms, medications, allergies, vitals, or test results." },
   { re: /(exert\w*|exercise|worse when|trigger|effort|walk\w*|stairs|activity)/i, scope: "The examinee is asking about triggers. State only that it is worse on exertion. Do not volunteer other symptoms, medications, allergies, vitals, or test results." },
@@ -663,7 +675,8 @@ const FAST_TOPIC_SCOPES = [
   { re: /(meds|medications?|medicine|pills?|tablets?|prescription|drugs?|take any|taking|lisinopril)/i, scope: "Meds only in first person: I take lisinopril for blood pressure. Mention nothing else." },
   { re: /(how long|since when|when did|started|onset|yesterday|duration)/i, scope: "Onset only in first person: I've had this pressure since yesterday afternoon. Mention nothing else." },
   { re: /\b(?:raise|lift|shrug|lean\s+forward|turn\s+your\s+head|wave)\b/i, scope: "Comply briefly in first person: Sure, I'll raise it up now. Mention no symptoms, radiation, timing, or triggers." },
-  { re: /(radiat\w*|spread\w*|jaw|neck|\barm\b|shoulder)/i, scope: "Radiation only in first person: it goes to my left jaw. Mention nothing else." },
+  { re: EXAM_CONSENT_RE, scope: "Agree briefly to the examination in first person. Volunteer no symptoms or other findings." },
+  { re: RADIATION_TOPIC_RE, scope: "Radiation only in first person: it goes to my left jaw. Mention nothing else." },
   { re: /(sweat\w*|diaphoresis|clammy|perspir\w*)/i, scope: "Confirm sweating in first person: I've been sweating with it. Mention nothing else." },
   { re: /(how (bad|much|severe)|scale|out of (ten|10)|severity|rate .* pain|6\s*(of|out of|\/)\s*10)/i, scope: "Severity only in first person: I'd say it's about six out of ten. Mention nothing else." },
   { re: /(exert\w*|exercise|worse when|trigger|effort|walk\w*|stairs|activity)/i, scope: "Trigger only in first person: walking makes it worse. Mention nothing else." },

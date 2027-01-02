@@ -54,6 +54,7 @@ import {
   normalizeHistory,
   bloodPressureHistory,
   isRadiationQuestion,
+  isRadiationSymptomQuestion,
 } from "./clinical-prompts.mjs";
 import { trimEndChars } from "./trim-chars.mjs";
 
@@ -762,7 +763,7 @@ export function validateActorOutput(routed, text, questionText = "", history = [
     // Radiation/spread ask must name the left jaw: a chief-complaint-only
     // repeat ("still pressure since yesterday") omits the asked fact.
     // Bare "spread anywhere" counts as radiation (fixed TOPIC regex).
-    if (/(radiat\w*|spread\w*|jaw|neck|\barm\b|shoulder)/i.test(q) && !/\b(?:raise|lift|shrug|wave)\b/i.test(q)) {
+    if (isRadiationSymptomQuestion(q) && !/\b(?:raise|lift|shrug|wave)\b/i.test(q)) {
       if (!/\bjaw\b/i.test(t)) return { ok: false, reason: "patient-radiation-omission" };
     }
     // Allergy ask must state the charted penicillin rash: "no allergies"
