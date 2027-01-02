@@ -9,7 +9,8 @@ export function bloodPressureHistory(text) {
   const t = String(text ?? "");
   if (!HYPERTENSION_RE.test(t) && !/blood pressure/i.test(t)) return null;
   if (/family|runs? in|at home/i.test(t)) return "I do not have that information.";
-  if (/\btake\b.*\b(?:for\s+)?(?:your\s+)?blood pressure\b|\bblood pressure\s+(?:usually\s+)?high\b/i.test(t)) return "I take lisinopril.";
+  // "Can I take your blood pressure?" asks for a reading, so "for" is required.
+  if (/\btake\b[^.?!]{0,40}\bfor\s+(?:your\s+|high\s+)?blood pressure\b|\bblood pressure\s+usually\s+high\b/i.test(t)) return "I take lisinopril.";
   if (HYPERTENSION_RE.test(t) && !BP_READING_OR_MEDS_RE.test(t)) return "Yes, I take lisinopril for blood pressure.";
   return null;
 }
@@ -27,13 +28,18 @@ export function isRadiationQuestion(text) {
 // Ignore the equipment name when looking for symptoms near a limb.
 export function isRadiationSymptomQuestion(text) {
   const t = String(text ?? "").replace(/blood\s+pressure/gi, "blood-pressure");
-  const symptom = "(?:pain|ache\\w*|hurt\\w*|numb\\w*|tingl\\w*|pressure)";
-  const part = "(?:arm|neck|shoulder)";
+  const symptom = "(?:pain\\w*|ach\\w*|hurt\\w*|numb\\w*|tingl\\w*|weak\\w*|feel\\w*|pressure)";
+  const part = "(?:arm|neck|shoulder)s?";
   const near = new RegExp(`\\b${symptom}\\b[^?.;!]{0,40}\\b${part}\\b|\\b${part}\\b[^?.;!]{0,40}\\b${symptom}\\b`, "i");
-  return isRadiationQuestion(text) || near.test(t.replace(/blood-pressure/gi, "BP"));
+  return isRadiationQuestion(text) || (!isExamConsentQuestion(text) && near.test(t.replace(/blood-pressure/gi, "BP")));
 }
 const RADIATION_TOPIC_RE = { test: isRadiationSymptomQuestion };
-const EXAM_CONSENT_RE = /\b(?:cuff|examine|put a hand|touch|palpate)\b/i;
+// Asking whether an examined place hurts is a symptom question, not consent.
+export function isExamConsentQuestion(text) {
+  const t = String(text ?? "");
+  return /\b(?:cuff|examine|put a hand|touch|palpate)\b/i.test(t) && !/\b(?:hurt\w*|pain\w*|tender\w*|sore\w*)\b/i.test(t);
+}
+const EXAM_CONSENT_RE = { test: isExamConsentQuestion };
 
 // Clinical case prompts and prompt-building helpers for llm-actor.mjs:
 // system/fast prompts, topic scopes, and chat-message construction for
@@ -307,10 +313,12 @@ export function isLocationSeverityQuestion(text) {
   return /how\s+that\s+is\b.{0,12}\b(the\s+)?(pressure|pain|hurts?|ache|sore|tightness|discomfort|chest)\b/i.test(symptom);
 }
 
+// What makes the pain worse. "Is it getting worse?" asks about its course, and
+// breathing and allergies have their own answers.
 export function asksAggravatingFactor(text) {
   const t = String(text ?? "");
-  return !isPainWithMovementQuestion(t) &&
-    /\b(?:worse|aggravat\w*|trigger\w*|bring\w* (?:it|the pain|the pressure) on)\b/i.test(t);
+  return !isPainWithMovementQuestion(t) && !/breath|allerg/i.test(t) &&
+    /\bma(?:k|d)\w*\b[^.?!]{0,30}\bworse\b|\bworse\s+(?:when|with|on|if)\b|\b(?:aggravat|trigger)\w*|\b(?:bring\w*|brought) (?:it|the pain|the pressure) on\b/i.test(t);
 }
 
 export function questionScopeFor(text) {

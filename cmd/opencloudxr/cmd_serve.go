@@ -1291,14 +1291,3 @@ func chooseServeAudio(enabled, urlMode, systemAudio, tapAvailable bool) serveAud
 	}
 	return serveAudioChoice{source: "spatial", banner: "Spatial Audio:     48 kHz bidirectional Q72A/Q72M"}
 }
-
-func hostBridgeURL(httpAddr, bridgeAddr string) string {
-	if bridgeAddr != "" {
-		return "ws://" + bridgeAddr + "/api/url-bridge"
-	}
-	_, port, err := net.SplitHostPort(httpAddr)
-	if err != nil {
-		port = "8080"
-	}
-	return fmt.Sprintf("ws://127.0.0.1:%s/api/url-bridge", port)
-}

@@ -1,5 +1,4 @@
-import { isRadiationQuestion } from "./clinical-prompts.mjs";
-import { asksAggravatingFactor } from "./clinical-prompts.mjs";
+import { asksAggravatingFactor, isRadiationQuestion } from "./clinical-prompts.mjs";
 // Reproducible clinical-scenario progress/dossier helper for the
 // clinical-exam demo. Pure function over the bounded exam-holder history
 // ([{ actor: 'patient'|'nurse', question, answer }]) used by the server/room
@@ -414,7 +413,7 @@ export function caseProgress(turns) {
       const bits = [];
       bits.push(/tightness/i.test(chestText) && !/pressure/i.test(chestText) ? "Tightness" : "Pressure");
       if (/6\s*(of|out of|\/)\s*10/i.test(chestText)) bits.push("6/10");
-      if (/exertion|worse on exertion|worse when|walk\w*.*worse|worse.*walk/i.test(chestText)) bits.push("exertional");
+      if (/exertion|worse when/i.test(chestText) || (/walk/i.test(chestText) && /worse/i.test(chestText))) bits.push("exertional");
       chest = bits.join(" ");
     }
 

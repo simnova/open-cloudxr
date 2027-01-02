@@ -356,11 +356,13 @@ func (b *Bridge) UpdateOperatorBitrate(bpsPerEye uint32) bool {
 	return b.sendControl(0, ctrlFlagBitrate|ctrlFlagOperator, bpsPerEye, 0)
 }
 
+// 0x05 flags (byte 3). Bit 2 gates byte 14 so a legacy packet (byte 14 left 0)
+// cannot disable Auto-DRS. Bit 3 marks the bitrate as an operator's choice.
 const (
-	ctrlFlagOperator = 1 << 3
 	ctrlFlagBitrate  = 1 << 0
 	ctrlFlagScale    = 1 << 1
 	ctrlFlagAuto     = 1 << 2
+	ctrlFlagOperator = 1 << 3
 
 	// Byte 14 Auto-DRS mode.
 	AutoDRSOff    uint8 = 0
