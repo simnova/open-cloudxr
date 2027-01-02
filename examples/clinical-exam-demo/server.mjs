@@ -21,7 +21,8 @@ import { Server, Room } from "@colyseus/core";
 import { WebSocketTransport } from "@colyseus/ws-transport";
 import { Schema, type, ArraySchema } from "@colyseus/schema";
 import { caseProgress } from "./case-progress.mjs";
-import { respond } from "./responder.mjs";
+import { affectForReply, loadCaseAffect } from "./case-affect.mjs";
+import { DEFAULT_SCRIPT, respond } from "./responder.mjs";
 import { replyWithFallback, routeActor } from "./llm-actor.mjs";
 import { normalizeGazeActor } from "./gaze.mjs";
 import { textToVisemes, normalizeExternalVisemes } from "./visemes.mjs";
@@ -40,6 +41,8 @@ export const PHASE_ANIMS = {
 export const ANIM_NAMES = ["idle", "breathe", "nod", "cough", "point_chest", "wave"];
 const MAX_TRANSCRIPT = 200;
 const THINKING_MS = 200;
+// A mistake in the case file stops the server here, not during an encounter.
+const CASE_AFFECT = loadCaseAffect(DEFAULT_SCRIPT.affect);
 
 // Bounded per-holder conversation history passed into replyWithFallback as
 // history: [{ actor, question, answer }]. Role-safe (actor is always
@@ -115,6 +118,8 @@ export class ExamState extends Schema {
     this.motionVersion = 0;
     this.motionActor = "";
     this.encounterId = "";
+    setAffect(this, "patient", CASE_AFFECT.patient.baseline);
+    setAffect(this, "nurse", CASE_AFFECT.nurse.baseline);
   }
 }
 type("string")(ExamState.prototype, "examPhase");
@@ -148,6 +153,17 @@ type("number")(ExamState.prototype, "motionVersion");
 type("string")(ExamState.prototype, "motionActor");
 // Changes only on an operator reset, so a page can stop the old playback.
 type("string")(ExamState.prototype, "encounterId");
+// Facial cue per actor: the case's baseline, or the cue for the line being
+// spoken. Names and 0..1 levels come from public/actor-affect.mjs.
+type("string")(ExamState.prototype, "patientAffect");
+type("number")(ExamState.prototype, "patientAffectLevel");
+type("string")(ExamState.prototype, "nurseAffect");
+type("number")(ExamState.prototype, "nurseAffectLevel");
+
+function setAffect(state, actor, { cue, intensity }) {
+  state[`${actor}Affect`] = cue;
+  state[`${actor}AffectLevel`] = intensity;
+}
 
 // ---------------------------------------------------------------- WAV utils
 
@@ -359,7 +375,8 @@ export function resetEncounter(holder) {
   for (const key of [
     "examPhase", "chartVitals", "ecgRequested", "activeLine", "activeActor",
     "actorState", "currentAnim", "patientState", "patientAnim", "nurseState",
-    "nurseAnim", "motionActor",
+    "nurseAnim", "motionActor", "patientAffect", "patientAffectLevel",
+    "nurseAffect", "nurseAffectLevel",
   ]) state[key] = fresh[key];
   setReplySource(holder, "");
   setLastLlmStats(state, { provider: "", model: "", ttftMs: 0, tokPerSec: 0 });
@@ -652,6 +669,7 @@ function setActorThinking(holder, actor) {
   }
   state.activeActor = a;
   state.actorState = "thinking";
+  setAffect(state, a, CASE_AFFECT[a].baseline);
   // The previous speaking animation must not stay stuck while thinking.
   state.currentAnim = ACTOR_IDLE_ANIM[a];
   if (a === "patient") {
@@ -675,6 +693,7 @@ function scheduleRevert(holder, durationMs, actor = "patient") {
     // the stale revert must not change its state or actorState.
     const perActorState = a === "patient" ? state.patientState : state.nurseState;
     if (perActorState === "thinking") return;
+    setAffect(state, a, CASE_AFFECT[a].baseline);
     if (a === "patient") {
       state.patientState = "idle";
       state.patientAnim = ACTOR_IDLE_ANIM.patient;
@@ -712,6 +731,9 @@ function speakLine(holder, text, anim, durationMs, actor = "patient") {
     state.nurseAnim = cleanAnim;
     state.patientState = "idle";
     state.patientAnim = ACTOR_IDLE_ANIM.patient;
+  }
+  for (const who of ["patient", "nurse"]) {
+    setAffect(state, who, who === a ? affectForReply(CASE_AFFECT, a, text) : CASE_AFFECT[who].baseline);
   }
   scheduleRevert(holder, durationMs, a);
 }
@@ -988,6 +1010,8 @@ export function applyAdvance(holder) {
   state.examPhase = next;
   const actor = state.activeActor === "nurse" ? "nurse" : "patient";
   if (state[actor + "State"] !== "idle") return next;
+  // Nor may the gesture take over the timer that ends the other actor's line.
+  if (holder.timer && state[holder.timerActor + "State"] === "speaking") return next;
   state.currentAnim = PHASE_ANIMS[next];
   if (state.activeActor === "nurse") state.nurseAnim = PHASE_ANIMS[next];
   else state.patientAnim = PHASE_ANIMS[next];

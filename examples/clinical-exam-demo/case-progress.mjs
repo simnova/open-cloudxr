@@ -105,7 +105,7 @@ const A_ALLERGY_RE = /penicillin/i;
 // only negates evidence that follows it in the same clause, so "I don't
 // smoke, but I take lisinopril" still counts the meds clause and "No, but
 // I was sweating earlier" still counts sweating.
-const NEGATION_RE =
+export const NEGATION_RE =
   /\b(no|not|never|without|none|nothing|nor|deny|denies|denied|negative for)\b|n[’']t\b/i;
 
 // Statement boundaries: sentence punctuation and contrast words. Negation
@@ -128,7 +128,7 @@ const OWN_STATEMENT_RE =
 // always carries; "not"/"n't"/"never" carry only when an "or"/"nor" shows
 // the clauses are one list, so "I can't sleep, sweating all night" still
 // counts sweating.
-function clausesOf(text) {
+export function clausesOf(text) {
   const out = [];
   for (const statement of String(text).split(STATEMENT_SPLIT_RE)) {
     const clauses = (statement ?? "")

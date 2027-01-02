@@ -645,32 +645,36 @@ test("(actor-anim7) nurse listens with ease, patient holds restrained pain", { s
     for (const bq of allBones(g)) assertUnitQuat(bq.quaternion, "listen-ease");
   }
 
-  // Patient restrained pain over a slow cycle (only where the mesh permits).
+  // The case keeps the patient in pain, so the guarded face holds steady.
+  const pain = { patientAffect: "pain", patientAffectLevel: 0.6 };
+  for (let i = 0; i < 120; i++) frame({ state: pain });
   const mesh = widestMorph(patientGroup);
   const hasBrow = Number.isInteger(mesh.morphTargetDictionary["eyebrows-left-down"]);
   const browVals = [];
   const lidVals = [];
+  const slitVals = [];
   for (let i = 0; i < 420; i++) {
     t += DT;
-    update({ time: t, dt: DT, head: [0, 1.6, 0], activeActor: "", speaking: false, viseme: "sil", amplitude: 0, anim: "idle", state: { voiceStage: "capturing", voiceActor: "patient" } });
+    update({ time: t, dt: DT, head: [0, 1.6, 0], activeActor: "", speaking: false, viseme: "sil", amplitude: 0, anim: "idle", state: { voiceStage: "capturing", voiceActor: "patient", ...pain } });
     if (i % 4 === 0) {
       const m = widestMorph(patientGroup);
       if (hasBrow) browVals.push(morphVal(m, "eyebrows-left-down"));
       lidVals.push(morphVal(m, "eye-left-closure"));
+      slitVals.push(morphVal(m, "eye-left-slit"));
     }
   }
   if (hasBrow) {
     const mean = browVals.reduce((s, v) => s + v, 0) / browVals.length;
     const mx = Math.max(...browVals), mn = Math.min(...browVals);
     assert.ok(mean > 0.15, `patient brow guard must hold, mean=${mean}`);
-    assert.ok(mx - mn > 0.01, `pain must modulate slowly, range=${mx - mn}`);
+    assert.ok(mx - mn < 0.01, `no loop may move a steady pain face, range=${mx - mn}`);
     for (const v of browVals) assert.ok(v >= -0.01 && v <= 1.01, "brow finite");
   }
   const lidMax = Math.max(...lidVals), lidMin = Math.min(...lidVals);
-  const lidMean = lidVals.reduce((s, v) => s + v, 0) / lidVals.length;
+  const slitMean = slitVals.reduce((s, v) => s + v, 0) / slitVals.length;
   assert.ok(lidMax > 0.5, `blink must persist with pain, max=${lidMax}`);
   assert.ok(lidMin < 0.15, `lids must reopen with pain, min=${lidMin}`);
-  assert.ok(lidMean > 0.02, `pain squint keeps lids from slack, mean=${lidMean}`);
+  assert.ok(slitMean > 0.02, `pain squint keeps lids from slack, mean=${slitMean}`);
   // Mouth stays shut while listening despite pain morphs.
   const mCap = widestMorph(patientGroup);
   assert.ok(Math.abs(morphVal(mCap, "viseme_aa")) < 0.04, "aa shut while listening");

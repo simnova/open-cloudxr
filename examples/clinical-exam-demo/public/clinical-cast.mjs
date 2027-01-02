@@ -8,6 +8,7 @@ import {fitWardrobe} from "./clinical-wardrobe.mjs";
 import {poseBody, RECOMMENDED_WRAPPER_Y} from "./clinical-pose.mjs";
 import {buildAnimatedRest} from "./cast-perf.mjs";
 import {IDLE_CLIPS} from "./idle-clips.mjs";
+import {AFFECT_MORPH_NAMES, BREATHLESSNESS, PAIN, affectWeight, bindAffectMorphs, createAffectBlend, stepAffect} from "./actor-affect.mjs";
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
@@ -44,8 +45,6 @@ const NURSE_POS = [0.68, 0, -1.85];
 
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const damp = (cur, target, k, dt) => cur + (target - cur) * (1 - Math.exp(-k * dt));
-const SMILE_NAMES = ["smile-left","smile-right","mouth-smile-left","mouth-smile-right","mouth-corner-up-left","mouth-corner-up-right","cheeks-up-left","cheeks-up-right"];
-const PAIN_NAMES = ["mouth-frown-left","mouth-frown-right","mouth-corner-down-left","mouth-corner-down-right","frown-left","frown-right","chin-tight","lips-tight"];
 function hash1(n) {
   const s = Math.sin(n * 127.1 + 311.7) * 43758.5453;
   return s - Math.floor(s);
@@ -329,13 +328,18 @@ async function loadActor(role, url, pos) {
   const morphSets = [];
   gltf.scene.traverse((o) => {
     if (o.visible && o.isMesh && o.morphTargetDictionary && o.morphTargetInfluences) {
-      morphSets.push({ mesh: o, dict: o.morphTargetDictionary });
+      morphSets.push({ mesh: o, dict: o.morphTargetDictionary, affect: bindAffectMorphs(o.morphTargetDictionary) });
     }
   });
   const hasVisemes = morphSets.some((m) =>
     OVR_CODES.every((c) => OVR_TO_MORPH[c] in m.dict));
   if (!hasVisemes) {
     throw new Error(`clinical-cast: ${role} GLB missing viseme morph targets`);
+  }
+  for (const name of AFFECT_MORPH_NAMES) {
+    if (!morphSets.some((m) => name in m.dict)) {
+      throw new Error(`clinical-cast: ${role} GLB missing expression morph ${name}`);
+    }
   }
 
   const bind = {};
@@ -417,7 +421,7 @@ async function loadActor(role, url, pos) {
     speakClips, speakBoneList, speakClipWeight: 0, speakPoseBlend: 0, allAxisBones,
     gazeYaw: 0, gazePitch: 0, bodyYaw: 0, eyeYaw: 0, eyePitch: 0,
     jaw: 0, blinkT: 1.2 + (isPatient ? 0 : 1.1), blinkDur: 0.13,
-    nodBlend: 0, pointBlend: 0, painBlend: 0.3, breathPhase: isPatient ? 0 : 2.1,
+    nodBlend: 0, pointBlend: 0, affect: createAffectBlend(), breathPhase: isPatient ? 0 : 2.1,
     fidgetSeed: isPatient ? 1.7 : 4.2,  listeningNod: 0,
     attendBlend: 0,
     eyeMid: new THREE.Vector3(), coughPulse: 0, headBias: 0,
@@ -458,51 +462,24 @@ function driveMorphs(actor, dt, isSpeaker, viseme, amplitude, time) {
       const t = isSpeaker && VOWELS.has(viseme) ? amp * .12 : 0;
       inf[mo] += (t - inf[mo]) * k;
     }
-    // Blink lids + restrained affect (same lid value on every body prim).
-    // Patient holds a faint pain squint under the blink so the lids never
-    // look fully slack; capped so the blink min/max tests still pass.
-    const squint = actor.isPatient ? 0.05 + 0.07 * actor.painBlend : 0;
-    const lidEff = clamp(lid + squint * (1 - lid), 0, 1);
     const eL = morphIndex(set, "eye-left-closure");
-    if (eL >= 0) inf[eL] = lidEff;
+    if (eL >= 0) inf[eL] = lid;
     const eR = morphIndex(set, "eye-right-closure");
-    if (eR >= 0) inf[eR] = lidEff;
-    // Restrained affect: patient holds a faint brow-down guard that swells
-    // slowly with painBlend; the speaker lifts the brows with amplitude
-    // (nurse asymmetric for a natural read; patient suppressed by pain).
-    const pain = actor.isPatient ? actor.painBlend : 0;
-    const downBase = actor.isPatient ? 0.22 + 0.08 * pain : 0;
-    const upScale = actor.isPatient ? 1 - 0.3 * pain : 1;
+    if (eR >= 0) inf[eR] = lid;
+    // Expression. A squint gives way to the blink so the lids never overshoot.
+    for (let ai = 0; ai < set.affect.length; ai++) {
+      const morph = set.affect[ai];
+      inf[morph.index] = affectWeight(actor.affect, morph.weights) * (morph.lid ? 1 - lid : 1);
+    }
+    // The speaker lifts the brows with amplitude (nurse asymmetric for a
+    // natural read; patient held down by pain).
+    const upScale = 1 - 0.3 * actor.affect.level[PAIN];
     const upL = isSpeaker ? 0.18 * amp * upScale : 0;
     const upR = isSpeaker ? (actor.isPatient ? 0.18 * amp * upScale : 0.15 * amp + 0.02 * amp * Math.sin(time * 1.7 + actor.fidgetSeed)) : 0;
-    const bL = morphIndex(set, "eyebrows-left-down");
-    if (bL >= 0) inf[bL] += (downBase - inf[bL]) * browK;
-    const bR = morphIndex(set, "eyebrows-right-down");
-    if (bR >= 0) inf[bR] += (downBase - inf[bR]) * browK;
     const uL = morphIndex(set, "eyebrows-left-up");
     if (uL >= 0) inf[uL] += (upL - inf[uL]) * browK;
     const uR = morphIndex(set, "eyebrows-right-up");
     if (uR >= 0) inf[uR] += (upR - inf[uR]) * browK;
-    // Nurse warmth when speaking (only where the mesh carries it).
-    if (!actor.isPatient && isSpeaker) {
-      for (let si = 0; si < SMILE_NAMES.length; si++) {
-        const i = morphIndex(set, SMILE_NAMES[si]);
-        if (i >= 0) inf[i] += (0.06 * amp - inf[i]) * browK;
-      }
-    } else if (!actor.isPatient) {
-      for (let si = 0; si < SMILE_NAMES.length; si++) {
-        const i = morphIndex(set, SMILE_NAMES[si]);
-        if (i >= 0) inf[i] += (0 - inf[i]) * browK;
-      }
-    }
-    // Patient restrained pain around the mouth (only where carried).
-    if (actor.isPatient) {
-      const frownT = 0.04 + 0.08 * pain;
-      for (let pi = 0; pi < PAIN_NAMES.length; pi++) {
-        const i = morphIndex(set, PAIN_NAMES[pi]);
-        if (i >= 0) inf[i] += (frownT - inf[i]) * browK;
-      }
-    }
   }
 }
 
@@ -562,7 +539,10 @@ function gestureStep(actor, dt, time, anim, isSpeaker) {
 
   // Breathing: chest rise/fall. Patient slightly faster/shallower.
   const rate = actor.isPatient ? 1.5 : 1.15;
-  const depth = (anim === "breathe" ? 1.8 : 1) * (actor.isPatient ? .014 : .009);
+  const winded = actor.affect.level[BREATHLESSNESS];
+  const depth = (anim === "breathe" ? 1.8 : 1) * (actor.isPatient ? .014 : .009) * (1 + winded);
+  // Faster breathing adds to the phase, so a changing rate never jumps.
+  actor.breathPhase += dt * winded * rate * .2;
   const br = Math.sin(time * rate * 1.3 + actor.breathPhase * 7);
   const post = (name, ex, ey = 0, ez = 0) => {
     const bone = B[name];
@@ -582,11 +562,8 @@ function gestureStep(actor, dt, time, anim, isSpeaker) {
 
   if (actor.isPatient) {
     // Restrained discomfort: slow weight shift + faint knee bounce + lap
-    // finger fidget; hands stay on the thighs. painBlend tracks a slow
-    // ~27 s ache cycle (damped, deterministic) driving brow/lid/mouth.
-    const painT = 0.5 + 0.5 * Math.sin(time * 0.23 + actor.fidgetSeed * 2);
-    actor.painBlend = damp(actor.painBlend, painT, 1.5, dt);
-    const pain = actor.painBlend;
+    // finger fidget; hands stay on the thighs. Guarding follows the pain cue.
+    const pain = actor.affect.level[PAIN];
     const fid = 0.03 * Math.sin(time * 1.7 + actor.fidgetSeed * 9);
     actor.group.rotation.y = 0.02 * Math.sin(time * 0.45 + actor.fidgetSeed * 3);
     post("upperleg01.L", fid * 0.3);
@@ -685,8 +662,8 @@ export async function createActors(scene) {
   let thinkT0 = -Infinity;
   // Cached pairs: avoids per-frame array literals in the hot update loop.
   const castPair = [
-    { actor: patient, name: "patient", other: nurse },
-    { actor: nurse, name: "nurse", other: patient },
+    { actor: patient, name: "patient", other: nurse, cueKey: "patientAffect", levelKey: "patientAffectLevel" },
+    { actor: nurse, name: "nurse", other: patient, cueKey: "nurseAffect", levelKey: "nurseAffectLevel" },
   ];
   const eyePair = [
     { actor: patient, key: "patient" },
@@ -732,7 +709,8 @@ export async function createActors(scene) {
     }
 
     for (let ci = 0; ci < 2; ci++) {
-      const { actor, name, other } = castPair[ci];
+      const { actor, name, other, cueKey, levelKey } = castPair[ci];
+      stepAffect(actor.affect, st?.[cueKey], st?.[levelKey], dt);
       const isSpeaker = speaking && active2 === name;
       const isListener = speaking && active2 !== "" && active2 !== name;
       // No endless nod loops while the user holds the floor: the single
