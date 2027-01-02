@@ -195,3 +195,6 @@ All notable changes to `opencloudxr` are documented here. The format follows
 - MIT license, Simnova.
 
 - Clinical demo: distinguish blood-pressure medication history and unknown recreational-drug history from readings and medications.
+### Security
+
+- Reject foreign and null browser origins on state-changing viewer APIs even when no token is configured. CLI requests without Origin remain supported. Browser API access through arbitrary DNS hostnames now requires a certificate SAN allowlist entry; localhost, discovered LAN IPs and certificate IP SANs remain supported on the server port. WebTransport open-mode origin behavior is unchanged.
