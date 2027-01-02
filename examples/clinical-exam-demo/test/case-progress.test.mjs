@@ -3,7 +3,7 @@
 // Run: node --test test/case-progress.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { caseProgress } from "../case-progress.mjs";
+import { caseProgress, isEcgOrderRequest } from "../case-progress.mjs";
 
 const FULL_VITALS =
   "Blood pressure 138 over 86, heart rate 92, oxygen 97 percent, temperature 36 point 8 degrees.";
@@ -493,4 +493,26 @@ test("(C36) doubt or a correction about something else keeps the reading", () =>
       answer,
     );
   }
+});
+
+test("ECG history questions never establish an order", () => {
+  for (const question of ["Have you ever had an ECG?", "Have you had an ECG before?", "Have you ever had an EKG done?", "Did you have an ECG last year?"]) {
+    assert.equal(isEcgOrderRequest(question), false, question);
+    const result = caseProgress([{ actor: "nurse", question, answer: "I'll arrange the E C G now." }]);
+    assert.equal(result.ecgRequested, false, question);
+    assert.ok(!result.timeline.some(t => t.label === "ECG"), question);
+  }
+  for (const question of ["Nurse, let us order an ECG", "Can we get an ECG please?", "Can we have an ECG?", "Nurse, do the ECG now please."]) {
+    assert.equal(isEcgOrderRequest(question), true, question);
+    assert.equal(caseProgress([{ actor: "nurse", question, answer: "I'll arrange the E C G now." }]).ecgRequested, true, question);
+  }
+});
+
+test("radiation wording shares the responder question classifier", () => {
+  for (const question of ["Does the pain go anywhere else?", "Does the pain travel anywhere?", "Does the pain move anywhere?", "Does it go anywhere?"]) {
+    const result = caseProgress([{ actor: "patient", question, answer: "It goes to my left jaw." }]);
+    assert.equal(result.timeline.find(t => t.label === "Radiation")?.value, "Left jaw", question);
+    assert.ok(!caseProgress([{ actor: "patient", question, answer: "No, it does not go anywhere." }]).timeline.some(t => t.label === "Radiation"));
+  }
+  assert.ok(!caseProgress([{ actor: "patient", question: "Did you travel anywhere recently?", answer: "It goes to my left jaw." }]).timeline.some(t => t.label === "Radiation"));
 });

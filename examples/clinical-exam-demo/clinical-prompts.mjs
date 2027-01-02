@@ -292,6 +292,12 @@ export function isLocationSeverityQuestion(text) {
   return /how\s+that\s+is\b.{0,12}\b(the\s+)?(pressure|pain|hurts?|ache|sore|tightness|discomfort|chest)\b/i.test(symptom);
 }
 
+export function asksAggravatingFactor(text) {
+  const t = String(text ?? "");
+  return !isPainWithMovementQuestion(t) &&
+    /\b(?:worse|aggravat\w*|trigger\w*|bring\w* (?:it|the pain|the pressure) on)\b/i.test(t);
+}
+
 export function questionScopeFor(text) {
   const t = String(text ?? "");
   // Pain linked to a breath maneuver / movement / position wins over the
@@ -302,6 +308,7 @@ export function questionScopeFor(text) {
   if (isPainWithMovementQuestion(t)) {
     return PAIN_WITH_MOVEMENT_SCOPE;
   }
+  if (asksAggravatingFactor(t)) return "Trigger only: walking makes it worse on exertion. Mention nothing else.";
   if (isLocationSeverityQuestion(t)) {
     return "The examinee is asking both where it hurts and how bad it is. Give BOTH facts in one short first-person sentence in natural words, for example I feel heavy pressure in my chest, about six out of ten. Do not add other details.";
   }
@@ -716,6 +723,7 @@ export function fastScopeForActor(actor, text, history) {
     // with compliance, exertion, or walking breathlessness. Plain
     // instructions carry no pain word and still reach those branches.
     if (isPainWithMovementQuestion(t)) return FAST_PAIN_WITH_MOVEMENT_SCOPE;
+    if (asksAggravatingFactor(t)) return "Trigger only in first person: walking makes it worse on exertion. Mention nothing else.";
     if (asksOnsetAndActivity(t)) return "In first person, one sentence: I've had this pressure since yesterday afternoon and walking makes it worse.";
     if (/sweat|clammy|perspir|damp|diaphor/i.test(t) && /jaw|radiat|spread|travel|go anywhere|move anywhere/i.test(t)) {
       return "Answer both in first person: I've been sweating and it goes to my left jaw. Mention nothing else.";

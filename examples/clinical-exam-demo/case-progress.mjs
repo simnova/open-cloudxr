@@ -1,3 +1,5 @@
+import { isRadiationQuestion } from "./clinical-prompts.mjs";
+import { asksAggravatingFactor } from "./clinical-prompts.mjs";
 // Reproducible clinical-scenario progress/dossier helper for the
 // clinical-exam demo. Pure function over the bounded exam-holder history
 // ([{ actor: 'patient'|'nurse', question, answer }]) used by the server/room
@@ -338,6 +340,7 @@ function vitalsPartsFor(turn) {
 
 export function isEcgOrderRequest(text) {
   return ECG_WORD_RE.test(text) && ECG_ORDER_RE.test(text) &&
+    !/\b(?:have|has)\s+you\s+(?:ever\s+)?had\b|\bdid\s+you\s+have\b/i.test(text) &&
     !ECG_QUESTION_NEG_RE.test(text) && !/\b(did|have|has|was|were|is)\b[^.?!]*\b(order|ordered|ordering)\b/i.test(text);
 }
 
@@ -403,7 +406,7 @@ export function caseProgress(turns) {
             (clause) => A_CHEST_RE.test(clause) && /6\s*(of|out of|\/)\s*10/i.test(clause),
           );
     if (
-      (Q_CHEST_RE.test(question) || Q_BROAD_RE.test(question)) &&
+      (Q_CHEST_RE.test(question) || Q_BROAD_RE.test(question) || asksAggravatingFactor(question)) &&
       chestClauses.length &&
       !A_BP_NUM_RE.test(answer)
     ) {
@@ -411,14 +414,14 @@ export function caseProgress(turns) {
       const bits = [];
       bits.push(/tightness/i.test(chestText) && !/pressure/i.test(chestText) ? "Tightness" : "Pressure");
       if (/6\s*(of|out of|\/)\s*10/i.test(chestText)) bits.push("6/10");
-      if (/exertion|worse on exertion|worse when/i.test(chestText)) bits.push("exertional");
+      if (/exertion|worse on exertion|worse when|walk\w*.*worse|worse.*walk/i.test(chestText)) bits.push("exertional");
       chest = bits.join(" ");
     }
 
     // Radiation: jaw/radiation asked AND stated in a non-negated clause;
     // "without radiation" and "doesn't go to my jaw" excluded.
     const radiationClauses = positiveClauses(answer, A_RADIATE_RE);
-    if (Q_RADIATE_RE.test(question) && radiationClauses.length) {
+    if ((Q_RADIATE_RE.test(question) || isRadiationQuestion(question)) && radiationClauses.length) {
       radiation = /left/i.test(radiationClauses.join(" ")) ? "Left jaw" : "Jaw";
     }
 
