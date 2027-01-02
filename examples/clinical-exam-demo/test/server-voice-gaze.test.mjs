@@ -364,3 +364,28 @@ test("(s10) pushHistory bounds and applyActorReply records turns", async () => {
     restore();
   }
 });
+
+test("static files come only from the public folder", async () => {
+  const app = createExamServer();
+  const port = await app.listen(0);
+  const get = async (target) => {
+    const res = await fetch(`http://127.0.0.1:${port}${target}`);
+    await res.arrayBuffer();
+    return res;
+  };
+  try {
+    const page = await get("/");
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("content-type"), /^text\/html/);
+    assert.equal(page.headers.get("x-content-type-options"), "nosniff");
+    assert.equal((await get("/gaze-send.mjs")).status, 200);
+    assert.equal((await get("/anims/idle.json")).status, 200, "files in subfolders");
+    assert.equal((await get("/%2e%2e%2fserver.mjs")).status, 403);
+    assert.equal((await get("/anims/..%2f..%2fserver.mjs")).status, 403);
+    assert.equal((await get("/server.mjs")).status, 404);
+    assert.equal((await get("/index.html/extra")).status, 404);
+    assert.equal((await get("/anims")).status, 404, "folders are not listed");
+  } finally {
+    await app.close();
+  }
+});

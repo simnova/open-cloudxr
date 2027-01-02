@@ -1,0 +1,50 @@
+[
+  {
+    "rule": "go/TooPermissiveTrustManager",
+    "path": "third_party/quic-go/interop/client/main.go",
+    "code": "InsecureSkipVerify: true,",
+    "reason": "Upstream quic-go interop test client, which connects to test servers with throwaway certificates. It is not part of any opencloudxr build."
+  },
+  {
+    "rule": "javascript/HttpToHttps",
+    "path": "examples/clinical-exam-demo/server.mjs",
+    "code": "const httpServer = createServer();",
+    "reason": "Development server that listens only on 127.0.0.1, where traffic never leaves the machine."
+  },
+  {
+    "rule": "javascript/HttpToHttps",
+    "path": "examples/scenes-server.mjs",
+    "code": "const server = http.createServer((req, res) => {",
+    "reason": "Development server that listens only on 127.0.0.1, where traffic never leaves the machine."
+  },
+  {
+    "rule": "javascript/IndirectCommandInjection",
+    "path": "examples/clinical-exam-demo/prepare-strands.mjs",
+    "code": "execFileSync(path.join(root, 'node_modules/.bin/esbuild'), [",
+    "reason": "Developer tool run by hand. It runs esbuild from the OpenClinXR checkout its user names, without a shell."
+  },
+  {
+    "rule": "javascript/NoRateLimitingForExpensiveWebOperation",
+    "path": "examples/clinical-exam-demo/server.mjs",
+    "code": "async function serveStatic(req, res, pathname) {",
+    "reason": "Demo server for one learner that listens only on 127.0.0.1, so no other machine can flood it."
+  },
+  {
+    "rule": "javascript/NoRateLimitingForExpensiveWebOperation",
+    "path": "examples/clinical-exam-demo/server.mjs",
+    "code": "return async (req, res) => {",
+    "reason": "Demo server for one learner that listens only on 127.0.0.1, so no other machine can flood it."
+  },
+  {
+    "rule": "javascript/ServerLeak",
+    "path": "examples/clinical-exam-demo/server.mjs",
+    "code": "res.end(body);",
+    "reason": "Tells the local caller which field of its request was wrong. The server listens only on 127.0.0.1."
+  },
+  {
+    "rule": "javascript/XSS",
+    "path": "examples/clinical-exam-demo/server.mjs",
+    "code": "res.end(body);",
+    "reason": "sendJson always replies with application/json and nosniff, so a browser never renders the body as HTML."
+  }
+]

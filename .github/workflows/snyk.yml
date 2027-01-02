@@ -62,13 +62,12 @@ jobs:
         continue-on-error: true
         run: snyk monitor --org="${SNYK_ORG}" --project-name="simnova/open-cloudxr"
 
-      - name: Snyk Code SAST (cmd & internal)
-        run: |
-          snyk code test --org="${SNYK_ORG}" --severity-threshold=medium cmd
-          snyk code test --org="${SNYK_ORG}" --severity-threshold=medium internal
+      # Scans the whole repository, samples included. Reviewed findings are listed
+      # one by one in .snyk-code-exceptions.json.
+      - name: Snyk Code SAST (whole repository)
+        run: node scripts/snyk-code.mjs
 
-      - name: Snyk Open Source (clinical-exam-demo, advisory)
-        continue-on-error: true
+      - name: Snyk Open Source (clinical-exam-demo)
         working-directory: examples/clinical-exam-demo
         # Snyk rejects --file here because pnpm-workspace.yaml sits beside the lockfile,
         # and --file combined with --all-projects is an invalid flag combination
