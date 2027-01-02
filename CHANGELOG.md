@@ -12,6 +12,7 @@ All notable changes to `opencloudxr` are documented here. The format follows
 - Restrict clinical demo HTTP and WebSocket access to loopback hosts and same-origin browser pages.
 - Re-enter VR after a `serve --url` page reloads or navigates to another document.
 - Fix dashboard bitrate overrides in `serve --url` being discarded by AIMD filtering for small changes; preserve operator intent on reconnect.
+- Connect the host URL bridge through a private loopback listener when the viewer uses a CA certificate, including during certificate renewal.
 
 - The demo nurse accepts ECG orders and says no result is available until there is one.
 
