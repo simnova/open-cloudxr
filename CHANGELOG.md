@@ -10,6 +10,7 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 - Prevent overlapping headset microphone audio in URL pages and drain burst latency during silence.
 - Restrict clinical demo HTTP and WebSocket access to loopback hosts and same-origin browser pages.
+- Re-enter VR after a `serve --url` page reloads or navigates to another document.
 
 - The demo nurse accepts ECG orders and says no result is available until there is one.
 
