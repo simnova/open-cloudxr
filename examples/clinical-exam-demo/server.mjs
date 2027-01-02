@@ -14,7 +14,7 @@
 // Test: createExamServer() + listen(0) binds an ephemeral port.
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Server, Room } from "@colyseus/core";
@@ -1171,6 +1171,7 @@ function sendJson(res, code, obj) {
     "Content-Type": "application/json",
     "Content-Length": Buffer.byteLength(body),
     "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
   });
   res.end(body);
 }
@@ -1211,19 +1212,36 @@ export function mimeForExt(ext) {
   return STATIC_TYPES[String(ext ?? "").toLowerCase()] ?? "application/octet-stream";
 }
 
+// Walks the public folder one name at a time and builds the path from the names
+// found on disk, so a request can only reach files that are really in there.
+async function findPublicFile(pathname) {
+  const names = pathname === "/" ? ["index.html"] : pathname.split("/").filter(Boolean);
+  let found = PUBLIC_DIR;
+  for (const name of names) {
+    const entry = (await readdir(found)).find((candidate) => candidate === name);
+    if (entry === undefined) return null;
+    found = path.join(found, entry);
+  }
+  return found;
+}
+
 async function serveStatic(req, res, pathname) {
-  const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-  const filePath = path.normalize(path.join(PUBLIC_DIR, rel));
-  if (!filePath.startsWith(PUBLIC_DIR + path.sep) && filePath !== PUBLIC_DIR) {
+  if (pathname.split(/[\\/]/).includes("..")) {
     sendJson(res, 403, { ok: false, error: "forbidden" });
     return;
   }
   try {
+    const filePath = await findPublicFile(pathname);
+    if (filePath === null) {
+      sendJson(res, 404, { ok: false, error: "not found" });
+      return;
+    }
     const data = await readFile(filePath);
     const type = mimeForExt(path.extname(filePath));
     res.writeHead(200, {
       "Content-Type": type,
       "Content-Length": data.length,
+      "X-Content-Type-Options": "nosniff",
       "Cache-Control": "no-store",
     });
     res.end(req.method === "HEAD" ? undefined : data);

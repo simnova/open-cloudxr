@@ -27,7 +27,6 @@ import { fileURLToPath } from 'node:url';
 
 export const WARD_W = 3584, WARD_H = 1792, EYE_W = 1792, EYE_H = 1792;
 export const SCENES = Object.freeze(['text_ui', 'particles', 'dark_still']);
-const SCENE_SET = new Set(SCENES);
 
 const FRAG_COMMON = `#version 300 es
 precision mediump float;
@@ -516,16 +515,18 @@ export async function startScenesServer(opts = {}) {
         return res.end(indexHtml());
       }
       const m = p.match(/^\/(?:scene\/)?([a-z_]+)(?:\.html)?$/);
-      if (m && SCENE_SET.has(m[1])) {
+      const index = m ? SCENES.indexOf(m[1]) : -1;
+      if (index >= 0) {
         res.setHeader('Content-Type', 'text/html');
         res.setHeader('Cache-Control', 'no-store');
-        return res.end(pageHtml(m[1]));
+        return res.end(pageHtml(SCENES[index]));
       }
       res.statusCode = 404;
       return res.end('not found');
     } catch (e) {
+      console.error(e);
       res.statusCode = 500;
-      return res.end(String((e && e.message) || e));
+      return res.end('internal error');
     }
   });
   server.keepAliveTimeout = 250;

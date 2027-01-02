@@ -10,13 +10,13 @@
 ORG=1bba1810-90d1-4e80-9b9b-d92f47a79060
 STAGED=$(git diff --cached --name-only --no-renames)
 
-scan() { # name, then the snyk arguments
+scan() { # name, then the command; 0 is clean, 1 is vulnerabilities found
   name=$1
   shift
-  out=$(snyk "$@" --org="$ORG" </dev/null 2>&1)
+  out=$("$@" </dev/null 2>&1)
   case $? in
     0) echo "$name: no vulnerabilities" ;;
-    1) # the CLI's documented exit code for "vulnerabilities found"
+    1)
       printf '%s\n' "$out" >&2
       exit 1
       ;;
@@ -27,7 +27,7 @@ scan() { # name, then the snyk arguments
 touches() { printf '%s\n' "$STAGED" | grep -Eq "$1"; }
 
 DEPENDENCIES='^go\.(mod|sum)$'
-SOURCE='^(cmd|internal)/.*\.(go|js)$'
+SOURCE='\.(go|js|mjs|cjs|ts|py|c|m|h)$|^\.snyk-code-exceptions\.json$'
 touches "$DEPENDENCIES|$SOURCE" || exit 0
 if ! snyk --version >/dev/null 2>&1; then
   echo "SKIPPED: the Snyk CLI is not installed, so Snyk did not check this commit" >&2
@@ -35,12 +35,8 @@ if ! snyk --version >/dev/null 2>&1; then
 fi
 
 if touches "$DEPENDENCIES"; then
-  scan 'Snyk dependencies' test --severity-threshold=medium
+  scan 'Snyk dependencies' snyk test --org="$ORG" --severity-threshold=medium
 fi
 if touches "$SOURCE"; then
-  for dir in cmd internal; do
-    if touches "^$dir/"; then
-      scan "Snyk code ($dir)" code test --severity-threshold=medium "$dir"
-    fi
-  done
+  scan 'Snyk code' node scripts/snyk-code.mjs
 fi
