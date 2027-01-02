@@ -279,16 +279,15 @@ function truncateSpoken(text, maxWords = 35) {
   if (words.length <= maxWords) return full;
   // Prefer complete sentences so a cut never leaves a misleading fragment.
   const lastStop = Math.max(full.lastIndexOf("."), full.lastIndexOf("?"), full.lastIndexOf("!"));
-  const sentences = full.slice(0, lastStop + 1).match(/[^.?!]+[.?!]+/g);
-  if (sentences) {
-    let out = "";
-    for (const s of sentences) {
-      const cand = `${out} ${s.trim()}`.trim();
-      if (cand.split(/\s+/).filter(Boolean).length > maxWords) break;
-      out = cand;
-    }
-    if (out) return out;
+  const sentences = full.slice(0, lastStop + 1).split(/(?<=[.?!])(?![.?!])/);
+  let out = "";
+  for (const s of sentences) {
+    if (!/[^.?!]/.test(s)) continue; // stops with no words before them
+    const cand = `${out} ${s.trim()}`.trim();
+    if (cand.split(/\s+/).filter(Boolean).length > maxWords) break;
+    out = cand;
   }
+  if (out) return out;
   return trimEndChars(words.slice(0, maxWords).join(" "), ", ") + ".";
 }
 

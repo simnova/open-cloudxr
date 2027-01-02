@@ -400,7 +400,7 @@ const ONSET_SPECIFICITY = { Today: 1, Yesterday: 2, "Yesterday afternoon": 3 };
 function parseChest(value) {
   const text = String(value ?? "");
   const type = text.match(/\b(Tightness|Pressure)\b/i);
-  const severity = text.match(/(?<!\d)\d+\s*\/\s*10/);
+  const severity = /(?<!\d)\d+\s*\/\s*10/.exec(text);
   return {
     type: type ? type[1][0].toUpperCase() + type[1].slice(1).toLowerCase() : "",
     severity: severity ? severity[0].replace(/\s+/g, "") : "",
