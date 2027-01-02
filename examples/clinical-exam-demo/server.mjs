@@ -25,6 +25,7 @@ import { respond } from "./responder.mjs";
 import { replyWithFallback, routeActor } from "./llm-actor.mjs";
 import { normalizeGazeActor } from "./gaze.mjs";
 import { textToVisemes, normalizeExternalVisemes } from "./visemes.mjs";
+import { trimEndChars } from "./trim-chars.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(HERE, "public");
@@ -399,7 +400,7 @@ const ONSET_SPECIFICITY = { Today: 1, Yesterday: 2, "Yesterday afternoon": 3 };
 function parseChest(value) {
   const text = String(value ?? "");
   const type = text.match(/\b(Tightness|Pressure)\b/i);
-  const severity = text.match(/\d+\s*\/\s*10/);
+  const severity = text.match(/(?<!\d)\d+\s*\/\s*10/);
   return {
     type: type ? type[1][0].toUpperCase() + type[1].slice(1).toLowerCase() : "",
     severity: severity ? severity[0].replace(/\s+/g, "") : "",
@@ -433,7 +434,7 @@ function priorDetailPhrases(label, prior, next) {
   }
   if (label === "Chest") {
     if (/\bexertional\b/.test(prior) && !/\bexertional\b/.test(next)) phrases.push("exertion", "worse when");
-    if (/\d+\/10/.test(prior) && !/\d+\/10/.test(next)) phrases.push("6 of 10", "6 out of 10");
+    if (/\d\/10/.test(prior) && !/\d\/10/.test(next)) phrases.push("6 of 10", "6 out of 10");
   }
   return phrases;
 }
@@ -844,8 +845,8 @@ function motionDirectiveMainClause(clause) {
   }
   if (!rest || !MOTION_VERB_RE.test(rest)) return "";
   return rest
-    .split(/\s+\b(?:when|while|if|since|because|before|after)\b/i)[0]
-    .split(/\s+so\s+(?:i|we|you)\b/i)[0]
+    .split(/\s(?:when|while|if|since|because|before|after)\b/i)[0]
+    .split(/\sso\s+(?:i|we|you)\b/i)[0]
     .trim();
 }
 
@@ -896,7 +897,7 @@ export function applyMotion(holder, payload = {}) {
 }
 
 export async function triggerLiveMotion(holder, actor, prompt, opts = {}) {
-  const baseUrl = String(opts.motionUrl ?? process.env.MOTION_LOCAL_URL ?? "").trim().replace(/\/+$/, "");
+  const baseUrl = trimEndChars(String(opts.motionUrl ?? process.env.MOTION_LOCAL_URL ?? "").trim(), "/");
   if (!baseUrl || !prompt) return null;
   const url = `${baseUrl}/generate`;
   const { signal } = holder.encounter;

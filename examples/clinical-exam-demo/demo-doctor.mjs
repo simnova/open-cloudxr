@@ -17,6 +17,7 @@ import {
   selectTts,
 } from "./clinic-profile.mjs";
 import { selectSttService } from "./start-clinic.mjs";
+import { trimEndChars } from "./trim-chars.mjs";
 
 const execFileAsync = promisify(execFile);
 const DEMO_DIR = dirname(fileURLToPath(import.meta.url));
@@ -87,7 +88,7 @@ const SECRET_KEY_RE = /(TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE[_-]?KEY
 
 function coerceRamGB({ ramGB, totalMemBytes } = {}) {
   if (ramGB !== undefined && ramGB !== null && ramGB !== "") {
-    const text = typeof ramGB === "string" ? ramGB.trim().replace(/\s*(gb|gib)$/i, "") : ramGB;
+    const text = typeof ramGB === "string" ? ramGB.trim().replace(/(?:gb|gib)$/i, "").trimEnd() : ramGB;
     const n = Number(text);
     if (!Number.isFinite(n) || n < 0) throw Error(`Invalid ramGB=${ramGB}. Pass RAM in GiB, e.g. 64.`);
     return n;
@@ -250,7 +251,7 @@ export function findWhisperModel({ demoDir = DEMO_DIR, env = process.env, exists
   const ok = (p) => { try { return !!exists(p); } catch { return false; } };
   const local = join(demoDir, ".models", "whisper-base.en-mlx");
   const localComplete = LOCAL_WHISPER_REQUIRED_FILES.every((f) => ok(join(local, f)));
-  const norm = (p) => s(p).replace(/\/+$/, "");
+  const norm = (p) => trimEndChars(s(p), "/");
   const usable = (p) => ok(p) && (norm(p) !== norm(local) || localComplete);
   const modelPath = s(env.STT_MODEL_PATH);
   if (modelPath) {

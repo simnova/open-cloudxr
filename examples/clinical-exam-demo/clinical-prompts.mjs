@@ -389,7 +389,13 @@ const PATIENT_VITALS_DEFERENCE_SCOPE =
 // sweating, and denial branches): patterns mirror TOPIC_SCOPES for
 // those topics plus the sweat+jaw / denial branches in questionScopeFor.
 const NURSE_PRIVATE_QUESTION_RE =
-  /(radiat\w*|spread\w*|jaw|neck|\barm\b|shoulder|\b(?:go|move|travel)\s+anywhere\b|sweat\w*|diaphoresis|clammy|perspir\w*|\bdamp\b|how\s+(?:bad|much|severe|strong|intense)|scale|out of (?:ten|10)|severity|rate\s+.*\bpain\b|6\s*(?:of|out of|\/)\s*10|six\s+out\s+of\s+ten|meds|medications?|medicine|pills?|tablets?|prescription|drugs?|take any|taking|lisinopril|allerg\w*|penicillin|rash|hives|reaction|deni\w*|no\s+sweating|no\s+radiation|without\s+radiation)/i;
+  /(radiat\w*|spread\w*|jaw|neck|\barm\b|shoulder|\b(?:go|move|travel)\s+anywhere\b|sweat\w*|diaphoresis|clammy|perspir\w*|\bdamp\b|how\s+(?:bad|much|severe|strong|intense)|scale|out of (?:ten|10)|severity|6\s*(?:of|out of|\/)\s*10|six\s+out\s+of\s+ten|meds|medications?|medicine|pills?|tablets?|prescription|drugs?|take any|taking|lisinopril|allerg\w*|penicillin|rash|hives|reaction|deni\w*|no\s+sweating|no\s+radiation|without\s+radiation)/i;
+// "Rate the pain": a rating word with the pain named somewhere after it.
+function asksToRatePain(text) {
+  const question = String(text ?? "");
+  const at = question.search(/rate\s/i);
+  return at >= 0 && /\bpain\b/i.test(question.slice(at + 5));
+}
 const NURSE_PRIVATE_DEFERENCE_SCOPE =
   "The examinee is asking about a symptom detail Mr Hayes himself can describe best. " +
   "Do not state that detail in any words. Speak about him only in third person (His, He, Him); " +
@@ -592,7 +598,7 @@ export function scopeForActor(actor, text, history) {
         "State at least blood pressure and heart rate with these exact numbers. Never answer with the chief complaint instead, " +
         "never agree with a stated wrong number, and never invent other numbers. " + NURSE_ROLE_GUARD;
     }
-    if (NURSE_PRIVATE_QUESTION_RE.test(String(text ?? ""))) {
+    if (NURSE_PRIVATE_QUESTION_RE.test(String(text ?? "")) || asksToRatePain(text)) {
       return `${NURSE_PRIVATE_DEFERENCE_SCOPE}${NURSE_ROLE_GUARD}`;
     }
     return `${base} ${NURSE_ROLE_GUARD}`;

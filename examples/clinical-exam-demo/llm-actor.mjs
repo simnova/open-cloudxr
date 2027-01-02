@@ -55,6 +55,7 @@ import {
   bloodPressureHistory,
   isRadiationQuestion,
 } from "./clinical-prompts.mjs";
+import { trimEndChars } from "./trim-chars.mjs";
 
 export {
   ACTORS,
@@ -144,10 +145,10 @@ const PAST_EXCHANGE_RE =
 // the sentence ("... been a patient?", "... tell the nurse?"), not a
 // trailing vocative ("... vitals nurse").
 const TRAILING_NOUN_RE =
-  /\b(?:the|a|an|your|his|her)\s+(?:nurse|patient)\s*[.?!]?\s*$/i;
+  /\b(?:the|a|an|your|his|her)\s+(?:nurse|patient) ?[.?!]?$/i;
 
 function explicitAddressee(text) {
-  const t = String(text ?? "");
+  const t = String(text ?? "").replace(/\s+/g, " ").trim();
   if (VOCATIVE_NURSE_RE.test(t)) return "nurse";
   if (VOCATIVE_PATIENT_RE.test(t)) return "patient";
   // Quest STT often drops commas and puts the name at the end
@@ -155,8 +156,8 @@ function explicitAddressee(text) {
   // addressee unless it is a noun after the/a/an/your/his/her; mid-sentence
   // discussion ("what did the nurse say ...") is not trailing and still
   // falls through to topic/gaze below.
-  if (/\bnurse\s*[.?!]?\s*$/i.test(t) && !TRAILING_NOUN_RE.test(t)) return "nurse";
-  if (/\bpatient\s*[.?!]?\s*$/i.test(t) && !TRAILING_NOUN_RE.test(t)) return "patient";
+  if (/\bnurse ?[.?!]?$/i.test(t) && !TRAILING_NOUN_RE.test(t)) return "nurse";
+  if (/\bpatient ?[.?!]?$/i.test(t) && !TRAILING_NOUN_RE.test(t)) return "patient";
   // Leading bare vocative without punctuation ("nurse what are his vitals",
   // "nurse how long ..."): STT drops the comma. Only matches at the start,
   // so mid-sentence discussion never hijacks routing.
@@ -238,7 +239,7 @@ function defaultAnimFor(actor, text) {
 // -------------------------------------------------------------------- config
 
 export function normalizeBaseUrl(base) {
-  const b = String(base ?? "").trim().replace(/\/+$/, "");
+  const b = trimEndChars(String(base ?? "").trim(), "/");
   if (!b) return "";
   if (/\/chat\/completions$/.test(b)) return b;
   if (/\/v1$/.test(b)) return `${b}/chat/completions`;
@@ -273,10 +274,12 @@ export function stripThinking(text) {
 }
 
 function truncateSpoken(text, maxWords = 35) {
-  const words = String(text ?? "").split(/\s+/).filter(Boolean);
-  if (words.length <= maxWords) return String(text ?? "");
+  const full = String(text ?? "");
+  const words = full.split(/\s+/).filter(Boolean);
+  if (words.length <= maxWords) return full;
   // Prefer complete sentences so a cut never leaves a misleading fragment.
-  const sentences = String(text ?? "").match(/[^.?!]+[.?!]+/g);
+  const lastStop = Math.max(full.lastIndexOf("."), full.lastIndexOf("?"), full.lastIndexOf("!"));
+  const sentences = full.slice(0, lastStop + 1).match(/[^.?!]+[.?!]+/g);
   if (sentences) {
     let out = "";
     for (const s of sentences) {
@@ -286,7 +289,7 @@ function truncateSpoken(text, maxWords = 35) {
     }
     if (out) return out;
   }
-  return words.slice(0, maxWords).join(" ").replace(/[,\s]+$/, "") + ".";
+  return trimEndChars(words.slice(0, maxWords).join(" "), ", ") + ".";
 }
 
 // Stage-direction rule for asterisk spans, applied before unwrapping
@@ -454,10 +457,10 @@ function extractAnimTag(text, fallbackAnim) {
     .replace(/\*/g, "") // stray/unbalanced asterisks are never spoken
     .replace(/\([^()]{0,80}\)/g, " ") // (sighs), (points at chest), mid-sentence too
     .replace(/\banim(ation)?\s*:\s*[a-z_]+\b/gi, " ") // Anim: nod leftovers
-    .replace(/^["“”']+|["“”']+$/g, "")
+    .replace(/^["“”']+|(?<!["“”'])["“”']+$/g, "")
     .replace(/\s+/g, " ")
     .replace(/([.!?])(?:[ \t]+[.!?])+/g, "$1") // "Sentence. *winces*. Next" -> one stop
-    .replace(/\s+([.,?!;:])/g, "$1") // a dropped span before "." leaves no gap
+    .replace(/ ([.,?!;:])/g, "$1") // a dropped span before "." leaves no gap
     .replace(/^[.,?!;:]\s*/, "") // "*nods*. Sentence" -> "Sentence"
     .trim();
   return { text: cleaned, anim };
@@ -492,13 +495,13 @@ function redactDiagnosis(text) {
 // speech engine never reads "138/86", "SpO2", "36.8C", "BP", "HR", "ECG"
 // as symbols or letters. Idempotent on already-spoken forms.
 export function verbalizeForTts(text) {
-  let t = String(text ?? "");
-  t = t.replace(/(\d)\s*\/\s*10\b/g, "$1 out of 10"); // pain scale first
-  t = t.replace(/(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/g, "$1 over $2"); // BP etc.
+  let t = String(text ?? "").replace(/\s+/g, " ");
+  t = t.replace(/(\d) ?\/ ?10\b/g, "$1 out of 10"); // pain scale first
+  t = t.replace(/(\d) ?\/ ?(\d+(?:\.\d+)?)/g, "$1 over $2"); // BP etc.
   t = t.replace(/SpO2|SpO\s*2|O2\s*sat(uration)?/gi, "oxygen");
-  t = t.replace(/(\d+)\s*\.\s*(\d+)\s*°?\s*C\b/g, "$1 point $2 degrees");
-  t = t.replace(/(\d+)\s*°\s*C\b/g, "$1 degrees");
-  t = t.replace(/(\d+)\s*degrees?\s*Celsius\b/gi, "$1 degrees");
+  t = t.replace(/(\d) ?\. ?(\d+) ?°? ?C\b/g, "$1 point $2 degrees");
+  t = t.replace(/(\d) ?° ?C\b/g, "$1 degrees");
+  t = t.replace(/(\d) ?degrees? ?Celsius\b/gi, "$1 degrees");
   t = t.replace(/%/g, " percent");
   t = t.replace(/\bBP\b/g, "blood pressure");
   t = t.replace(/\bHR\b/g, "heart rate");
@@ -513,7 +516,7 @@ function cleanSpoken(raw, fallbackAnim) {
   const { text: noTag, anim } = extractAnimTag(text, fallbackAnim);
   text = redactDiagnosis(noTag)
     .replace(/^(patient|nurse|clinician|assistant)\s*:\s*/i, "")
-    .replace(/^["“”']+|["“”']+$/g, "")
+    .replace(/^["“”']+|(?<!["“”'])["“”']+$/g, "")
     .replace(/\/no_think/gi, " ")
     .replace(/(^|\s)\/(?=\s|$)/g, " ")
     .replace(/\s+/g, " ")

@@ -1334,7 +1334,9 @@ export function createRoom(scene) {
   // Only nurse/patient speech reaches the glass; raw prompts, interim
   // transcripts and engine tags stay off screen. Bracket tags are stripped.
   function cleanDialogueText(text) {
-    const t = String(text ?? "").replace(/\[[^\]]*\]/g, " ").replace(/\s+/g, " ")
+    const raw = String(text ?? "");
+    const tagsEnd = raw.lastIndexOf("]") + 1;
+    const t = (raw.slice(0, tagsEnd).replace(/\[[^\]]*\]/g, " ") + raw.slice(tagsEnd)).replace(/\s+/g, " ")
       .replace(/\bE C G\b/g, "ECG").trim(); // spelled out for the voice only
     if (!t) return "";
     const low = t.toLowerCase();
@@ -1346,7 +1348,7 @@ export function createRoom(scene) {
   function lastLine(state) {
     const activeRaw = state?.activeLine ? cleanDialogueText(state.activeLine) : "";
     if (activeRaw) {
-      const m = activeRaw.match(/^(nurse|patient)\s*:\s*(.*)$/i);
+      const m = activeRaw.match(/^(nurse|patient) ?: ?(.*)$/i);
       if (m) {
         const body = cleanDialogueText(m[2]);
         if (!body) return "";
