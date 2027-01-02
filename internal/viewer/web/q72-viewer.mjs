@@ -117,6 +117,20 @@ function ignoreStreamOp(op) {
   if (result && typeof result.catch === "function") result.catch(() => {});
 }
 
+// Close both frames of a pair. Pre-uploaded entries have none.
+function closePair(pair) {
+  try {
+    pair?.L?.close();
+  } catch {
+    /* noop */
+  }
+  try {
+    pair?.R?.close();
+  } catch {
+    /* noop */
+  }
+}
+
 function hexToBytes(hex) {
   const s = hex.replace(/[^0-9a-fA-F]/g, "");
   if (s.length !== 64) throw new Error("cert hash must hold 32 SHA-256 bytes");
@@ -3265,320 +3279,265 @@ export class Q72Viewer {
       // Only pace known periodic outages. Use the existing cached stereo
       // reprojection for a repeat, never mark it as a fresh submission.
       const until = this.deliveryPhase.until(now);
-      for (let extra = this.standingQueue.excess(this.pairQueue.length, now); extra > 0; extra--) {
-        this.pairQueue.shift(); // textures are uploaded already, so there is no frame to close
-        this.standingQueueDrops++;
-      }
+      this.trimStandingQueue(now);
       const left = worldMats?.[0] ?? views[0]?.transform?.matrix;
       const right = worldMats?.[1] ?? views[1]?.transform?.matrix;
       const cached = this.cachedPair;
-      const pacing =
-        until < 230 &&
-        this.glReady &&
-        cached &&
-        cached.epoch === this.pairQueue[0]?.epoch &&
-        poseStill(cached.capC2W_L, left) &&
-        poseStill(cached.capC2W_R, right) &&
-        canDrainStillBurst(this.pairQueue, now, slotCount, left, right, true);
-      // Ease into a predicted gap, then divide the remaining time among
-      // the available frames. Limit the interval and reserve at most three
-      // pairs so a false prediction cannot fill all six pending slots.
-      const pending = this.pairQueue.length;
-      const interval = pacing && until < 110 ? Math.min(36, Math.max(19, until / pending)) : 24;
-      const hold =
-        pacing &&
-        pending < 4 &&
-        now - this.lastFreshAt < interval &&
-        now - this.pairQueue[0].queuedAtMs < 89 &&
-        now - cached.sampleMs < 189;
+      const pacing = this.canPaceQueue(now, until, slotCount, cached, left, right);
+      const hold = pacing && this.shouldHoldForPhase(now, until, cached);
       if (hold) {
         this.pacedRepeats++;
         this.pairQueue[0].held = true;
       }
       const queueLen = this.pairQueue.length;
-      while (!pacing && this.pairQueue.length >= 2) {
-        const front = this.pairQueue[0];
-        const sample = front?.L?._sampleMs ?? front?.sampleMs ?? 0;
-        const age = sample > 0 ? now - sample : 0;
-        if (
-          this.pairQueue.length === 2 &&
-          (!(age > 60 && age < 2000) || shouldKeepQueuedPair(front, this.pairQueue[1], now, slotCount))
-        ) {
-          if (age > 60 && age < 2000) this.preservedQueuedPairs++;
-          break;
-        }
-        if (
-          slotCount > 3 &&
-          canDrainStillBurst(
-            this.pairQueue,
-            now,
-            slotCount,
-            worldMats?.[0] ?? views[0]?.transform?.matrix,
-            worldMats?.[1] ?? views[1]?.transform?.matrix,
-          )
-        ) {
-          this.stillBurstDraws++;
-          break;
-        }
-        this.pairQueue.shift();
-        try {
-          front?.L?.close();
-        } catch {
-          /* noop */
-        }
-        try {
-          front?.R?.close();
-        } catch {
-          /* noop */
-        }
-        this.queueAgeShedDrops++;
-      }
-      while (!hold && this.pairQueue.length > 0) {
-        const cand = this.pairQueue.shift();
-        if (!this.cachedPair || cand.poseSeq !== this.cachedPair.poseSeq) {
-          fresh = cand;
-          break;
-        }
-        try {
-          cand?.L?.close();
-        } catch {
-          /* noop */
-        }
-        try {
-          cand?.R?.close();
-        } catch {
-          /* noop */
-        }
-      }
+      if (!pacing) this.shedStaleFronts(now, slotCount, left, right);
+      if (!hold) fresh = this.takeFreshPair();
       if (fresh) {
-        if (fresh.preUploadedSlot !== undefined) {
-          // Pre-RAF multi-buffered fast path: textures already uploaded
-          // outside the RAF into rtexRing[preUploadedSlot]. ZERO
-          // texSubImage2D inside the XR RAF: simply flip the active slot.
-          this.activeTexSlot = fresh.preUploadedSlot;
-          this.rtex = this.rtexRing[this.activeTexSlot];
-          this.texAllocated = this.texAllocatedRing[this.activeTexSlot];
-          this.texTopDown = this.texTopDownRing[this.activeTexSlot];
-          const Hs = [null, null];
-          const swayGain = this.locomotor ? this.locomotor.swayReprojectGain(now) : 1.0;
-          const caps = [
-            { c2w: fresh.capC2W_L, proj: fresh.capProj_L },
-            { c2w: fresh.capC2W_R, proj: fresh.capProj_R },
-          ];
-          for (let eye = 0; eye < 2; eye++) {
-            const curProj = views[eye].projectionMatrix;
-            const curC2W = worldMats ? worldMats[eye] : views[eye].transform.matrix;
-            let H = computeAdaptiveReprojectHomography(
-              caps[eye].c2w,
-              caps[eye].proj,
-              curC2W,
-              curProj,
-              swayGain,
-            );
-            if (!H || !(H[8] > 1e-6)) {
-              this.outOfRange++;
-              H = IDENT_H;
-            } else if (!homographyCoversViewport(H)) {
-              this.outOfRange++;
-            }
-            Hs[eye] = H;
-          }
-          this.uploadHudIfDirty();
-          // Both eyes first with rprog (one program/VAO setup), then both
-          // HUD overlays together: eliminates 2 program + 2 VAO switches.
-          const eyeViewports = [
-            this.drawEye(0, views[0], Hs[0], views, true),
-            this.drawEye(1, views[1], Hs[1], views, true),
-          ];
-          if (this.enableHud && views) {
-            const gl = this.gl;
-            if (this.rvao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
-            gl.enable(gl.SCISSOR_TEST);
-            for (let eye = 0; eye < 2; eye++) {
-              const vp = eyeViewports[eye];
-              if (vp) {
-                gl.scissor(vp.x, vp.y, vp.width, vp.height);
-                gl.viewport(vp.x, vp.y, vp.width, vp.height);
-              }
-              this.drawHud(eye, views);
-            }
-            gl.disable(gl.SCISSOR_TEST);
-            if (this.rvao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
-          }
-          this.lastFreshAt = now;
-          this.submittedPairs++;
-          this.freshUploads++;
-          this.reprojectDraws++;
-          this.ring.markSubmit(fresh.poseSeq, 0, now, fresh.ringIdxL);
-          this.ring.markSubmit(fresh.poseSeq, 1, now, fresh.ringIdxR);
-          // Per-eye presented source IDs: pre-uploaded slot flipped to active
-          // for the XR app draw path here, NOT a compositor/display claim.
-          this.eyePresentedPoseSeq[0] = fresh.poseSeq;
-          this.eyePresentedPoseSeq[1] = fresh.poseSeq;
-          this.eyePresentedSampleMs[0] = fresh.sampleMs || 0;
-          this.eyePresentedSampleMs[1] = fresh.sampleMs || 0;
-          this.submitRing.push(submitRow(fresh, now, queueLen));
-          this.drawTimes.push(now);
-          this.cachedPair = {
-            poseSeq: fresh.poseSeq,
-            epoch: fresh.epoch,
-            sampleMs: fresh.sampleMs || 0,
-            capC2W_L: fresh.capC2W_L,
-            capProj_L: fresh.capProj_L,
-            capC2W_R: fresh.capC2W_R,
-            capProj_R: fresh.capProj_R,
-          };
-          fresh = null;
-        } else {
-          // Upload BOTH eyes before any success claim; close exactly once.
-          const Hs = [null, null];
-          const swayGain = this.locomotor ? this.locomotor.swayReprojectGain(now) : 1.0;
-          for (let eye = 0; eye < 2; eye++) {
-            const cap = eye === 0 ? fresh.L : fresh.R;
-            const curProj = views[eye].projectionMatrix;
-            const curC2W = worldMats ? worldMats[eye] : views[eye].transform.matrix;
-            // Pitch-adaptive tangential-only physical-sway ATW: exact pure rotation when
-            // looking up at the sky or walking via thumbstick (0 px sky warp / 0 px vergence
-            // shift), and VOR-locked tangential compensation when looking down & swaying.
-            let H = computeAdaptiveReprojectHomography(cap._capC2W, cap._capProj, curC2W, curProj, swayGain);
-            if (!H || !(H[8] > 1e-6)) {
-              // Never discard a fresh frame across a sitting<->standing recenter or >90deg jump:
-              // fall back to identity homography so cachedPair updates immediately to the new space.
-              this.outOfRange++;
-              H = IDENT_H;
-            } else if (!homographyCoversViewport(H)) {
-              this.outOfRange++;
-            }
-            Hs[eye] = H;
-          }
-          // Both homographies valid -> upload both textures, then draw both.
-          for (let eye = 0; eye < 2; eye++) {
-            const cap = eye === 0 ? fresh.L : fresh.R;
-            this.uploadEyeTexture(eye, cap);
-          }
-          this.uploadHudIfDirty();
-          const eyeViewports = [
-            this.drawEye(0, views[0], Hs[0], views, true),
-            this.drawEye(1, views[1], Hs[1], views, true),
-          ];
-          if (this.enableHud && views) {
-            const gl = this.gl;
-            if (this.rvao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
-            gl.enable(gl.SCISSOR_TEST);
-            for (let eye = 0; eye < 2; eye++) {
-              const vp = eyeViewports[eye];
-              if (vp) {
-                gl.scissor(vp.x, vp.y, vp.width, vp.height);
-                gl.viewport(vp.x, vp.y, vp.width, vp.height);
-              }
-              this.drawHud(eye, views);
-            }
-            gl.disable(gl.SCISSOR_TEST);
-            if (this.rvao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
-          }
-          this.submittedPairs++;
-          this.freshUploads++;
-          this.reprojectDraws++;
-          this.ring.markSubmit(fresh.poseSeq, 0, now, fresh.L._ringIdx);
-          this.ring.markSubmit(fresh.poseSeq, 1, now, fresh.R._ringIdx);
-          // Per-eye presented source IDs: uploaded + drawn on the XR app path
-          // here, NOT a compositor/display claim.
-          this.eyePresentedPoseSeq[0] = fresh.poseSeq;
-          this.eyePresentedPoseSeq[1] = fresh.poseSeq;
-          this.eyePresentedSampleMs[0] = fresh.L._sampleMs || 0;
-          this.eyePresentedSampleMs[1] = fresh.R._sampleMs || 0;
-          this.submitRing.push(submitRow(fresh, now, queueLen));
-          this.drawTimes.push(now);
-          this.cachedPair = {
-            poseSeq: fresh.poseSeq,
-            epoch: fresh.epoch,
-            sampleMs: fresh.L._sampleMs || 0,
-            capC2W_L: fresh.L._capC2W,
-            capProj_L: fresh.L._capProj,
-            capC2W_R: fresh.R._capC2W,
-            capProj_R: fresh.R._capProj,
-          };
-          try {
-            fresh.L.close();
-          } catch {
-            /* noop */
-          }
-          try {
-            fresh.R.close();
-          } catch {
-            /* noop */
-          }
-          fresh = null;
-        }
+        this.drawFreshPair(fresh, views, worldMats, now, queueLen);
+        fresh = null;
       } else if (this.cachedPair && this.glReady) {
-        // Validate both eyes before touching either XR sub-image.
-        const swayGain = this.locomotor ? this.locomotor.swayReprojectGain(now) : 1.0;
-        const Hs = views.map((view, eye) =>
-          computeAdaptiveReprojectHomography(
-            eye === 0 ? this.cachedPair.capC2W_L : this.cachedPair.capC2W_R,
-            eye === 0 ? this.cachedPair.capProj_L : this.cachedPair.capProj_R,
-            worldMats ? worldMats[eye] : view.transform.matrix,
-            view.projectionMatrix,
-            swayGain,
-          ),
-        );
-        if (!Hs.every((h) => h && h[8] > 1e-6)) {
-          this.outOfRange++;
-          // Head turned >90deg away from stale frame (e.g. Guardian/recenter): draw clean
-          // loading state and request a fresh IDR rather than skipping the swapchain write.
-          const pulse = 0.03 + 0.02 * Math.sin(now * 0.005);
-          this.uploadHudIfDirty();
-          for (let eye = 0; eye < 2; eye++) this.drawLoadingEye(eye, views[eye], pulse, views);
-          return;
-        }
-        if (!Hs.every(homographyCoversViewport)) {
-          this.outOfRange++;
-        }
-        this.uploadHudIfDirty();
-        const eyeViewports = [
-          this.drawEye(0, views[0], Hs[0], views, true),
-          this.drawEye(1, views[1], Hs[1], views, true),
-        ];
-        if (this.enableHud && views) {
-          const gl = this.gl;
-          if (this.rvao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
-          gl.enable(gl.SCISSOR_TEST);
-          for (let eye = 0; eye < 2; eye++) {
-            const vp = eyeViewports[eye];
-            if (vp) {
-              gl.scissor(vp.x, vp.y, vp.width, vp.height);
-              gl.viewport(vp.x, vp.y, vp.width, vp.height);
-            }
-            this.drawHud(eye, views);
-          }
-          gl.disable(gl.SCISSOR_TEST);
-          if (this.rvao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
-        }
-        this.reprojectDraws++;
+        this.drawCachedPair(views, worldMats, now);
       } else if (this.glReady) {
         // Clean in-VR breathing dark-indigo loading state while awaiting first IDR pair.
-        const pulse = 0.03 + 0.02 * Math.sin(now * 0.005);
-        this.uploadHudIfDirty();
-        for (let eye = 0; eye < 2; eye++) this.drawLoadingEye(eye, views[eye], pulse, views);
+        this.drawLoadingEyes(views, now);
       }
     } catch (e) {
       this.noteDrawError(e);
       // On failed fresh upload: close exactly once to avoid leaks, keep cache.
       // Pre-uploaded metadata entries hold no VideoFrames (already closed).
       if (fresh) {
-        try {
-          fresh?.L?.close();
-        } catch {
-          /* noop */
-        }
-        try {
-          fresh?.R?.close();
-        } catch {
-          /* noop */
-        }
+        closePair(fresh);
         fresh = null;
       }
     }
+  }
+
+  // Drop the extra depth of a queue that never drains.
+  trimStandingQueue(now) {
+    for (let extra = this.standingQueue.excess(this.pairQueue.length, now); extra > 0; extra--) {
+      this.pairQueue.shift(); // textures are uploaded already, so there is no frame to close
+      this.standingQueueDrops++;
+    }
+  }
+
+  // True when a known gap is coming and the queue can wait behind a cached repeat.
+  canPaceQueue(now, until, slotCount, cached, left, right) {
+    return (
+      until < 230 &&
+      this.glReady &&
+      cached &&
+      cached.epoch === this.pairQueue[0]?.epoch &&
+      poseStill(cached.capC2W_L, left) &&
+      poseStill(cached.capC2W_R, right) &&
+      canDrainStillBurst(this.pairQueue, now, slotCount, left, right, true)
+    );
+  }
+
+  // Only called while pacing, so the queue and the cached pair both exist.
+  shouldHoldForPhase(now, until, cached) {
+    // Ease into a predicted gap, then divide the remaining time among
+    // the available frames. Limit the interval and reserve at most three
+    // pairs so a false prediction cannot fill all six pending slots.
+    const pending = this.pairQueue.length;
+    const interval = until < 110 ? Math.min(36, Math.max(19, until / pending)) : 24;
+    return (
+      pending < 4 &&
+      now - this.lastFreshAt < interval &&
+      now - this.pairQueue[0].queuedAtMs < 89 &&
+      now - cached.sampleMs < 189
+    );
+  }
+
+  // Close and drop queued pairs that are too old or too far from the current pose.
+  shedStaleFronts(now, slotCount, left, right) {
+    while (this.pairQueue.length >= 2) {
+      const front = this.pairQueue[0];
+      const sample = front?.L?._sampleMs ?? front?.sampleMs ?? 0;
+      const age = sample > 0 ? now - sample : 0;
+      const stale = age > 60 && age < 2000;
+      if (
+        this.pairQueue.length === 2 &&
+        (!stale || shouldKeepQueuedPair(front, this.pairQueue[1], now, slotCount))
+      ) {
+        if (stale) this.preservedQueuedPairs++;
+        break;
+      }
+      if (slotCount > 3 && canDrainStillBurst(this.pairQueue, now, slotCount, left, right)) {
+        this.stillBurstDraws++;
+        break;
+      }
+      this.pairQueue.shift();
+      closePair(front);
+      this.queueAgeShedDrops++;
+    }
+  }
+
+  // Next queued pair that is not already cached, or null. Repeats are closed.
+  takeFreshPair() {
+    while (this.pairQueue.length > 0) {
+      const cand = this.pairQueue.shift();
+      if (!this.cachedPair || cand.poseSeq !== this.cachedPair.poseSeq) return cand;
+      closePair(cand);
+    }
+    return null;
+  }
+
+  // Homography from one eye's captured pose to its current view.
+  freshEyeHomography(eye, capC2W, capProj, views, worldMats, swayGain) {
+    const curProj = views[eye].projectionMatrix;
+    const curC2W = worldMats ? worldMats[eye] : views[eye].transform.matrix;
+    // Pitch-adaptive tangential-only physical-sway ATW: exact pure rotation when
+    // looking up at the sky or walking via thumbstick (0 px sky warp / 0 px vergence
+    // shift), and VOR-locked tangential compensation when looking down & swaying.
+    const H = computeAdaptiveReprojectHomography(capC2W, capProj, curC2W, curProj, swayGain);
+    if (!H || !(H[8] > 1e-6)) {
+      // Never discard a fresh frame across a sitting<->standing recenter or >90deg jump:
+      // fall back to identity homography so cachedPair updates immediately to the new space.
+      this.outOfRange++;
+      return IDENT_H;
+    }
+    if (!homographyCoversViewport(H)) this.outOfRange++;
+    return H;
+  }
+
+  drawBothEyes(views, Hs) {
+    this.uploadHudIfDirty();
+    // Both eyes first with rprog (one program/VAO setup), then both
+    // HUD overlays together: eliminates 2 program + 2 VAO switches.
+    const eyeViewports = [
+      this.drawEye(0, views[0], Hs[0], views, true),
+      this.drawEye(1, views[1], Hs[1], views, true),
+    ];
+    if (this.enableHud && views) {
+      const gl = this.gl;
+      if (this.rvao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
+      gl.enable(gl.SCISSOR_TEST);
+      for (let eye = 0; eye < 2; eye++) {
+        const vp = eyeViewports[eye];
+        if (vp) {
+          gl.scissor(vp.x, vp.y, vp.width, vp.height);
+          gl.viewport(vp.x, vp.y, vp.width, vp.height);
+        }
+        this.drawHud(eye, views);
+      }
+      gl.disable(gl.SCISSOR_TEST);
+      if (this.rvao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
+    }
+  }
+
+  drawFreshPair(fresh, views, worldMats, now, queueLen) {
+    if (fresh.preUploadedSlot !== undefined) {
+      this.drawPreUploadedPair(fresh, views, worldMats, now, queueLen);
+    } else {
+      this.drawUploadedPair(fresh, views, worldMats, now, queueLen);
+    }
+  }
+
+  drawPreUploadedPair(fresh, views, worldMats, now, queueLen) {
+    // Pre-RAF multi-buffered fast path: textures already uploaded
+    // outside the RAF into rtexRing[preUploadedSlot]. ZERO
+    // texSubImage2D inside the XR RAF: simply flip the active slot.
+    this.activeTexSlot = fresh.preUploadedSlot;
+    this.rtex = this.rtexRing[this.activeTexSlot];
+    this.texAllocated = this.texAllocatedRing[this.activeTexSlot];
+    this.texTopDown = this.texTopDownRing[this.activeTexSlot];
+    const swayGain = this.locomotor ? this.locomotor.swayReprojectGain(now) : 1.0;
+    const Hs = [
+      this.freshEyeHomography(0, fresh.capC2W_L, fresh.capProj_L, views, worldMats, swayGain),
+      this.freshEyeHomography(1, fresh.capC2W_R, fresh.capProj_R, views, worldMats, swayGain),
+    ];
+    this.drawBothEyes(views, Hs);
+    this.lastFreshAt = now;
+    this.submittedPairs++;
+    this.freshUploads++;
+    this.reprojectDraws++;
+    this.ring.markSubmit(fresh.poseSeq, 0, now, fresh.ringIdxL);
+    this.ring.markSubmit(fresh.poseSeq, 1, now, fresh.ringIdxR);
+    // Per-eye presented source IDs: pre-uploaded slot flipped to active
+    // for the XR app draw path here, NOT a compositor/display claim.
+    this.eyePresentedPoseSeq[0] = fresh.poseSeq;
+    this.eyePresentedPoseSeq[1] = fresh.poseSeq;
+    this.eyePresentedSampleMs[0] = fresh.sampleMs || 0;
+    this.eyePresentedSampleMs[1] = fresh.sampleMs || 0;
+    this.submitRing.push(submitRow(fresh, now, queueLen));
+    this.drawTimes.push(now);
+    this.cachedPair = {
+      poseSeq: fresh.poseSeq,
+      epoch: fresh.epoch,
+      sampleMs: fresh.sampleMs || 0,
+      capC2W_L: fresh.capC2W_L,
+      capProj_L: fresh.capProj_L,
+      capC2W_R: fresh.capC2W_R,
+      capProj_R: fresh.capProj_R,
+    };
+  }
+
+  // Upload BOTH eyes before any success claim; close exactly once.
+  drawUploadedPair(fresh, views, worldMats, now, queueLen) {
+    const swayGain = this.locomotor ? this.locomotor.swayReprojectGain(now) : 1.0;
+    const Hs = [
+      this.freshEyeHomography(0, fresh.L._capC2W, fresh.L._capProj, views, worldMats, swayGain),
+      this.freshEyeHomography(1, fresh.R._capC2W, fresh.R._capProj, views, worldMats, swayGain),
+    ];
+    // Both homographies valid -> upload both textures, then draw both.
+    this.uploadEyeTexture(0, fresh.L);
+    this.uploadEyeTexture(1, fresh.R);
+    this.drawBothEyes(views, Hs);
+    this.submittedPairs++;
+    this.freshUploads++;
+    this.reprojectDraws++;
+    this.ring.markSubmit(fresh.poseSeq, 0, now, fresh.L._ringIdx);
+    this.ring.markSubmit(fresh.poseSeq, 1, now, fresh.R._ringIdx);
+    // Per-eye presented source IDs: uploaded + drawn on the XR app path
+    // here, NOT a compositor/display claim.
+    this.eyePresentedPoseSeq[0] = fresh.poseSeq;
+    this.eyePresentedPoseSeq[1] = fresh.poseSeq;
+    this.eyePresentedSampleMs[0] = fresh.L._sampleMs || 0;
+    this.eyePresentedSampleMs[1] = fresh.R._sampleMs || 0;
+    this.submitRing.push(submitRow(fresh, now, queueLen));
+    this.drawTimes.push(now);
+    this.cachedPair = {
+      poseSeq: fresh.poseSeq,
+      epoch: fresh.epoch,
+      sampleMs: fresh.L._sampleMs || 0,
+      capC2W_L: fresh.L._capC2W,
+      capProj_L: fresh.L._capProj,
+      capC2W_R: fresh.R._capC2W,
+      capProj_R: fresh.R._capProj,
+    };
+    closePair(fresh);
+  }
+
+  drawCachedPair(views, worldMats, now) {
+    // Validate both eyes before touching either XR sub-image.
+    const swayGain = this.locomotor ? this.locomotor.swayReprojectGain(now) : 1.0;
+    const Hs = views.map((view, eye) =>
+      computeAdaptiveReprojectHomography(
+        eye === 0 ? this.cachedPair.capC2W_L : this.cachedPair.capC2W_R,
+        eye === 0 ? this.cachedPair.capProj_L : this.cachedPair.capProj_R,
+        worldMats ? worldMats[eye] : view.transform.matrix,
+        view.projectionMatrix,
+        swayGain,
+      ),
+    );
+    if (!Hs.every((h) => h && h[8] > 1e-6)) {
+      this.outOfRange++;
+      // Head turned >90deg away from stale frame (e.g. Guardian/recenter): draw clean
+      // loading state and request a fresh IDR rather than skipping the swapchain write.
+      this.drawLoadingEyes(views, now);
+      return;
+    }
+    if (!Hs.every(homographyCoversViewport)) {
+      this.outOfRange++;
+    }
+    this.drawBothEyes(views, Hs);
+    this.reprojectDraws++;
+  }
+
+  drawLoadingEyes(views, now) {
+    const pulse = 0.03 + 0.02 * Math.sin(now * 0.005);
+    this.uploadHudIfDirty();
+    for (let eye = 0; eye < 2; eye++) this.drawLoadingEye(eye, views[eye], pulse, views);
   }
 
   uploadEyeTextureToSlot(eye, frame, slot) {
