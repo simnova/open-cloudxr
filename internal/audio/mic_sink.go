@@ -3,6 +3,7 @@ package audio
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/simnova/open-cloudxr/internal/recording"
 	"io"
 	"os"
 	"strings"
@@ -32,6 +33,7 @@ const (
 // other path (regular file, FIFO, pipe) receives raw little-endian PCM16 with
 // no header. Every method is safe for concurrent use.
 type MicSink struct {
+	KeptPath     string
 	mu           sync.Mutex
 	f            *os.File
 	path         string
@@ -50,6 +52,10 @@ func OpenMicSink(path string) (*MicSink, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, errors.New("audio: empty mic sink path")
+	}
+	kept, err := recording.Keep(path)
+	if err != nil {
+		return nil, err
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -70,7 +76,7 @@ func OpenMicSink(path string) (*MicSink, error) {
 			return nil, err
 		}
 	}
-	m := &MicSink{f: f, path: path, wav: strings.HasSuffix(strings.ToLower(path), ".wav"), regular: info.Mode().IsRegular()}
+	m := &MicSink{KeptPath: kept, f: f, path: path, wav: strings.HasSuffix(strings.ToLower(path), ".wav"), regular: info.Mode().IsRegular()}
 	if m.wav {
 		if _, err := f.Write(m.wavHeader(0)); err != nil {
 			_ = f.Close()

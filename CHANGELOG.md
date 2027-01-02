@@ -8,6 +8,8 @@ All notable changes to `opencloudxr` are documented here. The format follows
 
 ## [Unreleased]
 
+- Preserve previous microphone and motion recordings with unique private backup names when serve restarts.
+
 - Prevent overlapping headset microphone audio in URL pages and drain burst latency during silence.
 - Restrict clinical demo HTTP and WebSocket access to loopback hosts and same-origin browser pages.
 - Re-enter VR after a `serve --url` page reloads or navigates to another document.

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/simnova/open-cloudxr/internal/recording"
 	"io"
 	"log/slog"
 	"os"
@@ -137,6 +138,13 @@ func (tr *TraceRecorder) startFileLocked(path string) error {
 			return fmt.Errorf("trace: create %s: %w", path, err)
 		}
 	} else {
+		kept, err := recording.Keep(path)
+		if err != nil {
+			return err
+		}
+		if kept != "" {
+			slog.Info("Earlier recording kept", "path", kept)
+		}
 		file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 		if err != nil {
 			return fmt.Errorf("trace: create %s: %w", path, err)

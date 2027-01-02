@@ -358,6 +358,13 @@ func (s *serveSession) openMicOut() error {
 	if err != nil {
 		return fmt.Errorf("open --mic-out: %w", err)
 	}
+	if sink.KeptPath != "" {
+		kept := sink.KeptPath
+		if *s.noTrace {
+			kept = "(redacted by --no-trace)"
+		}
+		fmt.Printf("  Earlier recording kept: %s\n", kept)
+	}
 	s.micSink = sink
 	s.micTimeline = audio.NewMicTimeline(sink)
 	s.cleanup.add(func() { _ = sink.Close() })
