@@ -90,6 +90,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { VadSegmenter, pcmBytesToInt16, FRAME_MS } from "./vad.mjs";
 import { replyWithFallback, EXAM_POST_TIMEOUT_MS } from "./llm-actor.mjs";
+import { trimEndChars } from "./trim-chars.mjs";
 
 // Re-exported so the bridge window and the LLM budget below it are one
 // shared constant (see llm-actor.mjs), not two copied numbers.
@@ -98,7 +99,7 @@ export { EXAM_POST_TIMEOUT_MS };
 // Mic base resolved per call so tests can point the streamer at an
 // ephemeral fake mic server via process.env.OPENCLOUDXR_BASE_URL.
 export function micBase() {
-  return (process.env.OPENCLOUDXR_BASE_URL || "http://127.0.0.1:8080").replace(/\/+$/, "");
+  return trimEndChars(process.env.OPENCLOUDXR_BASE_URL || "http://127.0.0.1:8080", "/");
 }
 const LLAMA_CLI = "/opt/homebrew/bin/llama-cli";
 const SAY_BIN = "/usr/bin/say";
@@ -106,9 +107,10 @@ const SAY_BIN = "/usr/bin/say";
 // Exam base is resolved per call (not once at import) so tests can point
 // the bridge at an ephemeral fake server via process.env.EXAM_DEMO_URL.
 export function examBase() {
-  return (
-    process.env.EXAM_DEMO_URL || `http://127.0.0.1:${process.env.PORT || 2567}`
-  ).replace(/\/+$/, "");
+  return trimEndChars(
+    process.env.EXAM_DEMO_URL || `http://127.0.0.1:${process.env.PORT || 2567}`,
+    "/",
+  );
 }
 
 // Extra mic mute after a reply finishes playing, so trailing speaker
@@ -747,7 +749,7 @@ async function transcribeViaHttpDetailed(samples, { signal } = {}) {
   const startedAt = Date.now();
   const done = (text, outcome) => ({ text, outcome, ms: Date.now() - startedAt });
   if (!sttBaseIsLoopback()) return done(null, "not-loopback");
-  const base = String(process.env.STT_BASE_URL || "").replace(/\/+$/, "");
+  const base = trimEndChars(String(process.env.STT_BASE_URL || ""), "/");
   if (!base) return done(null, "unconfigured");
   const url = base.endsWith("/v1") ? `${base}/audio/transcriptions` : `${base}/v1/audio/transcriptions`;
   const form = new FormData();
@@ -1122,8 +1124,9 @@ export function lowLatencyEarlyCloseSafe(text) {
   // only a trailing '?' may act as terminal-punctuation evidence.
   if (!clean.endsWith("?") && /[-.!…]\s*$/.test(clean)) return false;
   if (/[,;:]\s*[.!?]*$/.test(clean) || /[-—–]\s*[.!?]*$/.test(clean)) return false;
-  if (/\.\.\.\s*[.!?]*$/.test(clean)) return false;
-  const words = clean.replace(/\?+$/, "").toLowerCase().match(/[a-z0-9']+/g) || [];
+  const unmarked = trimEndChars(clean, ".!?");
+  if (clean.slice(unmarked.length).includes("...") || unmarked.trimEnd().endsWith("...")) return false;
+  const words = clean.toLowerCase().match(/[a-z0-9']+/g) || [];
   if (words.length < 3) return false;
   if (!LOW_LATENCY_QUESTION_START_WORDS.has(words[0])) return false;
   if (LOW_LATENCY_INCOMPLETE_TRAILING_WORDS.has(words[words.length - 1])) return false;

@@ -57,7 +57,7 @@ if (!Number.isFinite(durationSec) || durationSec < 0) {
   console.error(`--duration must be a non-negative number of seconds, got ${durationSec}`);
   process.exit(2);
 }
-baseUrl = baseUrl.replace(/\/+$/, "");
+while (baseUrl.endsWith("/")) baseUrl = baseUrl.slice(0, -1);
 
 // The mic stream carries live clinical audio, so only loopback and private LAN
 // hosts are allowed; the final URL is rebuilt from the validated origin plus a

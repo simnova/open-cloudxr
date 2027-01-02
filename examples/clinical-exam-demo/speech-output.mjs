@@ -31,6 +31,7 @@ import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, w
 import os from "node:os";
 import path from "node:path";
 import { normalizeExternalVisemes, OVR_VISEMES, textToVisemes, VISEME_SHAPES } from "./visemes.mjs";
+import { trimEndChars } from "./trim-chars.mjs";
 
 export const KOKORO_SAMPLE_RATE_HZ = 24000;
 export const KOKORO_NURSE_VOICE = "af_heart";
@@ -340,7 +341,7 @@ export function graphemeVisemes(text, wav) {
 // ------------------------------------------------------------------ engines
 
 async function synthesizeViaService(text, voice, { baseUrl, timeoutMs, seed } = {}) {
-  const base = String(baseUrl ?? process.env.SPEECH_LOCAL_URL ?? TTS_LOCAL_URL_DEFAULT).replace(/\/+$/, "");
+  const base = trimEndChars(String(baseUrl ?? process.env.SPEECH_LOCAL_URL ?? TTS_LOCAL_URL_DEFAULT), "/");
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs ?? 30000);
   try {
@@ -441,11 +442,11 @@ export function isSpeechCacheEnabled(env = process.env) {
 }
 
 export function resolveSpeechEndpoint(env = process.env) {
-  return String(env?.SPEECH_LOCAL_URL ?? TTS_LOCAL_URL_DEFAULT).replace(/\/+$/, "");
+  return trimEndChars(String(env?.SPEECH_LOCAL_URL ?? TTS_LOCAL_URL_DEFAULT), "/");
 }
 
 export function resolveSpeechCacheKey({ baseUrl, voice, text, seed, env = process.env } = {}) {
-  const endpoint = String(baseUrl ?? resolveSpeechEndpoint(env)).replace(/\/+$/, "");
+  const endpoint = trimEndChars(String(baseUrl ?? resolveSpeechEndpoint(env)), "/");
   const normalized = normalizeSpeechCacheText(text);
   const seedKey = seed === undefined ? null : seed;
   const rhubarb = String(env?.SPEECH_RHUBARB ?? "");
